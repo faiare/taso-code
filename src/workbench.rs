@@ -15,11 +15,14 @@ use gpui_kit::component::{
     ActiveTheme as _, Placement, Selectable as _, StyledExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, AppContext as _, Axis, Context, DragMoveEvent, Empty, InteractiveElement as _,
-    IntoElement, ParentElement as _, Pixels, Render, StatefulInteractiveElement as _, Styled as _,
-    Window, div, prelude::FluentBuilder as _, px,
+    AnyElement, AppContext as _, Axis, Context, DragMoveEvent, Empty, Entity,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render,
+    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
 
+use std::path::PathBuf;
+
+use crate::file_tree::FileTree;
 use dock_sizes::DockSizes;
 use layout::{DockSide, ToolWindowLayout};
 use tool_window::ToolWindow;
@@ -27,16 +30,19 @@ use tool_window::ToolWindow;
 pub struct Workbench {
     layout: ToolWindowLayout,
     sizes: DockSizes,
+    file_tree: Entity<FileTree>,
 }
 
 impl Workbench {
-    pub fn new(window: &mut Window) -> Self {
+    /// `root` をプロジェクトのディレクトリとして開く。
+    pub fn new(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut layout = ToolWindowLayout::new(ToolWindow::DEFAULT_PLACEMENT);
         layout.toggle(ToolWindow::Project);
         layout.toggle(ToolWindow::Terminal);
         Self {
             layout,
             sizes: DockSizes::new(window.rem_size()),
+            file_tree: cx.new(|cx| FileTree::new(root, cx)),
         }
     }
 
@@ -157,7 +163,12 @@ impl Workbench {
                         .font_semibold()
                         .child(tool.title()),
                 )
-                .child(div().flex_1().min_h_0().child(tool.render_content(cx)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .child(self.render_tool_content(tool, cx)),
+                )
                 .child(
                     resize_handle(handle_id, axis)
                         .inside(edge)
@@ -165,6 +176,15 @@ impl Workbench {
                 )
                 .into_any_element(),
         )
+    }
+
+    fn render_tool_content(&self, tool: ToolWindow, cx: &Context<Self>) -> AnyElement {
+        match tool {
+            ToolWindow::Project => self.file_tree.clone().into_any_element(),
+            ToolWindow::Notifications | ToolWindow::Terminal | ToolWindow::Problems => {
+                tool.render_sample(cx).into_any_element()
+            }
+        }
     }
 
     /// 開いていれば `side` のペインの幅、閉じていれば 0。
@@ -294,6 +314,8 @@ mod tests {
         WindowBounds, WindowOptions, point, px, size,
     };
 
+    use std::path::PathBuf;
+
     use super::{DockSide, ToolWindow, Workbench};
 
     async fn open(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<Workbench>) {
@@ -309,7 +331,10 @@ mod tests {
                         ..Default::default()
                     },
                     cx,
-                    |window, cx| cx.new(|_| Workbench::new(window)),
+                    |window, cx| {
+                        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+                        cx.new(|cx| Workbench::new(root, window, cx))
+                    },
                 )
             })
             .await

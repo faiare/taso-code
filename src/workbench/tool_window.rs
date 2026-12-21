@@ -5,7 +5,7 @@ use super::layout::DockSide;
 
 /// 辺に置いてアイコンで開閉するツールウィンドウ。
 ///
-/// 中身はまだサンプルで、それぞれの機能を実装するときに置き換える。
+/// プロジェクト以外の中身はまだサンプルで、それぞれの機能を実装するときに置き換える。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolWindow {
     Project,
@@ -52,19 +52,14 @@ impl ToolWindow {
         }
     }
 
-    pub fn render_content(self, cx: &App) -> impl IntoElement {
-        let description = match self {
-            Self::Project => "プロジェクトのファイルツリーを表示する予定のサンプルです",
-            Self::Notifications => "通知を表示する予定のサンプルです",
-            Self::Terminal => "ターミナルを表示する予定のサンプルです",
-            Self::Problems => "LSP の診断を表示する予定のサンプルです",
-        };
+    /// まだ実装していないツールウィンドウの、仮の中身。
+    pub fn render_sample(self, cx: &App) -> impl IntoElement {
         v_flex()
             .size_full()
             .px_3()
             .py_2()
             .text_sm()
             .text_color(cx.theme().muted_foreground)
-            .child(description)
+            .child(format!("{}を表示する予定のサンプルです", self.title()))
     }
 }
