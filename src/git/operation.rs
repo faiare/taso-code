@@ -151,7 +151,9 @@ impl Operation {
             Self::CheckoutRemote { remote_branch, .. } => {
                 format!("{remote_branch} をチェックアウトしています…")
             }
-            Self::CheckoutRevision { rev } => format!("{} をチェックアウトしています…", short_rev(rev)),
+            Self::CheckoutRevision { rev } => {
+                format!("{} をチェックアウトしています…", short_rev(rev))
+            }
             Self::CreateBranch { name, .. } => format!("ブランチ {name} を作っています…"),
             Self::RenameBranch { from, .. } => format!("{from} の名前を変えています…"),
             Self::DeleteBranch { name, .. } => format!("{name} を削除しています…"),
@@ -175,7 +177,9 @@ impl Operation {
         match self {
             Self::Checkout { branch } => format!("{branch} をチェックアウトしました"),
             Self::CheckoutRemote { local, .. } => format!("{local} をチェックアウトしました"),
-            Self::CheckoutRevision { rev } => format!("{} をチェックアウトしました", short_rev(rev)),
+            Self::CheckoutRevision { rev } => {
+                format!("{} をチェックアウトしました", short_rev(rev))
+            }
             Self::CreateBranch { name, .. } => format!("ブランチ {name} を作りました"),
             Self::RenameBranch { from, to } => format!("{from} を {to} に名前を変えました"),
             Self::DeleteBranch { name, .. } => format!("{name} を削除しました"),

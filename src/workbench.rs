@@ -17,8 +17,8 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::resizable::{HandleEdge, resize_handle};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{
-    ActiveTheme as _, Placement, Selectable as _, Sizable as _, StyledExt as _,
-    TitleBar, WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Placement, Selectable as _, Sizable as _, StyledExt as _, TitleBar,
+    WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
     AnyElement, AppContext as _, Axis, Context, DragMoveEvent, Empty, Entity, FocusHandle,
@@ -121,19 +121,15 @@ impl Workbench {
         let log = cx.new(|cx| GitLog::new(state.clone(), window, cx));
         // タイトルバーのブランチを描き直す。
         let redraw = cx.observe(&state, |_, _, cx| cx.notify());
-        let notify = cx.subscribe_in(
-            &state,
-            window,
-            |_, _, event: &GitEvent, window, cx| {
-                let notification = match event {
-                    GitEvent::Succeeded(message) => Notification::success(message.clone()),
-                    GitEvent::Failed { title, message } => {
-                        Notification::error(message.clone()).title(title.clone())
-                    }
-                };
-                window.push_notification(notification, cx);
-            },
-        );
+        let notify = cx.subscribe_in(&state, window, |_, _, event: &GitEvent, window, cx| {
+            let notification = match event {
+                GitEvent::Succeeded(message) => Notification::success(message.clone()),
+                GitEvent::Failed { title, message } => {
+                    Notification::error(message.clone()).title(title.clone())
+                }
+            };
+            window.push_notification(notification, cx);
+        });
         GitIntegration::Repository {
             state,
             log,
@@ -478,6 +474,13 @@ mod tests {
     use super::{DockSide, ToolWindow, Workbench};
 
     async fn open(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<Workbench>) {
+        open_at(cx, PathBuf::from(env!("CARGO_MANIFEST_DIR"))).await
+    }
+
+    async fn open_at(
+        cx: &mut TestAppContext,
+        root: PathBuf,
+    ) -> (AnyWindowHandle, Entity<Workbench>) {
         cx.update(gpui_kit::init);
         let (handle, workbench) = cx
             .update(|cx| {
@@ -490,10 +493,7 @@ mod tests {
                         ..Default::default()
                     },
                     cx,
-                    |window, cx| {
-                        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-                        cx.new(|cx| Workbench::new(root, window, cx))
-                    },
+                    |window, cx| cx.new(|cx| Workbench::new(root, window, cx)),
                 )
             })
             .await
@@ -614,5 +614,70 @@ mod tests {
         assert_eq!(editor_left, end.x);
         let width = cx.update(|cx| workbench.read(cx).sizes.get(DockSide::Left));
         assert!(width > px(380.), "width {width:?}");
+    }
+
+    #[gpui_kit::test]
+    async fn the_title_bar_shows_the_current_branch_of_a_repository(cx: &mut TestAppContext) {
+        let repo = crate::git::test_repo::init();
+        crate::git::test_repo::git(repo.path(), &["switch", "-q", "-c", "topic"]);
+        let (handle, workbench) = open_at(cx, repo.path().to_path_buf()).await;
+
+        // 見つけて読み込むのはバックグラウンドで行う。
+        cx.executor().allow_parking();
+        for _ in 0..100 {
+            cx.run_until_parked();
+            let found = cx
+                .update_window(handle, |_, window, cx| {
+                    window.render_frame(cx);
+                    window.try_find("branch").is_some()
+                })
+                .unwrap();
+            if found {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("branch").label(), Some("topic"));
+        })
+        .unwrap();
+        cx.update(|cx| {
+            assert!(matches!(
+                workbench.read(cx).git,
+                super::GitIntegration::Repository { .. }
+            ));
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn a_directory_that_is_not_a_repository_has_no_branch_button(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (handle, workbench) = open_at(cx, dir.path().to_path_buf()).await;
+
+        cx.executor().allow_parking();
+        for _ in 0..100 {
+            cx.run_until_parked();
+            let done =
+                cx.update(|cx| matches!(workbench.read(cx).git, super::GitIntegration::None));
+            if done {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("branch").is_none());
+        })
+        .unwrap();
+        cx.update(|cx| {
+            assert!(matches!(
+                workbench.read(cx).git,
+                super::GitIntegration::None
+            ));
+        });
     }
 }

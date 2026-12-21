@@ -232,3 +232,82 @@ pub fn reset(
         state.update(cx, |state, cx| state.run(operation, cx));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{
+        AppContext as _, Bounds, Entity, TestAppContext, WindowBounds, WindowOptions, point, px,
+        size,
+    };
+
+    use super::new_branch;
+    use crate::git::Repository;
+    use crate::git::test_repo::{git, init};
+    use crate::git_state::GitState;
+
+    struct Empty;
+    impl gpui_kit::Render for Empty {
+        fn render(
+            &mut self,
+            _: &mut gpui_kit::Window,
+            _: &mut gpui_kit::Context<Self>,
+        ) -> impl gpui_kit::IntoElement {
+            gpui_kit::div()
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn entering_a_name_in_the_dialog_creates_and_checks_out_the_branch(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = init();
+        cx.update(gpui_kit::init);
+        let repository = Repository::discover(dir.path()).unwrap();
+        let handle = cx
+            .update(|cx| {
+                gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            point(px(0.), px(0.)),
+                            size(px(800.), px(600.)),
+                        ))),
+                        ..Default::default()
+                    },
+                    cx,
+                    |_, cx| cx.new(|_| Empty),
+                )
+            })
+            .await
+            .expect("open test window")
+            .0;
+        let state: Entity<GitState> = cx.new(|cx| GitState::new(repository, cx));
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            new_branch(state.clone(), "main".into(), window, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.input("topic", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        cx.executor().allow_parking();
+        for _ in 0..100 {
+            cx.run_until_parked();
+            if git(dir.path(), &["branch", "--list", "topic"]).contains("topic") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        assert!(git(dir.path(), &["branch", "--list", "topic"]).contains("topic"));
+        assert_eq!(
+            git(dir.path(), &["branch", "--show-current"]).trim(),
+            "topic"
+        );
+    }
+}

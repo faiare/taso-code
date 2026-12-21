@@ -405,4 +405,61 @@ mod tests {
         assert_eq!(windows(cx).len(), 0);
         assert_eq!(recent(cx).len(), 0);
     }
+
+    #[gpui_kit::test]
+    fn cloning_from_the_welcome_window_opens_the_clone_as_a_project(cx: &mut TestAppContext) {
+        setup(cx);
+        let source = crate::git::test_repo::init();
+        let parent = tempfile::tempdir().unwrap();
+        let parent_path = parent.path().canonicalize().unwrap();
+        let name = source
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        cx.update(open_welcome);
+        let welcome = windows(cx)[0];
+
+        cx.update_window(welcome, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("clone-repository", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(welcome, |_, window, cx| {
+            window.render_frame(cx);
+            // URL の入力にフォーカスがある。
+            window.input(source.path().to_str().unwrap(), cx);
+            // 置き場所の入力に移り、既定値を置き換える。
+            window.press("tab", cx);
+            window.press("secondary-a", cx);
+            window.input(parent_path.to_str().unwrap(), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(welcome, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("clone", cx);
+        })
+        .unwrap();
+        // クローンはバックグラウンドの git で行う。
+        cx.executor().allow_parking();
+        let dest = parent_path.join(&name);
+        for _ in 0..200 {
+            cx.run_until_parked();
+            if windows(cx).iter().all(|w| !is_welcome(cx, *w)) && !windows(cx).is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+
+        assert!(dest.join("README.md").is_file());
+        assert!(dest.join(".git").exists());
+        let all = windows(cx);
+        assert_eq!(all.len(), 1);
+        assert!(!is_welcome(cx, all[0]));
+        assert_eq!(recent(cx).first(), Some(&dest.canonicalize().unwrap()));
+    }
 }

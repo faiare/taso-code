@@ -12,17 +12,15 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::Disableable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tree::{TreeEntry, TreeEvent, TreeState, tree};
-use gpui_kit::component::{
-    ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex,
-};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, ElementId, Entity, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, KeyBinding, MouseButton, ParentElement as _, Render,
@@ -827,4 +825,171 @@ fn message(text: impl Into<SharedString>, color: gpui_kit::Hsla) -> impl IntoEle
         .text_sm()
         .text_color(color)
         .child(text.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+    use gpui_kit::{
+        AnyWindowHandle, AppContext as _, Bounds, Entity, TestAppContext, WindowBounds,
+        WindowOptions, point, px, size,
+    };
+
+    use super::GitLog;
+    use crate::git::Repository;
+    use crate::git::test_repo::{commit, init};
+    use crate::git_state::GitState;
+
+    /// `dir` のリポジトリを読み込んだ `GitLog` のウィンドウを開く。
+    async fn open(
+        cx: &mut TestAppContext,
+        dir: &std::path::Path,
+    ) -> (AnyWindowHandle, Entity<GitLog>) {
+        cx.update(gpui_kit::init);
+        cx.update(super::init);
+        let repository = Repository::discover(dir).unwrap();
+        let (handle, log) = cx
+            .update(|cx| {
+                gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            point(px(0.), px(0.)),
+                            size(px(1200.), px(600.)),
+                        ))),
+                        ..Default::default()
+                    },
+                    cx,
+                    |window, cx| {
+                        let state = cx.new(|cx| GitState::new(repository, cx));
+                        cx.new(|cx| GitLog::new(state, window, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open test window");
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        (handle, log)
+    }
+
+    fn selected(cx: &mut TestAppContext, log: &Entity<GitLog>) -> Option<String> {
+        cx.update(|cx| log.read(cx).selected.clone())
+    }
+
+    fn oid_of(cx: &mut TestAppContext, log: &Entity<GitLog>, subject: &str) -> String {
+        cx.update(|cx| {
+            let loaded = log.read(cx).loaded();
+            loaded
+                .snapshot()
+                .commits()
+                .iter()
+                .find(|commit| commit.subject() == subject)
+                .map(|commit| commit.oid().to_owned())
+                .unwrap()
+        })
+    }
+
+    #[gpui_kit::test]
+    async fn shows_a_row_for_each_commit(cx: &mut TestAppContext) {
+        let dir = init();
+        commit(dir.path(), "a.txt", "Second");
+        let (handle, _log) = open(cx, dir.path()).await;
+
+        cx.update_window(handle, |_, window, _| {
+            assert!(window.try_find_by_label("Initial commit").is_some());
+            assert!(window.try_find_by_label("Second").is_some());
+            assert!(window.try_find_by_label("Missing").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn clicking_a_row_shows_its_changes_and_message(cx: &mut TestAppContext) {
+        let dir = init();
+        commit(dir.path(), "a.txt", "Second");
+        let (handle, log) = open(cx, dir.path()).await;
+        let oid = oid_of(cx, &log, "Second");
+
+        cx.update_window(handle, |_, window, cx| {
+            window.click(oid.clone(), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(selected(cx, &log), Some(oid.clone()));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find(oid.clone()).selected(), Some(true));
+        })
+        .unwrap();
+        cx.update(|cx| {
+            let log = log.read(cx);
+            let super::Details::Loaded(details) = &log.details else {
+                panic!("details not loaded");
+            };
+            assert_eq!(details.oid(), oid);
+            assert_eq!(details.message().trim(), "Second");
+            assert_eq!(details.changes().len(), 1);
+            assert_eq!(details.changes()[0].path(), "a.txt");
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn typing_in_the_text_filter_narrows_the_rows(cx: &mut TestAppContext) {
+        let dir = init();
+        commit(dir.path(), "a.txt", "Second");
+        commit(dir.path(), "b.txt", "Third");
+        let (handle, log) = open(cx, dir.path()).await;
+        let filter = cx.update(|cx| log.read(cx).text_filter.clone());
+
+        cx.update_window(handle, |_, window, cx| {
+            filter.update(cx, |filter, cx| filter.focus(window, cx));
+            window.input("Second", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find_by_label("Second").is_some());
+            assert!(window.try_find_by_label("Third").is_none());
+            assert!(window.try_find_by_label("Initial commit").is_none());
+        })
+        .unwrap();
+        assert_eq!(cx.update(|cx| log.read(cx).visible.len()), 1);
+    }
+
+    #[gpui_kit::test]
+    async fn the_down_key_moves_the_selection_to_the_next_commit(cx: &mut TestAppContext) {
+        let dir = init();
+        commit(dir.path(), "a.txt", "Second");
+        commit(dir.path(), "b.txt", "Third");
+        let (handle, log) = open(cx, dir.path()).await;
+        let third = oid_of(cx, &log, "Third");
+        let second = oid_of(cx, &log, "Second");
+        let initial = oid_of(cx, &log, "Initial commit");
+
+        // 新しい順に Third, Second, Initial commit。
+        cx.update_window(handle, |_, window, cx| window.click(third.clone(), cx))
+            .unwrap();
+        assert_eq!(selected(cx, &log), Some(third));
+
+        cx.update_window(handle, |_, window, cx| window.press("down", cx))
+            .unwrap();
+        assert_eq!(selected(cx, &log), Some(second.clone()));
+
+        cx.update_window(handle, |_, window, cx| window.press("down", cx))
+            .unwrap();
+        assert_eq!(selected(cx, &log), Some(initial.clone()));
+
+        // 末尾では動かない。
+        cx.update_window(handle, |_, window, cx| window.press("down", cx))
+            .unwrap();
+        assert_eq!(selected(cx, &log), Some(initial));
+
+        cx.update_window(handle, |_, window, cx| window.press("up", cx))
+            .unwrap();
+        assert_eq!(selected(cx, &log), Some(second));
+    }
 }

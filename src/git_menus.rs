@@ -367,10 +367,7 @@ pub fn commit_menu(
             })
     });
 
-    let refs: Vec<Ref> = loaded
-        .refs_at(oid)
-        .cloned()
-        .collect();
+    let refs: Vec<Ref> = loaded.refs_at(oid).cloned().collect();
     if !refs.is_empty() {
         menu = menu.separator();
         for r in refs {

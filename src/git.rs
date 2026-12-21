@@ -124,11 +124,7 @@ impl Repository {
             "refs/remotes",
             "refs/tags",
         ])?);
-        let remotes = self
-            .run(["remote"])?
-            .lines()
-            .map(str::to_owned)
-            .collect();
+        let remotes = self.run(["remote"])?.lines().map(str::to_owned).collect();
         // コミットがまだなければ、読むログもない。
         let mut commits = if refs.is_empty() && head.oid().is_none() {
             Vec::new()
@@ -234,11 +230,7 @@ pub fn clone(url: &str, dest: &Path) -> Result<()> {
         .parent()
         .ok_or_else(|| GitError::new("クローン先のディレクトリが正しくありません"))?;
     // `--` の後に置くので、`-` で始まる URL もオプションとしては読まれない。
-    run(git_command(parent)
-        .args(["clone", "--"])
-        .arg(url)
-        .arg(dest))
-    .map(drop)
+    run(git_command(parent).args(["clone", "--"]).arg(url).arg(dest)).map(drop)
 }
 
 /// URL の末尾からリポジトリの名前を取る（`https://host/a/b.git` なら `b`）。
@@ -378,7 +370,11 @@ mod tests {
                 .iter()
                 .any(|r| r.kind() == RefKind::Tag && r.name() == "v1")
         );
-        let subjects: Vec<_> = snapshot.commits().iter().map(super::Commit::subject).collect();
+        let subjects: Vec<_> = snapshot
+            .commits()
+            .iter()
+            .map(super::Commit::subject)
+            .collect();
         assert_eq!(subjects, ["Add a", "Initial commit"]);
         assert!(!snapshot.truncated());
     }
@@ -416,7 +412,11 @@ mod tests {
         let details = repo.commit_details(&oid).unwrap();
         assert_eq!(details.message(), "Add source\n\nLonger body.");
         assert_eq!(details.author(), "Tester <tester@example.com>");
-        let paths: Vec<_> = details.changes().iter().map(super::log::ChangedFile::path).collect();
+        let paths: Vec<_> = details
+            .changes()
+            .iter()
+            .map(super::log::ChangedFile::path)
+            .collect();
         assert_eq!(paths, ["src.rs"]);
 
         // 親のないコミットも読める。
