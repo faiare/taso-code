@@ -18,7 +18,7 @@ fn main() {
                     ..Default::default()
                 },
                 cx,
-                |_, cx| cx.new(Workbench::new),
+                |window, cx| cx.new(|_| Workbench::new(window)),
             )
             .detach_and_log_err(cx);
             cx.activate(true);

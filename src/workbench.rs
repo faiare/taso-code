@@ -5,40 +5,38 @@
 //! ストリップのアイコンはクリックで開閉し、ドラッグで別の辺へ移せる。
 //! 左ストリップの上半分が左ペイン、下半分が下パネル、右ストリップが右ペインに対応する。
 
+mod dock_sizes;
 mod layout;
 mod tool_window;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel, v_resizable};
+use gpui_kit::component::resizable::{HandleEdge, resize_handle};
 use gpui_kit::component::{
     ActiveTheme as _, Placement, Selectable as _, StyledExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _, rems,
+    AnyElement, AppContext as _, Axis, Context, DragMoveEvent, Empty, InteractiveElement as _,
+    IntoElement, ParentElement as _, Pixels, Render, StatefulInteractiveElement as _, Styled as _,
+    Window, div, prelude::FluentBuilder as _, px,
 };
 
+use dock_sizes::DockSizes;
 use layout::{DockSide, ToolWindowLayout};
 use tool_window::ToolWindow;
 
 pub struct Workbench {
     layout: ToolWindowLayout,
-    /// 左・中央・右の 3 ペインの幅。
-    columns: Entity<ResizableState>,
-    /// 3 ペインと下パネルの高さ。
-    rows: Entity<ResizableState>,
+    sizes: DockSizes,
 }
 
 impl Workbench {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window) -> Self {
         let mut layout = ToolWindowLayout::new(ToolWindow::DEFAULT_PLACEMENT);
         layout.toggle(ToolWindow::Project);
         layout.toggle(ToolWindow::Terminal);
         Self {
             layout,
-            columns: cx.new(|_| ResizableState::default()),
-            rows: cx.new(|_| ResizableState::default()),
+            sizes: DockSizes::new(window.rem_size()),
         }
     }
 
@@ -130,14 +128,26 @@ impl Workbench {
             .into_any_element()
     }
 
-    /// `side` で開いているツールウィンドウ。閉じていれば `None`。
+    /// `side` で開いているツールウィンドウを、境界をドラッグして大きさを変えられる枠に入れて描く。
+    /// 閉じていれば `None`。
     fn render_dock(&self, side: DockSide, cx: &Context<Self>) -> Option<AnyElement> {
         let tool = self.layout.open_tool(side)?;
+        let extent = self.sizes.get(side);
+        // 境界は中央のエディタに接する辺。
+        let (axis, edge, handle_id) = match side {
+            DockSide::Left => (Axis::Horizontal, HandleEdge::Trailing, "resize-left"),
+            DockSide::Right => (Axis::Horizontal, HandleEdge::Leading, "resize-right"),
+            DockSide::Bottom => (Axis::Vertical, HandleEdge::Leading, "resize-bottom"),
+        };
         Some(
             v_flex()
-                .size_full()
-                .min_w_0()
-                .min_h_0()
+                .flex_none()
+                .relative()
+                .overflow_hidden()
+                .map(|dock| match side {
+                    DockSide::Bottom => dock.w_full().h(extent),
+                    DockSide::Left | DockSide::Right => dock.h_full().w(extent),
+                })
                 .child(
                     h_flex()
                         .h_8()
@@ -148,13 +158,51 @@ impl Workbench {
                         .child(tool.title()),
                 )
                 .child(div().flex_1().min_h_0().child(tool.render_content(cx)))
+                .child(
+                    resize_handle(handle_id, axis)
+                        .inside(edge)
+                        .on_drag(ResizeDock(side), |drag, _, _, cx| cx.new(|_| drag.clone())),
+                )
                 .into_any_element(),
         )
     }
 
+    /// 開いていれば `side` のペインの幅、閉じていれば 0。
+    fn open_width(&self, side: DockSide) -> Pixels {
+        if self.layout.open_tool(side).is_some() {
+            self.sizes.get(side)
+        } else {
+            px(0.)
+        }
+    }
+
+    fn resize_dock(
+        &mut self,
+        event: &DragMoveEvent<ResizeDock>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let side = event.drag(cx).0;
+        let opposite = match side {
+            DockSide::Left => self.open_width(DockSide::Right),
+            DockSide::Right => self.open_width(DockSide::Left),
+            DockSide::Bottom => px(0.),
+        };
+        self.sizes.resize_to(
+            side,
+            event.event.position,
+            event.bounds,
+            opposite,
+            window.rem_size(),
+        );
+        cx.notify();
+    }
+
     fn render_editor(cx: &Context<Self>) -> impl IntoElement {
         v_flex()
-            .size_full()
+            .flex_1()
+            .min_w_0()
+            .h_full()
             .items_center()
             .justify_center()
             .text_sm()
@@ -164,48 +212,24 @@ impl Workbench {
 }
 
 impl Render for Workbench {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let rem_size = window.rem_size();
-        let side_width = rems(18.).to_pixels(rem_size);
-        let side_range = rems(10.).to_pixels(rem_size)..rems(40.).to_pixels(rem_size);
-        let bottom_height = rems(16.).to_pixels(rem_size);
-        let bottom_range = rems(6.).to_pixels(rem_size)..rems(60.).to_pixels(rem_size);
-
-        let left = self.render_dock(DockSide::Left, cx);
-        let right = self.render_dock(DockSide::Right, cx);
-        let bottom = self.render_dock(DockSide::Bottom, cx);
-
-        let columns = h_resizable("columns")
-            .with_state(&self.columns)
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // ストリップに挟まれた領域。ペインの大きさはこの領域の端からポインタまでの距離で決まる。
+        let dock_area = v_flex()
+            .id("dock-area")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .on_drag_move(cx.listener(Self::resize_dock))
             .child(
-                resizable_panel()
-                    .size(side_width)
-                    .size_range(side_range.clone())
-                    .fixed()
-                    .visible(left.is_some())
-                    .children(left),
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .children(self.render_dock(DockSide::Left, cx))
+                    .child(Self::render_editor(cx))
+                    .children(self.render_dock(DockSide::Right, cx)),
             )
-            .child(resizable_panel().child(Self::render_editor(cx)))
-            .child(
-                resizable_panel()
-                    .size(side_width)
-                    .size_range(side_range)
-                    .fixed()
-                    .visible(right.is_some())
-                    .children(right),
-            );
-
-        let rows = v_resizable("rows")
-            .with_state(&self.rows)
-            .child(resizable_panel().child(columns))
-            .child(
-                resizable_panel()
-                    .size(bottom_height)
-                    .size_range(bottom_range)
-                    .fixed()
-                    .visible(bottom.is_some())
-                    .children(bottom),
-            );
+            .children(self.render_dock(DockSide::Bottom, cx));
 
         h_flex()
             .size_full()
@@ -223,7 +247,7 @@ impl Render for Workbench {
                         cx,
                     )),
             )
-            .child(div().flex_1().min_w_0().h_full().child(rows))
+            .child(dock_area)
             .child(
                 div()
                     .h_full()
@@ -232,6 +256,16 @@ impl Render for Workbench {
                     .border_color(cx.theme().border)
                     .child(self.render_strip("right-strip", &[DockSide::Right], cx)),
             )
+    }
+}
+
+/// ペインの境界のドラッグ。ドラッグ中に描くものはない。
+#[derive(Clone)]
+struct ResizeDock(DockSide);
+
+impl Render for ResizeDock {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
     }
 }
 
