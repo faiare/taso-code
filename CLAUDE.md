@@ -18,9 +18,12 @@ cargo build                 # ビルド
 cargo run                   # 起動
 cargo test                  # 全テスト
 cargo test <名前の一部>      # 名前でテストを絞り込んで実行
-cargo clippy --all-targets  # lint
+cargo clippy --all-targets --all-features -- -D warnings  # lint（警告もエラー扱い）
 cargo fmt                   # 整形
 ```
+
+- lint の設定は `Cargo.toml` の `[lints]`（clippy は `pedantic` まで有効）、整形の設定は `rustfmt.toml` に置く。
+- `.claude/settings.json` の hook が、`.rs` を編集するたびに rustfmt を実行し、Rust の未コミットの変更があれば応答の終了時に `cargo fmt --check` と clippy を実行する。失敗すると Claude は止まらずに修正を続ける。
 
 ## コーディングスタイル
 
