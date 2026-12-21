@@ -1,3 +1,4 @@
+mod appearance;
 mod workbench;
 
 use gpui_kit::{App, AppContext, Bounds, QuitMode, TaskExt, WindowBounds, WindowOptions, px, size};
@@ -18,7 +19,10 @@ fn main() {
                     ..Default::default()
                 },
                 cx,
-                |window, cx| cx.new(|_| Workbench::new(window)),
+                |window, cx| {
+                    appearance::follow_system_appearance(window, cx);
+                    cx.new(|_| Workbench::new(window))
+                },
             )
             .detach_and_log_err(cx);
             cx.activate(true);
