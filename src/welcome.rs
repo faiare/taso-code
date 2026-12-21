@@ -1,11 +1,13 @@
-//! ウェルカム画面。プロジェクトを開く入口と、最近開いたプロジェクトの一覧を出す。
+//! ウェルカム画面。プロジェクトを開く・クローンする入口と、最近開いたプロジェクトの一覧を出す。
+
+mod clone;
 
 use std::path::{Path, PathBuf};
 
 use gpui_kit::component::button::Button;
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{ActiveTheme as _, StyledExt as _, v_flex};
+use gpui_kit::component::{ActiveTheme as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, Context, ElementId, FocusHandle, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
@@ -120,10 +122,20 @@ impl Render for Welcome {
             .text_color(cx.theme().foreground)
             .child(div().text_xl().font_semibold().child("Kanata IDE"))
             .child(
-                Button::new("open-project")
-                    .label("開く…")
-                    .tooltip("ディレクトリを選んでプロジェクトとして開く")
-                    .on_click(|_, _, cx| windows::prompt_for_project(cx)),
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("open-project")
+                            .label("開く…")
+                            .tooltip("ディレクトリを選んでプロジェクトとして開く")
+                            .on_click(|_, _, cx| windows::prompt_for_project(cx)),
+                    )
+                    .child(
+                        Button::new("clone-repository")
+                            .label("クローン…")
+                            .tooltip("Git のリポジトリをクローンしてプロジェクトとして開く")
+                            .on_click(|_, window, cx| clone::open(window, cx)),
+                    ),
             )
             .child(
                 v_flex()

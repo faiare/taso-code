@@ -1,24 +1,27 @@
-use gpui_kit::component::{ActiveTheme as _, IconName, v_flex};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::{App, IntoElement, ParentElement as _, SharedString, Styled as _};
 
 use super::layout::DockSide;
 
 /// 辺に置いてアイコンで開閉するツールウィンドウ。
 ///
-/// プロジェクト以外の中身はまだサンプルで、それぞれの機能を実装するときに置き換える。
+/// プロジェクトと Git 以外の中身はまだサンプルで、それぞれの機能を実装するときに置き換える。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolWindow {
     Project,
     Notifications,
+    Git,
     Terminal,
     Problems,
 }
 
 impl ToolWindow {
     /// 起動時のアイコンの並びと置き場所。
-    pub const DEFAULT_PLACEMENT: [(Self, DockSide); 4] = [
+    pub const DEFAULT_PLACEMENT: [(Self, DockSide); 5] = [
         (Self::Project, DockSide::Left),
         (Self::Notifications, DockSide::Right),
+        (Self::Git, DockSide::Bottom),
         (Self::Terminal, DockSide::Bottom),
         (Self::Problems, DockSide::Bottom),
     ];
@@ -27,6 +30,7 @@ impl ToolWindow {
         match self {
             Self::Project => "プロジェクト",
             Self::Notifications => "通知",
+            Self::Git => "Git",
             Self::Terminal => "ターミナル",
             Self::Problems => "問題",
         }
@@ -37,6 +41,7 @@ impl ToolWindow {
         match self {
             Self::Project => IconName::Folder,
             Self::Notifications => IconName::Bell,
+            Self::Git => IconName::GitGraph,
             Self::Terminal => IconName::SquareTerminal,
             Self::Problems => IconName::CircleAlert,
         }
@@ -47,6 +52,7 @@ impl ToolWindow {
         match self {
             Self::Project => "project",
             Self::Notifications => "notifications",
+            Self::Git => "git",
             Self::Terminal => "terminal",
             Self::Problems => "problems",
         }
