@@ -63,18 +63,20 @@ pub fn locate(
     root: &Path,
     search_path: &[PathBuf],
 ) -> Option<Launch> {
-    match kind {
-        ServerKind::RustAnalyzer => {
-            find_executable("rust-analyzer", search_path).map(|program| Launch {
-                program,
-                args: Vec::new(),
-            })
-        }
-        ServerKind::TypeScript => project_typescript(file, root).map(|program| Launch {
-            program,
-            args: vec!["--lsp".into(), "--stdio".into()],
-        }),
-    }
+    let program = match kind {
+        ServerKind::RustAnalyzer => find_executable("rust-analyzer", search_path),
+        ServerKind::TypeScript => project_typescript(file, root),
+    }?;
+    Some(launch(kind, program))
+}
+
+/// `kind` のサーバーの実行ファイル `program` を起動するコマンド。
+pub fn launch(kind: ServerKind, program: PathBuf) -> Launch {
+    let args = match kind {
+        ServerKind::RustAnalyzer => Vec::new(),
+        ServerKind::TypeScript => vec!["--lsp".into(), "--stdio".into()],
+    };
+    Launch { program, args }
 }
 
 /// 実行ファイルを探すディレクトリ。`PATH` の後に、よく使われる場所を足す。

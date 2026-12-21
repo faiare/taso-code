@@ -4,6 +4,7 @@
 //! 初めて開いたときに起動し、プロジェクトのウィンドウを閉じると止める。
 
 mod client;
+mod download;
 mod position;
 mod providers;
 mod servers;
@@ -43,7 +44,7 @@ use crate::document;
 use client::{LanguageServer, ServerMessage};
 pub use position::{Encoding, to_editor as to_editor_position};
 use providers::DocumentProvider;
-use servers::ServerKind;
+pub use servers::ServerKind;
 
 /// 言語サーバーからウィンドウに頼むこと。
 pub enum LanguageServersEvent {
@@ -53,6 +54,9 @@ pub enum LanguageServersEvent {
         position: Position,
         encoding: Encoding,
     },
+    /// サーバーが見つからないので、ダウンロードしてよいかを利用者に尋ねる。
+    /// よければ [`LanguageServers::download`] を呼ぶ。
+    OfferDownload(DownloadOffer),
     /// 利用者に知らせる。
     Notice {
         title: SharedString,
@@ -60,10 +64,21 @@ pub enum LanguageServersEvent {
     },
 }
 
+/// ダウンロードを尋ねるときに見せること。
+pub struct DownloadOffer {
+    pub kind: ServerKind,
+    pub source: &'static str,
+    pub version: &'static str,
+    pub megabytes: u32,
+    pub destination: PathBuf,
+}
+
 /// 1 つのプロジェクトの言語サーバーと、それに見せているファイル。
 pub struct LanguageServers {
     root: PathBuf,
     search_path: Vec<PathBuf>,
+    /// ダウンロードしたサーバーを置くディレクトリ。`None` ならダウンロードを使わない。
+    servers_dir: Option<PathBuf>,
     servers: HashMap<ServerKind, Server>,
     documents: Vec<Document>,
     /// 診断の問い合わせ。次の問い合わせを決めたら、前のものは捨てる。
@@ -75,6 +90,8 @@ const PULL_DELAY: Duration = Duration::from_millis(300);
 
 enum Server {
     Starting,
+    /// ダウンロードしてよいかを尋ねている。断られたら、プロジェクトを開き直すまでこのまま。
+    Offered,
     Running(Running),
     /// 見つからない・起動できない・終了した。プロジェクトを開き直すまで起動し直さない。
     Unavailable,
@@ -106,7 +123,7 @@ struct Document {
 impl EventEmitter<LanguageServersEvent> for LanguageServers {}
 
 impl LanguageServers {
-    pub fn new(root: PathBuf) -> Self {
+    pub fn new(root: PathBuf, servers_dir: Option<PathBuf>) -> Self {
         let search_path = servers::search_path(
             std::env::var_os("PATH").as_deref(),
             crate::app_data::home_dir().as_deref(),
@@ -114,6 +131,7 @@ impl LanguageServers {
         Self {
             root,
             search_path,
+            servers_dir,
             servers: HashMap::new(),
             documents: Vec::new(),
             pulls: HashMap::new(),
@@ -158,7 +176,7 @@ impl LanguageServers {
         match self.servers.get(&kind) {
             None => self.start(kind, path, cx),
             Some(Server::Running(_)) => self.open_on_server(ix, cx),
-            Some(Server::Starting | Server::Unavailable) => {}
+            Some(Server::Starting | Server::Offered | Server::Unavailable) => {}
         }
     }
 
@@ -217,34 +235,87 @@ impl LanguageServers {
         self.servers.clear();
     }
 
+    /// `kind` のサーバーを探して起動する。プロジェクトや `PATH` になく、ダウンロードした
+    /// ものもなければ、ダウンロードしてよいかを尋ねる。
     fn start(&mut self, kind: ServerKind, file: PathBuf, cx: &mut Context<Self>) {
         self.servers.insert(kind, Server::Starting);
         let root = self.root.clone();
         let search_path = self.search_path.clone();
+        let servers_dir = self.servers_dir.clone();
         cx.spawn(async move |this, cx| {
             let launch = cx
-                .background_spawn({
-                    let root = root.clone();
-                    async move { servers::locate(kind, &file, &root, &search_path) }
+                .background_spawn(async move {
+                    servers::locate(kind, &file, &root, &search_path).or_else(|| {
+                        let program =
+                            download::artifact(kind)?.installed(servers_dir.as_deref()?)?;
+                        Some(servers::launch(kind, program))
+                    })
                 })
                 .await;
-            let Some(launch) = launch else {
-                this.update(cx, |this, cx| this.unavailable(kind, None, cx))
-                    .ok();
-                return;
-            };
-            let (incoming, mut messages) = async_mpsc::unbounded();
-            let server = match LanguageServer::spawn(&launch.program, &launch.args, &root, incoming)
-            {
-                Ok(server) => Rc::new(server),
+            this.update(cx, |this, cx| match launch {
+                Some(launch) => this.run(kind, launch, cx),
+                None => this.offer_download(kind, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn offer_download(&mut self, kind: ServerKind, cx: &mut Context<Self>) {
+        let (Some(servers_dir), Some(artifact)) = (&self.servers_dir, download::artifact(kind))
+        else {
+            self.unavailable(kind, None, cx);
+            return;
+        };
+        self.servers.insert(kind, Server::Offered);
+        cx.emit(LanguageServersEvent::OfferDownload(DownloadOffer {
+            kind,
+            source: artifact.source,
+            version: artifact.version,
+            megabytes: artifact.megabytes,
+            destination: servers_dir.clone(),
+        }));
+    }
+
+    /// 尋ねた `kind` のサーバーをダウンロードして起動する。
+    pub fn download(&mut self, kind: ServerKind, cx: &mut Context<Self>) {
+        if !matches!(self.servers.get(&kind), Some(Server::Offered)) {
+            return;
+        }
+        let (Some(servers_dir), Some(artifact)) =
+            (self.servers_dir.clone(), download::artifact(kind))
+        else {
+            return;
+        };
+        self.servers.insert(kind, Server::Starting);
+        cx.spawn(async move |this, cx| {
+            let installed = cx
+                .background_spawn(async move { download::install(artifact, &servers_dir) })
+                .await;
+            this.update(cx, |this, cx| match installed {
+                Ok(program) => this.run(kind, servers::launch(kind, program), cx),
                 Err(error) => {
-                    this.update(cx, |this, cx| {
-                        this.unavailable(kind, Some(error.to_string()), cx);
-                    })
-                    .ok();
-                    return;
+                    this.unavailable(kind, Some(format!("ダウンロードできません: {error:#}")), cx);
                 }
-            };
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// `launch` でサーバーを起動し、初期化してから、待っていたファイルを見せる。
+    fn run(&mut self, kind: ServerKind, launch: servers::Launch, cx: &mut Context<Self>) {
+        let servers::Launch { program, args } = launch;
+        let root = self.root.clone();
+        let (incoming, mut messages) = async_mpsc::unbounded();
+        let server = match LanguageServer::spawn(&program, &args, &root, incoming) {
+            Ok(server) => Rc::new(server),
+            Err(error) => {
+                self.unavailable(kind, Some(error.to_string()), cx);
+                return;
+            }
+        };
+        cx.spawn(async move |this, cx| {
             let initialized = server
                 .request::<Initialize>(&initialize_params(&root))
                 .await;
@@ -864,7 +935,7 @@ mod tests {
         let project = project("7.1.2");
         let handle = open_window(cx).await;
         let editor = new_editor(cx, handle, "let a = 1;\n");
-        let servers = cx.update(|cx| cx.new(|_| LanguageServers::new(project.root.clone())));
+        let servers = cx.update(|cx| cx.new(|_| LanguageServers::new(project.root.clone(), None)));
 
         cx.update(|cx| {
             servers.update(cx, |servers, cx| {
@@ -892,7 +963,7 @@ mod tests {
         let project = project("7.1.2");
         let handle = open_window(cx).await;
         let editor = new_editor(cx, handle, "let a = 1;\n");
-        let servers = cx.update(|cx| cx.new(|_| LanguageServers::new(project.root.clone())));
+        let servers = cx.update(|cx| cx.new(|_| LanguageServers::new(project.root.clone(), None)));
         cx.update(|cx| {
             servers.update(cx, |servers, cx| {
                 servers.open_document(project.file.clone(), editor.clone(), cx);
@@ -932,7 +1003,7 @@ mod tests {
         let project = project("7.1.2");
         let handle = open_window(cx).await;
         let editor = new_editor(cx, handle, "let a = 1;\n");
-        let servers = cx.update(|cx| cx.new(|_| LanguageServers::new(project.root.clone())));
+        let servers = cx.update(|cx| cx.new(|_| LanguageServers::new(project.root.clone(), None)));
         cx.update(|cx| {
             servers.update(cx, |servers, cx| {
                 servers.open_document(project.file.clone(), editor.clone(), cx);
@@ -965,7 +1036,7 @@ mod tests {
         let project = project("6.0.2");
         let handle = open_window(cx).await;
         let editor = new_editor(cx, handle, "let a = 1;\n");
-        let servers = cx.update(|cx| cx.new(|_| LanguageServers::new(project.root.clone())));
+        let servers = cx.update(|cx| cx.new(|_| LanguageServers::new(project.root.clone(), None)));
         let notices = std::rc::Rc::new(std::cell::Cell::new(0));
         let _subscription = cx.update(|cx| {
             let notices = notices.clone();
