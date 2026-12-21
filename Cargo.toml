@@ -3,10 +3,6 @@ name = "kanata-ide"
 version = "0.1.0"
 edition = "2024"
 
-[dependencies]
-gpui = "0.3.0"
-gpui_platform = { version = "0.3.0", features = ["font-kit"] }
-
 [lints.rust]
 unsafe_code = "warn"
 
@@ -16,3 +12,6 @@ pedantic = { level = "warn", priority = -1 }
 dbg_macro = "warn"
 todo = "warn"
 unimplemented = "warn"
+
+[dependencies]
+gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-pre", "component", "assets"] }

@@ -1,35 +1,39 @@
-use gpui::{
+use gpui_kit::component::{ActiveTheme, label::Label};
+use gpui_kit::{
     App, AppContext, Bounds, Context, IntoElement, ParentElement, QuitMode, Render, Styled,
-    TaskExt, Window, WindowBounds, WindowOptions, div, px, rgb, size,
+    TaskExt, Window, WindowBounds, WindowOptions, div, px, size,
 };
-use gpui_platform::application;
 
 struct HelloWorld;
 
 impl Render for HelloWorld {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .size_full()
             .flex()
             .justify_center()
             .items_center()
-            .bg(rgb(0x1e_1e1e))
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
             .text_xl()
-            .text_color(rgb(0xff_ffff))
-            .child("Hello, World!")
+            .child(Label::new("Hello, World!"))
     }
 }
 
 fn main() {
-    application()
+    gpui_kit::application()
+        // gpui-kit のコンポーネントが描くアイコンは、この Assets がないと空白になる。
+        .with_assets(gpui_kit::assets::Assets)
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(|cx: &mut App| {
+            gpui_kit::init(cx);
             let bounds = Bounds::centered(None, size(px(800.0), px(600.0)), cx);
-            cx.open_window(
+            gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     ..Default::default()
                 },
+                cx,
                 |_, cx| cx.new(|_| HelloWorld),
             )
             .detach_and_log_err(cx);
