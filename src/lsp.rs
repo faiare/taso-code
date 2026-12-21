@@ -645,3 +645,354 @@ fn initialize_params(root: &Path) -> InitializeParams {
         ..Default::default()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::io::{BufReader, Write as _};
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    use gpui_kit::component::input::EditorState;
+    use gpui_kit::{
+        AnyWindowHandle, AppContext as _, Bounds, Entity, TestAppContext, WindowBounds,
+        WindowOptions, point, px, size,
+    };
+    use serde_json::{Value, json};
+
+    use super::{LanguageServers, LanguageServersEvent, transport};
+    use crate::editor_tabs::EditorTabs;
+
+    const FAKE_ENV: &str = "KANATA_FAKE_LSP";
+    const LOG_ENV: &str = "KANATA_FAKE_LSP_LOG";
+
+    /// 偽の言語サーバー。通常のテストとしては何もしない。
+    ///
+    /// 環境変数 `KANATA_FAKE_LSP` があるときだけ、標準入出力で最小限の LSP を話す
+    /// （`node_modules` に置いた `sh` のスクリプトが、このテストを子プロセスとして起動する）。
+    /// 受け取った `didOpen`・`didChange`・`didClose` は、1 行 1 件で `KANATA_FAKE_LSP_LOG` のファイルに足す。
+    #[test]
+    fn fake_language_server() {
+        if std::env::var_os(FAKE_ENV).is_none() {
+            return;
+        }
+        let log_path = std::env::var_os(LOG_ENV).map(PathBuf::from);
+        let mut stdin = BufReader::new(std::io::stdin().lock());
+        let mut stdout = std::io::stdout().lock();
+        while let Ok(Some(body)) = transport::read_message(&mut stdin) {
+            let Ok(message) = serde_json::from_slice::<Value>(&body) else {
+                continue;
+            };
+            let method = message.get("method").and_then(Value::as_str);
+            let result = match method {
+                Some("initialize") => json!({"capabilities": {
+                    "positionEncoding": "utf-16",
+                    "textDocumentSync": 2,
+                    "hoverProvider": true,
+                    "diagnosticProvider": {
+                        "interFileDependencies": false,
+                        "workspaceDiagnostics": false
+                    }
+                }}),
+                Some("textDocument/diagnostic") => json!({
+                    "kind": "full",
+                    "items": [{
+                        "range": {
+                            "start": {"line": 0, "character": 0},
+                            "end": {"line": 0, "character": 3}
+                        },
+                        "severity": 1,
+                        "message": "fake error"
+                    }]
+                }),
+                Some("shutdown") => Value::Null,
+                Some(
+                    "textDocument/didOpen" | "textDocument/didChange" | "textDocument/didClose",
+                ) => {
+                    if let Some(path) = &log_path
+                        && let Ok(mut file) =
+                            fs::OpenOptions::new().create(true).append(true).open(path)
+                    {
+                        writeln!(file, "{message}").unwrap();
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            // 要求（`id` のあるもの）にだけ答える。
+            if let Some(id) = message.get("id") {
+                let reply = json!({"jsonrpc": "2.0", "id": id, "result": result});
+                transport::write_message(&mut stdout, reply.to_string().as_bytes()).unwrap();
+            }
+        }
+    }
+
+    struct Project {
+        /// 消えないよう持っておく。
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        file: PathBuf,
+        log: PathBuf,
+    }
+
+    /// `node_modules` に TypeScript `version` と、その `tsc` として偽のサーバーを置いたプロジェクト。
+    fn project(version: &str) -> Project {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let log = root.join("lsp.log");
+        let node_modules = root.join("node_modules");
+        fs::create_dir_all(node_modules.join("typescript")).unwrap();
+        fs::write(
+            node_modules.join("typescript/package.json"),
+            format!(r#"{{"name":"typescript","version":"{version}"}}"#),
+        )
+        .unwrap();
+        let platform = match std::env::consts::OS {
+            "macos" => "darwin",
+            _ => "linux",
+        };
+        let arch = match std::env::consts::ARCH {
+            "aarch64" => "arm64",
+            _ => "x64",
+        };
+        let tsc = node_modules
+            .join(format!("@typescript/typescript-{platform}-{arch}"))
+            .join("lib/tsc");
+        fs::create_dir_all(tsc.parent().unwrap()).unwrap();
+        // テストの実行ファイル自身を、偽のサーバーとして起動する（`-q` で、ハーネスの
+        // 「test … 」の行が標準出力のメッセージに混ざらないようにする）。
+        fs::write(
+            &tsc,
+            format!(
+                "#!/bin/sh\nexport {FAKE_ENV}=1\nexport {LOG_ENV}='{}'\n\
+                 exec '{}' --exact lsp::tests::fake_language_server --nocapture -q\n",
+                log.display(),
+                std::env::current_exe().unwrap().display()
+            ),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&tsc, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let file = root.join("src/main.ts");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "let a = 1;\n").unwrap();
+        Project {
+            _dir: dir,
+            root,
+            file,
+            log,
+        }
+    }
+
+    async fn open_window(cx: &mut TestAppContext) -> AnyWindowHandle {
+        cx.update(gpui_kit::init);
+        let (handle, _) = cx
+            .update(|cx| {
+                gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            point(px(0.), px(0.)),
+                            size(px(600.), px(400.)),
+                        ))),
+                        ..Default::default()
+                    },
+                    cx,
+                    |_, cx| cx.new(EditorTabs::new),
+                )
+            })
+            .await
+            .expect("open test window");
+        handle
+    }
+
+    fn new_editor(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        text: &str,
+    ) -> Entity<EditorState> {
+        let text = text.to_owned();
+        cx.update_window(handle, |_, window, cx| {
+            cx.new(|cx| {
+                EditorState::new(window, cx)
+                    .language("typescript")
+                    .default_value(text)
+            })
+        })
+        .unwrap()
+    }
+
+    /// 条件が成り立つまで（最大 5 秒）、子プロセスとのやり取りを進めながら待つ。
+    fn wait_until(cx: &mut TestAppContext, mut done: impl FnMut(&mut TestAppContext) -> bool) {
+        cx.executor().allow_parking();
+        for _ in 0..250 {
+            cx.run_until_parked();
+            // 診断の問い合わせの待ち時間（`PULL_DELAY`）を進める。
+            cx.executor().advance_clock(Duration::from_millis(100));
+            if done(cx) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        cx.run_until_parked();
+    }
+
+    /// 偽のサーバーが記録したメッセージのうち、`method` のもの。
+    fn logged(log: &Path, method: &str) -> Vec<Value> {
+        fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|message| message["method"] == method)
+            .collect()
+    }
+
+    fn diagnostic_count(cx: &mut TestAppContext, editor: &Entity<EditorState>) -> usize {
+        cx.update(|cx| {
+            editor
+                .read(cx)
+                .diagnostics()
+                .map_or(0, |set| set.iter().count())
+        })
+    }
+
+    #[gpui_kit::test]
+    async fn opening_a_typescript_file_starts_the_server_and_shows_its_diagnostics(
+        cx: &mut TestAppContext,
+    ) {
+        let project = project("7.1.2");
+        let handle = open_window(cx).await;
+        let editor = new_editor(cx, handle, "let a = 1;\n");
+        let servers = cx.update(|cx| cx.new(|_| LanguageServers::new(project.root.clone())));
+
+        cx.update(|cx| {
+            servers.update(cx, |servers, cx| {
+                servers.open_document(project.file.clone(), editor.clone(), cx);
+            });
+        });
+        wait_until(cx, |cx| {
+            logged(&project.log, "textDocument/didOpen").len() == 1
+                && diagnostic_count(cx, &editor) > 0
+        });
+
+        let opened = logged(&project.log, "textDocument/didOpen");
+        assert_eq!(opened.len(), 1);
+        let item = &opened[0]["params"]["textDocument"];
+        assert_eq!(item["text"], "let a = 1;\n");
+        assert_eq!(item["languageId"], "typescript");
+        assert_eq!(item["version"], 1);
+        assert!(item["uri"].as_str().unwrap().ends_with("/src/main.ts"));
+        // 問い合わせた診断（エラー 1 件）がエディタに出る。
+        assert_eq!(diagnostic_count(cx, &editor), 1);
+    }
+
+    #[gpui_kit::test]
+    async fn typing_sends_an_incremental_change(cx: &mut TestAppContext) {
+        let project = project("7.1.2");
+        let handle = open_window(cx).await;
+        let editor = new_editor(cx, handle, "let a = 1;\n");
+        let servers = cx.update(|cx| cx.new(|_| LanguageServers::new(project.root.clone())));
+        cx.update(|cx| {
+            servers.update(cx, |servers, cx| {
+                servers.open_document(project.file.clone(), editor.clone(), cx);
+            });
+        });
+        wait_until(cx, |_| {
+            !logged(&project.log, "textDocument/didOpen").is_empty()
+        });
+
+        // カーソルは先頭にあるので、そこに挿入する。
+        cx.update_window(handle, |_, window, cx| {
+            editor.update(cx, |editor, cx| editor.insert("// ", window, cx));
+        })
+        .unwrap();
+        wait_until(cx, |_| {
+            !logged(&project.log, "textDocument/didChange").is_empty()
+        });
+
+        let changes = logged(&project.log, "textDocument/didChange");
+        assert_eq!(changes.len(), 1);
+        let params = &changes[0]["params"];
+        assert_eq!(params["textDocument"]["version"], 2);
+        assert_eq!(
+            params["contentChanges"],
+            json!([{
+                "range": {
+                    "start": {"line": 0, "character": 0},
+                    "end": {"line": 0, "character": 0}
+                },
+                "text": "// "
+            }])
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn closing_a_document_sends_did_close(cx: &mut TestAppContext) {
+        let project = project("7.1.2");
+        let handle = open_window(cx).await;
+        let editor = new_editor(cx, handle, "let a = 1;\n");
+        let servers = cx.update(|cx| cx.new(|_| LanguageServers::new(project.root.clone())));
+        cx.update(|cx| {
+            servers.update(cx, |servers, cx| {
+                servers.open_document(project.file.clone(), editor.clone(), cx);
+            });
+        });
+        wait_until(cx, |_| {
+            !logged(&project.log, "textDocument/didOpen").is_empty()
+        });
+
+        cx.update(|cx| servers.update(cx, |servers, _| servers.close_document(&editor)));
+        wait_until(cx, |_| {
+            !logged(&project.log, "textDocument/didClose").is_empty()
+        });
+
+        let closed = logged(&project.log, "textDocument/didClose");
+        assert_eq!(closed.len(), 1);
+        assert!(
+            closed[0]["params"]["textDocument"]["uri"]
+                .as_str()
+                .unwrap()
+                .ends_with("/src/main.ts")
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn without_typescript_7_no_server_starts_and_nothing_is_reported(
+        cx: &mut TestAppContext,
+    ) {
+        // TypeScript 6 までは対象外。
+        let project = project("6.0.2");
+        let handle = open_window(cx).await;
+        let editor = new_editor(cx, handle, "let a = 1;\n");
+        let servers = cx.update(|cx| cx.new(|_| LanguageServers::new(project.root.clone())));
+        let notices = std::rc::Rc::new(std::cell::Cell::new(0));
+        let _subscription = cx.update(|cx| {
+            let notices = notices.clone();
+            cx.subscribe(&servers, move |_, event: &LanguageServersEvent, _| {
+                if matches!(event, LanguageServersEvent::Notice { .. }) {
+                    notices.set(notices.get() + 1);
+                }
+            })
+        });
+
+        cx.update(|cx| {
+            servers.update(cx, |servers, cx| {
+                servers.open_document(project.file.clone(), editor.clone(), cx);
+            });
+        });
+        // 探すのはバックグラウンドで行うので、見つからないと分かるまで待つ。
+        wait_until(cx, |cx| {
+            cx.update(|cx| {
+                matches!(
+                    servers.read(cx).servers.get(&super::ServerKind::TypeScript),
+                    Some(super::Server::Unavailable)
+                )
+            })
+        });
+
+        assert_eq!(notices.get(), 0);
+        assert!(!project.log.exists());
+        assert_eq!(diagnostic_count(cx, &editor), 0);
+    }
+}

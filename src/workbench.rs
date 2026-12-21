@@ -714,7 +714,7 @@ impl Render for DraggedToolWindow {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
+    use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
     use gpui_kit::{
         AnyWindowHandle, AppContext as _, Bounds, Entity, MouseButton, TestAppContext, Window,
         WindowBounds, WindowOptions, point, px, size,
@@ -943,6 +943,163 @@ mod tests {
                 workbench.read(cx).git,
                 super::GitIntegration::None
             ));
+        });
+    }
+
+    /// 条件が成り立つまで（最大 2 秒）、バックグラウンドの処理を進めながら待つ。
+    fn wait_until(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        mut done: impl FnMut(&mut TestAppContext, AnyWindowHandle) -> bool,
+    ) {
+        cx.executor().allow_parking();
+        for _ in 0..100 {
+            cx.run_until_parked();
+            if done(cx, handle) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        cx.run_until_parked();
+    }
+
+    fn has_banner(cx: &mut TestAppContext, handle: AnyWindowHandle) -> bool {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            // 帯の div 自体は `test_support` を付けていないので、中の「信頼する」ボタンで見分ける。
+            window.try_find("trust").is_some()
+        })
+        .unwrap()
+    }
+
+    /// 信頼を尋ねるダイアログを「制限モードで開く」で閉じる。
+    fn dismiss_trust_dialog(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let cancel = window.find_by_label("制限モードで開く").bounds().center();
+            window.pointer_down(cancel, MouseButton::Left, cx);
+            window.pointer_up(cancel, MouseButton::Left, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn an_untrusted_project_shows_the_banner_and_the_trust_dialog(cx: &mut TestAppContext) {
+        let repo = crate::git::test_repo::init();
+        let (handle, workbench) = open_with_trust(cx, repo.path().to_path_buf(), false).await;
+
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            // 帯（中の「信頼する」ボタン）。
+            assert!(window.try_find("trust").is_some());
+            // 信頼を尋ねるダイアログ。
+            assert!(window.try_find_by_label("制限モードで開く").is_some());
+            assert!(window.try_find("ok").is_some());
+            // 制限モードでは、リポジトリでもブランチのボタンは出ない。
+            assert!(window.try_find("branch").is_none());
+        })
+        .unwrap();
+        cx.update(|cx| {
+            assert!(matches!(
+                workbench.read(cx).git,
+                super::GitIntegration::Restricted
+            ));
+            assert!(workbench.read(cx).language_servers.is_none());
+            assert!(!TrustStore::is_trusted(repo.path(), cx));
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn keeping_restricted_mode_from_the_dialog_leaves_the_project_untrusted(
+        cx: &mut TestAppContext,
+    ) {
+        let repo = crate::git::test_repo::init();
+        let (handle, workbench) = open_with_trust(cx, repo.path().to_path_buf(), false).await;
+        cx.run_until_parked();
+
+        dismiss_trust_dialog(cx, handle);
+
+        assert!(has_banner(cx, handle));
+        cx.update(|cx| {
+            assert!(!TrustStore::is_trusted(repo.path(), cx));
+            assert!(matches!(
+                workbench.read(cx).git,
+                super::GitIntegration::Restricted
+            ));
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn clicking_trust_on_the_banner_records_trust_and_enables_git(cx: &mut TestAppContext) {
+        let repo = crate::git::test_repo::init();
+        let (handle, workbench) = open_with_trust(cx, repo.path().to_path_buf(), false).await;
+        cx.run_until_parked();
+        dismiss_trust_dialog(cx, handle);
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("trust", cx);
+        })
+        .unwrap();
+
+        // Git の探索と読み込みはバックグラウンドで行う。
+        wait_until(cx, handle, |cx, _| {
+            cx.update(|cx| {
+                matches!(
+                    workbench.read(cx).git,
+                    super::GitIntegration::Repository { .. }
+                )
+            })
+        });
+
+        assert!(!has_banner(cx, handle));
+        cx.update(|cx| {
+            assert!(TrustStore::is_trusted(repo.path(), cx));
+            assert!(matches!(
+                workbench.read(cx).git,
+                super::GitIntegration::Repository { .. }
+            ));
+            assert!(workbench.read(cx).language_servers.is_some());
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn revoking_trust_returns_to_restricted_mode(cx: &mut TestAppContext) {
+        let repo = crate::git::test_repo::init();
+        let (handle, workbench) = open_with_trust(cx, repo.path().to_path_buf(), true).await;
+        wait_until(cx, handle, |cx, _| {
+            cx.update(|cx| {
+                matches!(
+                    workbench.read(cx).git,
+                    super::GitIntegration::Repository { .. }
+                )
+            })
+        });
+        assert!(!has_banner(cx, handle));
+
+        cx.update_window(handle, |_, window, cx| {
+            window.dispatch_action(Box::new(crate::windows::RevokeTrust), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        assert!(has_banner(cx, handle));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("branch").is_none());
+        })
+        .unwrap();
+        cx.update(|cx| {
+            assert!(!TrustStore::is_trusted(repo.path(), cx));
+            assert!(matches!(
+                workbench.read(cx).git,
+                super::GitIntegration::Restricted
+            ));
+            assert!(workbench.read(cx).language_servers.is_none());
         });
     }
 }
