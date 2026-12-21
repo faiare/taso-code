@@ -297,3 +297,444 @@ impl VisibleRows {
             .map_or(self.rows.len(), |offset| ix + 1 + offset)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::path::{Path, PathBuf};
+
+    use super::super::listing::{ListedEntry, Listing};
+    use super::{DirState, RowKind, VisibleRows};
+
+    fn root() -> PathBuf {
+        PathBuf::from("/proj")
+    }
+
+    fn listing(entries: &[(&str, bool)], omitted: usize) -> Listing {
+        Listing::new(
+            entries
+                .iter()
+                .map(|(name, is_dir)| ListedEntry::new(*name, *is_dir))
+                .collect(),
+            omitted,
+        )
+    }
+
+    /// `dir` を展開して `entries` を読み終えた状態にする。
+    fn load(rows: &mut VisibleRows, ix: usize, entries: &[(&str, bool)], omitted: usize) {
+        let dir = rows.expand(ix).expect("expandable directory");
+        rows.finish_loading(&dir, Ok(listing(entries, omitted)));
+    }
+
+    /// 行の名前（お知らせ行は種類名）と深さを並べたもの。
+    fn outline(rows: &VisibleRows) -> Vec<(usize, String)> {
+        (0..rows.len())
+            .map(|ix| {
+                let row = rows.row(ix).unwrap();
+                let label = match row.kind() {
+                    RowKind::Directory { name, .. } | RowKind::File { name, .. } => {
+                        name.to_string()
+                    }
+                    RowKind::Omitted { count, .. } => format!("omitted:{count}"),
+                    RowKind::Unreadable { .. } => "unreadable".to_owned(),
+                };
+                (row.depth(), label)
+            })
+            .collect()
+    }
+
+    fn state(rows: &VisibleRows, ix: usize) -> DirState {
+        match rows.row(ix).unwrap().kind() {
+            RowKind::Directory { state, .. } => *state,
+            other => panic!("not a directory: {other:?}"),
+        }
+    }
+
+    /// proj
+    ///   a (dir, expanded)
+    ///     x.txt
+    ///   b.txt
+    fn sample() -> VisibleRows {
+        let mut rows = VisibleRows::new(root());
+        load(&mut rows, 0, &[("a", true), ("b.txt", false)], 0);
+        load(&mut rows, 1, &[("x.txt", false)], 0);
+        rows
+    }
+
+    #[test]
+    fn new_has_one_collapsed_root_row() {
+        let rows = VisibleRows::new(PathBuf::from("/home/me/proj"));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows.selected(), None);
+        let row = rows.row(0).unwrap();
+        assert_eq!(row.depth(), 0);
+        assert_eq!(
+            row.kind(),
+            &RowKind::Directory {
+                path: PathBuf::from("/home/me/proj"),
+                name: "proj".into(),
+                state: DirState::Collapsed,
+            }
+        );
+        assert!(rows.row(1).is_none());
+    }
+
+    #[test]
+    fn only_directories_and_files_are_selectable() {
+        let mut rows = VisibleRows::new(root());
+        load(&mut rows, 0, &[("f", false)], 3);
+        assert!(rows.row(0).unwrap().is_selectable());
+        assert!(rows.row(1).unwrap().is_selectable());
+        assert!(!rows.row(2).unwrap().is_selectable());
+
+        let mut rows = VisibleRows::new(root());
+        let dir = rows.expand(0).unwrap();
+        rows.finish_loading(&dir, Err(io::Error::other("boom")));
+        assert!(!rows.row(1).unwrap().is_selectable());
+    }
+
+    #[test]
+    fn select_ignores_unselectable_and_out_of_range_rows() {
+        let mut rows = VisibleRows::new(root());
+        load(&mut rows, 0, &[("f", false)], 1);
+        rows.select(1);
+        rows.select(2);
+        assert_eq!(rows.selected(), Some(1));
+        rows.select(99);
+        assert_eq!(rows.selected(), Some(1));
+    }
+
+    #[test]
+    fn expand_marks_loading_once_and_returns_the_path() {
+        let mut rows = VisibleRows::new(root());
+        assert_eq!(rows.expand(0), Some(root()));
+        assert_eq!(state(&rows, 0), DirState::Loading);
+        assert_eq!(rows.expand(0), None);
+    }
+
+    #[test]
+    fn expand_ignores_files_and_out_of_range() {
+        let mut rows = VisibleRows::new(root());
+        load(&mut rows, 0, &[("f", false)], 0);
+        assert_eq!(rows.expand(1), None);
+        assert_eq!(rows.expand(9), None);
+        assert_eq!(rows.expand(0), None);
+    }
+
+    #[test]
+    fn finish_loading_inserts_sorted_children_after_the_directory() {
+        let mut rows = VisibleRows::new(root());
+        load(&mut rows, 0, &[("b.txt", false), ("a", true)], 0);
+        assert_eq!(
+            outline(&rows),
+            [(0, "proj".into()), (1, "a".into()), (1, "b.txt".into())]
+        );
+        assert_eq!(state(&rows, 0), DirState::Expanded);
+        assert_eq!(state(&rows, 1), DirState::Collapsed);
+        assert_eq!(
+            rows.row(2).unwrap().kind(),
+            &RowKind::File {
+                path: PathBuf::from("/proj/b.txt"),
+                name: "b.txt".into()
+            }
+        );
+    }
+
+    #[test]
+    fn finish_loading_appends_an_omitted_row() {
+        let mut rows = VisibleRows::new(root());
+        load(&mut rows, 0, &[("f", false)], 42);
+        assert_eq!(
+            outline(&rows),
+            [
+                (0, "proj".into()),
+                (1, "f".into()),
+                (1, "omitted:42".into())
+            ]
+        );
+        assert_eq!(
+            rows.row(2).unwrap().kind(),
+            &RowKind::Omitted {
+                dir: root(),
+                count: 42
+            }
+        );
+    }
+
+    #[test]
+    fn finish_loading_without_omitted_adds_no_notice() {
+        let mut rows = VisibleRows::new(root());
+        load(&mut rows, 0, &[], 0);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(state(&rows, 0), DirState::Expanded);
+    }
+
+    #[test]
+    fn finish_loading_error_inserts_an_unreadable_row_and_expands() {
+        let mut rows = VisibleRows::new(root());
+        let dir = rows.expand(0).unwrap();
+        rows.finish_loading(&dir, Err(io::Error::other("boom")));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(state(&rows, 0), DirState::Expanded);
+        let RowKind::Unreadable { dir, message } = rows.row(1).unwrap().kind() else {
+            panic!("expected unreadable row");
+        };
+        assert_eq!(dir, &root());
+        assert!(message.contains("boom"), "{message}");
+        assert_eq!(rows.row(1).unwrap().depth(), 1);
+    }
+
+    #[test]
+    fn finish_loading_is_ignored_when_not_loading() {
+        let mut rows = VisibleRows::new(root());
+        // 展開を求めていない。
+        rows.finish_loading(&root(), Ok(listing(&[("f", false)], 0)));
+        assert_eq!(rows.len(), 1);
+
+        // 読んでいる間に折りたたまれた。
+        let dir = rows.expand(0).unwrap();
+        rows.collapse(0);
+        rows.finish_loading(&dir, Ok(listing(&[("f", false)], 0)));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(state(&rows, 0), DirState::Collapsed);
+
+        // 別のパス。
+        rows.expand(0);
+        rows.finish_loading(Path::new("/other"), Ok(listing(&[("f", false)], 0)));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(state(&rows, 0), DirState::Loading);
+    }
+
+    #[test]
+    fn finish_loading_keeps_a_later_selection_on_the_same_row() {
+        let mut rows = VisibleRows::new(root());
+        load(&mut rows, 0, &[("a", true), ("b.txt", false)], 0);
+        rows.select(2); // b.txt
+        load(&mut rows, 1, &[("x", false), ("y", false)], 0);
+        assert_eq!(rows.selected(), Some(4));
+        assert_eq!(outline(&rows)[4].1, "b.txt");
+    }
+
+    #[test]
+    fn finish_loading_keeps_an_earlier_selection() {
+        let mut rows = VisibleRows::new(root());
+        load(&mut rows, 0, &[("a", true)], 0);
+        rows.select(0);
+        load(&mut rows, 1, &[("x", false)], 0);
+        assert_eq!(rows.selected(), Some(0));
+    }
+
+    #[test]
+    fn select_next_and_previous_start_at_the_ends_and_stop_there() {
+        let mut rows = sample();
+        rows.select_previous();
+        assert_eq!(rows.selected(), Some(3));
+        rows.select_previous();
+        assert_eq!(rows.selected(), Some(2));
+
+        let mut rows = sample();
+        rows.select_next();
+        assert_eq!(rows.selected(), Some(0));
+        for _ in 0..10 {
+            rows.select_next();
+        }
+        assert_eq!(rows.selected(), Some(3));
+
+        for _ in 0..10 {
+            rows.select_previous();
+        }
+        assert_eq!(rows.selected(), Some(0));
+    }
+
+    #[test]
+    fn selection_skips_notice_rows() {
+        let mut rows = VisibleRows::new(root());
+        load(&mut rows, 0, &[("a", true)], 5);
+        load(&mut rows, 1, &[], 0);
+        // proj, a, (omitted of proj)
+        rows.select(1);
+        rows.select_next();
+        assert_eq!(rows.selected(), Some(1));
+
+        let mut rows = VisibleRows::new(root());
+        load(&mut rows, 0, &[("a", true), ("b", false)], 1);
+        // proj, a, b, omitted
+        rows.select_next();
+        rows.select_next();
+        rows.select_next();
+        assert_eq!(rows.selected(), Some(2));
+        rows.select_next();
+        assert_eq!(rows.selected(), Some(2));
+        rows.select_previous();
+        assert_eq!(rows.selected(), Some(1));
+    }
+
+    #[test]
+    fn collapse_drops_all_descendants() {
+        let mut rows = VisibleRows::new(root());
+        load(&mut rows, 0, &[("a", true), ("b.txt", false)], 0);
+        load(&mut rows, 1, &[("c", true)], 0);
+        load(&mut rows, 2, &[("deep.txt", false)], 0);
+        assert_eq!(rows.len(), 5);
+
+        rows.collapse(1);
+
+        assert_eq!(
+            outline(&rows),
+            [(0, "proj".into()), (1, "a".into()), (1, "b.txt".into())]
+        );
+        assert_eq!(state(&rows, 1), DirState::Collapsed);
+
+        // 再び展開すると、孫は閉じた状態から始まる。
+        load(&mut rows, 1, &[("c", true)], 0);
+        assert_eq!(state(&rows, 2), DirState::Collapsed);
+        assert_eq!(rows.len(), 4);
+    }
+
+    #[test]
+    fn collapse_moves_a_selection_inside_the_removed_range_to_the_directory() {
+        let mut rows = sample();
+        rows.select(2); // x.txt
+        rows.collapse(1);
+        assert_eq!(rows.selected(), Some(1));
+    }
+
+    #[test]
+    fn collapse_shifts_a_later_selection_back() {
+        let mut rows = sample();
+        rows.select(3); // b.txt
+        rows.collapse(1);
+        assert_eq!(rows.selected(), Some(2));
+        assert_eq!(outline(&rows)[2].1, "b.txt");
+    }
+
+    #[test]
+    fn collapse_keeps_an_earlier_selection_and_ignores_files() {
+        let mut rows = sample();
+        rows.select(0);
+        rows.collapse(1);
+        assert_eq!(rows.selected(), Some(0));
+
+        let before = rows.len();
+        rows.collapse(2); // b.txt
+        rows.collapse(99);
+        assert_eq!(rows.len(), before);
+    }
+
+    #[test]
+    fn collapse_a_loading_directory_returns_it_to_collapsed() {
+        let mut rows = VisibleRows::new(root());
+        rows.expand(0);
+        rows.collapse(0);
+        assert_eq!(state(&rows, 0), DirState::Collapsed);
+    }
+
+    #[test]
+    fn toggle_expands_then_collapses() {
+        let mut rows = VisibleRows::new(root());
+        assert_eq!(rows.toggle(0), Some(root()));
+        assert_eq!(state(&rows, 0), DirState::Loading);
+        assert_eq!(rows.toggle(0), None);
+        assert_eq!(state(&rows, 0), DirState::Collapsed);
+
+        load(&mut rows, 0, &[("f", false)], 0);
+        assert_eq!(rows.toggle(0), None);
+        assert_eq!(rows.len(), 1);
+    }
+
+    #[test]
+    fn toggle_does_nothing_for_files_and_out_of_range() {
+        let mut rows = sample();
+        let before = outline(&rows);
+        assert_eq!(rows.toggle(2), None);
+        assert_eq!(rows.toggle(99), None);
+        assert_eq!(outline(&rows), before);
+    }
+
+    #[test]
+    fn expand_or_descend_expands_a_collapsed_directory() {
+        let mut rows = VisibleRows::new(root());
+        rows.select(0);
+        assert_eq!(rows.expand_or_descend(), Some(root()));
+        assert_eq!(state(&rows, 0), DirState::Loading);
+        // 読み込み中は何もしない。
+        assert_eq!(rows.expand_or_descend(), None);
+        assert_eq!(rows.selected(), Some(0));
+    }
+
+    #[test]
+    fn expand_or_descend_selects_the_first_child_of_an_open_directory() {
+        let mut rows = sample();
+        rows.select(1);
+        assert_eq!(rows.expand_or_descend(), None);
+        assert_eq!(rows.selected(), Some(2));
+    }
+
+    #[test]
+    fn expand_or_descend_does_nothing_for_empty_directories_files_and_no_selection() {
+        let mut rows = VisibleRows::new(root());
+        load(&mut rows, 0, &[("a", true), ("f", false)], 0);
+        load(&mut rows, 1, &[], 0);
+        assert_eq!(rows.expand_or_descend(), None); // 選択なし
+        rows.select(1); // 空の a。次の行 f は兄弟。
+        assert_eq!(rows.expand_or_descend(), None);
+        assert_eq!(rows.selected(), Some(1));
+        rows.select(2);
+        assert_eq!(rows.expand_or_descend(), None);
+        assert_eq!(rows.selected(), Some(2));
+    }
+
+    #[test]
+    fn collapse_or_ascend_collapses_an_open_directory() {
+        let mut rows = sample();
+        rows.select(1);
+        rows.collapse_or_ascend();
+        assert_eq!(state(&rows, 1), DirState::Collapsed);
+        assert_eq!(rows.selected(), Some(1));
+        assert_eq!(rows.len(), 3);
+    }
+
+    #[test]
+    fn collapse_or_ascend_collapses_a_loading_directory() {
+        let mut rows = VisibleRows::new(root());
+        rows.expand(0);
+        rows.select(0);
+        rows.collapse_or_ascend();
+        assert_eq!(state(&rows, 0), DirState::Collapsed);
+    }
+
+    #[test]
+    fn collapse_or_ascend_selects_the_parent_of_a_file_or_collapsed_directory() {
+        let mut rows = sample();
+        rows.select(2); // x.txt
+        rows.collapse_or_ascend();
+        assert_eq!(rows.selected(), Some(1));
+
+        let mut rows = VisibleRows::new(root());
+        load(&mut rows, 0, &[("a", true)], 0);
+        rows.select(1); // 折りたたんだ a
+        rows.collapse_or_ascend();
+        assert_eq!(rows.selected(), Some(0));
+    }
+
+    #[test]
+    fn collapse_or_ascend_does_nothing_at_a_collapsed_root_or_without_selection() {
+        let mut rows = VisibleRows::new(root());
+        rows.collapse_or_ascend();
+        assert_eq!(rows.selected(), None);
+        rows.select(0);
+        rows.collapse_or_ascend();
+        assert_eq!(rows.selected(), Some(0));
+        assert_eq!(state(&rows, 0), DirState::Collapsed);
+    }
+
+    #[test]
+    fn parent_finds_the_nearest_shallower_row() {
+        let rows = sample();
+        assert_eq!(rows.parent(0), None);
+        assert_eq!(rows.parent(1), Some(0));
+        assert_eq!(rows.parent(2), Some(1));
+        assert_eq!(rows.parent(3), Some(0));
+        assert_eq!(rows.parent(99), None);
+    }
+}

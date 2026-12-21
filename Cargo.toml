@@ -18,6 +18,7 @@ gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-pre"
 
 [dev-dependencies]
 gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-pre", "component", "assets", "test-support"] }
+tempfile = "3"
 
 [features]
 # gpui-kit の driver で起動中のアプリを操作・撮影する（デバッグビルド用）。

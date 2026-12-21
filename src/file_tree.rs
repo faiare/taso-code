@@ -268,3 +268,266 @@ impl Render for FileTree {
             .vertical_scrollbar(&self.scroll_handle)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{
+        AnyWindowHandle, AppContext as _, Bounds, ElementId, Entity, TestAppContext, WindowBounds,
+        WindowOptions, point, px, size,
+    };
+
+    use super::rows::{DirState, RowKind};
+    use super::{FileTree, init};
+
+    /// ```text
+    /// root
+    ///   alpha/
+    ///     inner.txt
+    ///   beta.txt
+    /// ```
+    fn project() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("alpha")).unwrap();
+        fs::write(dir.path().join("alpha/inner.txt"), "").unwrap();
+        fs::write(dir.path().join("beta.txt"), "").unwrap();
+        dir
+    }
+
+    async fn open(cx: &mut TestAppContext, root: &Path) -> (AnyWindowHandle, Entity<FileTree>) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            init(cx);
+        });
+        let root = root.to_path_buf();
+        let (handle, tree) = cx
+            .update(|cx| {
+                gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            point(px(0.), px(0.)),
+                            size(px(400.), px(600.)),
+                        ))),
+                        ..Default::default()
+                    },
+                    cx,
+                    |_, cx| cx.new(|cx| FileTree::new(root, cx)),
+                )
+            })
+            .await
+            .expect("open test window");
+        (handle, tree)
+    }
+
+    fn row_id(path: &Path) -> ElementId {
+        ElementId::Name(path.to_string_lossy().into_owned().into())
+    }
+
+    /// 見えている行の名前を並べたもの。
+    fn names(cx: &TestAppContext, tree: &Entity<FileTree>) -> Vec<String> {
+        cx.read(|cx| {
+            let rows = &tree.read(cx).rows;
+            (0..rows.len())
+                .map(|ix| match rows.row(ix).unwrap().kind() {
+                    RowKind::Directory { name, .. } | RowKind::File { name, .. } => {
+                        name.to_string()
+                    }
+                    RowKind::Omitted { .. } => "<omitted>".to_owned(),
+                    RowKind::Unreadable { .. } => "<unreadable>".to_owned(),
+                })
+                .collect()
+        })
+    }
+
+    fn selected(cx: &TestAppContext, tree: &Entity<FileTree>) -> Option<usize> {
+        cx.read(|cx| tree.read(cx).rows.selected())
+    }
+
+    fn render(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+    }
+
+    fn click(cx: &mut TestAppContext, handle: AnyWindowHandle, id: ElementId) {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        render(cx, handle);
+    }
+
+    fn press(cx: &mut TestAppContext, handle: AnyWindowHandle, key: &str) {
+        cx.update_window(handle, |_, window, cx| window.press(key, cx))
+            .unwrap();
+        cx.run_until_parked();
+        render(cx, handle);
+    }
+
+    #[gpui_kit::test]
+    async fn the_root_listing_appears_once_loaded(cx: &mut TestAppContext) {
+        let dir = project();
+        let (handle, tree) = open(cx, dir.path()).await;
+
+        cx.run_until_parked();
+        render(cx, handle);
+
+        let root_name = dir.path().file_name().unwrap().to_string_lossy();
+        assert_eq!(names(cx, &tree), [root_name.as_ref(), "alpha", "beta.txt"]);
+        cx.update_window(handle, |_, window, _| {
+            assert!(window.try_find(row_id(dir.path())).is_some());
+            assert!(window.try_find(row_id(&dir.path().join("alpha"))).is_some());
+            assert!(
+                window
+                    .try_find(row_id(&dir.path().join("beta.txt")))
+                    .is_some()
+            );
+            // 開く前の子は描かれない。
+            assert!(
+                window
+                    .try_find(row_id(&dir.path().join("alpha/inner.txt")))
+                    .is_none()
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn clicking_a_directory_loads_children_and_clicking_again_removes_them(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = project();
+        let (handle, tree) = open(cx, dir.path()).await;
+        cx.run_until_parked();
+        render(cx, handle);
+        let alpha = dir.path().join("alpha");
+        let inner = alpha.join("inner.txt");
+
+        click(cx, handle, row_id(&alpha));
+
+        assert_eq!(selected(cx, &tree), Some(1));
+        assert_eq!(names(cx, &tree).len(), 4);
+        cx.update_window(handle, |_, window, _| {
+            assert!(window.try_find(row_id(&inner)).is_some());
+        })
+        .unwrap();
+
+        click(cx, handle, row_id(&alpha));
+
+        assert_eq!(names(cx, &tree).len(), 3);
+        cx.update_window(handle, |_, window, _| {
+            assert!(window.try_find(row_id(&inner)).is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn clicking_a_file_selects_it_without_changing_the_rows(cx: &mut TestAppContext) {
+        let dir = project();
+        let (handle, tree) = open(cx, dir.path()).await;
+        cx.run_until_parked();
+        render(cx, handle);
+
+        click(cx, handle, row_id(&dir.path().join("beta.txt")));
+
+        assert_eq!(selected(cx, &tree), Some(2));
+        assert_eq!(names(cx, &tree).len(), 3);
+    }
+
+    #[gpui_kit::test]
+    async fn clicking_the_root_collapses_it(cx: &mut TestAppContext) {
+        let dir = project();
+        let (handle, tree) = open(cx, dir.path()).await;
+        cx.run_until_parked();
+        render(cx, handle);
+
+        click(cx, handle, row_id(dir.path()));
+
+        assert_eq!(names(cx, &tree).len(), 1);
+        let state = cx.read(|cx| match tree.read(cx).rows.row(0).unwrap().kind() {
+            RowKind::Directory { state, .. } => *state,
+            _ => unreachable!(),
+        });
+        assert_eq!(state, DirState::Collapsed);
+    }
+
+    #[gpui_kit::test]
+    async fn arrow_keys_move_the_selection_and_expand_and_collapse(cx: &mut TestAppContext) {
+        let dir = project();
+        let (handle, tree) = open(cx, dir.path()).await;
+        cx.run_until_parked();
+        render(cx, handle);
+        // クリックでツリーにフォーカスを渡す。ルートは折りたたまれるので開き直す。
+        click(cx, handle, row_id(dir.path()));
+        click(cx, handle, row_id(dir.path()));
+        assert_eq!(selected(cx, &tree), Some(0));
+
+        press(cx, handle, "down");
+        assert_eq!(selected(cx, &tree), Some(1)); // alpha
+
+        press(cx, handle, "right"); // 展開
+        assert_eq!(
+            names(cx, &tree),
+            [
+                names(cx, &tree)[0].as_str(),
+                "alpha",
+                "inner.txt",
+                "beta.txt"
+            ]
+        );
+        assert_eq!(selected(cx, &tree), Some(1));
+
+        press(cx, handle, "right"); // 最初の子へ
+        assert_eq!(selected(cx, &tree), Some(2));
+
+        press(cx, handle, "left"); // 親へ
+        assert_eq!(selected(cx, &tree), Some(1));
+
+        press(cx, handle, "left"); // 折りたたむ
+        assert_eq!(names(cx, &tree).len(), 3);
+        assert_eq!(selected(cx, &tree), Some(1));
+
+        press(cx, handle, "up");
+        assert_eq!(selected(cx, &tree), Some(0));
+        press(cx, handle, "up");
+        assert_eq!(selected(cx, &tree), Some(0));
+    }
+
+    #[gpui_kit::test]
+    async fn enter_toggles_the_selected_directory(cx: &mut TestAppContext) {
+        let dir = project();
+        let (handle, tree) = open(cx, dir.path()).await;
+        cx.run_until_parked();
+        render(cx, handle);
+        click(cx, handle, row_id(&dir.path().join("beta.txt")));
+        press(cx, handle, "up");
+        assert_eq!(selected(cx, &tree), Some(1)); // alpha
+
+        press(cx, handle, "enter");
+        assert_eq!(names(cx, &tree).len(), 4);
+
+        press(cx, handle, "enter");
+        assert_eq!(names(cx, &tree).len(), 3);
+    }
+
+    #[gpui_kit::test]
+    async fn an_unreadable_root_shows_a_notice_row(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let missing: PathBuf = dir.path().join("missing");
+        let (handle, tree) = open(cx, &missing).await;
+
+        cx.run_until_parked();
+        render(cx, handle);
+
+        assert_eq!(names(cx, &tree), ["missing", "<unreadable>"]);
+        cx.update_window(handle, |_, window, _| {
+            let id = format!("{}#unreadable", missing.to_string_lossy());
+            assert!(window.try_find(ElementId::Name(id.into())).is_some());
+        })
+        .unwrap();
+    }
+}

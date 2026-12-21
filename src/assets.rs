@@ -42,3 +42,24 @@ impl AssetSource for Assets {
         Ok(paths)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::AssetSource as _;
+    use gpui_kit::assets::IconName;
+
+    use super::Assets;
+
+    #[test]
+    fn default_assets_are_still_available() {
+        let path = IconName::ChevronRight.path();
+        assert!(matches!(Assets.load(&path), Ok(Some(_))));
+    }
+
+    #[test]
+    fn list_includes_file_type_icons_without_duplicates() {
+        let paths = Assets.list("icons/").unwrap();
+        let code = IconName::FileCode.path();
+        assert_eq!(paths.iter().filter(|path| **path == code).count(), 1);
+    }
+}

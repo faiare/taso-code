@@ -71,3 +71,131 @@ fn icon_for_extension(extension: &str) -> Option<IconName> {
     };
     Some(icon)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{directory_icon, file_icon};
+
+    /// `IconName` は比較できないので、アセットのパスで比べる。
+    fn path(icon: gpui_kit::assets::IconName) -> String {
+        icon.path().to_string()
+    }
+
+    #[test]
+    fn directory_icon_follows_expansion() {
+        assert_eq!(
+            path(directory_icon(true)),
+            path(gpui_kit::assets::IconName::FolderOpen)
+        );
+        assert_eq!(
+            path(directory_icon(false)),
+            path(gpui_kit::assets::IconName::Folder)
+        );
+    }
+
+    #[test]
+    fn file_icon_maps_names_and_extensions() {
+        use gpui_kit::assets::IconName as I;
+        let cases = [
+            ("package-lock.json", I::FileLock),
+            ("pnpm-lock.yaml", I::FileLock),
+            ("Dockerfile", I::FileCog),
+            ("Makefile", I::FileCog),
+            (".gitignore", I::FileCog),
+            (".env", I::FileCog),
+            (".env.local", I::FileCog),
+            ("LICENSE", I::FileText),
+            ("README", I::FileText),
+            ("main.rs", I::FileCode),
+            ("app.tsx", I::FileCode),
+            ("a.py", I::FileCode),
+            ("style.css", I::FileCode),
+            ("data.json", I::FileBraces),
+            ("Cargo.toml", I::FileCog),
+            ("ci.yaml", I::FileCog),
+            ("Cargo.lock", I::FileLock),
+            ("run.sh", I::FileTerminal),
+            ("notes.md", I::FileText),
+            ("a.txt", I::FileText),
+            ("logo.png", I::FileImage),
+            ("icon.svg", I::FileImage),
+            ("a.zip", I::FileArchive),
+            ("a.tar.gz", I::FileArchive),
+            ("t.csv", I::FileSpreadsheet),
+            ("m.mp4", I::FileVideoCamera),
+            ("s.mp3", I::FileMusic),
+            ("f.woff2", I::FileType),
+        ];
+        for (name, expected) in cases {
+            assert_eq!(path(file_icon(name)), path(expected), "{name}");
+        }
+    }
+
+    #[test]
+    fn file_icon_is_case_insensitive() {
+        assert_eq!(path(file_icon("MAIN.RS")), path(file_icon("main.rs")));
+        assert_eq!(path(file_icon("DOCKERFILE")), path(file_icon("Dockerfile")));
+        assert_ne!(
+            path(file_icon("MAIN.RS")),
+            path(gpui_kit::assets::IconName::File)
+        );
+    }
+
+    #[test]
+    fn file_icon_falls_back_to_plain_file() {
+        for name in ["unknown.xyz", "noextension", ""] {
+            assert_eq!(
+                path(file_icon(name)),
+                path(gpui_kit::assets::IconName::File),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn name_rules_win_over_extensions() {
+        // `package-lock.json` は拡張子なら json だが、名前の規則でロックになる。
+        assert_ne!(
+            path(file_icon("package-lock.json")),
+            path(file_icon("other.json"))
+        );
+    }
+
+    /// 返しうるアイコンが埋め込まれていないと、描かれず空白になる。
+    #[test]
+    fn every_returned_icon_is_embedded_in_assets() {
+        use gpui_kit::AssetSource as _;
+        use gpui_kit::assets::IconName as I;
+
+        let names = [
+            "a.rs",
+            "a.json",
+            "a.toml",
+            "a.lock",
+            "a.sh",
+            "a.md",
+            "a.png",
+            "a.zip",
+            "a.csv",
+            "a.mp4",
+            "a.mp3",
+            "a.woff2",
+            "a.unknown",
+            "Dockerfile",
+            "LICENSE",
+            "package-lock.json",
+        ];
+        let icons = names
+            .into_iter()
+            .map(file_icon)
+            .chain([directory_icon(true), directory_icon(false)])
+            .chain([I::ChevronRight, I::ChevronDown]);
+        for icon in icons {
+            let path = icon.path();
+            assert!(
+                matches!(crate::assets::Assets.load(&path), Ok(Some(_))),
+                "アイコンが埋め込まれていない: {path}"
+            );
+        }
+    }
+}
