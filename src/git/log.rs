@@ -25,10 +25,6 @@ impl Commit {
         &self.oid
     }
 
-    pub fn short_oid(&self) -> &str {
-        short(&self.oid)
-    }
-
     pub fn parents(&self) -> &[String] {
         &self.parents
     }
@@ -185,17 +181,6 @@ impl ChangeKind {
             Self::Other => "T",
         }
     }
-
-    pub fn description(self) -> &'static str {
-        match self {
-            Self::Added => "追加",
-            Self::Modified => "変更",
-            Self::Deleted => "削除",
-            Self::Renamed => "名前の変更",
-            Self::Copied => "コピー",
-            Self::Other => "種類の変更",
-        }
-    }
 }
 
 /// コミットで変わったファイル。
@@ -291,7 +276,7 @@ mod tests {
         assert!(commits[0].is_merge());
         assert_eq!(commits[0].subject(), "Merge it");
         assert_eq!(commits[1].oid(), "bbb");
-        assert!(commits[1].parents().is_empty());
+        assert_eq!(commits[1].parents(), [] as [String; 0]);
         assert_eq!(commits[1].author(), "Bob");
         assert_eq!(commits[1].timestamp(), 50);
     }

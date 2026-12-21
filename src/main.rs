@@ -2,6 +2,10 @@ mod appearance;
 mod assets;
 mod file_tree;
 mod git;
+mod git_dialogs;
+mod git_log;
+mod git_menus;
+mod git_state;
 mod recent_projects;
 mod welcome;
 mod windows;
@@ -25,6 +29,7 @@ fn main() -> ExitCode {
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
             file_tree::init(cx);
+            git_log::init(cx);
             RecentProjectsStore::init(cx);
             windows::init(cx);
             match root {

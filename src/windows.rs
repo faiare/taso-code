@@ -15,6 +15,8 @@ use gpui_kit::{
     WindowOptions, actions, px, size,
 };
 
+use gpui_kit::component::TitleBar;
+
 use crate::appearance;
 use crate::recent_projects::RecentProjectsStore;
 use crate::welcome::Welcome;
@@ -131,12 +133,18 @@ pub fn open_project(root: &Path, cx: &mut App) -> io::Result<()> {
         || root.display().to_string(),
         |name| name.to_string_lossy().into_owned(),
     );
-    let options = window_options(
+    let mut options = window_options(
         &title,
         size(px(1200.), px(800.)),
         size(px(640.), px(400.)),
         cx,
     );
+    // タイトルバーは `Workbench` が描く（プロジェクトの名前とブランチを出す）。
+    options.titlebar = Some(TitlebarOptions {
+        title: Some(title.into()),
+        ..TitleBar::title_bar_options()
+    });
+    options.app_owns_titlebar_drag = TitleBar::window_options().app_owns_titlebar_drag;
     let welcome = registry(cx).welcome();
     let opening = gpui_kit::open_window(options, cx, move |window, cx| {
         registry(cx).add_project(window.window_handle().window_id(), root.clone());

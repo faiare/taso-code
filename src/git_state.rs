@@ -1,0 +1,296 @@
+//! プロジェクトの Git リポジトリの様子と、そこで実行する操作。
+//!
+//! 読み込みも操作もバックグラウンドで `git` を呼ぶ。タイトルバーのブランチと Git のツールウィンドウは
+//! どちらもこの状態を見て描き、操作が終わると読み直した様子が両方に届く。
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use gpui_kit::{AppContext as _, Context, EventEmitter, Task};
+
+use crate::git::graph::{self, GraphRow};
+use crate::git::{CommitDetails, Operation, Ref, Repository, Snapshot};
+
+/// 一度に読むコミットの数。続きは「さらに読み込む」で同じ数ずつ足す。
+pub const LOG_PAGE: usize = 1_000;
+
+/// 操作の結果。ビューが受けて利用者に知らせる。
+pub enum GitEvent {
+    Succeeded(String),
+    Failed { title: String, message: String },
+}
+
+/// 読み込んだ様子と、ログの各行のグラフ。
+#[derive(Default)]
+pub struct Loaded {
+    snapshot: Snapshot,
+    graph: Vec<GraphRow>,
+    /// コミットを指すブランチ・タグの、`snapshot.refs()` での位置。
+    refs_by_oid: HashMap<String, Vec<usize>>,
+}
+
+impl Loaded {
+    fn new(snapshot: Snapshot) -> Self {
+        let graph = graph::layout(
+            snapshot
+                .commits()
+                .iter()
+                .map(|commit| (commit.oid(), commit.parents().iter().map(String::as_str))),
+        );
+        let mut refs_by_oid: HashMap<String, Vec<usize>> = HashMap::new();
+        for (ix, r) in snapshot.refs().iter().enumerate() {
+            refs_by_oid.entry(r.oid().to_owned()).or_default().push(ix);
+        }
+        Self {
+            snapshot,
+            graph,
+            refs_by_oid,
+        }
+    }
+
+    pub fn snapshot(&self) -> &Snapshot {
+        &self.snapshot
+    }
+
+    /// ログの `ix` 行目のグラフ。
+    pub fn graph_row(&self, ix: usize) -> Option<&GraphRow> {
+        self.graph.get(ix)
+    }
+
+    /// コミット `oid` を指すブランチ・タグ。
+    pub fn refs_at<'a>(&'a self, oid: &str) -> impl Iterator<Item = &'a Ref> + 'a {
+        self.refs_by_oid
+            .get(oid)
+            .into_iter()
+            .flatten()
+            .filter_map(|ix| self.snapshot.refs().get(*ix))
+    }
+}
+
+pub struct GitState {
+    repository: Repository,
+    loaded: Arc<Loaded>,
+    log_limit: usize,
+    /// 読み込みに失敗したときの知らせ。
+    load_error: Option<String>,
+    loading: Option<Task<()>>,
+    /// 読み込み中に読み直しを頼まれた。終わったらもう一度読む。
+    reload_pending: bool,
+    /// 実行中の操作の説明。操作は同時に 1 つだけ。
+    running: Option<String>,
+}
+
+impl EventEmitter<GitEvent> for GitState {}
+
+impl GitState {
+    pub fn new(repository: Repository, cx: &mut Context<Self>) -> Self {
+        let mut state = Self {
+            repository,
+            loaded: Arc::default(),
+            log_limit: LOG_PAGE,
+            load_error: None,
+            loading: None,
+            reload_pending: false,
+            running: None,
+        };
+        state.refresh(cx);
+        state
+    }
+
+    pub fn loaded(&self) -> &Arc<Loaded> {
+        &self.loaded
+    }
+
+    pub fn load_error(&self) -> Option<&str> {
+        self.load_error.as_deref()
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.loading.is_some()
+    }
+
+    pub fn running(&self) -> Option<&str> {
+        self.running.as_deref()
+    }
+
+    /// リポジトリを読み直す。読み込み中なら、終わってからもう一度読む。
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.loading.is_some() {
+            self.reload_pending = true;
+            return;
+        }
+        let repository = self.repository.clone();
+        let limit = self.log_limit;
+        self.loading = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { repository.snapshot(limit).map(Loaded::new) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.loading = None;
+                match result {
+                    Ok(loaded) => {
+                        this.loaded = Arc::new(loaded);
+                        this.load_error = None;
+                    }
+                    Err(error) => this.load_error = Some(error.to_string()),
+                }
+                if std::mem::take(&mut this.reload_pending) {
+                    this.refresh(cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    /// ログの続きを読む。
+    pub fn load_more(&mut self, cx: &mut Context<Self>) {
+        self.log_limit += LOG_PAGE;
+        self.refresh(cx);
+    }
+
+    /// 操作を実行し、終わったら結果を知らせて読み直す。ほかの操作の実行中は何もしない。
+    pub fn run(&mut self, operation: Operation, cx: &mut Context<Self>) {
+        if self.running.is_some() {
+            return;
+        }
+        self.running = Some(operation.progress_label());
+        let repository = self.repository.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn({
+                    let operation = operation.clone();
+                    async move { repository.run_operation(&operation) }
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.running = None;
+                cx.emit(match result {
+                    Ok(_) => GitEvent::Succeeded(operation.success_label()),
+                    Err(error) => GitEvent::Failed {
+                        title: failure_title(&operation),
+                        message: error.to_string(),
+                    },
+                });
+                this.refresh(cx);
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// コミット `oid` の詳細をバックグラウンドで読む。
+    pub fn commit_details(
+        &self,
+        oid: String,
+        cx: &mut Context<Self>,
+    ) -> Task<crate::git::Result<CommitDetails>> {
+        let repository = self.repository.clone();
+        cx.background_spawn(async move { repository.commit_details(&oid) })
+    }
+}
+
+fn failure_title(operation: &Operation) -> String {
+    let label = operation.progress_label();
+    // 「〜しています…」を「〜できませんでした」にする。
+    label.strip_suffix("しています…").map_or_else(
+        || "Git の操作に失敗しました".to_owned(),
+        |stem| format!("{stem}できませんでした"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{AppContext as _, Entity, TestAppContext};
+
+    use super::{GitEvent, GitState, failure_title};
+    use crate::git::test_repo::{commit, init};
+    use crate::git::{Head, Operation, Repository};
+
+    fn open(cx: &mut TestAppContext, dir: &std::path::Path) -> Entity<GitState> {
+        let repository = Repository::discover(dir).unwrap();
+        let state = cx.new(|cx| GitState::new(repository, cx));
+        cx.run_until_parked();
+        state
+    }
+
+    #[gpui_kit::test]
+    fn loads_the_log_with_its_graph(cx: &mut TestAppContext) {
+        let dir = init();
+        commit(dir.path(), "a.txt", "Second");
+        let state = open(cx, dir.path());
+
+        cx.update(|cx| {
+            let state = state.read(cx);
+            assert!(!state.is_loading());
+            let loaded = state.loaded();
+            assert_eq!(loaded.snapshot().commits().len(), 2);
+            assert!(loaded.graph_row(1).is_some());
+            let head = loaded.snapshot().commits()[0].oid().to_owned();
+            let names: Vec<_> = loaded.refs_at(&head).map(|r| r.name().to_owned()).collect();
+            assert_eq!(names, ["main"]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn running_an_operation_reports_and_reloads(cx: &mut TestAppContext) {
+        let dir = init();
+        let state = open(cx, dir.path());
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        cx.update(|cx| {
+            let events = events.clone();
+            cx.subscribe(&state, move |_, event: &GitEvent, _| {
+                events.borrow_mut().push(match event {
+                    GitEvent::Succeeded(message) => format!("ok: {message}"),
+                    GitEvent::Failed { title, .. } => format!("failed: {title}"),
+                });
+            })
+            .detach();
+        });
+
+        state.update(cx, |state, cx| {
+            state.run(
+                Operation::CreateBranch {
+                    name: "topic".into(),
+                    start: "main".into(),
+                    checkout: true,
+                },
+                cx,
+            );
+            assert!(state.running().is_some());
+        });
+        cx.run_until_parked();
+        state.update(cx, |state, cx| {
+            state.run(
+                Operation::Checkout {
+                    branch: "missing".into(),
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            *events.borrow(),
+            [
+                "ok: ブランチ topic を作りました",
+                "failed: missing をチェックアウトできませんでした"
+            ]
+        );
+        cx.update(|cx| {
+            let state = state.read(cx);
+            assert!(state.running().is_none());
+            assert!(matches!(
+                state.loaded().snapshot().head(),
+                Head::Branch { name, .. } if name == "topic"
+            ));
+        });
+    }
+
+    #[test]
+    fn failure_titles_read_naturally() {
+        assert_eq!(failure_title(&Operation::Pull), "プルできませんでした");
+    }
+}

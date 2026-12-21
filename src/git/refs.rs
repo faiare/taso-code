@@ -115,10 +115,8 @@ fn parse_ref(line: &str) -> Option<Ref> {
         (RefKind::LocalBranch, name)
     } else if let Some(name) = refname.strip_prefix("refs/remotes/") {
         (RefKind::RemoteBranch, name)
-    } else if let Some(name) = refname.strip_prefix("refs/tags/") {
-        (RefKind::Tag, name)
     } else {
-        return None;
+        (RefKind::Tag, refname.strip_prefix("refs/tags/")?)
     };
     let (ahead, behind) = parse_track(track);
     Some(Ref {

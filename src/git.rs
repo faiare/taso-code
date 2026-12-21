@@ -16,8 +16,8 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-pub use log::{ChangeKind, ChangedFile, Commit, CommitDetails, relative_time};
-pub use operation::{Operation, ResetMode};
+pub use log::{ChangeKind, Commit, CommitDetails, relative_time};
+pub use operation::{Operation, ResetMode, short_rev};
 pub use refs::{Head, Ref, RefKind};
 
 /// 一覧に出す日時の書式。利用者の地域の時刻で出す。
@@ -112,10 +112,6 @@ impl Repository {
         Some(Self {
             workdir: PathBuf::from(top.trim_end_matches('\n')),
         })
-    }
-
-    pub fn workdir(&self) -> &Path {
-        &self.workdir
     }
 
     /// HEAD・ブランチ・タグ・リモートと、新しい方から `log_limit` 件のコミットを読む。
@@ -348,7 +344,7 @@ mod tests {
         std::fs::create_dir(dir.path().join("sub")).unwrap();
         let repo = Repository::discover(&dir.path().join("sub")).unwrap();
         assert_eq!(
-            repo.workdir().canonicalize().unwrap(),
+            repo.workdir.canonicalize().unwrap(),
             dir.path().canonicalize().unwrap()
         );
     }
@@ -382,7 +378,7 @@ mod tests {
                 .iter()
                 .any(|r| r.kind() == RefKind::Tag && r.name() == "v1")
         );
-        let subjects: Vec<_> = snapshot.commits().iter().map(|c| c.subject()).collect();
+        let subjects: Vec<_> = snapshot.commits().iter().map(super::Commit::subject).collect();
         assert_eq!(subjects, ["Add a", "Initial commit"]);
         assert!(!snapshot.truncated());
     }
@@ -407,7 +403,7 @@ mod tests {
 
         let snapshot = repo.snapshot(10).unwrap();
         assert!(matches!(snapshot.head(), Head::Branch { name, oid: None } if name == "main"));
-        assert!(snapshot.commits().is_empty());
+        assert_eq!(snapshot.commits().len(), 0);
     }
 
     #[test]
@@ -420,7 +416,7 @@ mod tests {
         let details = repo.commit_details(&oid).unwrap();
         assert_eq!(details.message(), "Add source\n\nLonger body.");
         assert_eq!(details.author(), "Tester <tester@example.com>");
-        let paths: Vec<_> = details.changes().iter().map(|c| c.path()).collect();
+        let paths: Vec<_> = details.changes().iter().map(super::log::ChangedFile::path).collect();
         assert_eq!(paths, ["src.rs"]);
 
         // 親のないコミットも読める。

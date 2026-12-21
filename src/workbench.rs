@@ -1,5 +1,6 @@
 //! `JetBrains` 系 IDE に倣った画面の骨組み。
 //!
+//! 上にプロジェクトの名前と Git のブランチを出すタイトルバーを置き、その下で、
 //! 左右の縦長のアイコンストリップに挟まれて、左・中央（エディタ）・右の 3 ペインと、
 //! その下に下パネルを置く。左右のペインと下パネルにはツールウィンドウを 1 つずつ開ける。
 //! ストリップのアイコンはクリックで開閉し、ドラッグで別の辺へ移せる。
@@ -9,20 +10,30 @@ mod dock_sizes;
 mod layout;
 mod tool_window;
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::DropdownMenu as _;
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::resizable::{HandleEdge, resize_handle};
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{
-    ActiveTheme as _, Placement, Selectable as _, StyledExt as _, h_flex, v_flex,
+    ActiveTheme as _, Placement, Selectable as _, Sizable as _, StyledExt as _,
+    TitleBar, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
     AnyElement, AppContext as _, Axis, Context, DragMoveEvent, Empty, Entity, FocusHandle,
-    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render,
-    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 
 use std::path::PathBuf;
 
 use crate::file_tree::FileTree;
+use crate::git::{Head, Repository};
+use crate::git_log::GitLog;
+use crate::git_menus;
+use crate::git_state::{GitEvent, GitState};
 use crate::windows::{CloseProject, CloseWindow};
 use dock_sizes::DockSizes;
 use layout::{DockSide, ToolWindowLayout};
@@ -30,9 +41,24 @@ use tool_window::ToolWindow;
 
 pub struct Workbench {
     focus_handle: FocusHandle,
+    name: SharedString,
     layout: ToolWindowLayout,
     sizes: DockSizes,
     file_tree: Entity<FileTree>,
+    git: GitIntegration,
+    _activation: Subscription,
+}
+
+/// プロジェクトが Git のリポジトリかどうかと、そうなら Git の状態とツールウィンドウ。
+enum GitIntegration {
+    /// リポジトリかどうかを確かめている。
+    Discovering,
+    None,
+    Repository {
+        state: Entity<GitState>,
+        log: Entity<GitLog>,
+        _subscriptions: [Subscription; 2],
+    },
 }
 
 impl Workbench {
@@ -40,16 +66,121 @@ impl Workbench {
     pub fn new(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut layout = ToolWindowLayout::new(ToolWindow::DEFAULT_PLACEMENT);
         layout.toggle(ToolWindow::Project);
-        layout.toggle(ToolWindow::Terminal);
+        layout.toggle(ToolWindow::Git);
         // ウィンドウのアクション（閉じるなど）は、フォーカスがこのビューの中にあるときに届く。
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
+        let name = root.file_name().map_or_else(
+            || root.display().to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        Self::discover_git(root.clone(), window, cx);
+        // ほかのアプリ（ターミナルなど）で Git を操作して戻ってきたら、読み直す。
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active()
+                && let GitIntegration::Repository { state, .. } = &this.git
+            {
+                state.update(cx, GitState::refresh);
+            }
+        });
         Self {
             focus_handle,
+            name: name.into(),
             layout,
             sizes: DockSizes::new(window.rem_size()),
             file_tree: cx.new(|cx| FileTree::new(root, cx)),
+            git: GitIntegration::Discovering,
+            _activation: activation,
         }
+    }
+
+    /// `root` が Git のリポジトリかをバックグラウンドで確かめ、そうなら Git の状態とツールウィンドウを作る。
+    fn discover_git(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            let repository = cx
+                .background_spawn(async move { Repository::discover(&root) })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                this.git = match repository {
+                    Some(repository) => Self::attach_git(repository, window, cx),
+                    None => GitIntegration::None,
+                };
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn attach_git(
+        repository: Repository,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> GitIntegration {
+        let state = cx.new(|cx| GitState::new(repository, cx));
+        let log = cx.new(|cx| GitLog::new(state.clone(), window, cx));
+        // タイトルバーのブランチを描き直す。
+        let redraw = cx.observe(&state, |_, _, cx| cx.notify());
+        let notify = cx.subscribe_in(
+            &state,
+            window,
+            |_, _, event: &GitEvent, window, cx| {
+                let notification = match event {
+                    GitEvent::Succeeded(message) => Notification::success(message.clone()),
+                    GitEvent::Failed { title, message } => {
+                        Notification::error(message.clone()).title(title.clone())
+                    }
+                };
+                window.push_notification(notification, cx);
+            },
+        );
+        GitIntegration::Repository {
+            state,
+            log,
+            _subscriptions: [redraw, notify],
+        }
+    }
+
+    /// タイトルバー。プロジェクトの名前と、Git のリポジトリならブランチのメニューを出す。
+    fn render_title_bar(&self, cx: &Context<Self>) -> impl IntoElement {
+        let mut content = h_flex()
+            .gap_1()
+            .min_w_0()
+            .text_sm()
+            .child(div().px_2().font_semibold().child(self.name.clone()));
+        if let GitIntegration::Repository { state, .. } = &self.git {
+            let git = state.read(cx);
+            let label: SharedString = match git.loaded().snapshot().head() {
+                Head::Branch { name, .. } if name.is_empty() => "…".into(),
+                Head::Branch { name, .. } => name.clone().into(),
+                Head::Detached { oid } => crate::git::short_rev(oid).to_owned().into(),
+            };
+            let state = state.clone();
+            content = content.child(
+                Button::new("branch")
+                    .ghost()
+                    .small()
+                    .icon(IconName::GitBranch)
+                    .label(label)
+                    .dropdown_caret(true)
+                    .tooltip("ブランチ")
+                    .dropdown_menu(move |menu, window, cx| {
+                        git_menus::branch_popup(menu, &state, window, cx)
+                    }),
+            );
+            if let Some(running) = git.running() {
+                content = content.child(
+                    h_flex()
+                        .gap_1()
+                        .px_2()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(Spinner::new().xsmall())
+                        .child(running.to_owned()),
+                );
+            }
+        }
+        TitleBar::new().child(content)
     }
 
     fn render_strip(
@@ -187,6 +318,18 @@ impl Workbench {
     fn render_tool_content(&self, tool: ToolWindow, cx: &Context<Self>) -> AnyElement {
         match tool {
             ToolWindow::Project => self.file_tree.clone().into_any_element(),
+            ToolWindow::Git => match &self.git {
+                GitIntegration::Repository { log, .. } => log.clone().into_any_element(),
+                GitIntegration::Discovering => div().into_any_element(),
+                GitIntegration::None => v_flex()
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("このプロジェクトは Git のリポジトリではありません")
+                    .into_any_element(),
+            },
             ToolWindow::Notifications | ToolWindow::Terminal | ToolWindow::Problems => {
                 tool.render_sample(cx).into_any_element()
             }
@@ -257,13 +400,10 @@ impl Render for Workbench {
             )
             .children(self.render_dock(DockSide::Bottom, cx));
 
-        h_flex()
-            .track_focus(&self.focus_handle)
-            .on_action(|_: &CloseProject, window, _| window.remove_window())
-            .on_action(|_: &CloseWindow, window, _| window.remove_window())
-            .size_full()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
+        let body = h_flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
             .child(
                 div()
                     .h_full()
@@ -284,7 +424,17 @@ impl Render for Workbench {
                     .border_l_1()
                     .border_color(cx.theme().border)
                     .child(self.render_strip("right-strip", &[DockSide::Right], cx)),
-            )
+            );
+
+        v_flex()
+            .track_focus(&self.focus_handle)
+            .on_action(|_: &CloseProject, window, _| window.remove_window())
+            .on_action(|_: &CloseWindow, window, _| window.remove_window())
+            .size_full()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .child(self.render_title_bar(cx))
+            .child(body)
     }
 }
 
@@ -415,7 +565,7 @@ mod tests {
             );
             assert_eq!(
                 layout.tools(DockSide::Bottom).collect::<Vec<_>>(),
-                [ToolWindow::Terminal]
+                [ToolWindow::Git, ToolWindow::Terminal]
             );
         });
     }

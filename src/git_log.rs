@@ -1,0 +1,830 @@
+//! Git のツールウィンドウ。左にブランチとタグのツリー、中央にグラフ付きのログ、
+//! 右に選んだコミットの変更ファイルと詳細を並べる。
+//!
+//! ブランチ・タグ・コミットの操作は右クリックメニューから行う。
+
+mod branch_tree;
+mod graph_cell;
+
+use std::collections::HashSet;
+use std::ops::Range;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::Disableable as _;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::list::ListItem;
+use gpui_kit::component::menu::ContextMenuExt as _;
+use gpui_kit::component::resizable::{h_resizable, resizable_panel};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::tree::{TreeEntry, TreeEvent, TreeState, tree};
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex,
+};
+use gpui_kit::{
+    AnyElement, App, AppContext as _, Context, ElementId, Entity, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, KeyBinding, MouseButton, ParentElement as _, Render,
+    Role, ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    Task, UniformListScrollHandle, Window, actions, div, prelude::FluentBuilder as _, px,
+    uniform_list,
+};
+
+use crate::git::{ChangeKind, CommitDetails, Ref, RefKind, relative_time};
+use crate::git_menus;
+use crate::git_state::{GitState, Loaded};
+use branch_tree::Node;
+
+actions!(git_log, [SelectPrevious, SelectNext]);
+
+const CONTEXT: &str = "GitLog";
+
+/// ログの 1 行の高さ。
+const ROW_HEIGHT: f32 = 24.;
+
+pub fn init(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("up", SelectPrevious, Some(CONTEXT)),
+        KeyBinding::new("down", SelectNext, Some(CONTEXT)),
+    ]);
+}
+
+/// 右に出すコミットの詳細。
+enum Details {
+    None,
+    Loading,
+    Loaded(Box<CommitDetails>),
+    Failed(SharedString),
+}
+
+pub struct GitLog {
+    state: Entity<GitState>,
+    /// 最後に行とツリーを作ったときの読み込み結果。変わったら作り直す。
+    shown: Option<Arc<Loaded>>,
+    branch_tree: Entity<TreeState>,
+    branch_filter: Entity<InputState>,
+    /// 利用者が既定から開閉を切り替えたフォルダー。
+    toggled: HashSet<String>,
+    /// ツリーで最後に選んだ行。
+    revealed: Option<SharedString>,
+    text_filter: Entity<InputState>,
+    /// 出している行の、ログでの位置。絞り込んでいなければすべて。
+    visible: Vec<usize>,
+    selected: Option<String>,
+    details: Details,
+    details_task: Option<Task<()>>,
+    scroll_handle: UniformListScrollHandle,
+    focus_handle: FocusHandle,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl GitLog {
+    pub fn new(state: Entity<GitState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let branch_tree = cx.new(|cx| TreeState::new(cx));
+        let branch_filter =
+            cx.new(|cx| InputState::new(window, cx).placeholder("ブランチまたはタグ"));
+        let text_filter =
+            cx.new(|cx| InputState::new(window, cx).placeholder("テキストまたはハッシュ"));
+        let subscriptions = vec![
+            cx.observe(&state, |this, _, cx| this.sync(false, cx)),
+            cx.subscribe(&branch_filter, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.sync(true, cx);
+                }
+            }),
+            cx.subscribe(&text_filter, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.sync(true, cx);
+                }
+            }),
+            cx.subscribe(&branch_tree, |this, _, event: &TreeEvent, cx| {
+                let id = match event {
+                    TreeEvent::Expanded(id) | TreeEvent::Collapsed(id) => id.to_string(),
+                };
+                // 絞り込み中はすべて開いているので、利用者の開閉として覚えない。
+                let filtering = !this.branch_filter.read(cx).value().trim().is_empty();
+                if !filtering && !this.toggled.remove(&id) {
+                    this.toggled.insert(id);
+                }
+            }),
+            cx.observe(&branch_tree, |this, tree, cx| {
+                // ツリーは開閉や作り直しでも知らせてくるので、選んだ行が変わったときだけ移る。
+                let selected = tree.read(cx).selected_item().map(|item| item.id.clone());
+                if selected != this.revealed {
+                    this.revealed.clone_from(&selected);
+                    if let Some(id) = selected {
+                        this.reveal_ref(id.as_ref(), cx);
+                    }
+                }
+            }),
+        ];
+        let mut this = Self {
+            state,
+            shown: None,
+            branch_tree,
+            branch_filter,
+            toggled: HashSet::new(),
+            revealed: None,
+            text_filter,
+            visible: Vec::new(),
+            selected: None,
+            details: Details::None,
+            details_task: None,
+            scroll_handle: UniformListScrollHandle::default(),
+            focus_handle: cx.focus_handle(),
+            _subscriptions: subscriptions,
+        };
+        this.sync(true, cx);
+        this
+    }
+
+    /// 読み込み結果や絞り込みが変わったら、ツリーと行を作り直す。
+    fn sync(&mut self, force: bool, cx: &mut Context<Self>) {
+        let loaded = self.state.read(cx).loaded().clone();
+        let changed = self
+            .shown
+            .as_ref()
+            .is_none_or(|shown| !Arc::ptr_eq(shown, &loaded));
+        if !changed && !force {
+            cx.notify();
+            return;
+        }
+        let branch_filter = self.branch_filter.read(cx).value().to_string();
+        let items = branch_tree::build(loaded.snapshot(), &branch_filter, &self.toggled);
+        self.branch_tree
+            .update(cx, |tree, cx| tree.set_items(items, cx));
+
+        let query = self.text_filter.read(cx).value().trim().to_lowercase();
+        self.visible = loaded
+            .snapshot()
+            .commits()
+            .iter()
+            .enumerate()
+            .filter(|(_, commit)| {
+                query.is_empty()
+                    || commit.oid().starts_with(&query)
+                    || commit.subject().to_lowercase().contains(&query)
+                    || commit.author().to_lowercase().contains(&query)
+            })
+            .map(|(ix, _)| ix)
+            .collect();
+        // 選んでいたコミットが消えたら、詳細も消す。
+        if let Some(selected) = &self.selected
+            && !loaded
+                .snapshot()
+                .commits()
+                .iter()
+                .any(|commit| commit.oid() == selected)
+        {
+            self.selected = None;
+            self.details = Details::None;
+        }
+        self.shown = Some(loaded);
+        cx.notify();
+    }
+
+    fn is_filtering_commits(&self, cx: &App) -> bool {
+        !self.text_filter.read(cx).value().trim().is_empty()
+    }
+
+    fn loaded(&self) -> Arc<Loaded> {
+        self.shown.clone().unwrap_or_default()
+    }
+
+    /// `oid` のコミットを選び、詳細を読む。
+    fn select(&mut self, oid: String, cx: &mut Context<Self>) {
+        if self.selected.as_deref() == Some(oid.as_str()) {
+            return;
+        }
+        self.selected = Some(oid.clone());
+        self.details = Details::Loading;
+        let task = self
+            .state
+            .update(cx, |state, cx| state.commit_details(oid.clone(), cx));
+        self.details_task = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                // 読んでいる間にほかのコミットを選んでいたら捨てる。
+                if this.selected.as_deref() != Some(oid.as_str()) {
+                    return;
+                }
+                this.details = match result {
+                    Ok(details) => Details::Loaded(Box::new(details)),
+                    Err(error) => Details::Failed(error.to_string().into()),
+                };
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    /// 出している行のうち、選んでいるものの位置。
+    fn selected_row(&self) -> Option<usize> {
+        let selected = self.selected.as_deref()?;
+        let loaded = self.shown.as_ref()?;
+        let commits = loaded.snapshot().commits();
+        self.visible
+            .iter()
+            .position(|ix| commits[*ix].oid() == selected)
+    }
+
+    fn select_row(&mut self, row: usize, cx: &mut Context<Self>) {
+        let Some(loaded) = self.shown.clone() else {
+            return;
+        };
+        let Some(ix) = self.visible.get(row) else {
+            return;
+        };
+        self.select(loaded.snapshot().commits()[*ix].oid().to_owned(), cx);
+        self.scroll_handle
+            .scroll_to_item(row, ScrollStrategy::Nearest);
+    }
+
+    fn select_previous(&mut self, _: &SelectPrevious, _: &mut Window, cx: &mut Context<Self>) {
+        let row = self.selected_row().map_or(0, |row| row.saturating_sub(1));
+        self.select_row(row, cx);
+    }
+
+    fn select_next(&mut self, _: &SelectNext, _: &mut Window, cx: &mut Context<Self>) {
+        let row = self
+            .selected_row()
+            .map_or(0, |row| (row + 1).min(self.visible.len().saturating_sub(1)));
+        self.select_row(row, cx);
+    }
+
+    /// ツリーで選んだブランチ・タグの指すコミットへ移る。
+    fn reveal_ref(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(loaded) = self.shown.clone() else {
+            return;
+        };
+        let snapshot = loaded.snapshot();
+        let oid = match branch_tree::node(id) {
+            Node::Head => snapshot.head().oid().map(str::to_owned),
+            Node::Ref { kind, name } => snapshot
+                .refs()
+                .iter()
+                .find(|r| r.kind() == kind && r.name() == name)
+                .map(|r| r.oid().to_owned()),
+            Node::Folder => None,
+        };
+        let Some(oid) = oid else { return };
+        if self.selected.as_deref() == Some(oid.as_str()) {
+            return;
+        }
+        let commits = snapshot.commits();
+        if let Some(row) = self.visible.iter().position(|ix| commits[*ix].oid() == oid) {
+            self.select_row(row, cx);
+        }
+    }
+
+    fn render_branches(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let loaded = self.loaded();
+        let current = loaded.snapshot().head().branch().map(str::to_owned);
+        let menu_state = self.state.clone();
+        let theme = cx.theme();
+        let (muted, current_color) = (theme.muted_foreground, theme.warning);
+        v_flex()
+            .size_full()
+            .child(
+                div().p_1().child(
+                    Input::new(&self.branch_filter)
+                        .small()
+                        .prefix(Icon::new(IconName::Search).small().text_color(muted))
+                        .cleanable(true),
+                ),
+            )
+            .child(
+                div().flex_1().min_h_0().child(
+                    tree(&self.branch_tree, move |ix, entry, _, _, _| {
+                        render_branch_row(ix, entry, current.as_deref(), muted, current_color)
+                    })
+                    .context_menu(move |_, entry, menu, _, cx| {
+                        let loaded = menu_state.read(cx).loaded().clone();
+                        match ref_for_node(&loaded, &branch_tree::node(&entry.item().id)) {
+                            Some(r) => git_menus::ref_menu(menu, &menu_state, &r, cx),
+                            None => menu,
+                        }
+                    }),
+                ),
+            )
+    }
+
+    fn render_log(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let state = self.state.read(cx);
+        let busy = state.running().is_some();
+        let loading = state.is_loading();
+        let load_error = state.load_error().map(str::to_owned);
+        let muted = cx.theme().muted_foreground;
+        let loaded = self.loaded();
+        let truncated = loaded.snapshot().truncated() && !self.is_filtering_commits(cx);
+        let row_count = self.visible.len() + usize::from(truncated);
+
+        let toolbar = h_flex()
+            .gap_1()
+            .p_1()
+            .child(
+                div().flex_1().min_w_0().child(
+                    Input::new(&self.text_filter)
+                        .small()
+                        .prefix(Icon::new(IconName::Search).small().text_color(muted))
+                        .cleanable(true),
+                ),
+            )
+            .child(
+                Button::new("refresh")
+                    .ghost()
+                    .small()
+                    .icon(IconName::RefreshCw)
+                    .tooltip("再読み込み")
+                    .loading(loading)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.update(cx, GitState::refresh);
+                    })),
+            )
+            .child(
+                Button::new("fetch")
+                    .ghost()
+                    .small()
+                    .icon(IconName::CloudDownload)
+                    .tooltip("フェッチ")
+                    .disabled(busy || loaded.snapshot().remotes().is_empty())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.update(cx, |state, cx| {
+                            state.run(crate::git::Operation::Fetch, cx);
+                        });
+                    })),
+            );
+
+        let body: AnyElement = if let Some(error) = load_error {
+            message(error, cx.theme().danger).into_any_element()
+        } else if self.visible.is_empty() {
+            message(
+                if loading
+                    && self
+                        .shown
+                        .as_ref()
+                        .is_none_or(|l| l.snapshot().commits().is_empty())
+                {
+                    "読み込んでいます…"
+                } else if self.is_filtering_commits(cx) {
+                    "一致するコミットはありません"
+                } else {
+                    "コミットはまだありません"
+                },
+                muted,
+            )
+            .into_any_element()
+        } else {
+            div()
+                .id("git-log")
+                .role(Role::List)
+                .size_full()
+                .child(
+                    uniform_list(
+                        "git-log-rows",
+                        row_count,
+                        cx.processor(|this, range: Range<usize>, _, cx| {
+                            this.render_rows(range, cx)
+                        }),
+                    )
+                    .size_full()
+                    .track_scroll(&self.scroll_handle),
+                )
+                .vertical_scrollbar(&self.scroll_handle)
+                .into_any_element()
+        };
+
+        v_flex()
+            .size_full()
+            .child(toolbar)
+            .child(div().flex_1().min_h_0().child(body))
+    }
+
+    fn render_rows(&self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let loaded = self.loaded();
+        let show_graph = !self.is_filtering_commits(cx);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| {
+                i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
+            });
+        range
+            .map(|row| match self.visible.get(row) {
+                Some(&ix) => self.render_row(&loaded, ix, show_graph, now, cx),
+                None => Self::render_load_more(cx),
+            })
+            .collect()
+    }
+
+    fn render_row(
+        &self,
+        loaded: &Arc<Loaded>,
+        ix: usize,
+        show_graph: bool,
+        now: i64,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let commit = &loaded.snapshot().commits()[ix];
+        let oid = commit.oid().to_owned();
+        let is_head = loaded.snapshot().head().oid() == Some(commit.oid());
+        let selected = self.selected.as_deref() == Some(commit.oid());
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        // マージコミットは目立たせない。
+        let subject_color = if commit.is_merge() {
+            muted
+        } else {
+            theme.foreground
+        };
+        let current = loaded.snapshot().head().branch();
+        let labels: Vec<AnyElement> = loaded
+            .refs_at(commit.oid())
+            .map(|r| ref_label(r, current, cx))
+            .collect();
+        let menu_state = self.state.clone();
+        let menu_oid = oid.clone();
+        let select_oid = oid.clone();
+
+        let cells = h_flex()
+            .size_full()
+            .gap_2()
+            .when(show_graph, |row| {
+                row.child(graph_cell::graph_cell(loaded.clone(), ix, is_head, px(ROW_HEIGHT), cx))
+            })
+            .when(!show_graph, gpui_kit::Styled::pl_2)
+            // 狭いときは件名を残し、ブランチ名の方を縮める。
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(120.))
+                    .truncate()
+                    .text_color(subject_color)
+                    .child(commit.subject().to_owned()),
+            )
+            .when(!labels.is_empty(), |row| {
+                row.child(
+                    h_flex()
+                        .flex_shrink(1.)
+                        .min_w_0()
+                        .overflow_hidden()
+                        .gap_2()
+                        .children(labels),
+                )
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(88.))
+                    .truncate()
+                    .text_color(muted)
+                    .child(relative_time(now, commit.timestamp(), commit.date())),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(96.))
+                    .truncate()
+                    .text_color(muted)
+                    .child(commit.author().to_owned()),
+            );
+
+        ListItem::new(ElementId::Name(oid.clone().into()))
+            .h(px(ROW_HEIGHT))
+            .w_full()
+            .py_0()
+            .pl_0()
+            .pr_2()
+            .rounded_none()
+            .text_sm()
+            .selected(selected)
+            .role(Role::ListItem)
+            .accessibility_label(commit.subject().to_owned())
+            .aria_selected(selected)
+            .child(cells)
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, _, _, cx| this.select(select_oid.clone(), cx)),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.focus_handle.focus(window, cx);
+                this.select(oid.clone(), cx);
+            }))
+            .context_menu(move |menu, window, cx| {
+                git_menus::commit_menu(menu, &menu_state, &menu_oid, window, cx)
+            })
+            .into_any_element()
+    }
+
+    fn render_load_more(cx: &mut Context<Self>) -> AnyElement {
+        h_flex()
+            .id("load-more")
+            .h(px(ROW_HEIGHT))
+            .justify_center()
+            .child(
+                Button::new("load-more-button")
+                    .ghost()
+                    .xsmall()
+                    .label("さらに読み込む")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.update(cx, GitState::load_more);
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn render_details(&self, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let details = match &self.details {
+            Details::None => {
+                return message("変更を表示するコミットを選んでください", muted).into_any_element();
+            }
+            Details::Loading => return message("読み込んでいます…", muted).into_any_element(),
+            Details::Failed(error) => {
+                return message(error.clone(), cx.theme().danger).into_any_element();
+            }
+            Details::Loaded(details) => details,
+        };
+        let loaded = self.loaded();
+        let current = loaded.snapshot().head().branch();
+        let labels: Vec<AnyElement> = loaded
+            .refs_at(details.oid())
+            .map(|r| ref_label(r, current, cx))
+            .collect();
+        let (subject, body) = details
+            .message()
+            .split_once('\n')
+            .map_or((details.message(), ""), |(subject, body)| {
+                (subject, body.trim())
+            });
+
+        let files = render_changed_files(details, cx);
+
+        let info = v_flex()
+            .id("commit-info")
+            .flex_1()
+            .min_h_0()
+            .gap_2()
+            .p_2()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .overflow_y_scrollbar()
+            .child(div().text_sm().font_semibold().child(subject.to_owned()))
+            .when(!body.is_empty(), |this| {
+                this.child(div().text_sm().whitespace_normal().child(body.to_owned()))
+            })
+            .child(
+                v_flex()
+                    .gap_0p5()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(details.oid().to_owned())
+                    .child(format!("{}  {}", details.author(), details.author_date()))
+                    .when(details.committer() != details.author(), |this| {
+                        this.child(format!(
+                            "コミット: {}  {}",
+                            details.committer(),
+                            details.commit_date()
+                        ))
+                    }),
+            )
+            .when(!labels.is_empty(), |this| {
+                this.child(h_flex().flex_wrap().gap_1().children(labels))
+            });
+
+        v_flex()
+            .size_full()
+            .child(files)
+            .child(info)
+            .into_any_element()
+    }
+}
+
+impl Focusable for GitLog {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for GitLog {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let border = cx.theme().border;
+        div()
+            .id("git-log-window")
+            .key_context(CONTEXT)
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::select_previous))
+            .on_action(cx.listener(Self::select_next))
+            .size_full()
+            .child(
+                h_resizable("git-log-panes")
+                    .child(
+                        resizable_panel()
+                            .size(px(200.))
+                            .size_range(px(120.)..px(480.))
+                            .child(
+                                div()
+                                    .size_full()
+                                    .border_r_1()
+                                    .border_color(border)
+                                    .child(self.render_branches(cx)),
+                            ),
+                    )
+                    .child(resizable_panel().child(self.render_log(cx)))
+                    .child(
+                        resizable_panel()
+                            .size(px(300.))
+                            .size_range(px(200.)..px(720.))
+                            .child(
+                                div()
+                                    .size_full()
+                                    .border_l_1()
+                                    .border_color(border)
+                                    .child(self.render_details(cx)),
+                            ),
+                    ),
+            )
+    }
+}
+
+/// コミットで変わったファイルの一覧。
+fn render_changed_files(details: &CommitDetails, cx: &App) -> impl IntoElement {
+    let muted = cx.theme().muted_foreground;
+    v_flex()
+        .id("changed-files")
+        .flex_1()
+        .min_h_0()
+        .p_1()
+        .overflow_y_scrollbar()
+        .child(
+            div()
+                .px_1()
+                .pb_1()
+                .text_xs()
+                .text_color(muted)
+                .child(format!("変更されたファイル（{}）", details.changes().len())),
+        )
+        .children(details.changes().iter().map(|change| {
+            let (dir, name) = change
+                .path()
+                .rsplit_once('/')
+                .map_or(("", change.path()), |(dir, name)| (dir, name));
+            h_flex()
+                .gap_2()
+                .px_1()
+                .h_6()
+                .text_sm()
+                .child(
+                    div()
+                        .flex_none()
+                        .w_3()
+                        .text_color(change_color(change.kind(), cx))
+                        .child(change.kind().letter()),
+                )
+                .child(div().flex_none().child(name.to_owned()))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(match change.old_path() {
+                            Some(old) => format!("{dir}  ← {old}"),
+                            None => dir.to_owned(),
+                        }),
+                )
+                .into_any_element()
+        }))
+}
+
+/// ツリーの 1 行。
+fn render_branch_row(
+    ix: usize,
+    entry: &TreeEntry,
+    current: Option<&str>,
+    muted: gpui_kit::Hsla,
+    current_color: gpui_kit::Hsla,
+) -> ListItem {
+    let item = entry.item();
+    let node = branch_tree::node(&item.id);
+    let is_current = matches!(
+        &node,
+        Node::Ref { kind: RefKind::LocalBranch, name } if Some(name.as_str()) == current
+    );
+    let (icon, color) = match &node {
+        Node::Head => (None, muted),
+        Node::Folder if entry.depth() == 0 => (None, muted),
+        Node::Folder => (
+            Some(if entry.is_expanded() {
+                IconName::FolderOpen
+            } else {
+                IconName::Folder
+            }),
+            muted,
+        ),
+        Node::Ref {
+            kind: RefKind::Tag, ..
+        } => (Some(IconName::Tag), muted),
+        Node::Ref { .. } if is_current => (Some(IconName::Tag), current_color),
+        Node::Ref { .. } => (Some(IconName::GitBranch), muted),
+    };
+    let chevron = item.is_folder().then(|| {
+        if entry.is_expanded() {
+            IconName::ChevronDown
+        } else {
+            IconName::ChevronRight
+        }
+    });
+    #[allow(clippy::cast_precision_loss)]
+    let indent = px(4. + 14. * entry.depth() as f32);
+    ListItem::new(ix).h_6().py_0().pl(indent).text_sm().child(
+        h_flex()
+            .gap_1()
+            .min_w_0()
+            .child(
+                div()
+                    .flex_none()
+                    .w_4()
+                    .text_color(muted)
+                    .children(chevron.map(|chevron| Icon::new(chevron).xsmall())),
+            )
+            .children(icon.map(|icon| Icon::new(icon).small().text_color(color)))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .when(is_current || node == Node::Head, |this| {
+                        this.font_semibold()
+                    })
+                    .child(item.label.clone()),
+            ),
+    )
+}
+
+/// ツリーの行が表すブランチ・タグ。HEAD なら今のブランチ。
+fn ref_for_node(loaded: &Loaded, node: &Node) -> Option<Ref> {
+    let snapshot = loaded.snapshot();
+    match node {
+        Node::Head => snapshot
+            .head()
+            .branch()
+            .and_then(|name| snapshot.local_branch(name))
+            .cloned(),
+        Node::Ref { kind, name } => snapshot
+            .refs()
+            .iter()
+            .find(|r| r.kind() == *kind && r.name() == name)
+            .cloned(),
+        Node::Folder => None,
+    }
+}
+
+/// コミットの横に添える、ブランチ・タグの名前。
+fn ref_label(r: &Ref, current: Option<&str>, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    let is_current = r.kind() == RefKind::LocalBranch && current == Some(r.name());
+    let (icon, color) = match r.kind() {
+        RefKind::LocalBranch if is_current => (IconName::Tag, theme.warning),
+        RefKind::LocalBranch => (IconName::GitBranch, theme.success),
+        RefKind::RemoteBranch => (IconName::GitBranch, theme.info),
+        RefKind::Tag => (IconName::Tag, theme.muted_foreground),
+    };
+    h_flex()
+        .flex_shrink_0()
+        .max_w(px(180.))
+        .gap_0p5()
+        .text_xs()
+        .text_color(color)
+        .child(Icon::new(icon).xsmall())
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .when(is_current, gpui_kit::component::StyledExt::font_semibold)
+                .child(r.name().to_owned()),
+        )
+        .into_any_element()
+}
+
+fn change_color(kind: ChangeKind, cx: &App) -> gpui_kit::Hsla {
+    let theme = cx.theme();
+    match kind {
+        ChangeKind::Added | ChangeKind::Copied => theme.success,
+        ChangeKind::Deleted => theme.danger,
+        ChangeKind::Renamed | ChangeKind::Other => theme.info,
+        ChangeKind::Modified => theme.link,
+    }
+}
+
+/// 枠の中央に出すお知らせ。
+fn message(text: impl Into<SharedString>, color: gpui_kit::Hsla) -> impl IntoElement {
+    v_flex()
+        .size_full()
+        .items_center()
+        .justify_center()
+        .p_4()
+        .text_sm()
+        .text_color(color)
+        .child(text.into())
+}

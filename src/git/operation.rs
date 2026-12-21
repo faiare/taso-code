@@ -151,22 +151,22 @@ impl Operation {
             Self::CheckoutRemote { remote_branch, .. } => {
                 format!("{remote_branch} をチェックアウトしています…")
             }
-            Self::CheckoutRevision { rev } => format!("{} をチェックアウトしています…", short(rev)),
+            Self::CheckoutRevision { rev } => format!("{} をチェックアウトしています…", short_rev(rev)),
             Self::CreateBranch { name, .. } => format!("ブランチ {name} を作っています…"),
             Self::RenameBranch { from, .. } => format!("{from} の名前を変えています…"),
             Self::DeleteBranch { name, .. } => format!("{name} を削除しています…"),
             Self::DeleteRemoteBranch { remote, name } => {
                 format!("{remote}/{name} を削除しています…")
             }
-            Self::Merge { rev } => format!("{} をマージしています…", short(rev)),
-            Self::Rebase { onto } => format!("{} にリベースしています…", short(onto)),
+            Self::Merge { rev } => format!("{} をマージしています…", short_rev(rev)),
+            Self::Rebase { onto } => format!("{} にリベースしています…", short_rev(onto)),
             Self::Push { branch, .. } => format!("{branch} をプッシュしています…"),
             Self::Pull => "プルしています…".to_owned(),
             Self::Fetch => "フェッチしています…".to_owned(),
             Self::CreateTag { name, .. } => format!("タグ {name} を作っています…"),
-            Self::CherryPick { rev } => format!("{} をチェリーピックしています…", short(rev)),
-            Self::Revert { rev } => format!("{} を元に戻しています…", short(rev)),
-            Self::Reset { rev, .. } => format!("{} にリセットしています…", short(rev)),
+            Self::CherryPick { rev } => format!("{} をチェリーピックしています…", short_rev(rev)),
+            Self::Revert { rev } => format!("{} を元に戻しています…", short_rev(rev)),
+            Self::Reset { rev, .. } => format!("{} にリセットしています…", short_rev(rev)),
         }
     }
 
@@ -175,26 +175,26 @@ impl Operation {
         match self {
             Self::Checkout { branch } => format!("{branch} をチェックアウトしました"),
             Self::CheckoutRemote { local, .. } => format!("{local} をチェックアウトしました"),
-            Self::CheckoutRevision { rev } => format!("{} をチェックアウトしました", short(rev)),
+            Self::CheckoutRevision { rev } => format!("{} をチェックアウトしました", short_rev(rev)),
             Self::CreateBranch { name, .. } => format!("ブランチ {name} を作りました"),
             Self::RenameBranch { from, to } => format!("{from} を {to} に名前を変えました"),
             Self::DeleteBranch { name, .. } => format!("{name} を削除しました"),
             Self::DeleteRemoteBranch { remote, name } => format!("{remote}/{name} を削除しました"),
-            Self::Merge { rev } => format!("{} をマージしました", short(rev)),
-            Self::Rebase { onto } => format!("{} にリベースしました", short(onto)),
+            Self::Merge { rev } => format!("{} をマージしました", short_rev(rev)),
+            Self::Rebase { onto } => format!("{} にリベースしました", short_rev(onto)),
             Self::Push { branch, remote, .. } => format!("{branch} を {remote} にプッシュしました"),
             Self::Pull => "プルしました".to_owned(),
             Self::Fetch => "フェッチしました".to_owned(),
             Self::CreateTag { name, .. } => format!("タグ {name} を作りました"),
-            Self::CherryPick { rev } => format!("{} をチェリーピックしました", short(rev)),
-            Self::Revert { rev } => format!("{} を元に戻すコミットを作りました", short(rev)),
-            Self::Reset { rev, .. } => format!("{} にリセットしました", short(rev)),
+            Self::CherryPick { rev } => format!("{} をチェリーピックしました", short_rev(rev)),
+            Self::Revert { rev } => format!("{} を元に戻すコミットを作りました", short_rev(rev)),
+            Self::Reset { rev, .. } => format!("{} にリセットしました", short_rev(rev)),
         }
     }
 }
 
 /// コミットハッシュなら先頭 8 文字に縮める。ブランチ名などはそのまま。
-fn short(rev: &str) -> &str {
+pub fn short_rev(rev: &str) -> &str {
     if rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()) {
         super::log::short(rev)
     } else {
