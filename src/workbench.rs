@@ -187,7 +187,7 @@ impl Workbench {
         cx: &mut App,
     ) {
         let kind = offer.kind;
-        let name = kind.name();
+        let name = offer.name;
         let description = format!(
             "{name} が見つかりません。ダウンロードして使いますか？\n\
              取得元: {}（{}、約 {} MB）\n\

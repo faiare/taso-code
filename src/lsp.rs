@@ -42,8 +42,10 @@ use lsp_types::{
 
 use crate::document;
 use client::{LanguageServer, ServerMessage};
+use download::Package;
 pub use position::{Encoding, to_editor as to_editor_position};
 use providers::DocumentProvider;
+use servers::Located;
 pub use servers::ServerKind;
 
 /// 言語サーバーからウィンドウに頼むこと。
@@ -67,6 +69,7 @@ pub enum LanguageServersEvent {
 /// ダウンロードを尋ねるときに見せること。
 pub struct DownloadOffer {
     pub kind: ServerKind,
+    pub name: &'static str,
     pub source: &'static str,
     pub version: &'static str,
     pub megabytes: u32,
@@ -90,8 +93,9 @@ const PULL_DELAY: Duration = Duration::from_millis(300);
 
 enum Server {
     Starting,
-    /// ダウンロードしてよいかを尋ねている。断られたら、プロジェクトを開き直すまでこのまま。
-    Offered,
+    /// `Package` をダウンロードしてよいかを尋ねている。断られたら、プロジェクトを開き直す
+    /// までこのまま。
+    Offered(Package),
     Running(Running),
     /// 見つからない・起動できない・終了した。プロジェクトを開き直すまで起動し直さない。
     Unavailable,
@@ -176,7 +180,7 @@ impl LanguageServers {
         match self.servers.get(&kind) {
             None => self.start(kind, path, cx),
             Some(Server::Running(_)) => self.open_on_server(ix, cx),
-            Some(Server::Starting | Server::Offered | Server::Unavailable) => {}
+            Some(Server::Starting | Server::Offered(_) | Server::Unavailable) => {}
         }
     }
 
@@ -243,33 +247,39 @@ impl LanguageServers {
         let search_path = self.search_path.clone();
         let servers_dir = self.servers_dir.clone();
         cx.spawn(async move |this, cx| {
-            let launch = cx
+            let located = cx
                 .background_spawn(async move {
-                    servers::locate(kind, &file, &root, &search_path).or_else(|| {
-                        let program =
-                            download::artifact(kind)?.installed(servers_dir.as_deref()?)?;
-                        Some(servers::launch(kind, program))
-                    })
+                    servers::locate(kind, &file, &root, &search_path, servers_dir.as_deref())
                 })
                 .await;
-            this.update(cx, |this, cx| match launch {
-                Some(launch) => this.run(kind, launch, cx),
-                None => this.offer_download(kind, cx),
+            this.update(cx, |this, cx| match located {
+                Located::Ready(launch) => this.run(kind, launch, cx),
+                Located::Download(package) => this.offer_download(kind, package, cx),
+                Located::Unavailable(message) => this.unavailable(kind, message, cx),
             })
             .ok();
         })
         .detach();
     }
 
-    fn offer_download(&mut self, kind: ServerKind, cx: &mut Context<Self>) {
-        let (Some(servers_dir), Some(artifact)) = (&self.servers_dir, download::artifact(kind))
+    fn offer_download(&mut self, kind: ServerKind, package: Package, cx: &mut Context<Self>) {
+        let (Some(servers_dir), Some(artifact)) = (&self.servers_dir, download::artifact(package))
         else {
             self.unavailable(kind, None, cx);
             return;
         };
-        self.servers.insert(kind, Server::Offered);
+        // HTML・CSS・JSON は 1 つのパッケージを分け合う。尋ねている最中なら、重ねて尋ねない。
+        let asked = self
+            .servers
+            .values()
+            .any(|server| matches!(server, Server::Offered(offered) if *offered == package));
+        self.servers.insert(kind, Server::Offered(package));
+        if asked {
+            return;
+        }
         cx.emit(LanguageServersEvent::OfferDownload(DownloadOffer {
             kind,
+            name: artifact.name,
             source: artifact.source,
             version: artifact.version,
             megabytes: artifact.megabytes,
@@ -277,25 +287,51 @@ impl LanguageServers {
         }));
     }
 
-    /// 尋ねた `kind` のサーバーをダウンロードして起動する。
+    /// 尋ねた `kind` のサーバーをダウンロードして起動する。同じパッケージを待っている
+    /// ほかのサーバーも起動する。
     pub fn download(&mut self, kind: ServerKind, cx: &mut Context<Self>) {
-        if !matches!(self.servers.get(&kind), Some(Server::Offered)) {
+        let Some(Server::Offered(package)) = self.servers.get(&kind) else {
             return;
-        }
+        };
+        let package = *package;
         let (Some(servers_dir), Some(artifact)) =
-            (self.servers_dir.clone(), download::artifact(kind))
+            (self.servers_dir.clone(), download::artifact(package))
         else {
             return;
         };
-        self.servers.insert(kind, Server::Starting);
+        let kinds: Vec<ServerKind> = self
+            .servers
+            .iter()
+            .filter(|(_, server)| matches!(server, Server::Offered(offered) if *offered == package))
+            .map(|(kind, _)| *kind)
+            .collect();
+        for kind in &kinds {
+            self.servers.insert(*kind, Server::Starting);
+        }
+        let search_path = self.search_path.clone();
         cx.spawn(async move |this, cx| {
             let installed = cx
-                .background_spawn(async move { download::install(artifact, &servers_dir) })
+                .background_spawn(async move {
+                    let dir = download::install(artifact, &servers_dir, &search_path)?;
+                    let runtime = servers::find_runtime(package, &search_path)
+                        .map_err(|label| anyhow::anyhow!("{label} が見つかりません"))?;
+                    anyhow::Ok((dir, runtime))
+                })
                 .await;
-            this.update(cx, |this, cx| match installed {
-                Ok(program) => this.run(kind, servers::launch(kind, program), cx),
-                Err(error) => {
-                    this.unavailable(kind, Some(format!("ダウンロードできません: {error:#}")), cx);
+            this.update(cx, |this, cx| {
+                for kind in kinds {
+                    match &installed {
+                        Ok((dir, runtime)) => {
+                            let launch =
+                                servers::installed_launch(kind, package, dir, runtime.as_deref());
+                            this.run(kind, launch, cx);
+                        }
+                        Err(error) => this.unavailable(
+                            kind,
+                            Some(format!("ダウンロードできません: {error:#}")),
+                            cx,
+                        ),
+                    }
                 }
             })
             .ok();
@@ -305,10 +341,14 @@ impl LanguageServers {
 
     /// `launch` でサーバーを起動し、初期化してから、待っていたファイルを見せる。
     fn run(&mut self, kind: ServerKind, launch: servers::Launch, cx: &mut Context<Self>) {
-        let servers::Launch { program, args } = launch;
+        let servers::Launch {
+            program,
+            args,
+            settings,
+        } = launch;
         let root = self.root.clone();
         let (incoming, mut messages) = async_mpsc::unbounded();
-        let server = match LanguageServer::spawn(&program, &args, &root, incoming) {
+        let server = match LanguageServer::spawn(&program, &args, settings, &root, incoming) {
             Ok(server) => Rc::new(server),
             Err(error) => {
                 self.unavailable(kind, Some(error.to_string()), cx);
@@ -357,7 +397,7 @@ impl LanguageServers {
         .detach();
     }
 
-    fn unavailable(&mut self, kind: ServerKind, error: Option<String>, cx: &mut Context<Self>) {
+    fn unavailable(&mut self, kind: ServerKind, message: Option<String>, cx: &mut Context<Self>) {
         self.servers.insert(kind, Server::Unavailable);
         for document in self
             .documents
@@ -369,18 +409,12 @@ impl LanguageServers {
                 cx.notify();
             });
         }
-        let message = match (kind, error) {
-            (_, Some(error)) => error,
-            // TypeScript 7 のないプロジェクトでは、何も知らせない。
-            (ServerKind::TypeScript, None) => return,
-            (ServerKind::RustAnalyzer, None) => {
-                "rust-analyzer が見つかりません（PATH・~/.cargo/bin を探しました）".to_owned()
-            }
-        };
-        cx.emit(LanguageServersEvent::Notice {
-            title: format!("{} を使えません", kind.name()).into(),
-            message: message.into(),
-        });
+        if let Some(message) = message {
+            cx.emit(LanguageServersEvent::Notice {
+                title: format!("{} を使えません", kind.name()).into(),
+                message: message.into(),
+            });
+        }
     }
 
     /// `ix` のファイルを開いたことをサーバーに知らせ、エディタに補完などの受け口を付ける。
@@ -685,6 +719,11 @@ fn initialize_params(root: &Path) -> InitializeParams {
                     PositionEncodingKind::UTF32,
                     PositionEncodingKind::UTF16,
                 ]),
+                ..Default::default()
+            }),
+            // 設定を尋ねられたら答える（vtsls は、これがないと設定を尋ねない）。
+            workspace: Some(lsp_types::WorkspaceClientCapabilities {
+                configuration: Some(true),
                 ..Default::default()
             }),
             text_document: Some(TextDocumentClientCapabilities {

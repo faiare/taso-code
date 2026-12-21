@@ -53,6 +53,7 @@ impl LanguageServer {
     pub fn spawn(
         program: &Path,
         args: &[String],
+        settings: Value,
         root: &Path,
         incoming: async_mpsc::UnboundedSender<ServerMessage>,
     ) -> Result<Self> {
@@ -121,7 +122,7 @@ impl LanguageServer {
                     let Ok(message) = serde_json::from_slice::<Value>(&body) else {
                         continue;
                     };
-                    dispatch(&message, &pending, &outgoing, &incoming);
+                    dispatch(&message, &settings, &pending, &outgoing, &incoming);
                 }
                 // 応答を待っているものには、終わったことを返す。
                 for (_, waiting) in pending
@@ -225,6 +226,7 @@ fn without_nulls(params: &impl serde::Serialize) -> Value {
 /// 読んだメッセージを、応答・サーバーからの要求・知らせに振り分ける。
 fn dispatch(
     message: &Value,
+    settings: &Value,
     pending: &Pending,
     outgoing: &mpsc::Sender<Vec<u8>>,
     incoming: &async_mpsc::UnboundedSender<ServerMessage>,
@@ -264,7 +266,7 @@ fn dispatch(
                     })
                     .ok();
             }
-            let result = answer_server_request(method, message.get("params"));
+            let result = answer_server_request(method, message.get("params"), settings);
             if let Ok(body) =
                 serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": id, "result": result}))
             {
@@ -283,19 +285,35 @@ fn dispatch(
     }
 }
 
-/// サーバーからの要求への答え。設定は持たないので、どれも既定（`null`）で答える。
-fn answer_server_request(method: &str, params: Option<&Value>) -> Value {
+/// サーバーからの要求への答え。設定（`workspace/configuration`）は `settings` から引き、
+/// ほかは既定（`null`）で答える。
+fn answer_server_request(method: &str, params: Option<&Value>, settings: &Value) -> Value {
     match method {
-        // 尋ねられた項目の数だけ `null` を返す。
         "workspace/configuration" => {
-            let count = params
+            let items = params
                 .and_then(|params| params.get("items"))
                 .and_then(Value::as_array)
-                .map_or(0, Vec::len);
-            Value::Array(vec![Value::Null; count])
+                .map_or(&[][..], Vec::as_slice);
+            Value::Array(
+                items
+                    .iter()
+                    .map(|item| {
+                        let section = item.get("section").and_then(Value::as_str).unwrap_or("");
+                        setting(settings, section).cloned().unwrap_or(Value::Null)
+                    })
+                    .collect(),
+            )
         }
         _ => Value::Null,
     }
+}
+
+/// `settings` の中の、`.` で区切った `section`（`""` なら全体）。
+fn setting<'a>(settings: &'a Value, section: &str) -> Option<&'a Value> {
+    section
+        .split('.')
+        .filter(|key| !key.is_empty())
+        .try_fold(settings, |value, key| value.get(key))
 }
 
 #[cfg(test)]
@@ -311,14 +329,24 @@ mod tests {
     }
 
     #[test]
+    fn configuration_requests_are_answered_from_the_settings() {
+        let settings = json!({"vtsls": {"autoUseWorkspaceTsdk": true}});
+        let params = json!({"items": [{"section": ""}, {"section": "vtsls.autoUseWorkspaceTsdk"}, {"section": "html"}]});
+        assert_eq!(
+            answer_server_request("workspace/configuration", Some(&params), &settings),
+            json!([settings.clone(), true, null])
+        );
+    }
+
+    #[test]
     fn configuration_requests_get_one_null_per_item() {
         let params = json!({"items": [{"section": "a"}, {"section": "b"}]});
         assert_eq!(
-            answer_server_request("workspace/configuration", Some(&params)),
+            answer_server_request("workspace/configuration", Some(&params), &Value::Null),
             json!([null, null])
         );
         assert_eq!(
-            answer_server_request("client/registerCapability", None),
+            answer_server_request("client/registerCapability", None, &Value::Null),
             Value::Null
         );
     }

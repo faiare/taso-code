@@ -2,8 +2,10 @@
 //!
 //! 取得先・バージョン・ハッシュはアプリに組み込んで固定し、取得したファイルはハッシュを
 //! 確かめてから展開する。通信と展開は利用者の `curl`・`gunzip`・`tar` に任せる
-//! （HTTP や展開のクレートを足さない）。インストール先はアプリのデータディレクトリの
-//! `servers/<名前>/<バージョン>/`。
+//! （HTTP や展開のクレートを足さない）。npm のパッケージは、依存までハッシュを固定した
+//! `package-lock.json` を組み込み、利用者の `npm ci --ignore-scripts` で入れる（npm が
+//! すべてのパッケージのハッシュを確かめ、インストール時のスクリプトは実行しない）。
+//! インストール先はアプリのデータディレクトリの `servers/<名前>/<バージョン>/`。
 
 use std::fmt::Write as _;
 use std::fs;
@@ -15,22 +17,50 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use anyhow::{Context as _, Result, bail};
 use sha2::{Sha256, Sha512};
 
-use super::servers::ServerKind;
+use super::servers::find_executable;
+
+/// ダウンロードして使うサーバー。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Package {
+    RustAnalyzer,
+    /// TypeScript 7 のネイティブの `tsc`。
+    Tsc,
+    /// vtsls（TypeScript 6 以前のプロジェクト向け。Node で動く）。
+    Vtsls,
+    /// vscode-langservers-extracted（HTML・CSS・JSON。Node で動く）。
+    WebServers,
+    /// Phpactor（PHP で動く）。
+    Phpactor,
+}
 
 /// ダウンロードするもの。
 pub struct Artifact {
+    /// 確認のダイアログに出す名前。
+    pub name: &'static str,
     /// インストール先のディレクトリの名前。
-    pub slug: &'static str,
+    slug: &'static str,
     pub version: &'static str,
-    pub url: &'static str,
     /// 確認のダイアログに出す取得元。
     pub source: &'static str,
-    /// おおよその大きさ（MB）。確認のダイアログに出す。
+    /// インストールした後のおおよその大きさ（MB）。確認のダイアログに出す。
     pub megabytes: u32,
-    pub digest: Digest,
-    pub format: Format,
-    /// インストール先のディレクトリから見た、実行ファイルのパス。
-    pub executable: &'static str,
+    fetch: Fetch,
+    /// インストール先のディレクトリから見た、インストールが済んだ印になるファイル。
+    /// 1 つのファイルを取るもの（`Fetch::File`）では、そのファイルの置き場所でもある。
+    marker: &'static str,
+}
+
+enum Fetch {
+    File {
+        url: &'static str,
+        digest: Digest,
+        format: Format,
+    },
+    /// `package.json` と `package-lock.json` の中身。
+    Npm {
+        manifest: &'static str,
+        lockfile: &'static str,
+    },
 }
 
 /// 取得したファイルの、16 進で書いたハッシュ。
@@ -44,34 +74,81 @@ pub enum Format {
     Gzip,
     /// tar.gz（npm のパッケージ）。
     TarGz,
+    /// そのまま使うファイル。
+    Plain,
 }
 
 const RUST_ANALYZER_VERSION: &str = "2026-12-14";
 const TYPESCRIPT_VERSION: &str = "7.1.2";
 
-/// `kind` のサーバーの、この OS・CPU 向けのもの。配っていなければ `None`。
-pub fn artifact(kind: ServerKind) -> Option<&'static Artifact> {
-    match kind {
-        ServerKind::RustAnalyzer => rust_analyzer(),
-        ServerKind::TypeScript => typescript(),
+/// `package` の、この OS・CPU 向けのもの。配っていなければ `None`。
+pub fn artifact(package: Package) -> Option<&'static Artifact> {
+    static VTSLS: Artifact = Artifact {
+        name: "vtsls",
+        slug: "vtsls",
+        version: "0.3.0",
+        source: "npm の @vtsls/language-server と依存パッケージ",
+        megabytes: 29,
+        fetch: Fetch::Npm {
+            manifest: include_str!("packages/vtsls/package.json"),
+            lockfile: include_str!("packages/vtsls/package-lock.json"),
+        },
+        marker: "node_modules/@vtsls/language-server/bin/vtsls.js",
+    };
+    static WEB_SERVERS: Artifact = Artifact {
+        name: "HTML・CSS・JSON の言語サーバー",
+        slug: "vscode-langservers-extracted",
+        version: "4.10.0",
+        source: "npm の vscode-langservers-extracted と依存パッケージ",
+        megabytes: 94,
+        fetch: Fetch::Npm {
+            manifest: include_str!("packages/web/package.json"),
+            lockfile: include_str!("packages/web/package-lock.json"),
+        },
+        marker: "node_modules/vscode-langservers-extracted/bin/vscode-html-language-server",
+    };
+    static PHPACTOR: Artifact = Artifact {
+        name: "Phpactor",
+        slug: "phpactor",
+        version: "2026.11.22.0",
+        source: "GitHub の phpactor/phpactor（phpactor.phar）",
+        megabytes: 5,
+        fetch: Fetch::File {
+            url: "https://github.com/phpactor/phpactor/releases/download/2026.11.22.0/phpactor.phar",
+            digest: Digest::Sha256(
+                "1ae84e18348754a94ad28b14d3ec341aded0d2c082be61e155bc33fc42690659",
+            ),
+            format: Format::Plain,
+        },
+        marker: "phpactor.phar",
+    };
+    match package {
+        Package::RustAnalyzer => rust_analyzer(),
+        Package::Tsc => typescript(),
+        Package::Vtsls => Some(&VTSLS),
+        Package::WebServers => Some(&WEB_SERVERS),
+        Package::Phpactor => Some(&PHPACTOR),
     }
 }
 
 macro_rules! rust_analyzer_artifact {
     ($target:literal, $megabytes:literal, $sha256:literal) => {
         Artifact {
+            name: "rust-analyzer",
             slug: "rust-analyzer",
             version: RUST_ANALYZER_VERSION,
-            url: concat!(
-                "https://github.com/rust-lang/rust-analyzer/releases/download/2026-12-14/rust-analyzer-",
-                $target,
-                ".gz"
-            ),
+            fetch: Fetch::File {
+                url: concat!(
+                    "https://github.com/rust-lang/rust-analyzer/releases/download/2026-12-14/rust-analyzer-",
+                    $target,
+                    ".gz"
+                ),
+                digest: Digest::Sha256($sha256),
+                format: Format::Gzip,
+            },
             source: concat!("GitHub の rust-lang/rust-analyzer（rust-analyzer-", $target, ".gz）"),
             megabytes: $megabytes,
-            digest: Digest::Sha256($sha256),
-            format: Format::Gzip,
-            executable: "rust-analyzer",
+            marker: "rust-analyzer",
         }
     };
 }
@@ -79,20 +156,23 @@ macro_rules! rust_analyzer_artifact {
 macro_rules! typescript_artifact {
     ($platform:literal, $megabytes:literal, $sha512:literal) => {
         Artifact {
+            name: "TypeScript 7",
             slug: "typescript",
             version: TYPESCRIPT_VERSION,
-            url: concat!(
-                "https://registry.npmjs.org/@typescript/typescript-",
-                $platform,
-                "/-/typescript-",
-                $platform,
-                "-7.1.2.tgz"
-            ),
+            fetch: Fetch::File {
+                url: concat!(
+                    "https://registry.npmjs.org/@typescript/typescript-",
+                    $platform,
+                    "/-/typescript-",
+                    $platform,
+                    "-7.1.2.tgz"
+                ),
+                digest: Digest::Sha512($sha512),
+                format: Format::TarGz,
+            },
             source: concat!("npm の @typescript/typescript-", $platform),
             megabytes: $megabytes,
-            digest: Digest::Sha512($sha512),
-            format: Format::TarGz,
-            executable: "package/lib/tsc",
+            marker: "package/lib/tsc",
         }
     };
 }
@@ -162,20 +242,20 @@ impl Artifact {
         base.join(self.slug).join(self.version)
     }
 
-    /// インストールしてあれば、その実行ファイル。
+    /// インストールしてあれば、そのディレクトリ。
     pub fn installed(&self, base: &Path) -> Option<PathBuf> {
-        let executable = self.install_dir(base).join(self.executable);
-        executable.is_file().then_some(executable)
+        let dir = self.install_dir(base);
+        dir.join(self.marker).is_file().then_some(dir)
     }
 }
 
-/// `artifact` をダウンロードして `base` の下にインストールし、実行ファイルのパスを返す。
-/// 時間がかかるので、バックグラウンドで呼ぶ。
-pub fn install(artifact: &Artifact, base: &Path) -> Result<PathBuf> {
+/// `artifact` をダウンロードして `base` の下にインストールし、そのディレクトリを返す。
+/// npm は `search_path` から探す。時間がかかるので、バックグラウンドで呼ぶ。
+pub fn install(artifact: &Artifact, base: &Path, search_path: &[PathBuf]) -> Result<PathBuf> {
     // 同じアプリの別のウィンドウも同時にインストールしうるので、呼び出しごとに名前を変える。
     static STAGING: AtomicUsize = AtomicUsize::new(0);
-    if let Some(executable) = artifact.installed(base) {
-        return Ok(executable);
+    if let Some(dir) = artifact.installed(base) {
+        return Ok(dir);
     }
     let parent = base.join(artifact.slug);
     fs::create_dir_all(&parent).with_context(|| format!("{} を作れません", parent.display()))?;
@@ -190,13 +270,13 @@ pub fn install(artifact: &Artifact, base: &Path) -> Result<PathBuf> {
         fs::remove_dir_all(&staging)?;
     }
     fs::create_dir(&staging)?;
-    let result = download_and_unpack(artifact, &staging);
+    let result = populate(artifact, &staging, search_path);
     let finished = result.and_then(|()| {
         let target = artifact.install_dir(base);
         match fs::rename(&staging, &target) {
-            Ok(()) => Ok(target.join(artifact.executable)),
+            Ok(()) => Ok(target),
             // ほかのウィンドウが先にインストールした。
-            Err(_) if artifact.installed(base).is_some() => Ok(target.join(artifact.executable)),
+            Err(_) if artifact.installed(base).is_some() => Ok(target),
             Err(error) => Err(error.into()),
         }
     });
@@ -206,17 +286,70 @@ pub fn install(artifact: &Artifact, base: &Path) -> Result<PathBuf> {
     finished
 }
 
-fn download_and_unpack(artifact: &Artifact, staging: &Path) -> Result<()> {
-    let download = staging.join("download");
-    fetch(artifact.url, &download)?;
-    verify(&download, &artifact.digest)?;
-    unpack(&download, &artifact.format, artifact.executable, staging)?;
-    fs::remove_file(&download)?;
-    let executable = staging.join(artifact.executable);
-    if !executable.is_file() {
-        bail!("展開したファイルに {} がありません", artifact.executable);
+/// `staging` に `artifact` の中身を用意する。
+fn populate(artifact: &Artifact, staging: &Path, search_path: &[PathBuf]) -> Result<()> {
+    match &artifact.fetch {
+        Fetch::File {
+            url,
+            digest,
+            format,
+        } => {
+            let download = staging.join(".download");
+            fetch(url, &download)?;
+            verify(&download, digest)?;
+            unpack(&download, format, artifact.marker, staging)?;
+            if download.exists() {
+                fs::remove_file(&download)?;
+            }
+            let marker = staging.join(artifact.marker);
+            if !marker.is_file() {
+                bail!("展開したファイルに {} がありません", artifact.marker);
+            }
+            make_executable(&marker)
+        }
+        Fetch::Npm { manifest, lockfile } => {
+            fs::write(staging.join("package.json"), manifest)?;
+            fs::write(staging.join("package-lock.json"), lockfile)?;
+            npm_ci(staging, search_path)?;
+            if !staging.join(artifact.marker).is_file() {
+                bail!(
+                    "インストールしたパッケージに {} がありません",
+                    artifact.marker
+                );
+            }
+            Ok(())
+        }
     }
-    make_executable(&executable)
+}
+
+/// `dir` の `package-lock.json` のとおりに入れる。ハッシュは npm が確かめる。
+fn npm_ci(dir: &Path, search_path: &[PathBuf]) -> Result<()> {
+    let npm = find_executable("npm", search_path)
+        .context("npm が見つかりません（Node.js を入れてください）")?;
+    // npm は `#!/usr/bin/env node` で動くので、GUI から起動して PATH に Node がなくても
+    // 見つかるよう、探した場所を PATH にする。
+    let path = std::env::join_paths(search_path).context("PATH を作れません")?;
+    let output = Command::new(npm)
+        .args([
+            "ci",
+            "--ignore-scripts",
+            "--omit=dev",
+            "--no-audit",
+            "--no-fund",
+        ])
+        .args(["--no-update-notifier", "--loglevel=error"])
+        .current_dir(dir)
+        .env("PATH", path)
+        .stdin(Stdio::null())
+        .output()
+        .context("npm を実行できません")?;
+    if !output.status.success() {
+        bail!(
+            "npm でインストールできません: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
 }
 
 /// `url`（https のみ）を `to` に保存する。
@@ -272,10 +405,11 @@ fn hash_file<D: sha2::Digest>(file: &Path) -> io::Result<String> {
     Ok(hex)
 }
 
-fn unpack(download: &Path, format: &Format, executable: &str, staging: &Path) -> Result<()> {
+fn unpack(download: &Path, format: &Format, file: &str, staging: &Path) -> Result<()> {
     match format {
+        Format::Plain => fs::rename(download, staging.join(file))?,
         Format::Gzip => {
-            let output = fs::File::create(staging.join(executable))?;
+            let output = fs::File::create(staging.join(file))?;
             let status = Command::new("gunzip")
                 .arg("--stdout")
                 .arg("--")
@@ -325,8 +459,15 @@ mod tests {
     use std::fs;
     use std::process::Command;
 
-    use super::{Digest, Format, artifact, hash_file, install, unpack, verify};
-    use crate::lsp::servers::ServerKind;
+    use super::{Digest, Fetch, Format, Package, artifact, hash_file, install, unpack, verify};
+
+    const PACKAGES: [Package; 5] = [
+        Package::RustAnalyzer,
+        Package::Tsc,
+        Package::Vtsls,
+        Package::WebServers,
+        Package::Phpactor,
+    ];
 
     #[test]
     fn every_supported_platform_has_pinned_artifacts() {
@@ -336,15 +477,34 @@ mod tests {
         ) {
             return;
         }
-        for kind in [ServerKind::RustAnalyzer, ServerKind::TypeScript] {
-            let artifact = artifact(kind).unwrap();
-            assert!(artifact.url.starts_with("https://"));
-            let (hex, length) = match artifact.digest {
-                Digest::Sha256(hex) => (hex, 64),
-                Digest::Sha512(hex) => (hex, 128),
-            };
-            assert_eq!(hex.len(), length);
-            assert!(hex.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        for package in PACKAGES {
+            let artifact = artifact(package).unwrap();
+            match &artifact.fetch {
+                Fetch::File { url, digest, .. } => {
+                    assert!(url.starts_with("https://"), "{package:?}");
+                    let (hex, length) = match digest {
+                        Digest::Sha256(hex) => (hex, 64),
+                        Digest::Sha512(hex) => (hex, 128),
+                    };
+                    assert_eq!(hex.len(), length);
+                    assert!(hex.bytes().all(|byte| byte.is_ascii_hexdigit()));
+                }
+                Fetch::Npm { manifest, lockfile } => {
+                    serde_json::from_str::<serde_json::Value>(manifest).unwrap();
+                    let lockfile: serde_json::Value = serde_json::from_str(lockfile).unwrap();
+                    let packages = lockfile["packages"].as_object().unwrap();
+                    // ルート（""）以外のすべてが、npm の公式のレジストリから、ハッシュ付きで入る。
+                    for (path, entry) in packages.iter().filter(|(path, _)| !path.is_empty()) {
+                        let resolved = entry["resolved"].as_str().unwrap_or_default();
+                        let integrity = entry["integrity"].as_str().unwrap_or_default();
+                        assert!(
+                            resolved.starts_with("https://registry.npmjs.org/"),
+                            "{path}"
+                        );
+                        assert!(integrity.starts_with("sha512-"), "{path}");
+                    }
+                }
+            }
         }
     }
 
@@ -417,17 +577,27 @@ mod tests {
         );
     }
 
-    /// ネットワークから実際にダウンロードする。`cargo test -- --ignored` で実行する。
+    /// ネットワークから実際にダウンロードする（npm のパッケージには Node.js が要る）。
+    /// `cargo test -- --ignored` で実行する。
     #[test]
     #[ignore = "ネットワークを使う"]
     fn installs_the_pinned_servers_from_the_network() {
         let dir = tempfile::tempdir().unwrap();
-        for kind in [ServerKind::TypeScript, ServerKind::RustAnalyzer] {
-            let artifact = artifact(kind).unwrap();
-            let executable = install(artifact, dir.path()).unwrap();
-            assert_eq!(artifact.installed(dir.path()), Some(executable.clone()));
-            let output = Command::new(&executable).arg("--version").output().unwrap();
-            assert!(output.status.success(), "{kind:?}");
+        let search_path = crate::lsp::servers::search_path(
+            std::env::var_os("PATH").as_deref(),
+            crate::app_data::home_dir().as_deref(),
+        );
+        for package in PACKAGES {
+            let artifact = artifact(package).unwrap();
+            let installed = install(artifact, dir.path(), &search_path).unwrap();
+            assert_eq!(artifact.installed(dir.path()), Some(installed.clone()));
+            if let Package::RustAnalyzer | Package::Tsc = package {
+                let output = Command::new(installed.join(artifact.marker))
+                    .arg("--version")
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{package:?}");
+            }
         }
     }
 }
