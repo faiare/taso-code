@@ -39,7 +39,8 @@ pub fn init(cx: &mut App) {
     } else {
         ("ctrl-s", "ctrl-w")
     };
-    // エディタにフォーカスがある間は、ウィンドウではなくタブを閉じる。
+    // エディタにフォーカスがある間は、ウィンドウではなくタブを閉じる。プロジェクトの
+    // ウィンドウのほかの場所でも同じにする（`windows::init` が `Workbench` に割り当てる）。
     cx.bind_keys([
         KeyBinding::new(save, Save, Some(CONTEXT)),
         KeyBinding::new(close, CloseTab, Some(CONTEXT)),
@@ -288,9 +289,19 @@ impl EditorTabs {
     }
 
     fn close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(ix) = self.tabs.active() {
-            self.request_close(ix, window, cx);
+        if !self.close_active(window, cx) {
+            // 閉じるタブがなければ、外側（`Workbench`）に任せる。
+            cx.propagate();
         }
+    }
+
+    /// 前面のタブを閉じる（未保存の変更があれば確かめる）。タブがなければ `false`。
+    pub fn close_active(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(ix) = self.tabs.active() else {
+            return false;
+        };
+        self.request_close(ix, window, cx);
+        true
     }
 
     /// `ix` のタブを閉じる。未保存の変更があれば、保存するかを確かめる。

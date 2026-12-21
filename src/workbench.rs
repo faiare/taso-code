@@ -29,7 +29,7 @@ use gpui_kit::{
 
 use std::path::PathBuf;
 
-use crate::editor_tabs::{EditorTabs, EditorTabsEvent};
+use crate::editor_tabs::{CloseTab, EditorTabs, EditorTabsEvent};
 use crate::file_tree::{FileTree, FileTreeEvent};
 use crate::git::{Head, Repository};
 use crate::git_log::GitLog;
@@ -42,6 +42,9 @@ use crate::windows::{CloseProject, CloseWindow, RevokeTrust};
 use dock_sizes::DockSizes;
 use layout::{DockSide, ToolWindowLayout};
 use tool_window::ToolWindow;
+
+/// プロジェクトのウィンドウのキーの文脈。
+pub const CONTEXT: &str = "Workbench";
 
 pub struct Workbench {
     focus_handle: FocusHandle,
@@ -712,7 +715,17 @@ impl Render for Workbench {
             );
 
         v_flex()
+            .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
+            // ⌘W は、どこにフォーカスがあっても前面のタブを閉じる。タブがなければウィンドウを閉じる。
+            .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
+                let closed = this
+                    .editor
+                    .update(cx, |editor, cx| editor.close_active(window, cx));
+                if !closed {
+                    this.close_window(window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &CloseProject, window, cx| {
                 this.close_window(window, cx);
             }))
@@ -1145,5 +1158,189 @@ mod tests {
             ));
             assert!(workbench.read(cx).language_servers.is_none());
         });
+    }
+    // ---- ⌘W（実際のキー割り当てとキー入力を通す） ----
+
+    const CLOSE_KEY: &str = if cfg!(target_os = "macos") {
+        "cmd-w"
+    } else {
+        "ctrl-w"
+    };
+
+    /// `main` と同じ順でキー割り当てを入れ、信頼した一時ディレクトリをプロジェクトとして開く。
+    /// ファイル `a.txt`・`b.txt` を作り、プロジェクトのウィンドウとその `Workbench` を返す。
+    fn open_project_window(
+        cx: &mut TestAppContext,
+        root: &std::path::Path,
+    ) -> (AnyWindowHandle, Entity<Workbench>) {
+        std::fs::write(root.join("a.txt"), "a").unwrap();
+        std::fs::write(root.join("b.txt"), "b").unwrap();
+        let root = root.canonicalize().unwrap();
+        cx.update(gpui_kit::init);
+        cx.update(crate::file_tree::init);
+        cx.update(crate::editor_tabs::init);
+        cx.update(|cx| crate::recent_projects::RecentProjectsStore::init_with_file(None, cx));
+        cx.update(|cx| TrustStore::init_with_file(None, cx));
+        cx.update(crate::windows::init);
+        // 信頼の確認ダイアログが開いていると、キーはダイアログが受ける。
+        cx.update(|cx| TrustStore::trust(root.clone(), cx));
+        cx.update(|cx| crate::windows::open_project(&root, cx))
+            .unwrap();
+        cx.run_until_parked();
+        let handle = cx.update(|cx| cx.windows())[0];
+        // ルートのビュー（gpui-kit の `Root`）の中身が `Workbench`。
+        let workbench = cx.update(|cx| {
+            let root = handle
+                .downcast::<gpui_kit::base::Root>()
+                .expect("root view")
+                .entity(cx)
+                .expect("root entity");
+            root.read(cx)
+                .view()
+                .clone()
+                .downcast::<Workbench>()
+                .expect("workbench")
+        });
+        (handle, workbench)
+    }
+
+    fn tab_names(cx: &mut TestAppContext, workbench: &Entity<Workbench>) -> Vec<String> {
+        cx.read(|cx| {
+            let editor = workbench.read(cx).editor.clone();
+            editor
+                .read(cx)
+                .editors()
+                .map(|(path, _)| path.file_name().unwrap().to_string_lossy().into_owned())
+                .collect()
+        })
+    }
+
+    /// 2 つのファイルを順に開く（読み込みはバックグラウンドなので、2 つ揃うまで待つ）。
+    fn open_two_files(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        workbench: &Entity<Workbench>,
+        root: &std::path::Path,
+    ) {
+        let root = root.canonicalize().unwrap();
+        for name in ["a.txt", "b.txt"] {
+            let path = root.join(name);
+            cx.update_window(handle, |_, window, cx| {
+                workbench
+                    .read(cx)
+                    .editor
+                    .clone()
+                    .update(cx, |editor, cx| editor.open(path, window, cx));
+            })
+            .unwrap();
+            cx.executor().allow_parking();
+            for _ in 0..100 {
+                cx.run_until_parked();
+                if tab_names(cx, workbench).len() == if name == "a.txt" { 1 } else { 2 } {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        assert_eq!(tab_names(cx, workbench).len(), 2);
+    }
+
+    /// 閉じた後に残っているタブの名前（ウィンドウが閉じていたら `None`）。
+    fn remaining_tabs(
+        cx: &mut TestAppContext,
+        workbench: &Entity<Workbench>,
+    ) -> Option<Vec<String>> {
+        cx.run_until_parked();
+        (!cx.update(|cx| cx.windows()).is_empty()).then(|| tab_names(cx, workbench))
+    }
+
+    #[gpui_kit::test]
+    fn close_shortcut_closes_only_the_active_tab_when_the_workbench_is_focused(
+        cx: &mut TestAppContext,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let (handle, workbench) = open_project_window(cx, temp.path());
+        open_two_files(cx, handle, &workbench, temp.path());
+        // ワークベンチのルートにフォーカスを置く（エディタの外）。
+        cx.update_window(handle, |_, window, cx| {
+            let focus = workbench.read(cx).focus_handle.clone();
+            window.focus(&focus, cx);
+        })
+        .unwrap();
+
+        cx.simulate_keystrokes(handle, CLOSE_KEY);
+
+        // 前面（最後に開いた b.txt）だけが閉じ、ウィンドウは残る。
+        assert_eq!(
+            remaining_tabs(cx, &workbench),
+            Some(vec!["a.txt".to_owned()])
+        );
+        assert_eq!(cx.update(|cx| cx.windows()).len(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn close_shortcut_closes_only_the_active_tab_when_the_file_tree_is_focused(
+        cx: &mut TestAppContext,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let (handle, workbench) = open_project_window(cx, temp.path());
+        open_two_files(cx, handle, &workbench, temp.path());
+        cx.update_window(handle, |_, window, cx| {
+            let tree = workbench.read(cx).file_tree.clone();
+            let focus = gpui_kit::Focusable::focus_handle(tree.read(cx), cx);
+            window.focus(&focus, cx);
+        })
+        .unwrap();
+
+        cx.simulate_keystrokes(handle, CLOSE_KEY);
+
+        assert_eq!(
+            remaining_tabs(cx, &workbench),
+            Some(vec!["a.txt".to_owned()])
+        );
+    }
+
+    #[gpui_kit::test]
+    fn close_shortcut_closes_only_the_active_tab_when_the_editor_is_focused(
+        cx: &mut TestAppContext,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let (handle, workbench) = open_project_window(cx, temp.path());
+        open_two_files(cx, handle, &workbench, temp.path());
+        cx.update_window(handle, |_, window, cx| {
+            let editor = workbench.read(cx).editor.clone();
+            let focus = gpui_kit::Focusable::focus_handle(editor.read(cx), cx);
+            window.focus(&focus, cx);
+        })
+        .unwrap();
+
+        cx.simulate_keystrokes(handle, CLOSE_KEY);
+
+        assert_eq!(
+            remaining_tabs(cx, &workbench),
+            Some(vec!["a.txt".to_owned()])
+        );
+    }
+
+    #[gpui_kit::test]
+    fn close_shortcut_closes_the_project_window_when_no_tab_is_open(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let (handle, _workbench) = open_project_window(cx, temp.path());
+
+        cx.simulate_keystrokes(handle, CLOSE_KEY);
+
+        // 最後のプロジェクトが閉じたので、ウェルカム画面に戻る（プロジェクトのウィンドウは残らない）。
+        cx.run_until_parked();
+        let all = cx.update(|cx| cx.windows());
+        assert_eq!(all.len(), 1);
+        assert!(all[0].downcast::<gpui_kit::base::Root>().is_some());
+        let welcome_open = cx.update_window(all[0], |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find("open-project").is_some()
+        });
+        assert!(welcome_open.unwrap());
     }
 }

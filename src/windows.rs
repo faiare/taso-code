@@ -19,10 +19,11 @@ use gpui_kit::{
 use gpui_kit::component::TitleBar;
 
 use crate::appearance;
+use crate::editor_tabs::CloseTab;
 use crate::recent_projects::RecentProjectsStore;
 use crate::unsaved_dialog;
-use crate::welcome::Welcome;
-use crate::workbench::Workbench;
+use crate::welcome::{self, Welcome};
+use crate::workbench::{self, Workbench};
 use registry::{AfterClose, WindowRegistry};
 
 actions!(
@@ -69,7 +70,11 @@ pub fn init(cx: &mut App) {
     };
     cx.bind_keys([
         KeyBinding::new(open, OpenProject, None),
-        KeyBinding::new(close, CloseWindow, None),
+        // 文脈のない割り当ては、どの文脈の割り当てよりも優先される（GPUI は、文脈のない
+        // 割り当てを最も深い文脈と同じ深さとして扱う）。⌘W はウィンドウごとに分ける。
+        KeyBinding::new(close, CloseWindow, Some(welcome::CONTEXT)),
+        // プロジェクトのウィンドウでは、前面のタブを閉じる。タブがなければウィンドウを閉じる。
+        KeyBinding::new(close, CloseTab, Some(workbench::CONTEXT)),
         KeyBinding::new(quit, Quit, None),
     ]);
     cx.on_action(|_: &OpenProject, cx| prompt_for_project(cx));
@@ -551,5 +556,27 @@ mod tests {
         assert_eq!(all.len(), 1);
         assert!(!is_welcome(cx, all[0]));
         assert_eq!(recent(cx).first(), Some(&dest.canonicalize().unwrap()));
+    }
+    #[gpui_kit::test]
+    fn close_shortcut_closes_the_welcome_window(cx: &mut TestAppContext) {
+        // 実際のキー割り当て（`main` と同じ順）を通す。
+        cx.update(crate::editor_tabs::init);
+        setup(cx);
+        cx.update(open_welcome);
+        let all = windows(cx);
+        assert_eq!(all.len(), 1);
+        assert!(is_welcome(cx, all[0]));
+
+        cx.simulate_keystrokes(
+            all[0],
+            if cfg!(target_os = "macos") {
+                "cmd-w"
+            } else {
+                "ctrl-w"
+            },
+        );
+
+        // プロジェクトがないので、ウェルカム画面が閉じるとアプリが終わる。
+        assert_eq!(windows(cx).len(), 0);
     }
 }
