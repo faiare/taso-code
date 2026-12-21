@@ -285,3 +285,150 @@ impl Render for DraggedToolWindow {
             .child(self.0.icon())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
+    use gpui_kit::{
+        AnyWindowHandle, AppContext as _, Bounds, Entity, MouseButton, TestAppContext, Window,
+        WindowBounds, WindowOptions, point, px, size,
+    };
+
+    use super::{DockSide, ToolWindow, Workbench};
+
+    async fn open(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<Workbench>) {
+        cx.update(gpui_kit::init);
+        let (handle, workbench) = cx
+            .update(|cx| {
+                gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            point(px(0.), px(0.)),
+                            size(px(1200.), px(800.)),
+                        ))),
+                        ..Default::default()
+                    },
+                    cx,
+                    |window, cx| cx.new(|_| Workbench::new(window)),
+                )
+            })
+            .await
+            .expect("open test window");
+        (handle, workbench)
+    }
+
+    /// `tool` のアイコンのボタン。
+    fn button_center(window: &mut Window, tool: ToolWindow) -> gpui_kit::Point<gpui_kit::Pixels> {
+        window.within(tool.key()).find("toggle").bounds().center()
+    }
+
+    #[gpui_kit::test]
+    async fn clicking_an_icon_toggles_its_dock(cx: &mut TestAppContext) {
+        let (handle, workbench) = open(cx).await;
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.within("project").find("toggle").checked(),
+                Some(true)
+            );
+            assert_eq!(
+                window.within("notifications").find("toggle").checked(),
+                Some(false)
+            );
+
+            window.within("project").click("toggle", cx);
+            window.within("notifications").click("toggle", cx);
+            assert_eq!(
+                window.within("project").find("toggle").checked(),
+                Some(false)
+            );
+            assert_eq!(
+                window.within("notifications").find("toggle").checked(),
+                Some(true)
+            );
+        })
+        .unwrap();
+
+        cx.update(|cx| {
+            let layout = &workbench.read(cx).layout;
+            assert_eq!(layout.open_tool(DockSide::Left), None);
+            assert_eq!(
+                layout.open_tool(DockSide::Right),
+                Some(ToolWindow::Notifications)
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn dropping_an_icon_on_the_other_strip_moves_it_there(cx: &mut TestAppContext) {
+        let (handle, workbench) = open(cx).await;
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let from = button_center(window, ToolWindow::Problems);
+            // 右ストリップの、アイコンのない所。
+            let to = button_center(window, ToolWindow::Notifications) + point(px(0.), px(300.));
+            window.drag(from, to, cx);
+        })
+        .unwrap();
+
+        cx.update(|cx| {
+            let layout = &workbench.read(cx).layout;
+            assert_eq!(
+                layout.tools(DockSide::Right).collect::<Vec<_>>(),
+                [ToolWindow::Notifications, ToolWindow::Problems]
+            );
+            assert_eq!(
+                layout.tools(DockSide::Bottom).collect::<Vec<_>>(),
+                [ToolWindow::Terminal]
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn dropping_an_icon_on_another_places_it_before_that_icon(cx: &mut TestAppContext) {
+        let (handle, workbench) = open(cx).await;
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let from = button_center(window, ToolWindow::Project);
+            let to = button_center(window, ToolWindow::Notifications);
+            window.drag(from, to, cx);
+        })
+        .unwrap();
+
+        cx.update(|cx| {
+            let layout = &workbench.read(cx).layout;
+            assert_eq!(
+                layout.tools(DockSide::Right).collect::<Vec<_>>(),
+                [ToolWindow::Project, ToolWindow::Notifications]
+            );
+            // 開いていたプロジェクトは、移した先の右ペインで開いたまま。
+            assert_eq!(layout.open_tool(DockSide::Right), Some(ToolWindow::Project));
+            assert_eq!(layout.open_tool(DockSide::Left), None);
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn dragging_a_dock_border_resizes_the_dock(cx: &mut TestAppContext) {
+        let (handle, workbench) = open(cx).await;
+        let (end, editor_left) = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                let start = window.find("resize-left").bounds().center();
+                let end = start + point(px(100.), px(0.));
+                window.pointer_down(start, MouseButton::Left, cx);
+                window.pointer_move(start + point(px(10.), px(0.)), Some(MouseButton::Left), cx);
+                window.pointer_move(end, Some(MouseButton::Left), cx);
+                window.pointer_up(end, MouseButton::Left, cx);
+                (end, window.find("resize-left").bounds().right())
+            })
+            .unwrap();
+
+        // 左ペインの右端（エディタとの境界）が、離した位置に来る。
+        assert_eq!(editor_left, end.x);
+        let width = cx.update(|cx| workbench.read(cx).sizes.get(DockSide::Left));
+        assert!(width > px(380.), "width {width:?}");
+    }
+}
