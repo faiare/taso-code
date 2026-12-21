@@ -8,8 +8,8 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, StyledExt as _, v_flex};
 use gpui_kit::{
     AnyElement, Context, ElementId, FocusHandle, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, Window, div,
-    prelude::FluentBuilder as _, rems,
+    ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
+    TestSupportExt as _, Window, div, prelude::FluentBuilder as _, rems,
 };
 
 use crate::recent_projects::{RecentProjectsStore, home_dir};
@@ -136,6 +136,9 @@ impl Render for Welcome {
                         this.child(
                             div()
                                 .id("open-error")
+                                .role(Role::Alert)
+                                .test_support()
+                                .aria_label(error.clone())
                                 .text_sm()
                                 .text_color(cx.theme().danger)
                                 .child(error),

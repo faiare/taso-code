@@ -70,7 +70,11 @@ impl Global for RecentProjectsStore {}
 impl RecentProjectsStore {
     /// 既定の保存先から一覧を読み、グローバルに置く。終了時には実行中の保存を待つ。
     pub fn init(cx: &mut App) {
-        let file = default_file();
+        Self::init_with_file(default_file(), cx);
+    }
+
+    /// [`init`](Self::init) の保存先を `file` にしたもの。`None` なら保存しない。
+    pub fn init_with_file(file: Option<PathBuf>, cx: &mut App) {
         let recent = file.as_deref().map_or_default(load);
         cx.set_global(Self {
             recent,

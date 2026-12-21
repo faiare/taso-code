@@ -224,3 +224,177 @@ fn window_options(
         ..Default::default()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AnyWindowHandle, AppContext as _, TestAppContext};
+
+    use super::{CloseProject, CloseWindow, open_project, open_welcome};
+    use crate::recent_projects::RecentProjectsStore;
+
+    fn setup(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(crate::file_tree::init);
+        // 実際のユーザーデータには触れない。
+        cx.update(|cx| RecentProjectsStore::init_with_file(None, cx));
+        cx.update(super::init);
+    }
+
+    /// ディレクトリを作り、正規化したパスを返す（macOS の一時ディレクトリはシンボリックリンクの先にある）。
+    fn project_dir(parent: &Path, name: &str) -> PathBuf {
+        let dir = parent.join(name);
+        fs::create_dir(&dir).unwrap();
+        dir.canonicalize().unwrap()
+    }
+
+    fn windows(cx: &mut TestAppContext) -> Vec<AnyWindowHandle> {
+        cx.run_until_parked();
+        cx.update(|cx| cx.windows())
+    }
+
+    /// ウェルカム画面（「開く」ボタンがある）かどうか。
+    fn is_welcome(cx: &mut TestAppContext, handle: AnyWindowHandle) -> bool {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find("open-project").is_some()
+        })
+        .unwrap()
+    }
+
+    fn recent(cx: &mut TestAppContext) -> Vec<PathBuf> {
+        cx.update(|cx| RecentProjectsStore::recent(cx).paths().to_vec())
+    }
+
+    #[gpui_kit::test]
+    fn opening_a_project_replaces_the_welcome_window(cx: &mut TestAppContext) {
+        setup(cx);
+        let temp = tempfile::tempdir().unwrap();
+        let dir = project_dir(temp.path(), "app");
+
+        cx.update(open_welcome);
+        let all = windows(cx);
+        assert_eq!(all.len(), 1);
+        assert!(is_welcome(cx, all[0]));
+
+        cx.update(|cx| open_project(&dir, cx)).unwrap();
+
+        let all = windows(cx);
+        assert_eq!(all.len(), 1);
+        assert!(!is_welcome(cx, all[0]));
+        assert_eq!(recent(cx).first(), Some(&dir));
+    }
+
+    #[gpui_kit::test]
+    fn closing_the_project_returns_to_the_welcome_window(cx: &mut TestAppContext) {
+        setup(cx);
+        let temp = tempfile::tempdir().unwrap();
+        let dir = project_dir(temp.path(), "app");
+        cx.update(open_welcome);
+        // ウェルカム画面が開ききってからプロジェクトを開く。
+        assert_eq!(windows(cx).len(), 1);
+        cx.update(|cx| open_project(&dir, cx)).unwrap();
+        let all = windows(cx);
+        assert_eq!(all.len(), 1);
+
+        cx.dispatch_action(all[0], CloseProject);
+
+        let all = windows(cx);
+        assert_eq!(all.len(), 1);
+        assert!(is_welcome(cx, all[0]));
+    }
+
+    #[gpui_kit::test]
+    fn opening_the_same_root_twice_keeps_one_project_window(cx: &mut TestAppContext) {
+        setup(cx);
+        let temp = tempfile::tempdir().unwrap();
+        let dir = project_dir(temp.path(), "app");
+
+        cx.update(|cx| open_project(&dir, cx)).unwrap();
+        assert_eq!(windows(cx).len(), 1);
+        cx.update(|cx| open_project(&dir, cx)).unwrap();
+
+        assert_eq!(windows(cx).len(), 1);
+        assert_eq!(recent(cx), vec![dir]);
+    }
+
+    #[gpui_kit::test]
+    fn clicking_a_recent_project_opens_it_and_closes_the_welcome_window(cx: &mut TestAppContext) {
+        setup(cx);
+        let temp = tempfile::tempdir().unwrap();
+        let dir = project_dir(temp.path(), "app");
+        cx.update(|cx| RecentProjectsStore::push(dir.clone(), cx));
+        cx.update(open_welcome);
+        let all = windows(cx);
+        assert_eq!(all.len(), 1);
+        let welcome = all[0];
+
+        cx.update_window(welcome, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(dir.to_string_lossy().into_owned(), cx);
+        })
+        .unwrap();
+
+        let all = windows(cx);
+        assert_eq!(all.len(), 1);
+        assert!(!is_welcome(cx, all[0]));
+        assert_eq!(recent(cx).first(), Some(&dir));
+    }
+
+    #[gpui_kit::test]
+    fn clicking_a_missing_recent_project_shows_an_error_and_forgets_it(cx: &mut TestAppContext) {
+        setup(cx);
+        let temp = tempfile::tempdir().unwrap();
+        let dir = project_dir(temp.path(), "gone");
+        cx.update(|cx| RecentProjectsStore::push(dir.clone(), cx));
+        fs::remove_dir(&dir).unwrap();
+        cx.update(open_welcome);
+        let all = windows(cx);
+        assert_eq!(all.len(), 1);
+        let welcome = all[0];
+
+        cx.update_window(welcome, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("open-error").is_none());
+            window.click(dir.to_string_lossy().into_owned(), cx);
+            window.render_frame(cx);
+            assert!(window.try_find("open-error").is_some());
+        })
+        .unwrap();
+
+        let all = windows(cx);
+        assert_eq!(all.len(), 1);
+        assert!(is_welcome(cx, all[0]));
+        assert!(!recent(cx).contains(&dir));
+    }
+
+    #[gpui_kit::test]
+    fn closing_the_welcome_window_without_projects_leaves_no_window(cx: &mut TestAppContext) {
+        setup(cx);
+        cx.update(open_welcome);
+        let all = windows(cx);
+        assert_eq!(all.len(), 1);
+
+        cx.dispatch_action(all[0], CloseWindow);
+
+        // アプリは終わり、ウェルカム画面を開き直さない。
+        assert_eq!(windows(cx).len(), 0);
+    }
+
+    #[gpui_kit::test]
+    fn opening_a_regular_file_fails_without_opening_a_window(cx: &mut TestAppContext) {
+        setup(cx);
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("note.txt");
+        fs::write(&file, "text").unwrap();
+
+        let result = cx.update(|cx| open_project(&file, cx));
+
+        assert!(result.is_err());
+        assert_eq!(windows(cx).len(), 0);
+        assert_eq!(recent(cx).len(), 0);
+    }
+}
