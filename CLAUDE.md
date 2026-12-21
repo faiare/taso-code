@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## プロジェクトの現状と目標
 
-- 現状: `gpui-kit`（GPUI と UI コンポーネント集 `gpui-component` をまとめたクレート）で作った、JetBrains 系 IDE に倣う画面の骨組み（左右のアイコンストリップ、左・中央・右のペイン、下パネル）と、プロジェクトのツールウィンドウのファイルツリーがある。ほかのツールウィンドウの中身はサンプル。Rust edition 2024。
+- 現状: `gpui-kit`（GPUI と UI コンポーネント集 `gpui-component` をまとめたクレート）で作った、JetBrains 系 IDE に倣う画面がある。起動するとウェルカム画面（プロジェクトを開く入口と最近のプロジェクト）が出て、プロジェクトを開くと画面の骨組み（左右のアイコンストリップ、左・中央・右のペイン、下パネル）のウィンドウになる。ツールウィンドウのうち中身があるのはプロジェクトのファイルツリーだけで、ほかはサンプル。Rust edition 2024。
 - 目標: GPUI ベースの超軽量 IDE。予定している主要機能は次の 3 つ。
   - ファイルツリー
   - Git ツリー（変更ファイル・ステータスの表示）
@@ -15,8 +15,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ```sh
 cargo build                 # ビルド
-cargo run                   # 起動（作業ディレクトリをプロジェクトとして開く）
-cargo run -- <ディレクトリ>   # 指定したディレクトリをプロジェクトとして開く
+cargo run                   # 起動（ウェルカム画面から始まる）
+cargo run -- <ディレクトリ>   # ウェルカム画面を出さずに、指定したディレクトリをプロジェクトとして開く
 cargo test                  # 全テスト
 cargo test <名前の一部>      # 名前でテストを絞り込んで実行
 cargo clippy --all-targets --all-features -- -D warnings  # lint（警告もエラー扱い）
@@ -25,8 +25,8 @@ cargo fmt                   # 整形
 
 - macOS でビルドするには、Xcode 本体と Metal Toolchain（`xcodebuild -downloadComponent MetalToolchain`）が要る。GPUI がビルド時に Metal のシェーダーをコンパイルするため。
 - GPUI は `gpui-kit` 経由でだけ使う（`gpui`・`gpui_platform` を直接依存に加えず、`gpui_kit::*` から import する）。`gpui-kit` は既定フィーチャーを切り、`gpui-pre`・`component`・`assets` だけを有効にしている。`x11`・`web-threads` は Linux・wasm 向けなので入れていない。
-- 起動時は `gpui_kit::application().with_assets(assets::Assets)` → `gpui_kit::init` → `file_tree::init` → `gpui_kit::open_window` の順に呼ぶ。アセットがないとアイコンが描かれず、`open_window` を使わないと `gpui-component` が要るルートビューが入らない。
-- テストは `test-support` を足した `gpui-kit` の dev-dependency で書く。dev-dependency のバージョンとフィーチャーは、通常の依存と揃える。
+- 起動時は `gpui_kit::application().with_assets(assets::Assets).with_quit_mode(QuitMode::Explicit)` → `gpui_kit::init` → `file_tree::init` → `RecentProjectsStore::init` → `windows::init` の順に呼び、最後に `windows::open_welcome` か `windows::open_project` でウィンドウを開く。アセットがないとアイコンが描かれない。
+- テストは `test-support` を足した `gpui-kit` の dev-dependency で書く。dev-dependency のバージョンとフィーチャーは、通常の依存と揃える。テストでは `RecentProjectsStore::init_with_file` を使い、利用者のデータディレクトリに書かない。
 - 起動中のアプリを操作・撮影するときは、`driver` フィーチャーを付けて gpui-kit の driver を使う（`GPUI_KIT_DRIVER=stdin cargo run --features driver < 手順のファイル`）。driver の `drag` コマンドではペインの境界がつかめないので、境界は `move`・`down`・`move`・`up` に分けて動かす。
 - lint の設定は `Cargo.toml` の `[lints]`（clippy は `pedantic` まで有効）、整形の設定は `rustfmt.toml` に置く。
 - `.claude/settings.json` の hook が、`.rs` を編集するたびに rustfmt を実行し、Rust の未コミットの変更があれば応答の終了時に `cargo fmt --check` と clippy を実行する。失敗すると Claude は止まらずに修正を続ける。
@@ -40,6 +40,12 @@ cargo fmt                   # 整形
 ## アーキテクチャ
 
 - `src/main.rs` は起動だけを受け持つ。
+- ウィンドウは `src/windows.rs` の `open_welcome`・`open_project` だけで開く（中で `gpui_kit::open_window` を使う。直接呼ぶと `gpui-component` が要るルートビューが入らず、台帳にも載らない）。開閉の規則は次のとおりで、判断は `windows/registry.rs` の純粋なロジックに置いて単体テストする。
+  - プロジェクトのウィンドウが開いたら、ウェルカム画面を閉じる。同じディレクトリがすでに開いていれば、そのウィンドウを前面に出す。
+  - 最後のプロジェクトが閉じたらウェルカム画面を出す。プロジェクトなしでウェルカム画面が閉じたらアプリを終える。
+  - 終了（メニュー・ショートカット・Dock）が決まった後は、ウィンドウが閉じても何もしない。
+- ウィンドウを閉じるアクション（`CloseWindow`・`CloseProject`）は、アプリ全体ではなく各ウィンドウのルートのビュー（`Welcome`・`Workbench`）が受ける。そのためビューは開いたときに自分にフォーカスを置く。`cx.active_window()` で閉じる先を探さない（driver で操作するとウィンドウが前面に出ず、取れない）。
+- 最近開いたプロジェクトは `src/recent_projects.rs` がグローバルに持ち、OS のアプリのデータディレクトリ（macOS は `~/Library/Application Support/kanata-ide/recent-projects`）に 1 行 1 パスで保存する。書き込みはバックグラウンドで順番に行う。
 - テーマのライト・ダークは OS の外観に合わせ、起動中の切り替えにも追従する（`src/appearance.rs`。ウィンドウを開くときに呼ぶ）。アプリ側のテーマ設定はまだない。
 - `src/workbench.rs` の `Workbench` が画面の骨組みのビューで、描画と入力の受け口になる。状態は次の 2 つに分け、どちらも GPUI のウィンドウに依存しない純粋なロジックとして単体テストする。
   - `workbench/layout.rs`: どのツールウィンドウをどの辺（左・右・下）に置き、どれを開いているか。1 つの辺で開けるのは 1 つだけ。

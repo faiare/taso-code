@@ -15,7 +15,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Placement, Selectable as _, StyledExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, AppContext as _, Axis, Context, DragMoveEvent, Empty, Entity,
+    AnyElement, AppContext as _, Axis, Context, DragMoveEvent, Empty, Entity, FocusHandle,
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render,
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
@@ -23,11 +23,13 @@ use gpui_kit::{
 use std::path::PathBuf;
 
 use crate::file_tree::FileTree;
+use crate::windows::{CloseProject, CloseWindow};
 use dock_sizes::DockSizes;
 use layout::{DockSide, ToolWindowLayout};
 use tool_window::ToolWindow;
 
 pub struct Workbench {
+    focus_handle: FocusHandle,
     layout: ToolWindowLayout,
     sizes: DockSizes,
     file_tree: Entity<FileTree>,
@@ -39,7 +41,11 @@ impl Workbench {
         let mut layout = ToolWindowLayout::new(ToolWindow::DEFAULT_PLACEMENT);
         layout.toggle(ToolWindow::Project);
         layout.toggle(ToolWindow::Terminal);
+        // ウィンドウのアクション（閉じるなど）は、フォーカスがこのビューの中にあるときに届く。
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window, cx);
         Self {
+            focus_handle,
             layout,
             sizes: DockSizes::new(window.rem_size()),
             file_tree: cx.new(|cx| FileTree::new(root, cx)),
@@ -252,6 +258,9 @@ impl Render for Workbench {
             .children(self.render_dock(DockSide::Bottom, cx));
 
         h_flex()
+            .track_focus(&self.focus_handle)
+            .on_action(|_: &CloseProject, window, _| window.remove_window())
+            .on_action(|_: &CloseWindow, window, _| window.remove_window())
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
