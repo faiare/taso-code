@@ -1,0 +1,1108 @@
+//! 言語サーバー（LSP）。
+//!
+//! プロジェクトを信頼したときだけ使う。サーバーは言語ごとに、その言語のファイルを
+//! 初めて開いたときに起動し、プロジェクトのウィンドウを閉じると止める。
+
+mod client;
+mod download;
+mod position;
+mod providers;
+mod servers;
+mod transport;
+mod uri;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::Duration;
+
+use futures::StreamExt as _;
+use futures::channel::mpsc as async_mpsc;
+use gpui_kit::component::input::{EditorState, InputEditsEvent, Rope};
+use gpui_kit::{
+    App, AppContext as _, Context, Entity, EventEmitter, SharedString, Subscription, Task, Window,
+};
+use lsp_types::notification::{
+    DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, DidSaveTextDocument,
+    Initialized, PublishDiagnostics,
+};
+use lsp_types::request::{DocumentDiagnosticRequest, Initialize};
+use lsp_types::{
+    ClientCapabilities, ClientInfo, CompletionClientCapabilities, CompletionItemCapability,
+    DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
+    DidSaveTextDocumentParams, DocumentDiagnosticParams, DocumentDiagnosticReport,
+    DocumentDiagnosticReportResult, GeneralClientCapabilities, GotoCapability,
+    HoverClientCapabilities, InitializeParams, InitializeResult, MarkupKind, PartialResultParams,
+    Position, PositionEncodingKind, PublishDiagnosticsClientCapabilities, PublishDiagnosticsParams,
+    TextDocumentClientCapabilities, TextDocumentContentChangeEvent, TextDocumentIdentifier,
+    TextDocumentItem, TextDocumentSyncCapability, TextDocumentSyncClientCapabilities,
+    TextDocumentSyncKind, Uri, VersionedTextDocumentIdentifier, WorkDoneProgressParams,
+    WorkspaceFolder,
+};
+
+use crate::document;
+use client::{LanguageServer, ServerMessage};
+use download::Package;
+pub use position::{Encoding, to_editor as to_editor_position};
+use providers::DocumentProvider;
+use servers::Located;
+pub use servers::ServerKind;
+
+/// 言語サーバーからウィンドウに頼むこと。
+pub enum LanguageServersEvent {
+    /// ほかのファイルの位置を開く（定義へ移動）。位置はサーバーの単位で数えている。
+    OpenLocation {
+        path: PathBuf,
+        position: Position,
+        encoding: Encoding,
+    },
+    /// サーバーが見つからないので、ダウンロードしてよいかを利用者に尋ねる。
+    /// よければ [`LanguageServers::download`] を呼ぶ。
+    OfferDownload(DownloadOffer),
+    /// 利用者に知らせる。
+    Notice {
+        title: SharedString,
+        message: SharedString,
+    },
+}
+
+/// ダウンロードを尋ねるときに見せること。
+pub struct DownloadOffer {
+    pub kind: ServerKind,
+    pub name: &'static str,
+    pub source: &'static str,
+    pub version: &'static str,
+    pub megabytes: u32,
+    pub destination: PathBuf,
+}
+
+/// 1 つのプロジェクトの言語サーバーと、それに見せているファイル。
+pub struct LanguageServers {
+    root: PathBuf,
+    search_path: Vec<PathBuf>,
+    /// ダウンロードしたサーバーを置くディレクトリ。`None` ならダウンロードを使わない。
+    servers_dir: Option<PathBuf>,
+    servers: HashMap<ServerKind, Server>,
+    documents: Vec<Document>,
+    /// 診断の問い合わせ。次の問い合わせを決めたら、前のものは捨てる。
+    pulls: HashMap<ServerKind, Task<()>>,
+}
+
+/// 編集が止まってから、診断を問い合わせるまでの時間。
+const PULL_DELAY: Duration = Duration::from_millis(300);
+
+enum Server {
+    Starting,
+    /// `Package` をダウンロードしてよいかを尋ねている。断られたら、プロジェクトを開き直す
+    /// までこのまま。
+    Offered(Package),
+    Running(Running),
+    /// 見つからない・起動できない・終了した。プロジェクトを開き直すまで起動し直さない。
+    Unavailable,
+}
+
+struct Running {
+    server: Rc<LanguageServer>,
+    encoding: Encoding,
+    full_sync: bool,
+    /// 診断を、サーバーが送ってくるのではなく、こちらから問い合わせる（`textDocument/diagnostic`）。
+    pull_diagnostics: bool,
+    trigger_characters: Vec<String>,
+    _messages: Task<()>,
+}
+
+struct Document {
+    uri: Uri,
+    path: PathBuf,
+    kind: ServerKind,
+    editor: Entity<EditorState>,
+    version: i32,
+    /// サーバーに送ったテキスト。次の編集の範囲は、これの上で数える。
+    synced: Rope,
+    /// `didOpen` を送ったか。サーバーの起動を待っている間は送っていない。
+    opened: bool,
+    _edits: Subscription,
+}
+
+impl EventEmitter<LanguageServersEvent> for LanguageServers {}
+
+impl LanguageServers {
+    pub fn new(root: PathBuf, servers_dir: Option<PathBuf>) -> Self {
+        let search_path = servers::search_path(
+            std::env::var_os("PATH").as_deref(),
+            crate::app_data::home_dir().as_deref(),
+        );
+        Self {
+            root,
+            search_path,
+            servers_dir,
+            servers: HashMap::new(),
+            documents: Vec::new(),
+            pulls: HashMap::new(),
+        }
+    }
+
+    /// エディタで開いたファイルを、その言語のサーバーに見せる。サーバーがなければ何もしない。
+    pub fn open_document(
+        &mut self,
+        path: PathBuf,
+        editor: Entity<EditorState>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(kind) = ServerKind::for_language(document::language_for(&path)) else {
+            return;
+        };
+        let Some(uri) = uri::from_path(&path) else {
+            return;
+        };
+        if self
+            .documents
+            .iter()
+            .any(|document| document.editor == editor)
+        {
+            return;
+        }
+        let edits = cx.subscribe(&editor, |this, editor, event: &InputEditsEvent, cx| {
+            this.sync_edits(&editor, event, cx);
+        });
+        let synced = editor.read(cx).text().clone();
+        self.documents.push(Document {
+            uri,
+            path: path.clone(),
+            kind,
+            editor,
+            version: 0,
+            synced,
+            opened: false,
+            _edits: edits,
+        });
+        let ix = self.documents.len() - 1;
+        match self.servers.get(&kind) {
+            None => self.start(kind, path, cx),
+            Some(Server::Running(_)) => self.open_on_server(ix, cx),
+            Some(Server::Starting | Server::Offered(_) | Server::Unavailable) => {}
+        }
+    }
+
+    /// 保存したことを知らせる。
+    pub fn saved(&mut self, editor: &Entity<EditorState>) {
+        let Some(document) = self
+            .documents
+            .iter()
+            .find(|document| document.editor == *editor)
+        else {
+            return;
+        };
+        if let Some(Server::Running(running)) = self.servers.get(&document.kind)
+            && document.opened
+        {
+            running
+                .server
+                .notify::<DidSaveTextDocument>(&DidSaveTextDocumentParams {
+                    text_document: TextDocumentIdentifier {
+                        uri: document.uri.clone(),
+                    },
+                    text: None,
+                });
+        }
+    }
+
+    /// エディタで閉じたファイルを、サーバーから外す。
+    pub fn close_document(&mut self, editor: &Entity<EditorState>) {
+        let Some(ix) = self
+            .documents
+            .iter()
+            .position(|document| document.editor == *editor)
+        else {
+            return;
+        };
+        let document = self.documents.remove(ix);
+        if let Some(Server::Running(running)) = self.servers.get(&document.kind)
+            && document.opened
+        {
+            running
+                .server
+                .notify::<DidCloseTextDocument>(&DidCloseTextDocumentParams {
+                    text_document: TextDocumentIdentifier { uri: document.uri },
+                });
+        }
+    }
+
+    /// エディタから補完などの受け口と診断を外す。信頼を取り消したときに呼ぶ。
+    pub fn detach_editors(&mut self, cx: &mut Context<Self>) {
+        for document in self.documents.drain(..) {
+            document.editor.update(cx, |editor, cx| {
+                clear_language_features(editor);
+                cx.notify();
+            });
+        }
+        self.servers.clear();
+    }
+
+    /// `kind` のサーバーを探して起動する。プロジェクトや `PATH` になく、ダウンロードした
+    /// ものもなければ、ダウンロードしてよいかを尋ねる。
+    fn start(&mut self, kind: ServerKind, file: PathBuf, cx: &mut Context<Self>) {
+        self.servers.insert(kind, Server::Starting);
+        let root = self.root.clone();
+        let search_path = self.search_path.clone();
+        let servers_dir = self.servers_dir.clone();
+        cx.spawn(async move |this, cx| {
+            let located = cx
+                .background_spawn(async move {
+                    servers::locate(kind, &file, &root, &search_path, servers_dir.as_deref())
+                })
+                .await;
+            this.update(cx, |this, cx| match located {
+                Located::Ready(launch) => this.run(kind, launch, cx),
+                Located::Download(package) => this.offer_download(kind, package, cx),
+                Located::Unavailable(message) => this.unavailable(kind, message, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn offer_download(&mut self, kind: ServerKind, package: Package, cx: &mut Context<Self>) {
+        let (Some(servers_dir), Some(artifact)) = (&self.servers_dir, download::artifact(package))
+        else {
+            self.unavailable(kind, None, cx);
+            return;
+        };
+        // HTML・CSS・JSON は 1 つのパッケージを分け合う。尋ねている最中なら、重ねて尋ねない。
+        let asked = self
+            .servers
+            .values()
+            .any(|server| matches!(server, Server::Offered(offered) if *offered == package));
+        self.servers.insert(kind, Server::Offered(package));
+        if asked {
+            return;
+        }
+        cx.emit(LanguageServersEvent::OfferDownload(DownloadOffer {
+            kind,
+            name: artifact.name,
+            source: artifact.source,
+            version: artifact.version,
+            megabytes: artifact.megabytes,
+            destination: servers_dir.clone(),
+        }));
+    }
+
+    /// 尋ねた `kind` のサーバーをダウンロードして起動する。同じパッケージを待っている
+    /// ほかのサーバーも起動する。
+    pub fn download(&mut self, kind: ServerKind, cx: &mut Context<Self>) {
+        let Some(Server::Offered(package)) = self.servers.get(&kind) else {
+            return;
+        };
+        let package = *package;
+        let (Some(servers_dir), Some(artifact)) =
+            (self.servers_dir.clone(), download::artifact(package))
+        else {
+            return;
+        };
+        let kinds: Vec<ServerKind> = self
+            .servers
+            .iter()
+            .filter(|(_, server)| matches!(server, Server::Offered(offered) if *offered == package))
+            .map(|(kind, _)| *kind)
+            .collect();
+        for kind in &kinds {
+            self.servers.insert(*kind, Server::Starting);
+        }
+        let search_path = self.search_path.clone();
+        cx.spawn(async move |this, cx| {
+            let installed = cx
+                .background_spawn(async move {
+                    let dir = download::install(artifact, &servers_dir, &search_path)?;
+                    let runtime = servers::find_runtime(package, &search_path)
+                        .map_err(|label| anyhow::anyhow!("{label} が見つかりません"))?;
+                    anyhow::Ok((dir, runtime))
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                for kind in kinds {
+                    match &installed {
+                        Ok((dir, runtime)) => {
+                            let launch =
+                                servers::installed_launch(kind, package, dir, runtime.as_deref());
+                            this.run(kind, launch, cx);
+                        }
+                        Err(error) => this.unavailable(
+                            kind,
+                            Some(format!("ダウンロードできません: {error:#}")),
+                            cx,
+                        ),
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// `launch` でサーバーを起動し、初期化してから、待っていたファイルを見せる。
+    fn run(&mut self, kind: ServerKind, launch: servers::Launch, cx: &mut Context<Self>) {
+        let servers::Launch {
+            program,
+            args,
+            settings,
+        } = launch;
+        let root = self.root.clone();
+        let (incoming, mut messages) = async_mpsc::unbounded();
+        let server = match LanguageServer::spawn(&program, &args, settings, &root, incoming) {
+            Ok(server) => Rc::new(server),
+            Err(error) => {
+                self.unavailable(kind, Some(error.to_string()), cx);
+                return;
+            }
+        };
+        cx.spawn(async move |this, cx| {
+            let initialized = server
+                .request::<Initialize>(&initialize_params(&root))
+                .await;
+            let result = match initialized {
+                Ok(result) => result,
+                Err(error) => {
+                    this.update(cx, |this, cx| {
+                        this.unavailable(kind, Some(error.to_string()), cx);
+                    })
+                    .ok();
+                    return;
+                }
+            };
+            server.notify::<Initialized>(&lsp_types::InitializedParams {});
+            let receive = cx.spawn({
+                let this = this.clone();
+                async move |cx| {
+                    while let Some(message) = messages.next().await {
+                        let alive = this
+                            .update(cx, |this, cx| this.handle_message(kind, message, cx))
+                            .is_ok();
+                        if !alive {
+                            break;
+                        }
+                    }
+                }
+            });
+            this.update(cx, |this, cx| {
+                this.servers
+                    .insert(kind, Server::Running(running(server, &result, receive)));
+                for ix in 0..this.documents.len() {
+                    if this.documents[ix].kind == kind {
+                        this.open_on_server(ix, cx);
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn unavailable(&mut self, kind: ServerKind, message: Option<String>, cx: &mut Context<Self>) {
+        self.servers.insert(kind, Server::Unavailable);
+        for document in self
+            .documents
+            .iter()
+            .filter(|document| document.kind == kind)
+        {
+            document.editor.update(cx, |editor, cx| {
+                clear_language_features(editor);
+                cx.notify();
+            });
+        }
+        if let Some(message) = message {
+            cx.emit(LanguageServersEvent::Notice {
+                title: format!("{} を使えません", kind.name()).into(),
+                message: message.into(),
+            });
+        }
+    }
+
+    /// `ix` のファイルを開いたことをサーバーに知らせ、エディタに補完などの受け口を付ける。
+    fn open_on_server(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(Server::Running(running)) = self.servers.get(&self.documents[ix].kind) else {
+            return;
+        };
+        let document = &mut self.documents[ix];
+        let text = document.editor.read(cx).text().clone();
+        document.version = 1;
+        document.synced = text.clone();
+        document.opened = true;
+        running
+            .server
+            .notify::<DidOpenTextDocument>(&DidOpenTextDocumentParams {
+                text_document: TextDocumentItem {
+                    uri: document.uri.clone(),
+                    language_id: servers::language_id(&document.path).to_owned(),
+                    version: document.version,
+                    text: text.to_string(),
+                },
+            });
+        let provider = Rc::new(DocumentProvider {
+            server: running.server.clone(),
+            uri: document.uri.clone(),
+            encoding: running.encoding,
+            trigger_characters: running.trigger_characters.clone(),
+        });
+        let open_location = {
+            let this = cx.entity().downgrade();
+            let own_uri = document.uri.clone();
+            let encoding = running.encoding;
+            Rc::new(
+                move |params: &lsp_types::ShowDocumentParams, _: &mut Window, cx: &mut App| {
+                    if params.uri == own_uri {
+                        return false;
+                    }
+                    let Some(path) = uri::to_path(&params.uri) else {
+                        return false;
+                    };
+                    let position = params.selection.map_or_default(|range| range.start);
+                    this.update(cx, |_, cx| {
+                        cx.emit(LanguageServersEvent::OpenLocation {
+                            path,
+                            position,
+                            encoding,
+                        });
+                    })
+                    .is_ok()
+                },
+            )
+        };
+        document.editor.update(cx, |editor, cx| {
+            let lsp = editor.lsp_mut();
+            lsp.completion_provider = Some(provider.clone());
+            lsp.hover_provider = Some(provider.clone());
+            lsp.definition_provider = Some(provider);
+            lsp.show_document = Some(open_location);
+            cx.notify();
+        });
+        let kind = self.documents[ix].kind;
+        self.pull_diagnostics(kind, cx);
+    }
+
+    fn sync_edits(
+        &mut self,
+        editor: &Entity<EditorState>,
+        event: &InputEditsEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(document) = self
+            .documents
+            .iter_mut()
+            .find(|document| document.editor == *editor)
+        else {
+            return;
+        };
+        let Some((_, latest)) = event.edits().last() else {
+            return;
+        };
+        if !document.opened {
+            document.synced = latest.clone();
+            return;
+        }
+        let Some(Server::Running(running)) = self.servers.get(&document.kind) else {
+            return;
+        };
+        let mut changes = Vec::new();
+        let in_sync = event
+            .edits()
+            .iter()
+            .all(|(edit, _)| edit.old_end_byte <= document.synced.len());
+        if running.full_sync || !in_sync {
+            changes.push(TextDocumentContentChangeEvent {
+                range: None,
+                range_length: None,
+                text: editor.read(cx).text().to_string(),
+            });
+        } else {
+            for (edit, after) in event.edits() {
+                let start = position::to_lsp(&document.synced, edit.start_byte, running.encoding);
+                let end = position::to_lsp(&document.synced, edit.old_end_byte, running.encoding);
+                changes.push(TextDocumentContentChangeEvent {
+                    range: Some(lsp_types::Range::new(start, end)),
+                    range_length: None,
+                    text: after.slice(edit.start_byte..edit.new_end_byte).to_string(),
+                });
+                document.synced = after.clone();
+            }
+        }
+        document.synced = editor.read(cx).text().clone();
+        document.version += 1;
+        running
+            .server
+            .notify::<DidChangeTextDocument>(&DidChangeTextDocumentParams {
+                text_document: VersionedTextDocumentIdentifier {
+                    uri: document.uri.clone(),
+                    version: document.version,
+                },
+                content_changes: changes,
+            });
+        let kind = document.kind;
+        self.pull_diagnostics(kind, cx);
+    }
+
+    fn handle_message(&mut self, kind: ServerKind, message: ServerMessage, cx: &mut Context<Self>) {
+        match message {
+            ServerMessage::Notification { method, params } => {
+                if method == <PublishDiagnostics as lsp_types::notification::Notification>::METHOD
+                    && let Ok(params) = serde_json::from_value::<PublishDiagnosticsParams>(params)
+                {
+                    self.publish_diagnostics(kind, &params, cx);
+                } else if method == client::DIAGNOSTIC_REFRESH {
+                    self.pull_diagnostics(kind, cx);
+                }
+            }
+            ServerMessage::Exited { stderr } => {
+                let detail = stderr.lines().rev().find(|line| !line.trim().is_empty());
+                self.unavailable(
+                    kind,
+                    Some(format!(
+                        "言語サーバーが終了しました{}",
+                        detail.map_or_default(|line| format!("：{line}"))
+                    )),
+                    cx,
+                );
+            }
+        }
+    }
+
+    fn publish_diagnostics(
+        &mut self,
+        kind: ServerKind,
+        params: &PublishDiagnosticsParams,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Server::Running(running)) = self.servers.get(&kind) else {
+            return;
+        };
+        let encoding = running.encoding;
+        for document in self
+            .documents
+            .iter()
+            .filter(|document| document.uri == params.uri)
+        {
+            show_diagnostics(&document.editor, &params.diagnostics, encoding, cx);
+        }
+    }
+
+    /// 診断を問い合わせるサーバー（pull）に、開いているファイルの診断を尋ねる。
+    /// 編集が続く間は尋ねず、止まってから尋ねる。ほかのファイルの変更で診断が変わることが
+    /// あるので、そのサーバーに見せているファイルをすべて尋ね直す。
+    fn pull_diagnostics(&mut self, kind: ServerKind, cx: &mut Context<Self>) {
+        let Some(Server::Running(running)) = self.servers.get(&kind) else {
+            return;
+        };
+        if !running.pull_diagnostics {
+            return;
+        }
+        let server = running.server.clone();
+        let encoding = running.encoding;
+        let delay = cx.background_executor().timer(PULL_DELAY);
+        let task = cx.spawn(async move |this, cx| {
+            delay.await;
+            let Ok(documents) = this.update(cx, |this, _| {
+                this.documents
+                    .iter()
+                    .filter(|document| document.kind == kind && document.opened)
+                    .map(|document| (document.uri.clone(), document.editor.clone()))
+                    .collect::<Vec<_>>()
+            }) else {
+                return;
+            };
+            for (uri, editor) in documents {
+                let report = server
+                    .request::<DocumentDiagnosticRequest>(&DocumentDiagnosticParams {
+                        text_document: TextDocumentIdentifier { uri },
+                        identifier: None,
+                        previous_result_id: None,
+                        work_done_progress_params: WorkDoneProgressParams::default(),
+                        partial_result_params: PartialResultParams::default(),
+                    })
+                    .await;
+                if let Ok(DocumentDiagnosticReportResult::Report(DocumentDiagnosticReport::Full(
+                    report,
+                ))) = report
+                {
+                    cx.update(|cx| {
+                        show_diagnostics(
+                            &editor,
+                            &report.full_document_diagnostic_report.items,
+                            encoding,
+                            cx,
+                        );
+                    });
+                }
+            }
+        });
+        self.pulls.insert(kind, task);
+    }
+}
+
+fn running(server: Rc<LanguageServer>, result: &InitializeResult, receive: Task<()>) -> Running {
+    let capabilities = &result.capabilities;
+    let change = match &capabilities.text_document_sync {
+        Some(TextDocumentSyncCapability::Kind(kind)) => Some(*kind),
+        Some(TextDocumentSyncCapability::Options(options)) => options.change,
+        None => None,
+    };
+    let full_sync = change == Some(TextDocumentSyncKind::FULL);
+    Running {
+        server,
+        encoding: Encoding::from_server(capabilities.position_encoding.as_ref()),
+        full_sync,
+        pull_diagnostics: capabilities.diagnostic_provider.is_some(),
+        trigger_characters: capabilities
+            .completion_provider
+            .as_ref()
+            .and_then(|completion| completion.trigger_characters.clone())
+            .unwrap_or_default(),
+        _messages: receive,
+    }
+}
+
+/// `diagnostics`（位置はサーバーの単位）をエディタに出す。
+fn show_diagnostics(
+    editor: &Entity<EditorState>,
+    diagnostics: &[lsp_types::Diagnostic],
+    encoding: Encoding,
+    cx: &mut App,
+) {
+    editor.update(cx, |editor, cx| {
+        let text = editor.text().clone();
+        let diagnostics: Vec<lsp_types::Diagnostic> = diagnostics
+            .iter()
+            .cloned()
+            .map(|mut diagnostic| {
+                diagnostic.range = lsp_types::Range::new(
+                    position::to_editor(&text, diagnostic.range.start, encoding),
+                    position::to_editor(&text, diagnostic.range.end, encoding),
+                );
+                diagnostic
+            })
+            .collect();
+        if let Some(set) = editor.diagnostics_mut() {
+            set.reset(&text);
+            set.extend(diagnostics);
+        }
+        cx.notify();
+    });
+}
+
+fn clear_language_features(editor: &mut EditorState) {
+    let lsp = editor.lsp_mut();
+    lsp.completion_provider = None;
+    lsp.hover_provider = None;
+    lsp.definition_provider = None;
+    lsp.show_document = None;
+    if let Some(set) = editor.diagnostics_mut() {
+        set.clear();
+    }
+}
+
+#[allow(deprecated)]
+fn initialize_params(root: &Path) -> InitializeParams {
+    let root_uri = uri::from_path(root);
+    let name = root
+        .file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+    InitializeParams {
+        process_id: Some(std::process::id()),
+        root_uri: root_uri.clone(),
+        workspace_folders: root_uri.map(|uri| vec![WorkspaceFolder { uri, name }]),
+        client_info: Some(ClientInfo {
+            name: "kanata-ide".into(),
+            version: Some(env!("CARGO_PKG_VERSION").into()),
+        }),
+        capabilities: ClientCapabilities {
+            general: Some(GeneralClientCapabilities {
+                // エディタは列を文字で数えるので、UTF-32 を選んでくれれば変換が要らない。
+                position_encodings: Some(vec![
+                    PositionEncodingKind::UTF32,
+                    PositionEncodingKind::UTF16,
+                ]),
+                ..Default::default()
+            }),
+            // 設定を尋ねられたら答える（vtsls は、これがないと設定を尋ねない）。
+            workspace: Some(lsp_types::WorkspaceClientCapabilities {
+                configuration: Some(true),
+                ..Default::default()
+            }),
+            text_document: Some(TextDocumentClientCapabilities {
+                synchronization: Some(TextDocumentSyncClientCapabilities {
+                    did_save: Some(true),
+                    ..Default::default()
+                }),
+                completion: Some(CompletionClientCapabilities {
+                    // スニペット（`$1` など）は展開できないので、受け取らない。
+                    completion_item: Some(CompletionItemCapability {
+                        snippet_support: Some(false),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                hover: Some(HoverClientCapabilities {
+                    content_format: Some(vec![MarkupKind::Markdown, MarkupKind::PlainText]),
+                    ..Default::default()
+                }),
+                definition: Some(GotoCapability {
+                    link_support: Some(true),
+                    ..Default::default()
+                }),
+                publish_diagnostics: Some(PublishDiagnosticsClientCapabilities::default()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::io::{BufReader, Write as _};
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    use gpui_kit::component::input::EditorState;
+    use gpui_kit::{
+        AnyWindowHandle, AppContext as _, Bounds, Entity, TestAppContext, WindowBounds,
+        WindowOptions, point, px, size,
+    };
+    use serde_json::{Value, json};
+
+    use super::{LanguageServers, LanguageServersEvent, transport};
+    use crate::editor_tabs::EditorTabs;
+
+    const FAKE_ENV: &str = "KANATA_FAKE_LSP";
+    const LOG_ENV: &str = "KANATA_FAKE_LSP_LOG";
+
+    /// 偽の言語サーバー。通常のテストとしては何もしない。
+    ///
+    /// 環境変数 `KANATA_FAKE_LSP` があるときだけ、標準入出力で最小限の LSP を話す
+    /// （`node_modules` に置いた `sh` のスクリプトが、このテストを子プロセスとして起動する）。
+    /// 受け取った `didOpen`・`didChange`・`didClose` は、1 行 1 件で `KANATA_FAKE_LSP_LOG` のファイルに足す。
+    #[test]
+    fn fake_language_server() {
+        if std::env::var_os(FAKE_ENV).is_none() {
+            return;
+        }
+        let log_path = std::env::var_os(LOG_ENV).map(PathBuf::from);
+        let mut stdin = BufReader::new(std::io::stdin().lock());
+        let mut stdout = std::io::stdout().lock();
+        while let Ok(Some(body)) = transport::read_message(&mut stdin) {
+            let Ok(message) = serde_json::from_slice::<Value>(&body) else {
+                continue;
+            };
+            let method = message.get("method").and_then(Value::as_str);
+            let result = match method {
+                Some("initialize") => json!({"capabilities": {
+                    "positionEncoding": "utf-16",
+                    "textDocumentSync": 2,
+                    "hoverProvider": true,
+                    "diagnosticProvider": {
+                        "interFileDependencies": false,
+                        "workspaceDiagnostics": false
+                    }
+                }}),
+                Some("textDocument/diagnostic") => json!({
+                    "kind": "full",
+                    "items": [{
+                        "range": {
+                            "start": {"line": 0, "character": 0},
+                            "end": {"line": 0, "character": 3}
+                        },
+                        "severity": 1,
+                        "message": "fake error"
+                    }]
+                }),
+                Some("shutdown") => Value::Null,
+                Some(
+                    "textDocument/didOpen" | "textDocument/didChange" | "textDocument/didClose",
+                ) => {
+                    if let Some(path) = &log_path
+                        && let Ok(mut file) =
+                            fs::OpenOptions::new().create(true).append(true).open(path)
+                    {
+                        writeln!(file, "{message}").unwrap();
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            // 要求（`id` のあるもの）にだけ答える。
+            if let Some(id) = message.get("id") {
+                let reply = json!({"jsonrpc": "2.0", "id": id, "result": result});
+                transport::write_message(&mut stdout, reply.to_string().as_bytes()).unwrap();
+            }
+        }
+    }
+
+    struct Project {
+        /// 消えないよう持っておく。
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        file: PathBuf,
+        log: PathBuf,
+    }
+
+    /// `node_modules` に TypeScript `version` と、その `tsc` として偽のサーバーを置いたプロジェクト。
+    fn project(version: &str) -> Project {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let log = root.join("lsp.log");
+        let node_modules = root.join("node_modules");
+        fs::create_dir_all(node_modules.join("typescript")).unwrap();
+        fs::write(
+            node_modules.join("typescript/package.json"),
+            format!(r#"{{"name":"typescript","version":"{version}"}}"#),
+        )
+        .unwrap();
+        let platform = match std::env::consts::OS {
+            "macos" => "darwin",
+            _ => "linux",
+        };
+        let arch = match std::env::consts::ARCH {
+            "aarch64" => "arm64",
+            _ => "x64",
+        };
+        let tsc = node_modules
+            .join(format!("@typescript/typescript-{platform}-{arch}"))
+            .join("lib/tsc");
+        fs::create_dir_all(tsc.parent().unwrap()).unwrap();
+        // テストの実行ファイル自身を、偽のサーバーとして起動する（`-q` で、ハーネスの
+        // 「test … 」の行が標準出力のメッセージに混ざらないようにする）。
+        fs::write(
+            &tsc,
+            format!(
+                "#!/bin/sh\nexport {FAKE_ENV}=1\nexport {LOG_ENV}='{}'\n\
+                 exec '{}' --exact lsp::tests::fake_language_server --nocapture -q\n",
+                log.display(),
+                std::env::current_exe().unwrap().display()
+            ),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&tsc, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let file = root.join("src/main.ts");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "let a = 1;\n").unwrap();
+        Project {
+            _dir: dir,
+            root,
+            file,
+            log,
+        }
+    }
+
+    async fn open_window(cx: &mut TestAppContext) -> AnyWindowHandle {
+        cx.update(gpui_kit::init);
+        let (handle, _) = cx
+            .update(|cx| {
+                gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            point(px(0.), px(0.)),
+                            size(px(600.), px(400.)),
+                        ))),
+                        ..Default::default()
+                    },
+                    cx,
+                    |_, cx| cx.new(EditorTabs::new),
+                )
+            })
+            .await
+            .expect("open test window");
+        handle
+    }
+
+    fn new_editor(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        text: &str,
+    ) -> Entity<EditorState> {
+        let text = text.to_owned();
+        cx.update_window(handle, |_, window, cx| {
+            cx.new(|cx| {
+                EditorState::new(window, cx)
+                    .language("typescript")
+                    .default_value(text)
+            })
+        })
+        .unwrap()
+    }
+
+    /// 条件が成り立つまで（最大 5 秒）、子プロセスとのやり取りを進めながら待つ。
+    fn wait_until(cx: &mut TestAppContext, mut done: impl FnMut(&mut TestAppContext) -> bool) {
+        cx.executor().allow_parking();
+        for _ in 0..250 {
+            cx.run_until_parked();
+            // 診断の問い合わせの待ち時間（`PULL_DELAY`）を進める。
+            cx.executor().advance_clock(Duration::from_millis(100));
+            if done(cx) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        cx.run_until_parked();
+    }
+
+    /// 偽のサーバーが記録したメッセージのうち、`method` のもの。
+    fn logged(log: &Path, method: &str) -> Vec<Value> {
+        fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|message| message["method"] == method)
+            .collect()
+    }
+
+    fn diagnostic_count(cx: &mut TestAppContext, editor: &Entity<EditorState>) -> usize {
+        cx.update(|cx| {
+            editor
+                .read(cx)
+                .diagnostics()
+                .map_or(0, |set| set.iter().count())
+        })
+    }
+
+    #[gpui_kit::test]
+    async fn opening_a_typescript_file_starts_the_server_and_shows_its_diagnostics(
+        cx: &mut TestAppContext,
+    ) {
+        let project = project("7.1.2");
+        let handle = open_window(cx).await;
+        let editor = new_editor(cx, handle, "let a = 1;\n");
+        let servers = cx.update(|cx| cx.new(|_| LanguageServers::new(project.root.clone(), None)));
+
+        cx.update(|cx| {
+            servers.update(cx, |servers, cx| {
+                servers.open_document(project.file.clone(), editor.clone(), cx);
+            });
+        });
+        wait_until(cx, |cx| {
+            logged(&project.log, "textDocument/didOpen").len() == 1
+                && diagnostic_count(cx, &editor) > 0
+        });
+
+        let opened = logged(&project.log, "textDocument/didOpen");
+        assert_eq!(opened.len(), 1);
+        let item = &opened[0]["params"]["textDocument"];
+        assert_eq!(item["text"], "let a = 1;\n");
+        assert_eq!(item["languageId"], "typescript");
+        assert_eq!(item["version"], 1);
+        assert!(item["uri"].as_str().unwrap().ends_with("/src/main.ts"));
+        // 問い合わせた診断（エラー 1 件）がエディタに出る。
+        assert_eq!(diagnostic_count(cx, &editor), 1);
+    }
+
+    #[gpui_kit::test]
+    async fn typing_sends_an_incremental_change(cx: &mut TestAppContext) {
+        let project = project("7.1.2");
+        let handle = open_window(cx).await;
+        let editor = new_editor(cx, handle, "let a = 1;\n");
+        let servers = cx.update(|cx| cx.new(|_| LanguageServers::new(project.root.clone(), None)));
+        cx.update(|cx| {
+            servers.update(cx, |servers, cx| {
+                servers.open_document(project.file.clone(), editor.clone(), cx);
+            });
+        });
+        wait_until(cx, |_| {
+            !logged(&project.log, "textDocument/didOpen").is_empty()
+        });
+
+        // カーソルは先頭にあるので、そこに挿入する。
+        cx.update_window(handle, |_, window, cx| {
+            editor.update(cx, |editor, cx| editor.insert("// ", window, cx));
+        })
+        .unwrap();
+        wait_until(cx, |_| {
+            !logged(&project.log, "textDocument/didChange").is_empty()
+        });
+
+        let changes = logged(&project.log, "textDocument/didChange");
+        assert_eq!(changes.len(), 1);
+        let params = &changes[0]["params"];
+        assert_eq!(params["textDocument"]["version"], 2);
+        assert_eq!(
+            params["contentChanges"],
+            json!([{
+                "range": {
+                    "start": {"line": 0, "character": 0},
+                    "end": {"line": 0, "character": 0}
+                },
+                "text": "// "
+            }])
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn closing_a_document_sends_did_close(cx: &mut TestAppContext) {
+        let project = project("7.1.2");
+        let handle = open_window(cx).await;
+        let editor = new_editor(cx, handle, "let a = 1;\n");
+        let servers = cx.update(|cx| cx.new(|_| LanguageServers::new(project.root.clone(), None)));
+        cx.update(|cx| {
+            servers.update(cx, |servers, cx| {
+                servers.open_document(project.file.clone(), editor.clone(), cx);
+            });
+        });
+        wait_until(cx, |_| {
+            !logged(&project.log, "textDocument/didOpen").is_empty()
+        });
+
+        cx.update(|cx| servers.update(cx, |servers, _| servers.close_document(&editor)));
+        wait_until(cx, |_| {
+            !logged(&project.log, "textDocument/didClose").is_empty()
+        });
+
+        let closed = logged(&project.log, "textDocument/didClose");
+        assert_eq!(closed.len(), 1);
+        assert!(
+            closed[0]["params"]["textDocument"]["uri"]
+                .as_str()
+                .unwrap()
+                .ends_with("/src/main.ts")
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn without_typescript_7_no_server_starts_and_nothing_is_reported(
+        cx: &mut TestAppContext,
+    ) {
+        // TypeScript 6 までは対象外。
+        let project = project("6.0.2");
+        let handle = open_window(cx).await;
+        let editor = new_editor(cx, handle, "let a = 1;\n");
+        let servers = cx.update(|cx| cx.new(|_| LanguageServers::new(project.root.clone(), None)));
+        let notices = std::rc::Rc::new(std::cell::Cell::new(0));
+        let _subscription = cx.update(|cx| {
+            let notices = notices.clone();
+            cx.subscribe(&servers, move |_, event: &LanguageServersEvent, _| {
+                if matches!(event, LanguageServersEvent::Notice { .. }) {
+                    notices.set(notices.get() + 1);
+                }
+            })
+        });
+
+        cx.update(|cx| {
+            servers.update(cx, |servers, cx| {
+                servers.open_document(project.file.clone(), editor.clone(), cx);
+            });
+        });
+        // 探すのはバックグラウンドで行うので、見つからないと分かるまで待つ。
+        wait_until(cx, |cx| {
+            cx.update(|cx| {
+                matches!(
+                    servers.read(cx).servers.get(&super::ServerKind::TypeScript),
+                    Some(super::Server::Unavailable)
+                )
+            })
+        });
+
+        assert_eq!(notices.get(), 0);
+        assert!(!project.log.exists());
+        assert_eq!(diagnostic_count(cx, &editor), 0);
+    }
+}

@@ -6,21 +6,24 @@
 
 mod registry;
 
+use std::collections::HashMap;
 use std::io;
 use std::path::Path;
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Bounds, Global, KeyBinding, Menu, MenuItem,
-    PathPromptOptions, SharedString, Size, TaskExt as _, TitlebarOptions, WindowBounds, WindowId,
-    WindowOptions, actions, px, size,
+    AnyWindowHandle, App, AppContext as _, Bounds, Entity, Global, KeyBinding, Menu, MenuItem,
+    PathPromptOptions, SharedString, Size, Task, TaskExt as _, TitlebarOptions, WeakEntity,
+    WindowBounds, WindowId, WindowOptions, actions, px, size,
 };
 
 use gpui_kit::component::TitleBar;
 
 use crate::appearance;
+use crate::editor_tabs::CloseTab;
 use crate::recent_projects::RecentProjectsStore;
-use crate::welcome::Welcome;
-use crate::workbench::Workbench;
+use crate::unsaved_dialog;
+use crate::welcome::{self, Welcome};
+use crate::workbench::{self, Workbench};
 use registry::{AfterClose, WindowRegistry};
 
 actions!(
@@ -33,22 +36,31 @@ actions!(
         /// ウィンドウを閉じる。それぞれのウィンドウのビューが受ける。
         CloseWindow,
         /// アプリを終える。
-        Quit
+        Quit,
+        /// 開いているプロジェクトの信頼を取り消して、制限モードに戻す。プロジェクトのウィンドウが受ける。
+        RevokeTrust
     ]
 );
 
 const APP_NAME: &str = "Kanata IDE";
 
-struct Windows(WindowRegistry);
+struct Windows {
+    registry: WindowRegistry,
+    /// プロジェクトのウィンドウのビュー。終了の前に未保存の変更を確かめるのに使う。
+    workbenches: HashMap<WindowId, WeakEntity<Workbench>>,
+}
 
 impl Global for Windows {}
 
 fn registry(cx: &mut App) -> &mut WindowRegistry {
-    &mut cx.global_mut::<Windows>().0
+    &mut cx.global_mut::<Windows>().registry
 }
 
 pub fn init(cx: &mut App) {
-    cx.set_global(Windows(WindowRegistry::default()));
+    cx.set_global(Windows {
+        registry: WindowRegistry::default(),
+        workbenches: HashMap::new(),
+    });
 
     // macOS は Command、ほかは Control を修飾キーにする。
     let (open, close, quit) = if cfg!(target_os = "macos") {
@@ -58,14 +70,15 @@ pub fn init(cx: &mut App) {
     };
     cx.bind_keys([
         KeyBinding::new(open, OpenProject, None),
-        KeyBinding::new(close, CloseWindow, None),
+        // 文脈のない割り当ては、どの文脈の割り当てよりも優先される（GPUI は、文脈のない
+        // 割り当てを最も深い文脈と同じ深さとして扱う）。⌘W はウィンドウごとに分ける。
+        KeyBinding::new(close, CloseWindow, Some(welcome::CONTEXT)),
+        // プロジェクトのウィンドウでは、前面のタブを閉じる。タブがなければウィンドウを閉じる。
+        KeyBinding::new(close, CloseTab, Some(workbench::CONTEXT)),
         KeyBinding::new(quit, Quit, None),
     ]);
     cx.on_action(|_: &OpenProject, cx| prompt_for_project(cx));
-    cx.on_action(|_: &Quit, cx| {
-        registry(cx).start_quitting();
-        cx.quit();
-    });
+    cx.on_action(|_: &Quit, cx| quit_if_saved(cx));
     cx.set_menus([
         Menu::new(APP_NAME).items([MenuItem::action(format!("{APP_NAME} を終了"), Quit)]),
         Menu::new("ファイル").items([
@@ -73,6 +86,8 @@ pub fn init(cx: &mut App) {
             MenuItem::separator(),
             MenuItem::action("プロジェクトを閉じる", CloseProject),
             MenuItem::action("ウィンドウを閉じる", CloseWindow),
+            MenuItem::separator(),
+            MenuItem::action("このプロジェクトの信頼を取り消す", RevokeTrust),
         ]),
     ]);
 
@@ -82,11 +97,83 @@ pub fn init(cx: &mut App) {
         async {}
     })
     .detach();
-    cx.on_window_closed(|cx, window| match registry(cx).closed(window) {
+    cx.on_window_closed(|cx, window| {
+        cx.global_mut::<Windows>().workbenches.remove(&window);
+        after_close(window, cx);
+    })
+    .detach();
+}
+
+fn after_close(window: WindowId, cx: &mut App) {
+    match registry(cx).closed(window) {
         AfterClose::Nothing => {}
         // ウィンドウを片付けている最中なので、開くのは後に回す。
         AfterClose::ShowWelcome => cx.defer(open_welcome),
         AfterClose::Quit => cx.quit(),
+    }
+}
+
+fn quit(cx: &mut App) {
+    registry(cx).start_quitting();
+    cx.quit();
+}
+
+/// 未保存の変更がなければ終える。あれば、そのウィンドウを前面に出して保存するかを確かめる。
+fn quit_if_saved(cx: &mut App) {
+    let unsaved: Vec<(AnyWindowHandle, Entity<Workbench>)> = cx
+        .global::<Windows>()
+        .workbenches
+        .iter()
+        .filter_map(|(window, workbench)| {
+            let workbench = workbench.upgrade()?;
+            (workbench.read(cx).unsaved_count(cx) > 0)
+                .then(|| Some((handle(*window, cx)?, workbench)))
+                .flatten()
+        })
+        .collect();
+    let Some((first, _)) = unsaved.first().cloned() else {
+        quit(cx);
+        return;
+    };
+    let count: usize = unsaved
+        .iter()
+        .map(|(_, workbench)| workbench.read(cx).unsaved_count(cx))
+        .sum();
+    first
+        .update(cx, |_, window, cx| {
+            window.activate_window();
+            unsaved_dialog::confirm(
+                format!("{count} 件のファイルに未保存の変更があります"),
+                "保存しないで終了すると、変更は失われます。",
+                move |_, cx| save_all_and_quit(&unsaved, cx),
+                |_, cx| quit(cx),
+                window,
+                cx,
+            );
+        })
+        .ok();
+}
+
+fn save_all_and_quit(unsaved: &[(AnyWindowHandle, Entity<Workbench>)], cx: &mut App) {
+    let saves: Vec<Task<bool>> = unsaved
+        .iter()
+        .filter_map(|(handle, workbench)| {
+            handle
+                .update(cx, |_, window, cx| {
+                    workbench.update(cx, |workbench, cx| workbench.save_all(window, cx))
+                })
+                .ok()
+        })
+        .collect();
+    cx.spawn(async move |cx| {
+        let mut all = true;
+        for save in saves {
+            all &= save.await;
+        }
+        // 保存できなかったファイルがあれば、通知を見せたまま終えない。
+        if all {
+            cx.update(quit);
+        }
     })
     .detach();
 }
@@ -147,9 +234,14 @@ pub fn open_project(root: &Path, cx: &mut App) -> io::Result<()> {
     options.app_owns_titlebar_drag = TitleBar::window_options().app_owns_titlebar_drag;
     let welcome = registry(cx).welcome();
     let opening = gpui_kit::open_window(options, cx, move |window, cx| {
-        registry(cx).add_project(window.window_handle().window_id(), root.clone());
+        let id = window.window_handle().window_id();
+        registry(cx).add_project(id, root.clone());
         appearance::follow_system_appearance(window, cx);
-        cx.new(|cx| Workbench::new(root, window, cx))
+        let workbench = cx.new(|cx| Workbench::new(root, window, cx));
+        cx.global_mut::<Windows>()
+            .workbenches
+            .insert(id, workbench.downgrade());
+        workbench
     });
     cx.spawn(async move |cx| match opening.await {
         // プロジェクトが開く前に閉じると、プロジェクトなしで閉じたことになってアプリが終わる。
@@ -249,6 +341,7 @@ mod tests {
         cx.update(crate::file_tree::init);
         // 実際のユーザーデータには触れない。
         cx.update(|cx| RecentProjectsStore::init_with_file(None, cx));
+        cx.update(|cx| crate::trust::TrustStore::init_with_file(None, cx));
         cx.update(super::init);
     }
 
@@ -301,6 +394,8 @@ mod tests {
         setup(cx);
         let temp = tempfile::tempdir().unwrap();
         let dir = project_dir(temp.path(), "app");
+        // 信頼の確認ダイアログが開いていると、閉じるアクションはダイアログが受ける。
+        cx.update(|cx| crate::trust::TrustStore::trust(dir.clone(), cx));
         cx.update(open_welcome);
         // ウェルカム画面が開ききってからプロジェクトを開く。
         assert_eq!(windows(cx).len(), 1);
@@ -461,5 +556,27 @@ mod tests {
         assert_eq!(all.len(), 1);
         assert!(!is_welcome(cx, all[0]));
         assert_eq!(recent(cx).first(), Some(&dest.canonicalize().unwrap()));
+    }
+    #[gpui_kit::test]
+    fn close_shortcut_closes_the_welcome_window(cx: &mut TestAppContext) {
+        // 実際のキー割り当て（`main` と同じ順）を通す。
+        cx.update(crate::editor_tabs::init);
+        setup(cx);
+        cx.update(open_welcome);
+        let all = windows(cx);
+        assert_eq!(all.len(), 1);
+        assert!(is_welcome(cx, all[0]));
+
+        cx.simulate_keystrokes(
+            all[0],
+            if cfg!(target_os = "macos") {
+                "cmd-w"
+            } else {
+                "ctrl-w"
+            },
+        );
+
+        // プロジェクトがないので、ウェルカム画面が閉じるとアプリが終わる。
+        assert_eq!(windows(cx).len(), 0);
     }
 }

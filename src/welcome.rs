@@ -14,8 +14,12 @@ use gpui_kit::{
     TestSupportExt as _, Window, div, prelude::FluentBuilder as _, rems,
 };
 
-use crate::recent_projects::{RecentProjectsStore, home_dir};
+use crate::app_data::home_dir;
+use crate::recent_projects::RecentProjectsStore;
 use crate::windows::{self, CloseWindow};
+
+/// ウェルカム画面のキーの文脈。
+pub const CONTEXT: &str = "Welcome";
 
 pub struct Welcome {
     focus_handle: FocusHandle,
@@ -112,6 +116,7 @@ impl Welcome {
 impl Render for Welcome {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
+            .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
             .on_action(|_: &CloseWindow, window, _| window.remove_window())
             .size_full()

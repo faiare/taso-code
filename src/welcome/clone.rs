@@ -14,8 +14,8 @@ use gpui_kit::{
     Render, SharedString, Styled as _, Subscription, Window, div, prelude::FluentBuilder as _,
 };
 
+use crate::app_data::home_dir;
 use crate::git;
-use crate::recent_projects::home_dir;
 use crate::windows;
 
 /// クローンのダイアログを開く。

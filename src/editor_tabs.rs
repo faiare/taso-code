@@ -1,0 +1,766 @@
+//! 中央のペイン。開いたファイルをタブに並べ、前面のタブをエディタで編集する。
+
+mod tabs;
+
+use std::path::{Path, PathBuf};
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Editor, EditorState, InputEvent, Position, Rope, TabSize};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::{
+    ActiveTheme as _, IconName, Sizable as _, WindowExt as _, h_flex, v_flex,
+};
+use gpui_kit::{
+    App, AppContext as _, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render, SharedString,
+    Styled as _, Subscription, Task, Window, actions, div, prelude::FluentBuilder as _,
+};
+
+use crate::document;
+use crate::unsaved_dialog;
+use tabs::{Revision, Tabs};
+
+actions!(
+    editor_tabs,
+    [
+        /// 前面のファイルを保存する。
+        Save,
+        /// 前面のタブを閉じる。
+        CloseTab
+    ]
+);
+
+const CONTEXT: &str = "EditorTabs";
+
+pub fn init(cx: &mut App) {
+    let (save, close) = if cfg!(target_os = "macos") {
+        ("cmd-s", "cmd-w")
+    } else {
+        ("ctrl-s", "ctrl-w")
+    };
+    // エディタにフォーカスがある間は、ウィンドウではなくタブを閉じる。プロジェクトの
+    // ウィンドウのほかの場所でも同じにする（`windows::init` が `Workbench` に割り当てる）。
+    cx.bind_keys([
+        KeyBinding::new(save, Save, Some(CONTEXT)),
+        KeyBinding::new(close, CloseTab, Some(CONTEXT)),
+    ]);
+}
+
+/// 開いたファイルの出来事。言語サーバーなど、ファイルの中身を見るものに知らせる。
+pub enum EditorTabsEvent {
+    Opened {
+        path: PathBuf,
+        editor: Entity<EditorState>,
+    },
+    Saved(Entity<EditorState>),
+    Closed(Entity<EditorState>),
+}
+
+impl EventEmitter<EditorTabsEvent> for EditorTabs {}
+
+/// 開いたファイルのどこにカーソルを置くか。テキストから位置を決める。
+pub type Placement = Box<dyn FnOnce(&Rope) -> Position>;
+
+pub struct EditorTabs {
+    tabs: Tabs<OpenFile>,
+    /// 読み込み中のファイル。続けてクリックされても 2 つ開かない。
+    loading: Vec<PathBuf>,
+    focus_handle: FocusHandle,
+}
+
+struct OpenFile {
+    path: PathBuf,
+    name: SharedString,
+    state: Entity<EditorState>,
+    revision: Revision,
+    _changes: Subscription,
+}
+
+impl EditorTabs {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        Self {
+            tabs: Tabs::new(),
+            loading: Vec::new(),
+            focus_handle: cx.focus_handle(),
+        }
+    }
+
+    /// `path` を開いて前面に出す。開いていればそのタブを前面に出す。
+    pub fn open(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_at(path, None, window, cx);
+    }
+
+    /// `path` を開いて前面に出し、`placement` があればそこにカーソルを置く。
+    pub fn open_at(
+        &mut self,
+        path: PathBuf,
+        placement: Option<Placement>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ix) = self.tabs.position(|file| file.path == path) {
+            self.activate(ix, window, cx);
+            self.place_cursor(ix, placement, window, cx);
+            return;
+        }
+        if self.loading.contains(&path) {
+            return;
+        }
+        self.loading.push(path.clone());
+        cx.spawn_in(window, async move |this, cx| {
+            let loaded = cx
+                .background_spawn({
+                    let path = path.clone();
+                    async move { document::load(&path) }
+                })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                this.loading.retain(|loading| *loading != path);
+                match loaded {
+                    Ok(text) => {
+                        let ix = this.insert(path, text, window, cx);
+                        this.place_cursor(ix, placement, window, cx);
+                    }
+                    Err(error) => window.push_notification(
+                        Notification::error(error.to_string())
+                            .title(format!("{} を開けません", display_name(&path))),
+                        cx,
+                    ),
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn place_cursor(
+        &mut self,
+        ix: usize,
+        placement: Option<Placement>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(placement), Some(file)) = (placement, self.tabs.get(ix)) else {
+            return;
+        };
+        file.state.update(cx, |state, cx| {
+            let position = placement(state.text());
+            state.set_cursor_position(position, window, cx);
+        });
+    }
+
+    /// 開いているファイルと、そのエディタ。
+    pub fn editors(&self) -> impl Iterator<Item = (&Path, &Entity<EditorState>)> {
+        self.tabs
+            .iter()
+            .map(|file| (file.path.as_path(), &file.state))
+    }
+
+    fn insert(
+        &mut self,
+        path: PathBuf,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let language = document::language_for(&path);
+        let tab_size = TabSize {
+            tab_size: document::indent_width(language),
+            hard_tabs: document::uses_hard_tabs(&text),
+        };
+        let state = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language(language)
+                .tab_size(tab_size)
+                .soft_wrap(false)
+                .default_value(text)
+        });
+        let changes = cx.subscribe(&state, |this, state, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change)
+                && let Some(ix) = this.tabs.position(|file| file.state == state)
+                && let Some(file) = this.tabs.get_mut(ix)
+            {
+                let was_dirty = file.revision.is_dirty();
+                file.revision.edited();
+                if !was_dirty {
+                    cx.notify();
+                }
+            }
+        });
+        cx.emit(EditorTabsEvent::Opened {
+            path: path.clone(),
+            editor: state.clone(),
+        });
+        let ix = self.tabs.insert(OpenFile {
+            name: display_name(&path).into(),
+            path,
+            state,
+            revision: Revision::default(),
+            _changes: changes,
+        });
+        self.activate(ix, window, cx);
+        ix
+    }
+
+    fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.tabs.activate(ix);
+        if let Some(file) = self.tabs.active_item() {
+            file.state.update(cx, |state, cx| state.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// 未保存の変更があるファイルの数。
+    pub fn unsaved_count(&self) -> usize {
+        self.tabs
+            .iter()
+            .filter(|file| file.revision.is_dirty())
+            .count()
+    }
+
+    /// `ix` のファイルを保存する。終わると、保存できたかを返す。失敗は通知に出す。
+    fn save_at(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> Task<bool> {
+        let Some(file) = self.tabs.get(ix) else {
+            return Task::ready(false);
+        };
+        let path = file.path.clone();
+        let state = file.state.clone();
+        let text = state.read(cx).value();
+        let at = file.revision.start_save();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn({
+                    let path = path.clone();
+                    async move { document::save(&path, &text) }
+                })
+                .await;
+            this.update_in(cx, |this, window, cx| match result {
+                Ok(()) => {
+                    // 保存している間にタブを閉じていたら、記録するものはない。
+                    if let Some(ix) = this.tabs.position(|file| file.state == state)
+                        && let Some(file) = this.tabs.get_mut(ix)
+                    {
+                        file.revision.saved(at);
+                        cx.emit(EditorTabsEvent::Saved(state.clone()));
+                        cx.notify();
+                    }
+                    true
+                }
+                Err(error) => {
+                    window.push_notification(
+                        Notification::error(error.to_string())
+                            .title(format!("{} を保存できません", display_name(&path))),
+                        cx,
+                    );
+                    false
+                }
+            })
+            .unwrap_or(false)
+        })
+    }
+
+    /// 未保存のファイルをすべて保存する。終わると、すべて保存できたかを返す。
+    pub fn save_all(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<bool> {
+        let dirty: Vec<usize> = (0..self.tabs.len())
+            .filter(|ix| {
+                self.tabs
+                    .get(*ix)
+                    .is_some_and(|file| file.revision.is_dirty())
+            })
+            .collect();
+        let saves: Vec<Task<bool>> = dirty
+            .into_iter()
+            .map(|ix| self.save_at(ix, window, cx))
+            .collect();
+        cx.background_spawn(async move {
+            let mut all = true;
+            for save in saves {
+                all &= save.await;
+            }
+            all
+        })
+    }
+
+    fn save(&mut self, _: &Save, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ix) = self.tabs.active() {
+            self.save_at(ix, window, cx).detach();
+        }
+    }
+
+    fn close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.close_active(window, cx) {
+            // 閉じるタブがなければ、外側（`Workbench`）に任せる。
+            cx.propagate();
+        }
+    }
+
+    /// 前面のタブを閉じる（未保存の変更があれば確かめる）。タブがなければ `false`。
+    pub fn close_active(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(ix) = self.tabs.active() else {
+            return false;
+        };
+        self.request_close(ix, window, cx);
+        true
+    }
+
+    /// `ix` のタブを閉じる。未保存の変更があれば、保存するかを確かめる。
+    fn request_close(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(file) = self.tabs.get(ix) else {
+            return;
+        };
+        if !file.revision.is_dirty() {
+            self.close(ix, window, cx);
+            return;
+        }
+        let state = file.state.clone();
+        let this = cx.entity().downgrade();
+        let on_save = {
+            let this = this.clone();
+            let state = state.clone();
+            move |window: &mut Window, cx: &mut App| {
+                let state = state.clone();
+                this.update(cx, |this, cx| {
+                    let Some(ix) = this.tabs.position(|file| file.state == state) else {
+                        return;
+                    };
+                    let save = this.save_at(ix, window, cx);
+                    cx.spawn_in(window, async move |this, cx| {
+                        if save.await {
+                            this.update_in(cx, |this, window, cx| {
+                                this.close_editor(&state, window, cx);
+                            })
+                            .ok();
+                        }
+                    })
+                    .detach();
+                })
+                .ok();
+            }
+        };
+        let on_discard = move |window: &mut Window, cx: &mut App| {
+            this.update(cx, |this, cx| this.close_editor(&state, window, cx))
+                .ok();
+        };
+        unsaved_dialog::confirm(
+            format!("{} の変更を保存しますか？", file.name),
+            "保存しないと、変更は失われます。",
+            on_save,
+            on_discard,
+            window,
+            cx,
+        );
+    }
+
+    fn close_editor(
+        &mut self,
+        state: &Entity<EditorState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ix) = self.tabs.position(|file| file.state == *state) {
+            self.close(ix, window, cx);
+        }
+    }
+
+    fn close(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(file) = self.tabs.remove(ix) {
+            cx.emit(EditorTabsEvent::Closed(file.state));
+        }
+        if let Some(active) = self.tabs.active() {
+            self.activate(active, window, cx);
+        } else {
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn render_tab(ix: usize, file: &OpenFile, cx: &Context<Self>) -> Tab {
+        let dirty = file.revision.is_dirty();
+        let close = Button::new(ElementId::Name(
+            format!("close:{}", file.path.display()).into(),
+        ))
+        .ghost()
+        .xsmall()
+        .icon(IconName::Close)
+        .tooltip("閉じる")
+        .on_click(cx.listener(move |this, _, window, cx| {
+            cx.stop_propagation();
+            this.request_close(ix, window, cx);
+        }));
+        Tab::new().label(file.name.clone()).suffix(
+            h_flex()
+                .gap_1()
+                .when(dirty, |this| {
+                    this.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("●"),
+                    )
+                })
+                .child(close),
+        )
+    }
+}
+
+fn display_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
+impl Focusable for EditorTabs {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for EditorTabs {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let content = v_flex()
+            .id("editor-tabs")
+            .key_context(CONTEXT)
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::save))
+            .on_action(cx.listener(Self::close_tab))
+            .size_full();
+        let Some(active) = self.tabs.active_item() else {
+            return content
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child("開いているファイルはありません");
+        };
+        let editor = Editor::new(&active.state).bordered(false).size_full();
+        content
+            .child(
+                TabBar::new("editor-tab-bar")
+                    .selected_index(self.tabs.active().unwrap_or_default())
+                    .on_click(cx.listener(|this, ix: &usize, window, cx| {
+                        this.activate(*ix, window, cx);
+                    }))
+                    .on_reorder({
+                        let this = cx.entity().downgrade();
+                        move |from, to, _, cx| {
+                            this.update(cx, |this, cx| {
+                                this.tabs.reorder(from, to);
+                                cx.notify();
+                            })
+                            .ok();
+                        }
+                    })
+                    .children(
+                        self.tabs
+                            .iter()
+                            .enumerate()
+                            .map(|(ix, file)| Self::render_tab(ix, file, cx)),
+                    ),
+            )
+            .child(div().flex_1().min_h_0().child(editor))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{
+        AnyWindowHandle, AppContext as _, Bounds, ElementId, Entity, KeyBinding, TestAppContext,
+        WindowBounds, WindowOptions, point, px, size,
+    };
+
+    use super::EditorTabs;
+
+    const SAVE_KEY: &str = if cfg!(target_os = "macos") {
+        "cmd-s"
+    } else {
+        "ctrl-s"
+    };
+    const CLOSE_KEY: &str = if cfg!(target_os = "macos") {
+        "cmd-w"
+    } else {
+        "ctrl-w"
+    };
+
+    async fn setup(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<EditorTabs>) {
+        cx.update(gpui_kit::init);
+        cx.update(super::init);
+        // windows::init と同じ、コンテキストなしのウィンドウを閉じるキー。
+        cx.update(|cx| {
+            cx.bind_keys([KeyBinding::new(
+                CLOSE_KEY,
+                crate::windows::CloseWindow,
+                None,
+            )]);
+        });
+        let (handle, tabs) = cx
+            .update(|cx| {
+                gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            point(px(0.), px(0.)),
+                            size(px(900.), px(600.)),
+                        ))),
+                        ..Default::default()
+                    },
+                    cx,
+                    |_, cx| cx.new(EditorTabs::new),
+                )
+            })
+            .await
+            .expect("open test window");
+        (handle, tabs)
+    }
+
+    fn render(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+    }
+
+    /// 読み込みはバックグラウンドで行うので、タブが `count` 個になる（または諦める）まで待つ。
+    fn open_file(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        tabs: &Entity<EditorTabs>,
+        path: &Path,
+        count: usize,
+    ) {
+        let path: PathBuf = path.to_path_buf();
+        cx.update_window(handle, |_, window, cx| {
+            tabs.update(cx, |tabs, cx| tabs.open(path, window, cx));
+        })
+        .unwrap();
+        cx.executor().allow_parking();
+        for _ in 0..100 {
+            cx.run_until_parked();
+            if tab_count(cx, tabs) == count {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // 失敗の通知など、読み込みの後始末を済ませる。
+        cx.run_until_parked();
+        render(cx, handle);
+    }
+
+    fn tab_count(cx: &TestAppContext, tabs: &Entity<EditorTabs>) -> usize {
+        cx.read(|cx| tabs.read(cx).tabs.len())
+    }
+
+    fn unsaved(cx: &TestAppContext, tabs: &Entity<EditorTabs>) -> usize {
+        cx.read(|cx| tabs.read(cx).unsaved_count())
+    }
+
+    /// 前面のタブの名前とエディタの内容。
+    fn active(cx: &TestAppContext, tabs: &Entity<EditorTabs>) -> Option<(String, String)> {
+        cx.read(|cx| {
+            let tabs = tabs.read(cx);
+            tabs.tabs.active_item().map(|file| {
+                (
+                    file.name.to_string(),
+                    file.state.read(cx).value().to_string(),
+                )
+            })
+        })
+    }
+
+    fn close_button(path: &Path) -> ElementId {
+        ElementId::Name(format!("close:{}", path.display()).into())
+    }
+
+    fn press(cx: &mut TestAppContext, handle: AnyWindowHandle, key: &str) {
+        cx.update_window(handle, |_, window, cx| window.press(key, cx))
+            .unwrap();
+        cx.run_until_parked();
+        render(cx, handle);
+    }
+
+    fn type_text(cx: &mut TestAppContext, handle: AnyWindowHandle, text: &str) {
+        cx.update_window(handle, |_, window, cx| window.input(text, cx))
+            .unwrap();
+        cx.run_until_parked();
+        render(cx, handle);
+    }
+
+    fn has(cx: &mut TestAppContext, handle: AnyWindowHandle, id: &'static str) -> bool {
+        cx.update_window(handle, |_, window, _| window.try_find(id).is_some())
+            .unwrap()
+    }
+
+    fn click(cx: &mut TestAppContext, handle: AnyWindowHandle, id: impl Into<ElementId>) {
+        let id = id.into();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        render(cx, handle);
+    }
+
+    /// 1 つのファイルを開き、1 文字打って未保存にした状態を作る。
+    async fn dirty_file(
+        cx: &mut TestAppContext,
+    ) -> (
+        tempfile::TempDir,
+        PathBuf,
+        AnyWindowHandle,
+        Entity<EditorTabs>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.txt");
+        fs::write(&path, "hello").unwrap();
+        let (handle, tabs) = setup(cx).await;
+        open_file(cx, handle, &tabs, &path, 1);
+        type_text(cx, handle, "X");
+        assert_eq!(unsaved(cx, &tabs), 1);
+        (dir, path, handle, tabs)
+    }
+
+    #[gpui_kit::test]
+    async fn opening_a_file_shows_a_tab_with_its_content(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.txt");
+        fs::write(&path, "hello\nworld").unwrap();
+        let (handle, tabs) = setup(cx).await;
+
+        open_file(cx, handle, &tabs, &path, 1);
+
+        assert_eq!(tab_count(cx, &tabs), 1);
+        assert_eq!(
+            active(cx, &tabs),
+            Some(("note.txt".to_owned(), "hello\nworld".to_owned()))
+        );
+        assert_eq!(unsaved(cx, &tabs), 0);
+        cx.update_window(handle, |_, window, _| {
+            assert!(window.try_find(close_button(&path)).is_some());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn opening_the_same_path_twice_keeps_one_tab(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.txt");
+        fs::write(&path, "hello").unwrap();
+        let (handle, tabs) = setup(cx).await;
+        open_file(cx, handle, &tabs, &path, 1);
+
+        open_file(cx, handle, &tabs, &path, 2);
+
+        assert_eq!(tab_count(cx, &tabs), 1);
+    }
+
+    #[gpui_kit::test]
+    async fn a_binary_file_does_not_add_a_tab(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blob.bin");
+        fs::write(&path, [0xff, 0xfe, 0x00, 0x01, 0xc3, 0x28]).unwrap();
+        let (handle, tabs) = setup(cx).await;
+
+        open_file(cx, handle, &tabs, &path, 1);
+
+        assert_eq!(tab_count(cx, &tabs), 0);
+        assert_eq!(active(cx, &tabs), None);
+    }
+
+    #[gpui_kit::test]
+    async fn editing_makes_the_file_unsaved_and_saving_writes_it(cx: &mut TestAppContext) {
+        let (dir, path, handle, tabs) = dirty_file(cx).await;
+
+        // 保存前のディスクは元のまま。
+        assert_eq!(fs::read_to_string(&path).unwrap(), "hello");
+
+        press(cx, handle, SAVE_KEY);
+        cx.executor().allow_parking();
+        for _ in 0..100 {
+            cx.run_until_parked();
+            if unsaved(cx, &tabs) == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        assert_eq!(unsaved(cx, &tabs), 0);
+        let content = active(cx, &tabs).unwrap().1;
+        assert!(content.contains('X'), "{content:?}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), content);
+        drop(dir);
+    }
+
+    #[gpui_kit::test]
+    async fn closing_a_clean_tab_removes_it(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.txt");
+        fs::write(&path, "hello").unwrap();
+        let (handle, tabs) = setup(cx).await;
+        open_file(cx, handle, &tabs, &path, 1);
+
+        press(cx, handle, CLOSE_KEY);
+
+        assert_eq!(tab_count(cx, &tabs), 0);
+        assert!(!has(cx, handle, "discard"));
+    }
+
+    #[gpui_kit::test]
+    async fn closing_a_dirty_tab_asks_and_discard_removes_it_without_writing(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, path, handle, tabs) = dirty_file(cx).await;
+
+        press(cx, handle, CLOSE_KEY);
+
+        assert_eq!(tab_count(cx, &tabs), 1);
+        assert!(has(cx, handle, "discard"));
+        assert!(has(cx, handle, "cancel"));
+        assert!(has(cx, handle, "save"));
+
+        click(cx, handle, "discard");
+
+        assert_eq!(tab_count(cx, &tabs), 0);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "hello");
+        assert!(!has(cx, handle, "discard"));
+    }
+
+    #[gpui_kit::test]
+    async fn cancelling_the_close_dialog_keeps_the_dirty_tab(cx: &mut TestAppContext) {
+        let (_dir, path, handle, tabs) = dirty_file(cx).await;
+
+        press(cx, handle, CLOSE_KEY);
+        click(cx, handle, "cancel");
+
+        assert_eq!(tab_count(cx, &tabs), 1);
+        assert_eq!(unsaved(cx, &tabs), 1);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "hello");
+        assert!(!has(cx, handle, "discard"));
+    }
+
+    #[gpui_kit::test]
+    async fn clicking_the_close_button_of_a_dirty_tab_opens_the_dialog(cx: &mut TestAppContext) {
+        let (_dir, path, handle, tabs) = dirty_file(cx).await;
+
+        click(cx, handle, close_button(&path));
+
+        assert_eq!(tab_count(cx, &tabs), 1);
+        assert!(has(cx, handle, "discard"));
+    }
+
+    #[gpui_kit::test]
+    async fn the_close_key_in_the_editor_closes_the_tab_not_the_window(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.txt");
+        fs::write(&path, "hello").unwrap();
+        let (handle, tabs) = setup(cx).await;
+        open_file(cx, handle, &tabs, &path, 1);
+
+        press(cx, handle, CLOSE_KEY);
+
+        assert_eq!(tab_count(cx, &tabs), 0);
+        assert!(cx.update(|cx| cx.windows()).contains(&handle));
+    }
+}

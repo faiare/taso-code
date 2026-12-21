@@ -1,0 +1,560 @@
+//! 言語ごとに使うサーバーと、その見つけ方。
+//!
+//! どれも、プロジェクトを信頼してからでなければ起動しない（プロジェクトの
+//! `node_modules` にあるバイナリや、プロジェクトの設定に従うツールチェーンを実行するため）。
+
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+use super::download::{self, Package};
+
+/// 言語ごとのサーバーの枠。1 つのプロジェクトで、枠ごとに 1 つのサーバーを起動する。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ServerKind {
+    RustAnalyzer,
+    /// TypeScript・JavaScript。プロジェクトの TypeScript が 7 以降なら、その `tsc --lsp`。
+    /// 6 以前なら vtsls。入っていなければ、ダウンロードした TypeScript 7 の `tsc --lsp`。
+    TypeScript,
+    Html,
+    Css,
+    Json,
+    Php,
+}
+
+/// サーバーを起動するコマンド。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Launch {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    /// サーバーに尋ねられたときに返す設定（`workspace/configuration`）。
+    pub settings: Value,
+}
+
+/// サーバーを探した結果。
+#[derive(Debug, PartialEq)]
+pub enum Located {
+    Ready(Launch),
+    /// ダウンロードすれば使える。
+    Download(Package),
+    /// 使えない。利用者に知らせることがあれば、その文。
+    Unavailable(Option<String>),
+}
+
+impl ServerKind {
+    /// ハイライトの言語の名前（`document::language_for`）から決める。
+    pub fn for_language(language: &str) -> Option<Self> {
+        match language {
+            "rust" => Some(Self::RustAnalyzer),
+            "typescript" | "tsx" | "javascript" => Some(Self::TypeScript),
+            "html" => Some(Self::Html),
+            "css" => Some(Self::Css),
+            "json" => Some(Self::Json),
+            "php" => Some(Self::Php),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::RustAnalyzer => "rust-analyzer",
+            Self::TypeScript => "TypeScript",
+            Self::Html => "HTML",
+            Self::Css => "CSS",
+            Self::Json => "JSON",
+            Self::Php => "PHP",
+        }
+    }
+}
+
+/// LSP の `languageId`。
+pub fn language_id(path: &Path) -> &'static str {
+    let extension = path
+        .extension()
+        .and_then(OsStr::to_str)
+        .map(str::to_ascii_lowercase);
+    match extension.as_deref() {
+        Some("rs") => "rust",
+        Some("tsx") => "typescriptreact",
+        Some("jsx") => "javascriptreact",
+        Some("js" | "mjs" | "cjs") => "javascript",
+        Some("html" | "htm") => "html",
+        Some("css") => "css",
+        Some("scss") => "scss",
+        Some("json") => "json",
+        Some("jsonc") => "jsonc",
+        Some("php" | "phtml") => "php",
+        _ => "typescript",
+    }
+}
+
+/// `file` を開くのに使うサーバーを探す。
+///
+/// `search_path` は実行ファイルを探すディレクトリ（`PATH` と、GUI から起動したときに
+/// `PATH` に入っていないことが多い場所）。`servers_dir` はダウンロードしたサーバーの置き場所。
+pub fn locate(
+    kind: ServerKind,
+    file: &Path,
+    root: &Path,
+    search_path: &[PathBuf],
+    servers_dir: Option<&Path>,
+) -> Located {
+    let package = match kind {
+        ServerKind::RustAnalyzer => {
+            if let Some(program) = find_executable("rust-analyzer", search_path) {
+                return Located::Ready(plain(program, &[]));
+            }
+            Package::RustAnalyzer
+        }
+        ServerKind::TypeScript => match project_typescript(file, root) {
+            Some(ProjectTypeScript::Native(program)) => {
+                return Located::Ready(plain(program, &["--lsp", "--stdio"]));
+            }
+            Some(ProjectTypeScript::Legacy) => Package::Vtsls,
+            None => Package::Tsc,
+        },
+        ServerKind::Html | ServerKind::Css | ServerKind::Json => Package::WebServers,
+        ServerKind::Php => Package::Phpactor,
+    };
+    let runtime = match find_runtime(package, search_path) {
+        Ok(runtime) => runtime,
+        Err(label) => {
+            return Located::Unavailable(Some(format!(
+                "{label} が見つかりません（PATH を探しました）。{} を使うには {label} を入れてください",
+                kind.name()
+            )));
+        }
+    };
+    let Some(artifact) = download::artifact(package) else {
+        return Located::Unavailable(None);
+    };
+    match servers_dir.and_then(|dir| artifact.installed(dir)) {
+        Some(dir) => Located::Ready(installed_launch(kind, package, &dir, runtime.as_deref())),
+        None => Located::Download(package),
+    }
+}
+
+/// `package` を動かすのに要るもの（実行ファイルの名前と、知らせるときの名前）。
+fn runtime(package: Package) -> Option<(&'static str, &'static str)> {
+    match package {
+        Package::RustAnalyzer | Package::Tsc => None,
+        Package::Vtsls | Package::WebServers => Some(("node", "Node.js")),
+        Package::Phpactor => Some(("php", "PHP")),
+    }
+}
+
+/// `dir` にインストールした `package` で、`kind` のサーバーを起動するコマンド。
+/// `runtime` は Node・PHP の実行ファイル（要るものだけ）。
+pub fn installed_launch(
+    kind: ServerKind,
+    package: Package,
+    dir: &Path,
+    runtime: Option<&Path>,
+) -> Launch {
+    let script = |script: &str, args: &[&str]| Launch {
+        program: runtime.map_or_default(Path::to_path_buf),
+        args: std::iter::once(dir.join(script).to_string_lossy().into_owned())
+            .chain(args.iter().map(|arg| (*arg).to_owned()))
+            .collect(),
+        settings: Value::Null,
+    };
+    match package {
+        Package::RustAnalyzer => plain(dir.join("rust-analyzer"), &[]),
+        Package::Tsc => plain(dir.join("package/lib/tsc"), &["--lsp", "--stdio"]),
+        Package::Vtsls => Launch {
+            // プロジェクトの TypeScript を使う（使わないと、vtsls に同梱のものになる）。
+            settings: json!({"vtsls": {"autoUseWorkspaceTsdk": true}}),
+            ..script(
+                "node_modules/@vtsls/language-server/bin/vtsls.js",
+                &["--stdio"],
+            )
+        },
+        Package::WebServers => {
+            let server = match kind {
+                ServerKind::Css => "css",
+                ServerKind::Json => "json",
+                _ => "html",
+            };
+            Launch {
+                // 設定がないと、CSS の検証などをしない。
+                settings: json!({
+                    "html": {"validate": {"scripts": true, "styles": true}},
+                    "css": {"validate": true},
+                    "scss": {"validate": true},
+                    "less": {"validate": true},
+                    "json": {"validate": {"enable": true}},
+                }),
+                ..script(
+                    &format!(
+                        "node_modules/vscode-langservers-extracted/bin/vscode-{server}-language-server"
+                    ),
+                    &["--stdio"],
+                )
+            }
+        }
+        Package::Phpactor => script("phpactor.phar", &["language-server"]),
+    }
+}
+
+/// `package` を動かすのに要る Node・PHP を探す。要らなければ `Ok(None)`、
+/// 見つからなければ `Err(名前)`。
+pub fn find_runtime(
+    package: Package,
+    search_path: &[PathBuf],
+) -> Result<Option<PathBuf>, &'static str> {
+    match runtime(package) {
+        Some((name, label)) => find_executable(name, search_path).map(Some).ok_or(label),
+        None => Ok(None),
+    }
+}
+
+fn plain(program: PathBuf, args: &[&str]) -> Launch {
+    Launch {
+        program,
+        args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+        settings: Value::Null,
+    }
+}
+
+/// 実行ファイルを探すディレクトリ。`PATH` の後に、よく使われる場所（rustup・Volta・
+/// Homebrew）を足す。
+pub fn search_path(path_var: Option<&OsStr>, home: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> =
+        path_var.map_or_else(Vec::new, |path| std::env::split_paths(path).collect());
+    let extra = home
+        .into_iter()
+        .flat_map(|home| [home.join(".cargo/bin"), home.join(".volta/bin")])
+        .chain(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
+    for dir in extra {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
+pub(super) fn find_executable(name: &str, search_path: &[PathBuf]) -> Option<PathBuf> {
+    let name = if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_owned()
+    };
+    search_path
+        .iter()
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(&name))
+        .find(|path| is_executable(path))
+}
+
+fn is_executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        path.metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
+/// プロジェクトに入っている TypeScript。
+enum ProjectTypeScript {
+    /// 7 以降の、OS ごとのパッケージにあるネイティブの `tsc`。
+    Native(PathBuf),
+    /// 6 以前（または、7 以降でもネイティブの `tsc` が見つからない）。
+    Legacy,
+}
+
+/// `file` のディレクトリからプロジェクトのルートまでさかのぼり、最初に見つかった
+/// `node_modules/typescript` を調べる。
+fn project_typescript(file: &Path, root: &Path) -> Option<ProjectTypeScript> {
+    let start = file.parent()?;
+    start
+        .ancestors()
+        .take_while(|dir| dir.starts_with(root))
+        .find_map(|dir| installed_typescript(&dir.join("node_modules")))
+}
+
+fn installed_typescript(node_modules: &Path) -> Option<ProjectTypeScript> {
+    let typescript = node_modules.join("typescript");
+    let manifest = std::fs::read_to_string(typescript.join("package.json")).ok()?;
+    if typescript_major(&manifest)? < 7 {
+        return Some(ProjectTypeScript::Legacy);
+    }
+    Some(
+        native_tsc(node_modules, &typescript)
+            .map_or(ProjectTypeScript::Legacy, ProjectTypeScript::Native),
+    )
+}
+
+fn native_tsc(node_modules: &Path, typescript: &Path) -> Option<PathBuf> {
+    let package = format!(
+        "@typescript/typescript-{}-{}",
+        node_platform()?,
+        node_arch()?
+    );
+    let exe = if cfg!(windows) { "tsc.exe" } else { "tsc" };
+    // npm・yarn はパッケージを node_modules の直下に並べる。pnpm は実体の隣に置く。
+    let hoisted = node_modules.join(&package);
+    let beside_real = typescript
+        .canonicalize()
+        .ok()
+        .and_then(|real| real.parent().map(|dir| dir.join(&package)));
+    [Some(hoisted), beside_real]
+        .into_iter()
+        .flatten()
+        .map(|dir| dir.join("lib").join(exe))
+        .find(|path| is_executable(path))
+}
+
+/// `package.json` の `version` のメジャー番号。
+fn typescript_major(manifest: &str) -> Option<u64> {
+    let manifest: serde_json::Value = serde_json::from_str(manifest).ok()?;
+    manifest
+        .get("version")?
+        .as_str()?
+        .split('.')
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// Node の `process.platform` の名前。
+fn node_platform() -> Option<&'static str> {
+    match std::env::consts::OS {
+        "macos" => Some("darwin"),
+        "linux" => Some("linux"),
+        "windows" => Some("win32"),
+        _ => None,
+    }
+}
+
+/// Node の `process.arch` の名前。
+fn node_arch() -> Option<&'static str> {
+    match std::env::consts::ARCH {
+        "aarch64" => Some("arm64"),
+        "x86_64" => Some("x64"),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use serde_json::json;
+
+    use super::{
+        Located, ServerKind, find_executable, language_id, locate, node_arch, node_platform,
+        search_path, typescript_major,
+    };
+    use crate::lsp::download::{self, Package};
+
+    fn make_executable(path: &Path) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    /// `dir/node_modules` に TypeScript `version` と、そのネイティブの `tsc` を置く。
+    fn install_typescript(dir: &Path, version: &str) -> PathBuf {
+        let node_modules = dir.join("node_modules");
+        fs::create_dir_all(node_modules.join("typescript")).unwrap();
+        fs::write(
+            node_modules.join("typescript/package.json"),
+            format!(r#"{{"name":"typescript","version":"{version}"}}"#),
+        )
+        .unwrap();
+        let tsc = node_modules
+            .join(format!(
+                "@typescript/typescript-{}-{}",
+                node_platform().unwrap(),
+                node_arch().unwrap()
+            ))
+            .join("lib/tsc");
+        make_executable(&tsc);
+        tsc
+    }
+
+    #[test]
+    fn languages_map_to_servers() {
+        assert_eq!(
+            ServerKind::for_language("rust"),
+            Some(ServerKind::RustAnalyzer)
+        );
+        assert_eq!(
+            ServerKind::for_language("tsx"),
+            Some(ServerKind::TypeScript)
+        );
+        assert_eq!(ServerKind::for_language("php"), Some(ServerKind::Php));
+        assert_eq!(ServerKind::for_language("css"), Some(ServerKind::Css));
+        assert_eq!(ServerKind::for_language("toml"), None);
+        assert_eq!(language_id(Path::new("a.scss")), "scss");
+        assert_eq!(language_id(Path::new("a.phtml")), "php");
+        assert_eq!(language_id(Path::new("a.tsx")), "typescriptreact");
+        assert_eq!(language_id(Path::new("a.mjs")), "javascript");
+    }
+
+    #[test]
+    fn finds_typescript_7_in_the_nearest_node_modules() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        let tsc = install_typescript(&root, "7.1.2");
+        let file = root.join("src/app/main.ts");
+        let Located::Ready(launch) = locate(ServerKind::TypeScript, &file, &root, &[], None) else {
+            panic!("TypeScript 7 が見つからない");
+        };
+        assert_eq!(launch.program, tsc);
+        assert_eq!(launch.args, ["--lsp", "--stdio"]);
+    }
+
+    #[test]
+    fn typescript_before_7_uses_vtsls_which_needs_node() {
+        let outer = tempfile::tempdir().unwrap();
+        let outer = outer.path().canonicalize().unwrap();
+        // プロジェクトの外の TypeScript 7 は使わない。
+        install_typescript(&outer, "7.0.0");
+        let root = outer.join("project");
+        install_typescript(&root, "6.0.2");
+        let file = root.join("main.ts");
+        let bin = outer.join("bin");
+        make_executable(&bin.join("node"));
+        assert_eq!(
+            locate(
+                ServerKind::TypeScript,
+                &file,
+                &root,
+                std::slice::from_ref(&bin),
+                None
+            ),
+            Located::Download(Package::Vtsls)
+        );
+        let Located::Unavailable(Some(message)) =
+            locate(ServerKind::TypeScript, &file, &root, &[], None)
+        else {
+            panic!("Node.js がないことを知らせない");
+        };
+        assert!(message.contains("Node.js"));
+    }
+
+    #[test]
+    fn without_typescript_the_native_tsc_is_downloaded() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        assert_eq!(
+            locate(
+                ServerKind::TypeScript,
+                &root.join("app.js"),
+                &root,
+                &[],
+                None
+            ),
+            Located::Download(Package::Tsc)
+        );
+    }
+
+    #[test]
+    fn installed_vtsls_runs_on_node_with_the_project_typescript() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        let root = dir.join("project");
+        install_typescript(&root, "5.9.3");
+        let bin = dir.join("bin");
+        make_executable(&bin.join("node"));
+        let servers = dir.join("servers");
+        let artifact = download::artifact(Package::Vtsls).unwrap();
+        let script = servers
+            .join("vtsls")
+            .join(artifact.version)
+            .join("node_modules/@vtsls/language-server/bin/vtsls.js");
+        fs::create_dir_all(script.parent().unwrap()).unwrap();
+        fs::write(&script, "").unwrap();
+        let Located::Ready(launch) = locate(
+            ServerKind::TypeScript,
+            &root.join("main.ts"),
+            &root,
+            std::slice::from_ref(&bin),
+            Some(&servers),
+        ) else {
+            panic!("インストールした vtsls を使わない");
+        };
+        assert_eq!(launch.program, bin.join("node"));
+        assert_eq!(launch.args, [script.to_string_lossy().as_ref(), "--stdio"]);
+        assert_eq!(
+            launch.settings,
+            json!({"vtsls": {"autoUseWorkspaceTsdk": true}})
+        );
+    }
+
+    #[test]
+    fn php_needs_php_on_the_search_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("index.php");
+        assert!(matches!(
+            locate(ServerKind::Php, &file, &root, &[], None),
+            Located::Unavailable(Some(_))
+        ));
+        let bin = root.join("bin");
+        make_executable(&bin.join("php"));
+        assert_eq!(
+            locate(
+                ServerKind::Php,
+                &file,
+                &root,
+                std::slice::from_ref(&bin),
+                None
+            ),
+            Located::Download(Package::Phpactor)
+        );
+    }
+
+    #[test]
+    fn reads_the_major_version() {
+        assert_eq!(typescript_major(r#"{"version":"7.1.2"}"#), Some(7));
+        assert_eq!(typescript_major(r#"{"version":"5.9.3"}"#), Some(5));
+        assert_eq!(typescript_major("not json"), None);
+    }
+
+    #[test]
+    fn finds_executables_on_the_search_path_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        make_executable(&bin.join("rust-analyzer"));
+        fs::write(dir.path().join("rust-analyzer"), "not executable").unwrap();
+        assert_eq!(
+            find_executable("rust-analyzer", std::slice::from_ref(&bin)),
+            Some(bin.join("rust-analyzer"))
+        );
+        assert_eq!(
+            find_executable("rust-analyzer", &[dir.path().to_path_buf()]),
+            None
+        );
+        // 相対パスは探さない（カレントディレクトリのものを拾わない）。
+        assert_eq!(
+            find_executable("rust-analyzer", &[PathBuf::from("bin")]),
+            None
+        );
+    }
+
+    #[test]
+    fn the_search_path_adds_common_locations_after_path() {
+        let dirs = search_path(Some("/a:/b".as_ref()), Some(Path::new("/home/u")));
+        assert_eq!(
+            dirs[..3],
+            [
+                PathBuf::from("/a"),
+                PathBuf::from("/b"),
+                PathBuf::from("/home/u/.cargo/bin")
+            ]
+        );
+    }
+}

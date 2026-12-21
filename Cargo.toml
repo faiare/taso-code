@@ -14,12 +14,27 @@ todo = "warn"
 unimplemented = "warn"
 
 [dependencies]
-gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
+gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-pre", "component", "assets", "tree-sitter-rust", "tree-sitter-typescript", "tree-sitter-tsx", "tree-sitter-javascript", "tree-sitter-html", "tree-sitter-css", "tree-sitter-php", "tree-sitter-toml", "tree-sitter-markdown", "tree-sitter-yaml"] }
+
+# 以下は gpui・gpui-component がすでに使っているもの（同じバージョン・フィーチャー）で、バイナリは増えない。
+# LSP のメッセージ（JSON-RPC）と型に使う。
+anyhow = "1"
+futures = "0.3"
+lsp-types = { version = "0.97", features = ["proposed"] }
+serde = "1"
+serde_json = "1"
+sha2 = { version = "0.11", default-features = false }
 
 [dev-dependencies]
-gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-pre", "component", "assets", "test-support"] }
+gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-pre", "component", "assets", "test-support", "tree-sitter-rust", "tree-sitter-typescript", "tree-sitter-tsx", "tree-sitter-javascript", "tree-sitter-html", "tree-sitter-css", "tree-sitter-php", "tree-sitter-toml", "tree-sitter-markdown", "tree-sitter-yaml"] }
 tempfile = "3"
 
 [features]
 # gpui-kit の driver で起動中のアプリを操作・撮影する（デバッグビルド用）。
 driver = ["gpui-kit/driver"]
+
+# 配布するバイナリを小さくする（記号を落とし、クレートをまたいで最適化する）。
+# release のビルドは遅くなるが、ふだんの debug ビルドには影響しない。
+[profile.release]
+strip = true
+lto = true
