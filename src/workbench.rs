@@ -36,9 +36,11 @@ use crate::git_log::GitLog;
 use crate::git_menus;
 use crate::git_state::{GitEvent, GitState};
 use crate::lsp::{self, DownloadOffer, LanguageServers, LanguageServersEvent};
+use crate::terminal::Program;
+use crate::terminal_tabs::{TerminalTabs, TerminalTabsEvent};
 use crate::trust::TrustStore;
 use crate::unsaved_dialog;
-use crate::windows::{CloseProject, CloseWindow, RevokeTrust};
+use crate::windows::{CloseProject, CloseWindow, RevokeTrust, ToggleTerminal};
 use dock_sizes::DockSizes;
 use layout::{DockSide, ToolWindowLayout};
 use tool_window::ToolWindow;
@@ -56,10 +58,11 @@ pub struct Workbench {
     sizes: DockSizes,
     file_tree: Entity<FileTree>,
     editor: Entity<EditorTabs>,
+    terminal: Entity<TerminalTabs>,
     git: GitIntegration,
     /// 信頼したプロジェクトでだけ持つ。
     language_servers: Option<LanguageIntegration>,
-    _subscriptions: [Subscription; 3],
+    _subscriptions: [Subscription; 4],
 }
 
 struct LanguageIntegration {
@@ -134,6 +137,19 @@ impl Workbench {
                 EditorTabsEvent::Closed(editor) => servers.close_document(editor),
             });
         });
+        // ターミナルは、制限モードでも使える（利用者自身のシェルを動かすだけなので）。
+        let terminal = cx.new(|cx| TerminalTabs::new(Program::login_shell(), root.clone(), cx));
+        let terminal_events = cx.subscribe_in(
+            &terminal,
+            window,
+            |this, _, event: &TerminalTabsEvent, window, cx| match event {
+                TerminalTabsEvent::Emptied => {
+                    if this.layout.is_open(ToolWindow::Terminal) {
+                        this.toggle_tool(ToolWindow::Terminal, window, cx);
+                    }
+                }
+            },
+        );
         // ウィンドウの閉じるボタン。未保存の変更があれば、確かめてから閉じる。
         let this = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
@@ -149,13 +165,14 @@ impl Workbench {
             sizes: DockSizes::new(window.rem_size()),
             file_tree,
             editor,
+            terminal,
             git: if trusted {
                 GitIntegration::Discovering
             } else {
                 GitIntegration::Restricted
             },
             language_servers: None,
-            _subscriptions: [activation, open_file, editor_events],
+            _subscriptions: [activation, open_file, editor_events, terminal_events],
         }
     }
 
@@ -551,9 +568,8 @@ impl Workbench {
                     .toggled(open)
                     .tooltip(tool.title())
                     .tooltip_placement(tooltip_placement)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.layout.toggle(tool);
-                        cx.notify();
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.toggle_tool(tool, window, cx);
                     })),
             )
             .into_any_element()
@@ -626,10 +642,37 @@ impl Workbench {
                     .child("このプロジェクトは Git のリポジトリではありません")
                     .into_any_element(),
             },
-            ToolWindow::Notifications | ToolWindow::Terminal | ToolWindow::Problems => {
+            ToolWindow::Terminal => self.terminal.clone().into_any_element(),
+            ToolWindow::Notifications | ToolWindow::Problems => {
                 tool.render_sample(cx).into_any_element()
             }
         }
+    }
+
+    /// ツールウィンドウを開閉する。ターミナルを開いたらフォーカスを移し、フォーカスのあった
+    /// ターミナルを閉じたらフォーカスをウィンドウに戻す（戻さないと、ウィンドウのキーが届かない）。
+    fn toggle_tool(&mut self, tool: ToolWindow, window: &mut Window, cx: &mut Context<Self>) {
+        let terminal_had_focus = self.terminal.read(cx).contains_focus(window, cx);
+        self.layout.toggle(tool);
+        if self.layout.is_open(ToolWindow::Terminal) {
+            if tool == ToolWindow::Terminal {
+                self.terminal
+                    .update(cx, |terminal, cx| terminal.focus_terminal(window, cx));
+            }
+        } else if terminal_had_focus {
+            self.focus_handle.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn toggle_terminal(&mut self, _: &ToggleTerminal, window: &mut Window, cx: &mut Context<Self>) {
+        let open = self.layout.is_open(ToolWindow::Terminal);
+        if open && !self.terminal.read(cx).contains_focus(window, cx) {
+            self.terminal
+                .update(cx, |terminal, cx| terminal.focus_terminal(window, cx));
+            return;
+        }
+        self.toggle_tool(ToolWindow::Terminal, window, cx);
     }
 
     /// 開いていれば `side` のペインの幅、閉じていれば 0。
@@ -736,6 +779,7 @@ impl Render for Workbench {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .on_action(cx.listener(Self::revoke_trust))
+            .on_action(cx.listener(Self::toggle_terminal))
             .child(self.render_title_bar(cx))
             .children(self.render_restricted_banner(cx))
             .child(body)
@@ -1179,6 +1223,8 @@ mod tests {
         cx.update(gpui_kit::init);
         cx.update(crate::file_tree::init);
         cx.update(crate::editor_tabs::init);
+        cx.update(crate::terminal::init);
+        cx.update(crate::terminal_tabs::init);
         cx.update(|cx| crate::recent_projects::RecentProjectsStore::init_with_file(None, cx));
         cx.update(|cx| TrustStore::init_with_file(None, cx));
         cx.update(crate::windows::init);
@@ -1255,6 +1301,55 @@ mod tests {
     ) -> Option<Vec<String>> {
         cx.run_until_parked();
         (!cx.update(|cx| cx.windows()).is_empty()).then(|| tab_names(cx, workbench))
+    }
+
+    fn terminal_state(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        workbench: &Entity<Workbench>,
+    ) -> (bool, bool) {
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            let workbench = workbench.read(cx);
+            (
+                workbench.layout.is_open(ToolWindow::Terminal),
+                workbench.terminal.read(cx).contains_focus(window, cx),
+            )
+        })
+        .unwrap()
+    }
+
+    #[gpui_kit::test]
+    fn toggle_terminal_opens_and_focuses_it_then_close_keys_follow_the_focus(
+        cx: &mut TestAppContext,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let (handle, workbench) = open_project_window(cx, temp.path());
+        open_two_files(cx, handle, &workbench, temp.path());
+        assert_eq!(terminal_state(cx, handle, &workbench), (false, false));
+
+        // 開いて、ターミナルにフォーカスを移す。
+        cx.simulate_keystrokes(handle, "alt-f12");
+        assert_eq!(terminal_state(cx, handle, &workbench), (true, true));
+
+        // ターミナルの中では、閉じるキーはターミナルのタブに効く。最後のタブが閉じたら
+        // パネルも閉じる。エディタのタブは残る。
+        cx.simulate_keystrokes(handle, CLOSE_KEY);
+        assert_eq!(terminal_state(cx, handle, &workbench), (false, false));
+        assert_eq!(tab_names(cx, &workbench), ["a.txt", "b.txt"]);
+
+        // フォーカスはウィンドウに戻るので、次の閉じるキーはエディタのタブに効く。
+        cx.simulate_keystrokes(handle, CLOSE_KEY);
+        assert_eq!(
+            remaining_tabs(cx, &workbench),
+            Some(vec!["a.txt".to_owned()])
+        );
+
+        // 開いてフォーカスのあるターミナルは、同じキーで閉じる。
+        cx.simulate_keystrokes(handle, "alt-f12");
+        assert_eq!(terminal_state(cx, handle, &workbench), (true, true));
+        cx.simulate_keystrokes(handle, "alt-f12");
+        assert_eq!(terminal_state(cx, handle, &workbench), (false, false));
     }
 
     #[gpui_kit::test]

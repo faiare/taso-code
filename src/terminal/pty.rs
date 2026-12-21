@@ -1,0 +1,348 @@
+//! 疑似端末（PTY）を開いてシェルを起動し、その入出力をつなぐ。
+//!
+//! 読み書きは子プロセスを待って止まりうるので、それぞれ専用のスレッドで行う。読んだ出力は
+//! 有限のチャネルで渡し、受け手が追いつかなければ読むのを待つ（`yes` などでメモリを食わない）。
+
+use std::ffi::OsString;
+use std::fs::File;
+use std::io::{self, Read as _, Write as _};
+use std::os::fd::OwnedFd;
+use std::os::unix::process::CommandExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+
+use futures::SinkExt as _;
+use futures::channel::mpsc as async_mpsc;
+use rustix::fs::{Mode, OFlags};
+use rustix::process::{Pid, Signal};
+use rustix::pty::OpenptFlags;
+use rustix::termios::Winsize;
+
+/// 一度に読む大きさ。
+const READ_CHUNK: usize = 64 * 1024;
+/// 受け手に渡していない出力を、いくつまで溜めるか。
+const PENDING_CHUNKS: usize = 16;
+
+/// ターミナルの大きさ。行・列の数と、画面のピクセル数（画像を扱うプログラムが使う）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PtySize {
+    pub cols: u16,
+    pub rows: u16,
+    pub width_px: u16,
+    pub height_px: u16,
+}
+
+impl From<PtySize> for Winsize {
+    fn from(size: PtySize) -> Self {
+        Self {
+            ws_row: size.rows,
+            ws_col: size.cols,
+            ws_xpixel: size.width_px,
+            ws_ypixel: size.height_px,
+        }
+    }
+}
+
+/// 起動するプログラム。
+#[derive(Clone, Debug)]
+pub struct Program {
+    pub path: PathBuf,
+    /// プログラムに見せる自分の名前（`argv[0]`）。`-` で始めるとシェルはログインシェルになる。
+    pub arg0: OsString,
+    pub args: Vec<OsString>,
+}
+
+impl Program {
+    /// 利用者のログインシェル。`$SHELL`（GUI から起動しても launchd が入れる）がなければ、
+    /// OS の既定のシェル。
+    pub fn login_shell() -> Self {
+        let path = std::env::var_os("SHELL")
+            .filter(|shell| !shell.is_empty())
+            .map_or_else(|| PathBuf::from(default_shell()), PathBuf::from);
+        let name = path
+            .file_name()
+            .map_or_else(|| OsString::from("sh"), ToOwned::to_owned);
+        let mut arg0 = OsString::from("-");
+        arg0.push(name);
+        Self {
+            path,
+            arg0,
+            args: Vec::new(),
+        }
+    }
+}
+
+fn default_shell() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "/bin/zsh"
+    } else {
+        "/bin/sh"
+    }
+}
+
+/// 起動したプログラムと、その PTY。落とすと、プログラムに SIGHUP を送る。
+pub struct Pty {
+    master: File,
+    pid: Pid,
+    /// 書き込みのスレッドへ渡す。落とすとスレッドが終わる。
+    input: mpsc::Sender<Vec<u8>>,
+}
+
+impl Pty {
+    /// `program` を `cwd` で、`size` の PTY につないで起動する。返す受け手には、プログラムの
+    /// 出力が届く。プログラムが終わる（PTY の相手側がすべて閉じる）と、受け手は終わる。
+    pub fn spawn(
+        program: &Program,
+        cwd: &Path,
+        size: PtySize,
+    ) -> io::Result<(Self, async_mpsc::Receiver<Vec<u8>>)> {
+        let master = rustix::pty::openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY)?;
+        rustix::pty::grantpt(&master)?;
+        rustix::pty::unlockpt(&master)?;
+        let name = rustix::pty::ptsname(&master, Vec::new())?;
+        // 親の手元に残す fd は、子に引き継がせない。
+        set_cloexec(&master)?;
+        let slave = rustix::fs::open(
+            name.as_c_str(),
+            OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        // macOS では、相手側を開く前のマスターには大きさを設定できない。
+        rustix::termios::tcsetwinsize(&slave, size.into())?;
+
+        let mut command = Command::new(&program.path);
+        command
+            .arg0(&program.arg0)
+            .args(&program.args)
+            .current_dir(cwd)
+            .stdin(Stdio::from(slave.try_clone()?))
+            .stdout(Stdio::from(slave.try_clone()?))
+            .stderr(Stdio::from(slave));
+        set_environment(&mut command);
+        // 子を新しいセッションのリーダーにし、PTY をその制御端末にする。これがないと、シェルの
+        // ジョブ制御（Ctrl+C・Ctrl+Z）が効かない。
+        #[expect(
+            unsafe_code,
+            reason = "fork と exec の間で、制御端末を結びつける（標準ライブラリに方法がない）"
+        )]
+        // SAFETY: `pre_exec` の中では、async-signal-safe なシステムコール（setsid・ioctl）
+        // だけを呼ぶ。メモリの確保もロックもしない。
+        unsafe {
+            command.pre_exec(|| {
+                rustix::process::setsid()?;
+                rustix::process::ioctl_tiocsctty(rustix::stdio::stdin())?;
+                Ok(())
+            });
+        }
+        let mut child = command.spawn()?;
+        // `Command` が持っていた子の側の fd は、ここで閉じる（`command` を落とす）。開いたままだと、
+        // 子が終わっても読み手が終わりに気づかない。
+        drop(command);
+        let pid = Pid::from_child(&child);
+
+        let master = File::from(master);
+        let (output_tx, output_rx) = async_mpsc::channel(PENDING_CHUNKS);
+        let reader = master.try_clone()?;
+        thread::Builder::new()
+            .name("pty-reader".into())
+            .spawn(move || {
+                read_output(reader, output_tx);
+                // 終わった子を回収する（ゾンビを残さない）。
+                child.wait().ok();
+            })?;
+
+        let (input_tx, input_rx) = mpsc::channel::<Vec<u8>>();
+        let mut writer = master.try_clone()?;
+        thread::Builder::new()
+            .name("pty-writer".into())
+            .spawn(move || {
+                for bytes in input_rx {
+                    if writer.write_all(&bytes).is_err() {
+                        break;
+                    }
+                }
+            })?;
+
+        Ok((
+            Self {
+                master,
+                pid,
+                input: input_tx,
+            },
+            output_rx,
+        ))
+    }
+
+    /// プログラムに入力を送る。待たずに返る。
+    pub fn write(&self, bytes: &[u8]) {
+        if !bytes.is_empty() {
+            // 書き込みのスレッドが終わっているのは、プログラムが終わったとき。送れなくてよい。
+            self.input.send(bytes.to_vec()).ok();
+        }
+    }
+
+    /// 大きさを変える。プログラムには SIGWINCH が届く。
+    pub fn resize(&self, size: PtySize) -> io::Result<()> {
+        rustix::termios::tcsetwinsize(&self.master, size.into())?;
+        Ok(())
+    }
+}
+
+impl Drop for Pty {
+    fn drop(&mut self) {
+        // シェルはセッションとプロセスグループのリーダーなので、そのグループに送る。シェルは
+        // 終わるときに、自分のジョブにも SIGHUP を送る。
+        rustix::process::kill_process_group(self.pid, Signal::HUP).ok();
+    }
+}
+
+fn set_cloexec(fd: &OwnedFd) -> io::Result<()> {
+    let flags = rustix::io::fcntl_getfd(fd)?;
+    rustix::io::fcntl_setfd(fd, flags | rustix::io::FdFlags::CLOEXEC)?;
+    Ok(())
+}
+
+/// ターミナルの種類を知らせる。GUI から起動すると文字コードの設定（ロケール）がないことが
+/// あり、そのままだとシェルが日本語を扱えないので、そのときだけ UTF-8 を指定する。
+fn set_environment(command: &mut Command) {
+    command
+        .env("TERM", super::TERM)
+        .env("COLORTERM", "truecolor")
+        .env("TERM_PROGRAM", env!("CARGO_PKG_NAME"))
+        .env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
+    let has_locale = ["LC_ALL", "LC_CTYPE", "LANG"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+    if !has_locale {
+        let ctype = if cfg!(target_os = "macos") {
+            "UTF-8"
+        } else {
+            "C.UTF-8"
+        };
+        command.env("LC_CTYPE", ctype);
+    }
+}
+
+/// PTY の出力を、終わるまで読んで `output` に渡す。受け手がいなくなっても終わる。
+fn read_output(mut master: File, mut output: async_mpsc::Sender<Vec<u8>>) {
+    let mut buffer = vec![0; READ_CHUNK];
+    loop {
+        match master.read(&mut buffer) {
+            // 子の側がすべて閉じると、Linux は EIO を、macOS は 0 を返す。
+            Ok(0) => break,
+            Ok(len) => {
+                if futures::executor::block_on(output.send(buffer[..len].to_vec())).is_err() {
+                    break;
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use futures::StreamExt as _;
+
+    use super::{Program, Pty, PtySize};
+
+    const SIZE: PtySize = PtySize {
+        cols: 80,
+        rows: 24,
+        width_px: 640,
+        height_px: 384,
+    };
+
+    fn sh(script: &str) -> Program {
+        Program {
+            path: "/bin/sh".into(),
+            arg0: "sh".into(),
+            args: vec!["-c".into(), script.into()],
+        }
+    }
+
+    /// プログラムが終わるまでの出力。
+    fn output_of(program: &Program, input: &[u8]) -> String {
+        let cwd = tempfile::tempdir().unwrap();
+        let (pty, mut output) = Pty::spawn(program, cwd.path(), SIZE).unwrap();
+        pty.write(input);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut bytes = Vec::new();
+        futures::executor::block_on(async {
+            while let Some(chunk) = output.next().await {
+                bytes.extend(chunk);
+                assert!(Instant::now() < deadline, "the program did not finish");
+            }
+        });
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn runs_the_program_in_the_directory_with_a_terminal() {
+        let output = output_of(&sh("pwd -P; echo \"$TERM\"; test -t 0 && echo tty"), b"");
+        let lines: Vec<&str> = output.lines().map(str::trim_end).collect();
+        assert!(lines[0].starts_with('/'), "{output:?}");
+        assert_eq!(lines[1..], [super::super::TERM, "tty"], "{output:?}");
+    }
+
+    #[test]
+    fn the_terminal_is_the_controlling_terminal_of_a_new_session() {
+        // 制御端末がなければ `/dev/tty` を開けない。
+        let output = output_of(&sh("echo ok > /dev/tty"), b"");
+        assert_eq!(output.trim_end(), "ok");
+    }
+
+    #[test]
+    fn input_reaches_the_program() {
+        let output = output_of(&sh("read line; echo \"got:$line\""), b"hello\n");
+        assert!(output.contains("got:hello"), "{output:?}");
+    }
+
+    #[test]
+    fn reports_the_size() {
+        let output = output_of(&sh("stty size"), b"");
+        assert_eq!(output.trim_end(), "24 80");
+    }
+
+    #[test]
+    fn resizing_reaches_the_program() {
+        let cwd = tempfile::tempdir().unwrap();
+        let (pty, mut output) =
+            Pty::spawn(&sh("echo ready; read line; stty size"), cwd.path(), SIZE).unwrap();
+        let mut bytes = Vec::new();
+        futures::executor::block_on(async {
+            bytes.extend(output.next().await.unwrap());
+            pty.resize(PtySize {
+                cols: 100,
+                rows: 30,
+                ..SIZE
+            })
+            .unwrap();
+            pty.write(b"\n");
+            while let Some(chunk) = output.next().await {
+                bytes.extend(chunk);
+            }
+        });
+        let output = String::from_utf8(bytes).unwrap();
+        assert!(output.trim_end().ends_with("30 100"), "{output:?}");
+    }
+
+    #[test]
+    fn dropping_the_pty_hangs_up_the_program() {
+        let cwd = tempfile::tempdir().unwrap();
+        let (pty, mut output) = Pty::spawn(&sh("echo ready; sleep 30"), cwd.path(), SIZE).unwrap();
+        let started = Instant::now();
+        futures::executor::block_on(async {
+            assert!(output.next().await.is_some());
+            drop(pty);
+            // 子が終わると、出力の受け手も終わる。
+            while output.next().await.is_some() {}
+        });
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+}

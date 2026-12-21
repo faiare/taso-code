@@ -1,6 +1,6 @@
 //! 中央のペイン。開いたファイルをタブに並べ、前面のタブをエディタで編集する。
 
-mod tabs;
+mod revision;
 
 use std::path::{Path, PathBuf};
 
@@ -18,8 +18,9 @@ use gpui_kit::{
 };
 
 use crate::document;
+use crate::tabs::Tabs;
 use crate::unsaved_dialog;
-use tabs::{Revision, Tabs};
+use revision::Revision;
 
 actions!(
     editor_tabs,
@@ -27,23 +28,30 @@ actions!(
         /// 前面のファイルを保存する。
         Save,
         /// 前面のタブを閉じる。
-        CloseTab
+        CloseTab,
+        /// 右のタブを前面に出す。
+        NextTab,
+        /// 左のタブを前面に出す。
+        PreviousTab
     ]
 );
 
 const CONTEXT: &str = "EditorTabs";
 
 pub fn init(cx: &mut App) {
-    let (save, close) = if cfg!(target_os = "macos") {
-        ("cmd-s", "cmd-w")
+    let (save, close, next, previous) = if cfg!(target_os = "macos") {
+        ("cmd-s", "cmd-w", "cmd-shift-]", "cmd-shift-[")
     } else {
-        ("ctrl-s", "ctrl-w")
+        ("ctrl-s", "ctrl-w", "ctrl-pagedown", "ctrl-pageup")
     };
     // エディタにフォーカスがある間は、ウィンドウではなくタブを閉じる。プロジェクトの
     // ウィンドウのほかの場所でも同じにする（`windows::init` が `Workbench` に割り当てる）。
     cx.bind_keys([
         KeyBinding::new(save, Save, Some(CONTEXT)),
         KeyBinding::new(close, CloseTab, Some(CONTEXT)),
+        // ターミナルのタブと同じキー。フォーカスのある側のタブに効く。
+        KeyBinding::new(next, NextTab, Some(CONTEXT)),
+        KeyBinding::new(previous, PreviousTab, Some(CONTEXT)),
     ]);
 }
 
@@ -209,6 +217,14 @@ impl EditorTabs {
             file.state.update(cx, |state, cx| state.focus(window, cx));
         }
         cx.notify();
+    }
+
+    /// 前面のタブを `step` だけ右（負なら左）へ移す。端では反対の端へ回る。
+    fn cycle(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
+        self.tabs.activate_by(step);
+        if let Some(ix) = self.tabs.active() {
+            self.activate(ix, window, cx);
+        }
     }
 
     /// 未保存の変更があるファイルの数。
@@ -425,6 +441,10 @@ impl Render for EditorTabs {
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::save))
             .on_action(cx.listener(Self::close_tab))
+            .on_action(cx.listener(|this, _: &NextTab, window, cx| this.cycle(1, window, cx)))
+            .on_action(cx.listener(|this, _: &PreviousTab, window, cx| {
+                this.cycle(-1, window, cx);
+            }))
             .size_full();
         let Some(active) = self.tabs.active_item() else {
             return content

@@ -11,6 +11,9 @@ mod git_menus;
 mod git_state;
 mod lsp;
 mod recent_projects;
+mod tabs;
+mod terminal;
+mod terminal_tabs;
 mod trust;
 mod unsaved_dialog;
 mod welcome;
@@ -37,6 +40,8 @@ fn main() -> ExitCode {
             gpui_kit::init(cx);
             file_tree::init(cx);
             editor_tabs::init(cx);
+            terminal::init(cx);
+            terminal_tabs::init(cx);
             git_log::init(cx);
             RecentProjectsStore::init(cx);
             TrustStore::init(cx);
