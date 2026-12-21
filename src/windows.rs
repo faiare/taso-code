@@ -299,8 +299,16 @@ fn open_project_window(root: PathBuf, cx: &mut App) -> Task<anyhow::Result<()>> 
             .workbenches
             .insert(id, workbench.downgrade());
         // 動かす・大きさを変える・フルスクリーンにするたびに覚える。
+        // ほかのディスプレイへ移ったときは、移動の知らせの時点では `Window::display` がまだ
+        // 前のディスプレイを指していることがある（知らせの順は決まっていない）。ディスプレイが
+        // 変わった知らせでも覚え直す。
         workbench.update(cx, |_, cx| {
+            let bounds_root = root.clone();
             cx.observe_window_bounds(window, move |_, window, cx| {
+                record_window_state(bounds_root.clone(), window, cx);
+            })
+            .detach();
+            cx.observe_window_display(window, move |_, window, cx| {
                 record_window_state(root.clone(), window, cx);
             })
             .detach();
