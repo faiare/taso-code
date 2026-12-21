@@ -1227,6 +1227,7 @@ mod tests {
         cx.update(crate::terminal_tabs::init);
         cx.update(|cx| crate::recent_projects::RecentProjectsStore::init_with_file(None, cx));
         cx.update(|cx| TrustStore::init_with_file(None, cx));
+        cx.update(|cx| crate::window_state::WindowStateStore::init_with_file(None, cx));
         cx.update(crate::windows::init);
         // 信頼の確認ダイアログが開いていると、キーはダイアログが受ける。
         cx.update(|cx| TrustStore::trust(root.clone(), cx));
