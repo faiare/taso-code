@@ -1,0 +1,182 @@
+//! ウェルカム画面。プロジェクトを開く入口と、最近開いたプロジェクトの一覧を出す。
+
+use std::path::{Path, PathBuf};
+
+use gpui_kit::component::button::Button;
+use gpui_kit::component::list::ListItem;
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::{ActiveTheme as _, StyledExt as _, v_flex};
+use gpui_kit::{
+    AnyElement, Context, ElementId, FocusHandle, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, Window, div,
+    prelude::FluentBuilder as _, rems,
+};
+
+use crate::recent_projects::{RecentProjectsStore, home_dir};
+use crate::windows::{self, CloseWindow};
+
+pub struct Welcome {
+    focus_handle: FocusHandle,
+    /// 直前に開けなかったプロジェクトの知らせ。
+    error: Option<SharedString>,
+    home: Option<PathBuf>,
+}
+
+impl Welcome {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // ウィンドウのアクション（閉じるなど）は、フォーカスがこのビューの中にあるときに届く。
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window, cx);
+        Self {
+            focus_handle,
+            error: None,
+            home: home_dir(),
+        }
+    }
+
+    /// 最近のプロジェクトを開く。開けなければ一覧から外して知らせる。
+    fn open_recent(&mut self, root: &Path, cx: &mut Context<Self>) {
+        self.error = match windows::open_project(root, cx) {
+            Ok(()) => None,
+            Err(error) => {
+                RecentProjectsStore::remove(root, cx);
+                Some(
+                    format!(
+                        "{} を開けません（{error}）。最近のプロジェクトから外しました",
+                        display_path(root, self.home.as_deref())
+                    )
+                    .into(),
+                )
+            }
+        };
+        cx.notify();
+    }
+
+    fn render_recent(&self, cx: &mut Context<Self>) -> AnyElement {
+        let recent = RecentProjectsStore::recent(cx).paths().to_vec();
+        if recent.is_empty() {
+            return div()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(
+                    "最近開いたプロジェクトはありません。「開く…」でディレクトリを選んでください",
+                )
+                .into_any_element();
+        }
+        let rows: Vec<_> = recent
+            .into_iter()
+            .map(|root| self.render_row(root, cx))
+            .collect();
+        div()
+            .id("recent-projects")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scrollbar()
+            .child(v_flex().gap_0p5().children(rows))
+            .into_any_element()
+    }
+
+    fn render_row(&self, root: PathBuf, cx: &mut Context<Self>) -> ListItem {
+        let name: SharedString = root
+            .file_name()
+            .map_or_else(
+                || root.display().to_string(),
+                |name| name.to_string_lossy().into_owned(),
+            )
+            .into();
+        let path: SharedString = display_path(&root, self.home.as_deref()).into();
+        ListItem::new(ElementId::Name(root.to_string_lossy().into_owned().into()))
+            .w_full()
+            .py_1()
+            .px_2()
+            .rounded_md()
+            .accessibility_label(format!("{name} {path}"))
+            .child(
+                v_flex()
+                    .min_w_0()
+                    .child(div().text_sm().font_medium().truncate().child(name))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .truncate()
+                            .child(path),
+                    ),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| this.open_recent(&root, cx)))
+    }
+}
+
+impl Render for Welcome {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .track_focus(&self.focus_handle)
+            .on_action(|_: &CloseWindow, window, _| window.remove_window())
+            .size_full()
+            .items_center()
+            .p_8()
+            .gap_6()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .child(div().text_xl().font_semibold().child("Kanata IDE"))
+            .child(
+                Button::new("open-project")
+                    .label("開く…")
+                    .tooltip("ディレクトリを選んでプロジェクトとして開く")
+                    .on_click(|_, _, cx| windows::prompt_for_project(cx)),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(rems(36.))
+                    .flex_1()
+                    .min_h_0()
+                    .gap_2()
+                    .when_some(self.error.clone(), |this, error| {
+                        this.child(
+                            div()
+                                .id("open-error")
+                                .text_sm()
+                                .text_color(cx.theme().danger)
+                                .child(error),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("最近のプロジェクト"),
+                    )
+                    .child(self.render_recent(cx)),
+            )
+    }
+}
+
+/// 一覧に出すパス。ホームディレクトリの下なら `~` で始める。
+fn display_path(path: &Path, home: Option<&Path>) -> String {
+    match home.and_then(|home| path.strip_prefix(home).ok()) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
+        Some(rest) => format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display()),
+        None => path.display().to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::display_path;
+
+    #[test]
+    fn display_path_abbreviates_the_home_directory() {
+        let home = Some(Path::new("/Users/me"));
+        assert_eq!(
+            display_path(Path::new("/Users/me/src/app"), home),
+            "~/src/app"
+        );
+        assert_eq!(display_path(Path::new("/Users/me"), home), "~");
+        assert_eq!(display_path(Path::new("/Users/meme"), home), "/Users/meme");
+        assert_eq!(display_path(Path::new("/opt/app"), None), "/opt/app");
+    }
+}
