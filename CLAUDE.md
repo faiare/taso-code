@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## プロジェクトの現状と目標
 
-- 現状: `gpui-kit`（GPUI と UI コンポーネント集 `gpui-component` をまとめたクレート）で作った、JetBrains 系 IDE に倣う画面の骨組みだけがある（左右のアイコンストリップ、左・中央・右のペイン、下パネル）。ツールウィンドウの中身はサンプル。Rust edition 2024。
+- 現状: `gpui-kit`（GPUI と UI コンポーネント集 `gpui-component` をまとめたクレート）で作った、JetBrains 系 IDE に倣う画面の骨組み（左右のアイコンストリップ、左・中央・右のペイン、下パネル）と、プロジェクトのツールウィンドウのファイルツリーがある。ほかのツールウィンドウの中身はサンプル。Rust edition 2024。
 - 目標: GPUI ベースの超軽量 IDE。予定している主要機能は次の 3 つ。
   - ファイルツリー
   - Git ツリー（変更ファイル・ステータスの表示）
@@ -15,7 +15,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ```sh
 cargo build                 # ビルド
-cargo run                   # 起動
+cargo run                   # 起動（作業ディレクトリをプロジェクトとして開く）
+cargo run -- <ディレクトリ>   # 指定したディレクトリをプロジェクトとして開く
 cargo test                  # 全テスト
 cargo test <名前の一部>      # 名前でテストを絞り込んで実行
 cargo clippy --all-targets --all-features -- -D warnings  # lint（警告もエラー扱い）
@@ -24,7 +25,7 @@ cargo fmt                   # 整形
 
 - macOS でビルドするには、Xcode 本体と Metal Toolchain（`xcodebuild -downloadComponent MetalToolchain`）が要る。GPUI がビルド時に Metal のシェーダーをコンパイルするため。
 - GPUI は `gpui-kit` 経由でだけ使う（`gpui`・`gpui_platform` を直接依存に加えず、`gpui_kit::*` から import する）。`gpui-kit` は既定フィーチャーを切り、`gpui-pre`・`component`・`assets` だけを有効にしている。`x11`・`web-threads` は Linux・wasm 向けなので入れていない。
-- 起動時は `gpui_kit::application().with_assets(gpui_kit::assets::Assets)` → `gpui_kit::init` → `gpui_kit::open_window` の順に呼ぶ。`Assets` がないとコンポーネントのアイコンが描かれず、`open_window` を使わないと `gpui-component` が要るルートビューが入らない。
+- 起動時は `gpui_kit::application().with_assets(assets::Assets)` → `gpui_kit::init` → `file_tree::init` → `gpui_kit::open_window` の順に呼ぶ。アセットがないとアイコンが描かれず、`open_window` を使わないと `gpui-component` が要るルートビューが入らない。
 - テストは `test-support` を足した `gpui-kit` の dev-dependency で書く。dev-dependency のバージョンとフィーチャーは、通常の依存と揃える。
 - 起動中のアプリを操作・撮影するときは、`driver` フィーチャーを付けて gpui-kit の driver を使う（`GPUI_KIT_DRIVER=stdin cargo run --features driver < 手順のファイル`）。driver の `drag` コマンドではペインの境界がつかめないので、境界は `move`・`down`・`move`・`up` に分けて動かす。
 - lint の設定は `Cargo.toml` の `[lints]`（clippy は `pedantic` まで有効）、整形の設定は `rustfmt.toml` に置く。
@@ -44,8 +45,13 @@ cargo fmt                   # 整形
   - `workbench/layout.rs`: どのツールウィンドウをどの辺（左・右・下）に置き、どれを開いているか。1 つの辺で開けるのは 1 つだけ。
   - `workbench/dock_sizes.rs`: ペインの幅・下パネルの高さ。閉じている間も値を残し、中央のエディタの最小の大きさを残すように丸める。
 - ペインの開閉とリサイズは自前の状態と単独の `resize_handle` で行う。`ResizablePanelGroup` の `visible(false)` は、最初の描画で隠れていたパネルの既定サイズを捨てるので使わない。
-- ツールウィンドウは `workbench/tool_window.rs` の `ToolWindow` に列挙する。機能を実装するときは、そのバリアントのサンプルの中身を置き換える。
-- アイコンは gpui-kit の既定の `Assets` に入っている `gpui_kit::component::IconName` だけを使う。それ以外の Lucide アイコンを使うには、自前の `AssetSource` を足す必要がある（バイナリが増える）。
+- ツールウィンドウは `workbench/tool_window.rs` の `ToolWindow` に列挙し、中身は `Workbench::render_tool_content` で振り分ける。機能を実装するときは、そのバリアントのサンプル（`render_sample`）を置き換える。
+- `src/file_tree.rs` の `FileTree` がファイルツリー。巨大なディレクトリ（`node_modules` など）でもリソースを食わないよう、次を崩さない。
+  - ディレクトリは展開したときに直下の 1 階層だけを、バックグラウンドで読む（`file_tree/listing.rs`）。再帰的に走査しない。エントリの種類は readdir の結果で決め、stat するのはシンボリックリンクだけにする。
+  - 1 つのディレクトリから持つエントリは `ENTRY_LIMIT` 件まで。超えた分は件数だけを数えて行に出す。
+  - 行のモデル（`file_tree/rows.rs`）は見えている行だけを持つ。折りたたんだディレクトリの子は捨て、次に展開したときに読み直す。
+  - 行は `uniform_list` で、画面に入っている分だけを描く。
+- アイコンは `src/assets.rs` の `Assets` に入っているものだけを使う。gpui-kit の既定のアイコン（`gpui_kit::component::IconName`）に、`icon_assets!` で選んだ Lucide のアイコンを足している。ほかのアイコンを使うときは、そのリストに足す（1 つごとにバイナリが増える）。全アイコンを埋め込む `AllAssets` は使わない。
 
 ## CLAUDE.md・ルールの運用
 
