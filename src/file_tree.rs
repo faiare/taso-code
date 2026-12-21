@@ -16,8 +16,9 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex};
 use gpui_kit::{
     App, AppContext as _, Context, ElementId, FocusHandle, Focusable, InteractiveElement as _,
-    IntoElement, KeyBinding, ParentElement as _, Render, ScrollStrategy, SharedString, Styled as _,
-    UniformListScrollHandle, Window, actions, div, px, uniform_list,
+    IntoElement, KeyBinding, ParentElement as _, Render, Role, ScrollStrategy, SharedString,
+    StatefulInteractiveElement, Styled as _, UniformListScrollHandle, Window, actions, div, px,
+    uniform_list,
 };
 
 use file_icon::{directory_icon, file_icon};
@@ -146,25 +147,21 @@ impl FileTree {
 
     fn render_row(&self, ix: usize, row: &Row, cx: &mut Context<Self>) -> ListItem {
         let muted = cx.theme().muted_foreground;
-        let (id, chevron, icon, label): (SharedString, _, _, SharedString) = match row.kind() {
+        // `expanded` はディレクトリだけが持つ。
+        let (id, expanded, icon, label): (SharedString, _, _, SharedString) = match row.kind() {
             RowKind::Directory { path, name, state } => {
                 let expanded = *state != DirState::Collapsed;
-                let chevron = if expanded {
-                    IconName::ChevronDown
-                } else {
-                    IconName::ChevronRight
-                };
                 (
                     path.to_string_lossy().into_owned().into(),
-                    Some(chevron),
-                    Some(Icon::new(directory_icon(expanded))),
+                    Some(expanded),
+                    Some(directory_icon(expanded)),
                     name.clone(),
                 )
             }
             RowKind::File { path, name } => (
                 path.to_string_lossy().into_owned().into(),
                 None,
-                Some(Icon::new(file_icon(name))),
+                Some(file_icon(name)),
                 name.clone(),
             ),
             RowKind::Omitted { dir, count } => (
@@ -180,11 +177,20 @@ impl FileTree {
                 format!("読み込めません: {message}").into(),
             ),
         };
+        let selected = self.rows.selected() == Some(ix);
+        let chevron = expanded.map(|expanded| {
+            if expanded {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            }
+        });
         // 余白は gpui-component の ListItem の既定（左右 px_3）を、字下げに置き換える。
         #[allow(clippy::cast_precision_loss)]
         let indent = px(8. + INDENT * row.depth() as f32);
 
-        ListItem::new(ElementId::Name(id))
+        let item = ListItem::new(ElementId::Name(id))
+            .w_full()
             .h_6()
             .py_0()
             .pl(indent)
@@ -193,7 +199,10 @@ impl FileTree {
             .text_sm()
             // 選べない行（お知らせ）は、クリックを受けず淡く描かれる。
             .disabled(!row.is_selectable())
-            .selected(self.rows.selected() == Some(ix))
+            .selected(selected)
+            .role(Role::TreeItem)
+            .accessibility_label(label.clone())
+            .aria_selected(selected)
             .child(
                 h_flex()
                     .gap_1()
@@ -206,7 +215,11 @@ impl FileTree {
                             .children(chevron.map(|chevron| Icon::new(chevron).xsmall())),
                     )
                     .children(
-                        icon.map(|icon| div().flex_none().child(icon.small().text_color(muted))),
+                        icon.map(|icon| {
+                            div()
+                                .flex_none()
+                                .child(Icon::new(icon).small().text_color(muted))
+                        }),
                     )
                     .child(
                         div()
@@ -215,7 +228,11 @@ impl FileTree {
                             .child(label),
                     ),
             )
-            .on_click(cx.listener(move |this, _, window, cx| this.click_row(ix, window, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| this.click_row(ix, window, cx)));
+        match expanded {
+            Some(expanded) => item.aria_expanded(expanded),
+            None => item,
+        }
     }
 }
 
@@ -229,6 +246,7 @@ impl Render for FileTree {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .id("file-tree")
+            .role(Role::Tree)
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
             .size_full()
