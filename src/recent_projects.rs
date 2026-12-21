@@ -2,10 +2,11 @@
 //!
 //! 一覧は新しい順に並べ、[`LIMIT`] 件までを持つ。保存先は 1 行に 1 つのパスを書いたテキストファイル。
 
-use std::io;
 use std::path::{Path, PathBuf};
 
-use gpui_kit::{App, AppContext as _, Global, Task};
+use gpui_kit::{App, BorrowAppContext as _, Global};
+
+use crate::app_data::{self, SerialWriter};
 
 /// 覚えておくプロジェクトの数。
 const LIMIT: usize = 20;
@@ -18,25 +19,18 @@ pub struct RecentProjects {
 
 impl RecentProjects {
     /// 保存したファイルの中身から読む。空行・重複・上限を超えた分は捨てる。
+    #[cfg(test)]
     fn parse(text: &str) -> Self {
-        let mut recent = Self::default();
-        for line in text.lines().filter(|line| !line.is_empty()) {
-            let path = PathBuf::from(line);
-            if !recent.paths.contains(&path) && recent.paths.len() < LIMIT {
-                recent.paths.push(path);
-            }
-        }
-        recent
+        Self::from_paths(app_data::parse_paths(text))
     }
 
-    /// 保存するファイルの中身。1 行に収まらないパス（UTF-8 でない、改行を含む）は書かない。
+    fn from_paths(mut paths: Vec<PathBuf>) -> Self {
+        paths.truncate(LIMIT);
+        Self { paths }
+    }
+
     fn serialize(&self) -> String {
-        self.paths
-            .iter()
-            .filter_map(|path| path.to_str())
-            .filter(|path| !path.contains(['\n', '\r']))
-            .flat_map(|path| [path, "\n"])
-            .collect()
+        app_data::serialize_paths(&self.paths)
     }
 
     pub fn paths(&self) -> &[PathBuf] {
@@ -59,18 +53,17 @@ impl RecentProjects {
 /// アプリ全体で 1 つの一覧と、その保存先。
 pub struct RecentProjectsStore {
     recent: RecentProjects,
-    /// 保存先。決められない環境（ホームディレクトリが分からないなど）では保存しない。
-    file: Option<PathBuf>,
-    /// 実行中の保存。次の保存はこれを待ってから書き、書く順序を変えない。
-    saving: Option<Task<()>>,
+    writer: SerialWriter,
 }
 
 impl Global for RecentProjectsStore {}
 
+const WHAT: &str = "最近のプロジェクト";
+
 impl RecentProjectsStore {
     /// 既定の保存先から一覧を読み、グローバルに置く。終了時には実行中の保存を待つ。
     pub fn init(cx: &mut App) {
-        Self::init_with_file(default_file(), cx);
+        Self::init_with_file(app_data::default_file("recent-projects"), cx);
     }
 
     /// [`init`](Self::init) の保存先を `file` にしたもの。`None` なら保存しない。
@@ -78,11 +71,10 @@ impl RecentProjectsStore {
         let recent = file.as_deref().map_or_default(load);
         cx.set_global(Self {
             recent,
-            file,
-            saving: None,
+            writer: SerialWriter::new(file, WHAT),
         });
         cx.on_app_quit(|cx| {
-            let saving = cx.global_mut::<Self>().saving.take();
+            let saving = cx.global_mut::<Self>().writer.take_pending();
             async move {
                 if let Some(saving) = saving {
                     saving.await;
@@ -109,85 +101,21 @@ impl RecentProjectsStore {
     }
 
     fn save(cx: &mut App) {
-        let store = cx.global_mut::<Self>();
-        let Some(file) = store.file.clone() else {
-            return;
-        };
-        let text = store.recent.serialize();
-        let previous = store.saving.take();
-        let saving = cx.background_spawn(async move {
-            if let Some(previous) = previous {
-                previous.await;
-            }
-            if let Err(error) = save(&file, &text) {
-                eprintln!(
-                    "最近のプロジェクトを保存できません（{}）: {error}",
-                    file.display()
-                );
-            }
-        });
-        cx.global_mut::<Self>().saving = Some(saving);
+        let text = cx.global::<Self>().recent.serialize();
+        cx.update_global::<Self, _>(|store, cx| store.writer.write(text, cx));
     }
 }
 
 /// `file` から一覧を読む。ファイルがなければ空。
 fn load(file: &Path) -> RecentProjects {
-    match std::fs::read_to_string(file) {
-        Ok(text) => RecentProjects::parse(&text),
-        Err(error) => {
-            if error.kind() != io::ErrorKind::NotFound {
-                eprintln!(
-                    "最近のプロジェクトを読み込めません（{}）: {error}",
-                    file.display()
-                );
-            }
-            RecentProjects::default()
-        }
-    }
-}
-
-/// `text` を `file` に書く。書きかけのファイルが残らないよう、隣に書いてから置き換える。
-fn save(file: &Path, text: &str) -> io::Result<()> {
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let temporary = file.with_extension("tmp");
-    std::fs::write(&temporary, text)?;
-    std::fs::rename(&temporary, file)
-}
-
-/// 一覧を保存するファイル。OS ごとのアプリのデータを置くディレクトリの下。
-fn default_file() -> Option<PathBuf> {
-    let base = if cfg!(target_os = "macos") {
-        home_dir()?.join("Library/Application Support")
-    } else if cfg!(target_os = "windows") {
-        PathBuf::from(std::env::var_os("APPDATA")?)
-    } else {
-        match std::env::var_os("XDG_DATA_HOME") {
-            Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-            _ => home_dir()?.join(".local/share"),
-        }
-    };
-    Some(base.join("kanata-ide").join("recent-projects"))
-}
-
-/// ホームディレクトリ。分からなければ `None`。
-pub fn home_dir() -> Option<PathBuf> {
-    let var = if cfg!(target_os = "windows") {
-        "USERPROFILE"
-    } else {
-        "HOME"
-    };
-    std::env::var_os(var)
-        .filter(|dir| !dir.is_empty())
-        .map(PathBuf::from)
+    RecentProjects::from_paths(app_data::load_paths(file, WHAT))
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::{LIMIT, RecentProjects, load, save};
+    use super::{LIMIT, RecentProjects, load};
 
     fn paths(recent: &RecentProjects) -> Vec<&str> {
         recent
@@ -248,15 +176,6 @@ mod tests {
         let text = recent.serialize();
         assert_eq!(text, "/a\n/b c\n");
         assert_eq!(paths(&RecentProjects::parse(&text)), ["/a", "/b c"]);
-    }
-
-    #[test]
-    fn save_creates_the_directory_and_load_reads_it_back() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("nested/recent-projects");
-        save(&file, "/a\n/b\n").unwrap();
-        assert_eq!(paths(&load(&file)), ["/a", "/b"]);
-        assert!(!file.with_extension("tmp").exists());
     }
 
     #[test]

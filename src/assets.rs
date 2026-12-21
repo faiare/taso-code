@@ -27,6 +27,7 @@ gpui_kit::assets::icon_assets!(
         FileTerminal,
         FileType,
         FileVideoCamera,
+        ShieldAlert,
     ]
 );
 

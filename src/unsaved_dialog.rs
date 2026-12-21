@@ -1,0 +1,56 @@
+//! 未保存の変更を捨てるかもしれない操作（タブ・ウィンドウを閉じる、終了する）の前に出す確認。
+
+use std::rc::Rc;
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
+use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
+use gpui_kit::{App, ParentElement as _, SharedString, Styled as _, Window, div, px};
+
+type Choice = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// 「保存」「保存しない」「キャンセル」を選ばせる。キャンセルなら何もしない。
+pub fn confirm(
+    title: impl Into<SharedString>,
+    message: impl Into<SharedString>,
+    on_save: impl Fn(&mut Window, &mut App) + 'static,
+    on_discard: impl Fn(&mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let title = title.into();
+    let message = message.into();
+    let on_save: Choice = Rc::new(on_save);
+    let on_discard: Choice = Rc::new(on_discard);
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let on_save = on_save.clone();
+        let on_discard = on_discard.clone();
+        dialog
+            .title(title.clone())
+            .w(px(440.))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(message.clone()),
+            )
+            .footer(
+                DialogFooter::new()
+                    .child(DialogClose::new().child(Button::new("cancel").label("キャンセル")))
+                    .child(
+                        Button::new("discard")
+                            .danger()
+                            .label("保存しない")
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                on_discard(window, cx);
+                            }),
+                    )
+                    .child(DialogAction::new().child(Button::new("save").primary().label("保存"))),
+            )
+            .on_ok(move |_, window, cx| {
+                on_save(window, cx);
+                true
+            })
+    });
+}

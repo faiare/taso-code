@@ -14,7 +14,8 @@ use gpui_kit::{
     TestSupportExt as _, Window, div, prelude::FluentBuilder as _, rems,
 };
 
-use crate::recent_projects::{RecentProjectsStore, home_dir};
+use crate::app_data::home_dir;
+use crate::recent_projects::RecentProjectsStore;
 use crate::windows::{self, CloseWindow};
 
 pub struct Welcome {

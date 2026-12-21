@@ -15,10 +15,10 @@ use gpui_kit::component::list::ListItem;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex};
 use gpui_kit::{
-    App, AppContext as _, Context, ElementId, FocusHandle, Focusable, InteractiveElement as _,
-    IntoElement, KeyBinding, ParentElement as _, Render, Role, ScrollStrategy, SharedString,
-    StatefulInteractiveElement, Styled as _, UniformListScrollHandle, Window, actions, div, px,
-    uniform_list,
+    App, AppContext as _, Context, ElementId, EventEmitter, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render, Role,
+    ScrollStrategy, SharedString, StatefulInteractiveElement, Styled as _, UniformListScrollHandle,
+    Window, actions, div, px, uniform_list,
 };
 
 use file_icon::{directory_icon, file_icon};
@@ -53,6 +53,13 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("enter", ToggleSelected, Some(CONTEXT)),
     ]);
 }
+
+/// ファイルの行をクリックするか、選んで Enter を押したときに出す。
+pub enum FileTreeEvent {
+    Open(PathBuf),
+}
+
+impl EventEmitter<FileTreeEvent> for FileTree {}
 
 pub struct FileTree {
     rows: VisibleRows,
@@ -96,8 +103,17 @@ impl FileTree {
     fn click_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_handle.focus(window, cx);
         self.rows.select(ix);
-        let dir = self.rows.toggle(ix);
-        Self::load(dir, cx);
+        self.toggle_or_open(ix, cx);
+    }
+
+    /// ディレクトリなら開閉し、ファイルなら開くよう知らせる。
+    fn toggle_or_open(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if let Some(RowKind::File { path, .. }) = self.rows.row(ix).map(Row::kind) {
+            cx.emit(FileTreeEvent::Open(path.clone()));
+        } else {
+            let dir = self.rows.toggle(ix);
+            Self::load(dir, cx);
+        }
         cx.notify();
     }
 
@@ -126,9 +142,7 @@ impl FileTree {
         let Some(ix) = self.rows.selected() else {
             return;
         };
-        let dir = self.rows.toggle(ix);
-        Self::load(dir, cx);
-        cx.notify();
+        self.toggle_or_open(ix, cx);
     }
 
     fn reveal_selected(&mut self, cx: &mut Context<Self>) {
@@ -271,8 +285,10 @@ impl Render for FileTree {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::fs;
     use std::path::{Path, PathBuf};
+    use std::rc::Rc;
 
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
@@ -281,7 +297,7 @@ mod tests {
     };
 
     use super::rows::{DirState, RowKind};
-    use super::{FileTree, init};
+    use super::{FileTree, FileTreeEvent, init};
 
     /// ```text
     /// root
@@ -512,6 +528,63 @@ mod tests {
 
         press(cx, handle, "enter");
         assert_eq!(names(cx, &tree).len(), 3);
+    }
+
+    /// ツリーが出す `Open` のパスを集める。
+    fn record_opens(cx: &mut TestAppContext, tree: &Entity<FileTree>) -> Rc<RefCell<Vec<PathBuf>>> {
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        let sink = opened.clone();
+        let subscription = cx.update(|cx| {
+            cx.subscribe(tree, move |_, event: &FileTreeEvent, _| {
+                let FileTreeEvent::Open(path) = event;
+                sink.borrow_mut().push(path.clone());
+            })
+        });
+        // テストの間、購読を保つ。
+        subscription.detach();
+        opened
+    }
+
+    #[gpui_kit::test]
+    async fn clicking_a_file_emits_open_with_its_path(cx: &mut TestAppContext) {
+        let dir = project();
+        let (handle, tree) = open(cx, dir.path()).await;
+        cx.run_until_parked();
+        render(cx, handle);
+        let opened = record_opens(cx, &tree);
+        let beta = dir.path().join("beta.txt");
+
+        click(cx, handle, row_id(&beta));
+
+        assert_eq!(*opened.borrow(), [beta]);
+    }
+
+    #[gpui_kit::test]
+    async fn clicking_a_directory_does_not_emit_open(cx: &mut TestAppContext) {
+        let dir = project();
+        let (handle, tree) = open(cx, dir.path()).await;
+        cx.run_until_parked();
+        render(cx, handle);
+        let opened = record_opens(cx, &tree);
+
+        click(cx, handle, row_id(&dir.path().join("alpha")));
+
+        assert!(opened.borrow().is_empty());
+    }
+
+    #[gpui_kit::test]
+    async fn enter_on_a_selected_file_emits_open(cx: &mut TestAppContext) {
+        let dir = project();
+        let (handle, tree) = open(cx, dir.path()).await;
+        cx.run_until_parked();
+        render(cx, handle);
+        let beta = dir.path().join("beta.txt");
+        click(cx, handle, row_id(&beta));
+        let opened = record_opens(cx, &tree);
+
+        press(cx, handle, "enter");
+
+        assert_eq!(*opened.borrow(), [beta]);
     }
 
     #[gpui_kit::test]

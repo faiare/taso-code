@@ -17,40 +17,50 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::resizable::{HandleEdge, resize_handle};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{
-    ActiveTheme as _, Placement, Selectable as _, Sizable as _, StyledExt as _, TitleBar,
+    ActiveTheme as _, Icon, Placement, Selectable as _, Sizable as _, StyledExt as _, TitleBar,
     WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, AppContext as _, Axis, Context, DragMoveEvent, Empty, Entity, FocusHandle,
+    AnyElement, App, AppContext as _, Axis, Context, DragMoveEvent, Empty, Entity, FocusHandle,
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
     prelude::FluentBuilder as _, px,
 };
 
 use std::path::PathBuf;
 
-use crate::file_tree::FileTree;
+use crate::editor_tabs::EditorTabs;
+use crate::file_tree::{FileTree, FileTreeEvent};
 use crate::git::{Head, Repository};
 use crate::git_log::GitLog;
 use crate::git_menus;
 use crate::git_state::{GitEvent, GitState};
-use crate::windows::{CloseProject, CloseWindow};
+use crate::trust::TrustStore;
+use crate::unsaved_dialog;
+use crate::windows::{CloseProject, CloseWindow, RevokeTrust};
 use dock_sizes::DockSizes;
 use layout::{DockSide, ToolWindowLayout};
 use tool_window::ToolWindow;
 
 pub struct Workbench {
     focus_handle: FocusHandle,
+    root: PathBuf,
     name: SharedString,
+    /// 信頼したプロジェクトか。信頼するまでは制限モードで、Git と言語サーバーを使わない。
+    trusted: bool,
     layout: ToolWindowLayout,
     sizes: DockSizes,
     file_tree: Entity<FileTree>,
+    editor: Entity<EditorTabs>,
     git: GitIntegration,
-    _activation: Subscription,
+    _subscriptions: [Subscription; 2],
 }
 
 /// プロジェクトが Git のリポジトリかどうかと、そうなら Git の状態とツールウィンドウ。
 enum GitIntegration {
+    /// 制限モード。Git はリポジトリの設定（`.git/config`）に従ってコマンドを実行できるので、
+    /// 信頼するまで呼ばない。
+    Restricted,
     /// リポジトリかどうかを確かめている。
     Discovering,
     None,
@@ -74,7 +84,13 @@ impl Workbench {
             || root.display().to_string(),
             |name| name.to_string_lossy().into_owned(),
         );
-        Self::discover_git(root.clone(), window, cx);
+        let trusted = TrustStore::is_trusted(&root, cx);
+        if trusted {
+            Self::discover_git(root.clone(), window, cx);
+        } else {
+            // ダイアログは、ウィンドウのルート（gpui-component）ができてから開く。
+            cx.defer_in(window, |_, window, cx| Self::ask_trust(window, cx));
+        }
         // ほかのアプリ（ターミナルなど）で Git を操作して戻ってきたら、読み直す。
         let activation = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active()
@@ -83,14 +99,165 @@ impl Workbench {
                 state.update(cx, GitState::refresh);
             }
         });
+        let file_tree = cx.new(|cx| FileTree::new(root.clone(), cx));
+        let editor = cx.new(EditorTabs::new);
+        let open_file = cx.subscribe_in(
+            &file_tree,
+            window,
+            |this, _, event: &FileTreeEvent, window, cx| match event {
+                FileTreeEvent::Open(path) => this
+                    .editor
+                    .update(cx, |editor, cx| editor.open(path.clone(), window, cx)),
+            },
+        );
+        // ウィンドウの閉じるボタン。未保存の変更があれば、確かめてから閉じる。
+        let this = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            this.update(cx, |this, cx| this.close_if_saved(window, cx))
+                .unwrap_or(true)
+        });
         Self {
             focus_handle,
+            root,
             name: name.into(),
+            trusted,
             layout,
             sizes: DockSizes::new(window.rem_size()),
-            file_tree: cx.new(|cx| FileTree::new(root, cx)),
-            git: GitIntegration::Discovering,
-            _activation: activation,
+            file_tree,
+            editor,
+            git: if trusted {
+                GitIntegration::Discovering
+            } else {
+                GitIntegration::Restricted
+            },
+            _subscriptions: [activation, open_file],
+        }
+    }
+
+    /// 信頼するかを確かめる。
+    fn ask_trust(window: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let this = this.clone();
+            alert
+                .title("このプロジェクトを信頼しますか？")
+                .description(
+                    "信頼すると、Git と言語サーバーがこのプロジェクトの設定やコードに従って\
+                     プログラムを実行することがあります（Git のフックや設定、ビルドスクリプトなど）。\
+                     作成者を信頼できなければ、制限モードで開いてください。\
+                     制限モードでは、ファイルの閲覧と編集だけができます。",
+                )
+                .confirm()
+                .ok_text("信頼する")
+                .cancel_text("制限モードで開く")
+                .on_ok(move |_, window, cx| {
+                    this.update(cx, |this, cx| this.trust(window, cx)).ok();
+                    true
+                })
+        });
+    }
+
+    fn trust(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.trusted {
+            return;
+        }
+        TrustStore::trust(self.root.clone(), cx);
+        self.trusted = true;
+        self.git = GitIntegration::Discovering;
+        Self::discover_git(self.root.clone(), window, cx);
+        cx.notify();
+    }
+
+    /// 信頼を取り消して、制限モードに戻す。
+    fn revoke_trust(&mut self, _: &RevokeTrust, _: &mut Window, cx: &mut Context<Self>) {
+        TrustStore::revoke(&self.root, cx);
+        self.trusted = false;
+        self.git = GitIntegration::Restricted;
+        cx.notify();
+    }
+
+    /// 制限モードであることを知らせる帯。
+    fn render_restricted_banner(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if self.trusted {
+            return None;
+        }
+        Some(
+            h_flex()
+                .id("restricted-banner")
+                .flex_none()
+                .w_full()
+                .gap_2()
+                .px_3()
+                .py_1()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().warning.opacity(0.12))
+                .text_sm()
+                .child(
+                    Icon::new(IconName::ShieldAlert)
+                        .small()
+                        .text_color(cx.theme().warning),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child("制限モード：信頼するまで、Git と言語サーバーは使えません"),
+                )
+                .child(
+                    Button::new("trust")
+                        .small()
+                        .label("信頼する")
+                        .on_click(cx.listener(|this, _, window, cx| this.trust(window, cx))),
+                ),
+        )
+    }
+
+    /// 未保存の変更があるファイルの数。
+    pub fn unsaved_count(&self, cx: &App) -> usize {
+        self.editor.read(cx).unsaved_count()
+    }
+
+    /// 未保存のファイルをすべて保存する。終わると、すべて保存できたかを返す。
+    pub fn save_all(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<bool> {
+        self.editor
+            .update(cx, |editor, cx| editor.save_all(window, cx))
+    }
+
+    /// 未保存の変更がなければ `true`（そのまま閉じてよい）。あれば保存するかを確かめ、
+    /// 選ばれたとおりに保存・破棄してからウィンドウを閉じ、`false` を返す。
+    fn close_if_saved(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let unsaved = self.unsaved_count(cx);
+        if unsaved == 0 {
+            return true;
+        }
+        let this = cx.entity().downgrade();
+        unsaved_dialog::confirm(
+            format!("{unsaved} 件のファイルに未保存の変更があります"),
+            "保存しないで閉じると、変更は失われます。",
+            move |window, cx| {
+                let Ok(save) = this.update(cx, |this, cx| this.save_all(window, cx)) else {
+                    return;
+                };
+                window
+                    .spawn(cx, async move |cx| {
+                        if save.await {
+                            cx.update(|window, _| window.remove_window()).ok();
+                        }
+                    })
+                    .detach();
+            },
+            |window, _| window.remove_window(),
+            window,
+            cx,
+        );
+        false
+    }
+
+    fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_if_saved(window, cx) {
+            window.remove_window();
         }
     }
 
@@ -315,6 +482,14 @@ impl Workbench {
         match tool {
             ToolWindow::Project => self.file_tree.clone().into_any_element(),
             ToolWindow::Git => match &self.git {
+                GitIntegration::Restricted => v_flex()
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("制限モードでは Git を使えません")
+                    .into_any_element(),
                 GitIntegration::Repository { log, .. } => log.clone().into_any_element(),
                 GitIntegration::Discovering => div().into_any_element(),
                 GitIntegration::None => v_flex()
@@ -363,16 +538,8 @@ impl Workbench {
         cx.notify();
     }
 
-    fn render_editor(cx: &Context<Self>) -> impl IntoElement {
-        v_flex()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .items_center()
-            .justify_center()
-            .text_sm()
-            .text_color(cx.theme().muted_foreground)
-            .child("開いているファイルはありません")
+    fn render_editor(&self) -> impl IntoElement {
+        div().flex_1().min_w_0().h_full().child(self.editor.clone())
     }
 }
 
@@ -391,7 +558,7 @@ impl Render for Workbench {
                     .min_h_0()
                     .w_full()
                     .children(self.render_dock(DockSide::Left, cx))
-                    .child(Self::render_editor(cx))
+                    .child(self.render_editor())
                     .children(self.render_dock(DockSide::Right, cx)),
             )
             .children(self.render_dock(DockSide::Bottom, cx));
@@ -424,12 +591,18 @@ impl Render for Workbench {
 
         v_flex()
             .track_focus(&self.focus_handle)
-            .on_action(|_: &CloseProject, window, _| window.remove_window())
-            .on_action(|_: &CloseWindow, window, _| window.remove_window())
+            .on_action(cx.listener(|this, _: &CloseProject, window, cx| {
+                this.close_window(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseWindow, window, cx| {
+                this.close_window(window, cx);
+            }))
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
+            .on_action(cx.listener(Self::revoke_trust))
             .child(self.render_title_bar(cx))
+            .children(self.render_restricted_banner(cx))
             .child(body)
     }
 }
@@ -471,17 +644,31 @@ mod tests {
 
     use std::path::PathBuf;
 
-    use super::{DockSide, ToolWindow, Workbench};
+    use super::{DockSide, ToolWindow, TrustStore, Workbench};
 
     async fn open(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<Workbench>) {
         open_at(cx, PathBuf::from(env!("CARGO_MANIFEST_DIR"))).await
     }
 
+    /// `root` を信頼したプロジェクトとして開く。
     async fn open_at(
         cx: &mut TestAppContext,
         root: PathBuf,
     ) -> (AnyWindowHandle, Entity<Workbench>) {
+        open_with_trust(cx, root, true).await
+    }
+
+    async fn open_with_trust(
+        cx: &mut TestAppContext,
+        root: PathBuf,
+        trusted: bool,
+    ) -> (AnyWindowHandle, Entity<Workbench>) {
         cx.update(gpui_kit::init);
+        // 実際のユーザーデータには触れない。
+        cx.update(|cx| TrustStore::init_with_file(None, cx));
+        if trusted {
+            cx.update(|cx| TrustStore::trust(root.clone(), cx));
+        }
         let (handle, workbench) = cx
             .update(|cx| {
                 gpui_kit::open_window(

@@ -14,10 +14,10 @@ todo = "warn"
 unimplemented = "warn"
 
 [dependencies]
-gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
+gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-pre", "component", "assets", "tree-sitter-rust", "tree-sitter-typescript", "tree-sitter-tsx", "tree-sitter-javascript", "tree-sitter-html", "tree-sitter-css", "tree-sitter-php", "tree-sitter-toml", "tree-sitter-markdown", "tree-sitter-yaml"] }
 
 [dev-dependencies]
-gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-pre", "component", "assets", "test-support"] }
+gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-pre", "component", "assets", "test-support", "tree-sitter-rust", "tree-sitter-typescript", "tree-sitter-tsx", "tree-sitter-javascript", "tree-sitter-html", "tree-sitter-css", "tree-sitter-php", "tree-sitter-toml", "tree-sitter-markdown", "tree-sitter-yaml"] }
 tempfile = "3"
 
 [features]

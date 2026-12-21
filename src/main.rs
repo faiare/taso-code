@@ -1,5 +1,8 @@
+mod app_data;
 mod appearance;
 mod assets;
+mod document;
+mod editor_tabs;
 mod file_tree;
 mod git;
 mod git_dialogs;
@@ -7,6 +10,8 @@ mod git_log;
 mod git_menus;
 mod git_state;
 mod recent_projects;
+mod trust;
+mod unsaved_dialog;
 mod welcome;
 mod windows;
 mod workbench;
@@ -17,6 +22,7 @@ use std::process::ExitCode;
 use gpui_kit::{App, QuitMode};
 
 use recent_projects::RecentProjectsStore;
+use trust::TrustStore;
 
 fn main() -> ExitCode {
     // 引数でディレクトリを渡されたら、ウェルカム画面を出さずにそれを開く。
@@ -29,8 +35,10 @@ fn main() -> ExitCode {
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
             file_tree::init(cx);
+            editor_tabs::init(cx);
             git_log::init(cx);
             RecentProjectsStore::init(cx);
+            TrustStore::init(cx);
             windows::init(cx);
             match root {
                 Some(root) => {
