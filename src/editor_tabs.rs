@@ -1,6 +1,6 @@
 //! 中央のペイン。開いたファイルをタブに並べ、前面のタブをエディタで編集する。
 
-mod tabs;
+mod revision;
 
 use std::path::{Path, PathBuf};
 
@@ -18,8 +18,9 @@ use gpui_kit::{
 };
 
 use crate::document;
+use crate::tabs::Tabs;
 use crate::unsaved_dialog;
-use tabs::{Revision, Tabs};
+use revision::Revision;
 
 actions!(
     editor_tabs,

@@ -11,6 +11,7 @@ mod git_menus;
 mod git_state;
 mod lsp;
 mod recent_projects;
+mod tabs;
 mod trust;
 mod unsaved_dialog;
 mod welcome;
