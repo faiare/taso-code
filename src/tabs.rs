@@ -56,6 +56,17 @@ impl<T> Tabs<T> {
         }
     }
 
+    /// 前面のタブを `step` だけ右（負なら左）のタブに移す。端を越えたら反対の端へ回る。
+    pub fn activate_by(&mut self, step: isize) {
+        let (Some(active), Ok(len)) = (self.active, isize::try_from(self.items.len())) else {
+            return;
+        };
+        let Ok(active) = isize::try_from(active) else {
+            return;
+        };
+        self.active = usize::try_from((active + step).rem_euclid(len)).ok();
+    }
+
     /// `ix` のタブを外す。前面のタブを外したら右隣を、なければ左隣を前面に出す。
     pub fn remove(&mut self, ix: usize) -> Option<T> {
         if ix >= self.items.len() {
@@ -140,6 +151,20 @@ mod tests {
         assert_eq!(tabs.len(), 0);
         assert_eq!(tabs.active(), None);
         assert_eq!(tabs.remove(0), None);
+    }
+
+    #[test]
+    fn stepping_wraps_around_at_both_ends() {
+        let mut tabs = tabs(&["a", "b", "c"], 2);
+        tabs.activate_by(1);
+        assert_eq!(tabs.active_item(), Some(&"a"));
+        tabs.activate_by(-1);
+        assert_eq!(tabs.active_item(), Some(&"c"));
+        tabs.activate_by(-1);
+        assert_eq!(tabs.active_item(), Some(&"b"));
+        let mut empty: Tabs<&str> = Tabs::new();
+        empty.activate_by(1);
+        assert_eq!(empty.active(), None);
     }
 
     #[test]
