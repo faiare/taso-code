@@ -1,24 +1,8 @@
-use gpui_kit::component::{ActiveTheme, label::Label};
-use gpui_kit::{
-    App, AppContext, Bounds, Context, IntoElement, ParentElement, QuitMode, Render, Styled,
-    TaskExt, Window, WindowBounds, WindowOptions, div, px, size,
-};
+mod workbench;
 
-struct HelloWorld;
+use gpui_kit::{App, AppContext, Bounds, QuitMode, TaskExt, WindowBounds, WindowOptions, px, size};
 
-impl Render for HelloWorld {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .flex()
-            .justify_center()
-            .items_center()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .text_xl()
-            .child(Label::new("Hello, World!"))
-    }
-}
+use workbench::Workbench;
 
 fn main() {
     gpui_kit::application()
@@ -27,14 +11,14 @@ fn main() {
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(|cx: &mut App| {
             gpui_kit::init(cx);
-            let bounds = Bounds::centered(None, size(px(800.0), px(600.0)), cx);
+            let bounds = Bounds::centered(None, size(px(1200.0), px(800.0)), cx);
             gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     ..Default::default()
                 },
                 cx,
-                |_, cx| cx.new(|_| HelloWorld),
+                |_, cx| cx.new(Workbench::new),
             )
             .detach_and_log_err(cx);
             cx.activate(true);
