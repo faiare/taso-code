@@ -17,6 +17,7 @@ mod terminal_tabs;
 mod trust;
 mod unsaved_dialog;
 mod welcome;
+mod window_state;
 mod windows;
 mod workbench;
 
@@ -27,6 +28,7 @@ use gpui_kit::{App, QuitMode};
 
 use recent_projects::RecentProjectsStore;
 use trust::TrustStore;
+use window_state::WindowStateStore;
 
 fn main() -> ExitCode {
     // 引数でディレクトリを渡されたら、ウェルカム画面を出さずにそれを開く。
@@ -45,6 +47,7 @@ fn main() -> ExitCode {
             git_log::init(cx);
             RecentProjectsStore::init(cx);
             TrustStore::init(cx);
+            WindowStateStore::init(cx);
             windows::init(cx);
             match root {
                 Some(root) => {

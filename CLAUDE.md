@@ -26,8 +26,8 @@ cargo fmt                   # 整形
 - macOS でビルドするには、Xcode 本体と Metal Toolchain（`xcodebuild -downloadComponent MetalToolchain`）が要る。GPUI がビルド時に Metal のシェーダーをコンパイルするため。
 - ビルドには Zig 0.17 も要る。ターミナルの `libghostty-vt` が Ghostty の libghostty-vt をビルドして静的に組み込むため。crates.io の版は Zig 0.15 を求めるので、上流のコミットに `rev` で固定している。上げるときは、その版が求める Zig を確かめる。
 - GPUI は `gpui-kit` 経由でだけ使う（`gpui`・`gpui_platform` を直接依存に加えず、`gpui_kit::*` から import する）。`gpui-kit` は既定フィーチャーを切り、`gpui-pre`・`component`・`assets` だけを有効にしている。`x11`・`web-threads` は Linux・wasm 向けなので入れていない。
-- 起動時は `gpui_kit::application().with_assets(assets::Assets).with_quit_mode(QuitMode::Explicit)` → `gpui_kit::init` → `file_tree::init` → `editor_tabs::init` → `terminal::init` → `terminal_tabs::init` → `git_log::init` → `RecentProjectsStore::init` → `TrustStore::init` → `windows::init` の順に呼び、最後に `windows::open_welcome` か `windows::open_project` でウィンドウを開く。アセットがないとアイコンが描かれない。
-- テストは `test-support` を足した `gpui-kit` の dev-dependency で書く。dev-dependency のバージョンとフィーチャーは、通常の依存と揃える。テストでは `RecentProjectsStore::init_with_file`・`TrustStore::init_with_file` を使い、利用者のデータディレクトリに書かない。プロジェクトのウィンドウを操作するテストは、開く前にそのディレクトリを信頼しておく（信頼の確認ダイアログがアクションを受けてしまう）。シェルを動かすテストは `/bin/sh` を起動し（利用者のシェルの設定を読まない）、PTY を読むスレッドから起こされるので、最初に `allow_parking` を呼ぶ。Git のテストは `git::test_repo` で一時ディレクトリにリポジトリを作る（利用者の Git の設定を読まない）。
+- 起動時は `gpui_kit::application().with_assets(assets::Assets).with_quit_mode(QuitMode::Explicit)` → `gpui_kit::init` → `file_tree::init` → `editor_tabs::init` → `terminal::init` → `terminal_tabs::init` → `git_log::init` → `RecentProjectsStore::init` → `TrustStore::init` → `WindowStateStore::init` → `windows::init` の順に呼び、最後に `windows::open_welcome` か `windows::open_project` でウィンドウを開く。アセットがないとアイコンが描かれない。
+- テストは `test-support` を足した `gpui-kit` の dev-dependency で書く。dev-dependency のバージョンとフィーチャーは、通常の依存と揃える。テストでは `RecentProjectsStore::init_with_file`・`TrustStore::init_with_file`・`WindowStateStore::init_with_file` を使い、利用者のデータディレクトリに書かない。プロジェクトのウィンドウを操作するテストは、開く前にそのディレクトリを信頼しておく（信頼の確認ダイアログがアクションを受けてしまう）。シェルを動かすテストは `/bin/sh` を起動し（利用者のシェルの設定を読まない）、PTY を読むスレッドから起こされるので、最初に `allow_parking` を呼ぶ。Git のテストは `git::test_repo` で一時ディレクトリにリポジトリを作る（利用者の Git の設定を読まない）。
 - 起動中のアプリを操作・撮影するときは、`driver` フィーチャーを付けて gpui-kit の driver を使う（`GPUI_KIT_DRIVER=stdin cargo run --features driver < 手順のファイル`）。driver の `drag` コマンドではペインの境界がつかめないので、境界は `move`・`down`・`move`・`up` に分けて動かす。
 - release のビルドは `strip`・fat LTO にしている（バイナリの大きさのため）。
 - lint の設定は `Cargo.toml` の `[lints]`（clippy は `pedantic` まで有効）、整形の設定は `rustfmt.toml` に置く。
@@ -51,6 +51,10 @@ cargo fmt                   # 整形
   - タブの操作のキー（⌘W・⌘T・⌘⇧[・⌘⇧]）は、エディタ（`EditorTabs`）とターミナル（`TerminalTabs`）で同じキーを使い、フォーカスのある側のタブに効かせる。それぞれの文脈に割り当て、`Workbench` の文脈の ⌘W はエディタのタブに向ける。
   - ターミナル（`Terminal` の文脈）は、キーを割り当ての後の `key_down` で受けるので、割り当てのあるキーはシェルに届かない。シェルに渡すべきキー（Ctrl の組み合わせ・Esc など）を、ターミナルの中で効く文脈に割り当てない。
 - 最近開いたプロジェクト（`src/recent_projects.rs`）と信頼したプロジェクト（`src/trust.rs`）はグローバルに持ち、OS のアプリのデータディレクトリ（macOS は `~/Library/Application Support/kanata-ide/`）に 1 行 1 パスで保存する。読み書きと、バックグラウンドで順番に書く仕組みは `src/app_data.rs` が持つ。
+- プロジェクトのウィンドウは、プロジェクトごとに閉じたときの状態（通常・最大化・フルスクリーンと大きさ・位置）で開き直す。
+  - 状態は `src/window_state.rs` の `WindowStateStore`（グローバル）が、ウィンドウの境界が変わるたびに記録し、少し待ってからアプリのデータディレクトリに保存する。位置はディスプレイを原点にした座標で持ち、ディスプレイは UUID で覚える（`DisplayId` は再起動で変わる）。
+  - 開くときの置き場所は `windows/placement.rs` の純粋なロジックで決めて単体テストする。覚えたディスプレイがなければ前面のウィンドウのディスプレイ（なければメイン）に移し、どの場合も見える範囲（`visible_bounds`）に大きさと位置を詰める。覚えた状態がなければそのディスプレイの中央に置き、開いているウィンドウと左上が重なればずらす。最後のプロジェクトを閉じて戻るウェルカム画面は、そのプロジェクトのディスプレイに出す。
+  - 起動中のディスプレイの抜き差し・ズーム・フルスクリーンの Space は OS に任せ、自前で追わない。
 - 制限モード: 信頼していないプロジェクト（正規化したパスで完全一致。親・子には及ばない）では、プロジェクトの中身に従ってプログラムを実行しうる機能を使わない。
   - Git は呼ばない（`.git/config` の設定で任意のコマンドが動くため。設定を個別に無効にする方式はとらない）。言語サーバーも起動しない。
   - ターミナルは使える（利用者のシェルを、利用者が打ったとおりに動かすだけなので）。

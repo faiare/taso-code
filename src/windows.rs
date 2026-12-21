@@ -4,16 +4,17 @@
 //! - プロジェクトを開かずにウェルカム画面を閉じると、アプリを終える。
 //! - メニューやショートカットで終了を選んだときは、ウィンドウの状態にかかわらずそのまま終える。
 
+mod placement;
 mod registry;
 
 use std::collections::HashMap;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Bounds, Entity, Global, KeyBinding, Menu, MenuItem,
-    PathPromptOptions, SharedString, Size, Task, TaskExt as _, TitlebarOptions, WeakEntity,
-    WindowBounds, WindowId, WindowOptions, actions, px, size,
+    AnyWindowHandle, App, AppContext as _, DisplayId, Entity, Global, KeyBinding, Menu, MenuItem,
+    PathPromptOptions, SharedString, Size, Task, TaskExt as _, TitlebarOptions, WeakEntity, Window,
+    WindowId, WindowOptions, actions, px, size,
 };
 
 use gpui_kit::component::TitleBar;
@@ -23,7 +24,9 @@ use crate::editor_tabs::CloseTab;
 use crate::recent_projects::RecentProjectsStore;
 use crate::unsaved_dialog;
 use crate::welcome::{self, Welcome};
+use crate::window_state::{SavedWindow, WindowStateStore};
 use crate::workbench::{self, Workbench};
+use placement::{OpenWindow, WindowSizes};
 use registry::{AfterClose, WindowRegistry};
 
 actions!(
@@ -46,6 +49,16 @@ actions!(
 );
 
 const APP_NAME: &str = "Kanata IDE";
+
+const WELCOME_SIZES: WindowSizes = WindowSizes {
+    initial: size(px(720.), px(480.)),
+    min: size(px(480.), px(360.)),
+};
+
+const PROJECT_SIZES: WindowSizes = WindowSizes {
+    initial: size(px(1200.), px(800.)),
+    min: size(px(640.), px(400.)),
+};
 
 struct Windows {
     registry: WindowRegistry,
@@ -111,10 +124,20 @@ pub fn init(cx: &mut App) {
 }
 
 fn after_close(window: WindowId, cx: &mut App) {
+    // 最後のプロジェクトからウェルカム画面に戻るときは、そのプロジェクトのあったディスプレイに出す。
+    let display = cx
+        .global::<Windows>()
+        .registry
+        .project_root(window)
+        .and_then(|root| WindowStateStore::get(root, cx))
+        .and_then(|saved| saved.display.clone());
     match registry(cx).closed(window) {
         AfterClose::Nothing => {}
         // ウィンドウを片付けている最中なので、開くのは後に回す。
-        AfterClose::ShowWelcome => cx.defer(open_welcome),
+        AfterClose::ShowWelcome => cx.defer(move |cx| {
+            let display = display.and_then(|uuid| display_by_uuid(&uuid, cx));
+            open_welcome_on(display, cx);
+        }),
         AfterClose::Quit => cx.quit(),
     }
 }
@@ -186,15 +209,20 @@ fn save_all_and_quit(unsaved: &[(AnyWindowHandle, Entity<Workbench>)], cx: &mut 
 
 /// ウェルカム画面を開く。開いていれば前面に出す。
 pub fn open_welcome(cx: &mut App) {
+    open_welcome_on(None, cx);
+}
+
+/// ウェルカム画面を `display`（`None` ならメインのディスプレイ）の中央に開く。
+/// 開いていれば前面に出す。
+fn open_welcome_on(display: Option<DisplayId>, cx: &mut App) {
     if let Some(welcome) = registry(cx).welcome() {
         activate(welcome, cx);
         return;
     }
     let options = window_options(
         &format!("{APP_NAME} へようこそ"),
-        size(px(720.), px(480.)),
-        size(px(480.), px(360.)),
-        cx,
+        placement::place(None, &displays(cx), display, WELCOME_SIZES, &[]),
+        WELCOME_SIZES.min,
     );
     gpui_kit::open_window(options, cx, |window, cx| {
         registry(cx).set_welcome(window.window_handle().window_id());
@@ -222,44 +250,129 @@ pub fn open_project(root: &Path, cx: &mut App) -> io::Result<()> {
     }
 
     RecentProjectsStore::push(root.clone(), cx);
+    let welcome = registry(cx).welcome();
+    // 置き場所は開いているウィンドウから決める。ウィンドウの中（ウェルカム画面のクリックなど）から
+    // 呼ばれると、そのウィンドウを読めないので後に回す。
+    cx.spawn(async move |cx| {
+        let opening = cx.update(|cx| open_project_window(root, cx));
+        match opening.await {
+            // プロジェクトが開く前に閉じると、プロジェクトなしで閉じたことになってアプリが終わる。
+            Ok(()) => {
+                if let Some(welcome) = welcome {
+                    cx.update(|cx| close(welcome, cx));
+                }
+            }
+            Err(error) => eprintln!("プロジェクトのウィンドウを開けません: {error:#}"),
+        }
+    })
+    .detach();
+    Ok(())
+}
+
+fn open_project_window(root: PathBuf, cx: &mut App) -> Task<anyhow::Result<()>> {
     let title = root.file_name().map_or_else(
         || root.display().to_string(),
         |name| name.to_string_lossy().into_owned(),
     );
-    let mut options = window_options(
-        &title,
-        size(px(1200.), px(800.)),
-        size(px(640.), px(400.)),
-        cx,
+    let fallback = active_display(cx);
+    let open = open_project_windows(cx);
+    let placement = placement::place(
+        WindowStateStore::get(&root, cx),
+        &displays(cx),
+        fallback,
+        PROJECT_SIZES,
+        &open,
     );
+    let mut options = window_options(&title, placement, PROJECT_SIZES.min);
     // タイトルバーは `Workbench` が描く（プロジェクトの名前とブランチを出す）。
     options.titlebar = Some(TitlebarOptions {
         title: Some(title.into()),
         ..TitleBar::title_bar_options()
     });
     options.app_owns_titlebar_drag = TitleBar::window_options().app_owns_titlebar_drag;
-    let welcome = registry(cx).welcome();
     let opening = gpui_kit::open_window(options, cx, move |window, cx| {
         let id = window.window_handle().window_id();
         registry(cx).add_project(id, root.clone());
         appearance::follow_system_appearance(window, cx);
-        let workbench = cx.new(|cx| Workbench::new(root, window, cx));
+        let workbench = cx.new(|cx| Workbench::new(root.clone(), window, cx));
         cx.global_mut::<Windows>()
             .workbenches
             .insert(id, workbench.downgrade());
+        // 動かす・大きさを変える・フルスクリーンにするたびに覚える。
+        // ほかのディスプレイへ移ったときは、移動の知らせの時点では `Window::display` がまだ
+        // 前のディスプレイを指していることがある（知らせの順は決まっていない）。ディスプレイが
+        // 変わった知らせでも覚え直す。
+        workbench.update(cx, |_, cx| {
+            let bounds_root = root.clone();
+            cx.observe_window_bounds(window, move |_, window, cx| {
+                record_window_state(bounds_root.clone(), window, cx);
+            })
+            .detach();
+            cx.observe_window_display(window, move |_, window, cx| {
+                record_window_state(root.clone(), window, cx);
+            })
+            .detach();
+        });
         workbench
     });
-    cx.spawn(async move |cx| match opening.await {
-        // プロジェクトが開く前に閉じると、プロジェクトなしで閉じたことになってアプリが終わる。
-        Ok(_) => {
-            if let Some(welcome) = welcome {
-                cx.update(|cx| close(welcome, cx));
-            }
-        }
-        Err(error) => eprintln!("プロジェクトのウィンドウを開けません: {error:#}"),
-    })
-    .detach();
-    Ok(())
+    cx.spawn(async move |_| opening.await.map(|_| ()))
+}
+
+fn record_window_state(root: PathBuf, window: &Window, cx: &mut App) {
+    let display = window
+        .display(cx)
+        .and_then(|display| display.uuid().ok())
+        .map(|uuid| uuid.to_string());
+    WindowStateStore::record(root, SavedWindow::new(window.window_bounds(), display), cx);
+}
+
+/// つながっているディスプレイ。メインのディスプレイを先頭にする。
+fn displays(cx: &App) -> Vec<placement::Display> {
+    let primary = cx.primary_display().map(|display| display.id());
+    let mut displays: Vec<placement::Display> = cx
+        .displays()
+        .into_iter()
+        .map(|display| placement::Display {
+            id: display.id(),
+            uuid: display.uuid().ok().map(|uuid| uuid.to_string()),
+            visible: display.visible_bounds(),
+        })
+        .collect();
+    displays.sort_by_key(|display| Some(display.id) != primary);
+    displays
+}
+
+fn display_by_uuid(uuid: &str, cx: &App) -> Option<DisplayId> {
+    cx.displays()
+        .into_iter()
+        .find(|display| display.uuid().is_ok_and(|found| found.to_string() == uuid))
+        .map(|display| display.id())
+}
+
+/// 前面のウィンドウ（ウェルカム画面を含む）があるディスプレイ。
+fn active_display(cx: &mut App) -> Option<DisplayId> {
+    cx.active_window()?
+        .update(cx, |_, window, cx| {
+            window.display(cx).map(|display| display.id())
+        })
+        .ok()
+        .flatten()
+}
+
+/// 開いているプロジェクトのウィンドウの、ディスプレイと位置。
+fn open_project_windows(cx: &mut App) -> Vec<OpenWindow> {
+    let windows: Vec<WindowId> = cx.global::<Windows>().workbenches.keys().copied().collect();
+    windows
+        .into_iter()
+        .filter_map(|window| {
+            handle(window, cx)?
+                .update(cx, |_, window, cx| OpenWindow {
+                    display: window.display(cx).map(|display| display.id()),
+                    origin: window.bounds().origin,
+                })
+                .ok()
+        })
+        .collect()
 }
 
 /// ディレクトリを選ぶダイアログを出し、選ばれたらプロジェクトとして開く。
@@ -316,12 +429,12 @@ fn handle(window: WindowId, cx: &App) -> Option<AnyWindowHandle> {
 
 fn window_options(
     title: &str,
-    initial: Size<gpui_kit::Pixels>,
+    placement: placement::Placement,
     min: Size<gpui_kit::Pixels>,
-    cx: &App,
 ) -> WindowOptions {
     WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, initial, cx))),
+        window_bounds: Some(placement.bounds),
+        display_id: placement.display,
         window_min_size: Some(min),
         titlebar: Some(TitlebarOptions {
             title: Some(SharedString::from(title.to_owned())),
@@ -337,10 +450,11 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use gpui_kit::test::TestWindowExt as _;
-    use gpui_kit::{AnyWindowHandle, AppContext as _, TestAppContext};
+    use gpui_kit::{AnyWindowHandle, AppContext as _, Bounds, TestAppContext, point, px, size};
 
     use super::{CloseProject, CloseWindow, open_project, open_welcome};
     use crate::recent_projects::RecentProjectsStore;
+    use crate::window_state::{SavedWindow, WindowMode, WindowStateStore};
 
     fn setup(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
@@ -348,6 +462,7 @@ mod tests {
         // 実際のユーザーデータには触れない。
         cx.update(|cx| RecentProjectsStore::init_with_file(None, cx));
         cx.update(|cx| crate::trust::TrustStore::init_with_file(None, cx));
+        cx.update(|cx| WindowStateStore::init_with_file(None, cx));
         cx.update(super::init);
     }
 
@@ -584,5 +699,78 @@ mod tests {
 
         // プロジェクトがないので、ウェルカム画面が閉じるとアプリが終わる。
         assert_eq!(windows(cx).len(), 0);
+    }
+
+    fn window_bounds(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Bounds<gpui_kit::Pixels> {
+        cx.update_window(handle, |_, window, _| window.bounds())
+            .unwrap()
+    }
+
+    #[gpui_kit::test]
+    fn a_reopened_project_gets_the_size_it_was_closed_with(cx: &mut TestAppContext) {
+        setup(cx);
+        let temp = tempfile::tempdir().unwrap();
+        let dir = project_dir(temp.path(), "app");
+        cx.update(|cx| crate::trust::TrustStore::trust(dir.clone(), cx));
+        cx.update(|cx| open_project(&dir, cx)).unwrap();
+        let project = windows(cx)[0];
+        assert_eq!(window_bounds(cx, project).size, size(px(1200.), px(800.)));
+
+        cx.simulate_window_resize(project, size(px(900.), px(700.)));
+        cx.dispatch_action(project, CloseProject);
+        let all = windows(cx);
+        assert!(is_welcome(cx, all[0]));
+
+        cx.update(|cx| open_project(&dir, cx)).unwrap();
+        let all = windows(cx);
+        assert_eq!(all.len(), 1);
+        assert_eq!(window_bounds(cx, all[0]).size, size(px(900.), px(700.)));
+    }
+
+    #[gpui_kit::test]
+    fn a_project_saved_on_a_missing_display_opens_inside_the_current_one(cx: &mut TestAppContext) {
+        setup(cx);
+        let temp = tempfile::tempdir().unwrap();
+        let dir = project_dir(temp.path(), "app");
+        cx.update(|cx| {
+            WindowStateStore::record(
+                dir.clone(),
+                SavedWindow {
+                    mode: WindowMode::Windowed,
+                    bounds: Bounds::new(point(px(3000.), px(-500.)), size(px(1000.), px(600.))),
+                    display: Some("DISCONNECTED".to_owned()),
+                },
+                cx,
+            );
+        });
+
+        cx.update(|cx| open_project(&dir, cx)).unwrap();
+
+        let all = windows(cx);
+        assert_eq!(all.len(), 1);
+        let display = cx.update(|cx| cx.primary_display().unwrap().visible_bounds());
+        let bounds = window_bounds(cx, all[0]);
+        assert_eq!(bounds.size, size(px(1000.), px(600.)));
+        assert_eq!(bounds.right(), display.right());
+        assert_eq!(bounds.top(), display.top());
+    }
+
+    #[gpui_kit::test]
+    fn a_second_new_project_does_not_open_exactly_on_top_of_the_first(cx: &mut TestAppContext) {
+        setup(cx);
+        let temp = tempfile::tempdir().unwrap();
+        let first = project_dir(temp.path(), "first");
+        let second = project_dir(temp.path(), "second");
+
+        cx.update(|cx| open_project(&first, cx)).unwrap();
+        assert_eq!(windows(cx).len(), 1);
+        cx.update(|cx| open_project(&second, cx)).unwrap();
+
+        let all = windows(cx);
+        assert_eq!(all.len(), 2);
+        assert_ne!(
+            window_bounds(cx, all[0]).origin,
+            window_bounds(cx, all[1]).origin
+        );
     }
 }

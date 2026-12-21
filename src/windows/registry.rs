@@ -43,6 +43,14 @@ impl WindowRegistry {
             .map(|(window, _)| *window)
     }
 
+    /// `window` が開いているプロジェクト。
+    pub fn project_root(&self, window: WindowId) -> Option<&Path> {
+        self.projects
+            .iter()
+            .find(|(open, _)| *open == window)
+            .map(|(_, root)| root.as_path())
+    }
+
     pub fn start_quitting(&mut self) {
         self.quitting = true;
     }
@@ -129,5 +137,13 @@ mod tests {
         registry.add_project(id(2), PathBuf::from("/p"));
         assert_eq!(registry.project_window(Path::new("/p")), Some(id(2)));
         assert_eq!(registry.project_window(Path::new("/q")), None);
+    }
+
+    #[test]
+    fn project_root_finds_the_root_of_a_window() {
+        let mut registry = WindowRegistry::default();
+        registry.add_project(id(2), PathBuf::from("/p"));
+        assert_eq!(registry.project_root(id(2)), Some(Path::new("/p")));
+        assert_eq!(registry.project_root(id(3)), None);
     }
 }
