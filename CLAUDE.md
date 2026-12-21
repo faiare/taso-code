@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## プロジェクトの現状と目標
 
-- 現状: `gpui-kit`（GPUI と UI コンポーネント集 `gpui-component` をまとめたクレート）で作った、JetBrains 系 IDE に倣う画面がある。起動するとウェルカム画面（プロジェクトを開く・Git でクローンする入口と最近のプロジェクト）が出て、プロジェクトを開くと画面の骨組み（タイトルバー、左右のアイコンストリップ、左・中央・右のペイン、下パネル）のウィンドウになる。ツールウィンドウのうち中身があるのはプロジェクトのファイルツリーと Git（ブランチのツリー・グラフ付きのログ・コミットの詳細）で、ほかはサンプル。タイトルバーには現在のブランチと、そのメニュー（プル・プッシュ・ブランチの操作など）を出す。中央のペインはタブで開くエディタ（ハイライト・保存、言語サーバーによる診断・補完・ホバー・定義へ移動）。言語サーバーは rust-analyzer、TypeScript 7 の `tsc --lsp`、vtsls（TypeScript 6 以前）、HTML・CSS・JSON（vscode-langservers-extracted）、Phpactor。信頼していないプロジェクトは制限モードで開く。Rust edition 2024。
+- 現状: `gpui-kit`（GPUI と UI コンポーネント集 `gpui-component` をまとめたクレート）で作った、JetBrains 系 IDE に倣う画面がある。起動するとウェルカム画面（プロジェクトを開く・Git でクローンする入口と最近のプロジェクト）が出て、プロジェクトを開くと画面の骨組み（タイトルバー、左右のアイコンストリップ、左・中央・右のペイン、下パネル）のウィンドウになる。ツールウィンドウのうち中身があるのはプロジェクトのファイルツリーと Git（ブランチのツリー・グラフ付きのログ・コミットの詳細）で、ほかはサンプル。タイトルバーには現在のブランチと、そのメニュー（プル・プッシュ・ブランチの操作など）を出す。中央のペインはタブで開くエディタ（ハイライト・保存、言語サーバーによる診断・補完・ホバー・定義へ移動）。下パネルのターミナルもタブで開く。言語サーバーは rust-analyzer、TypeScript 7 の `tsc --lsp`、vtsls（TypeScript 6 以前）、HTML・CSS・JSON（vscode-langservers-extracted）、Phpactor。信頼していないプロジェクトは制限モードで開く。Rust edition 2024。
 - 目標: GPUI ベースの超軽量 IDE。予定している主要機能は次の 3 つ。
   - ファイルツリー
   - Git ツリー（変更ファイル・ステータスの表示）
@@ -24,9 +24,10 @@ cargo fmt                   # 整形
 ```
 
 - macOS でビルドするには、Xcode 本体と Metal Toolchain（`xcodebuild -downloadComponent MetalToolchain`）が要る。GPUI がビルド時に Metal のシェーダーをコンパイルするため。
+- ビルドには Zig 0.17 も要る。ターミナルの `libghostty-vt` が Ghostty の libghostty-vt をビルドして静的に組み込むため。crates.io の版は Zig 0.15 を求めるので、上流のコミットに `rev` で固定している。上げるときは、その版が求める Zig を確かめる。
 - GPUI は `gpui-kit` 経由でだけ使う（`gpui`・`gpui_platform` を直接依存に加えず、`gpui_kit::*` から import する）。`gpui-kit` は既定フィーチャーを切り、`gpui-pre`・`component`・`assets` だけを有効にしている。`x11`・`web-threads` は Linux・wasm 向けなので入れていない。
-- 起動時は `gpui_kit::application().with_assets(assets::Assets).with_quit_mode(QuitMode::Explicit)` → `gpui_kit::init` → `file_tree::init` → `editor_tabs::init` → `git_log::init` → `RecentProjectsStore::init` → `TrustStore::init` → `windows::init` の順に呼び、最後に `windows::open_welcome` か `windows::open_project` でウィンドウを開く。アセットがないとアイコンが描かれない。
-- テストは `test-support` を足した `gpui-kit` の dev-dependency で書く。dev-dependency のバージョンとフィーチャーは、通常の依存と揃える。テストでは `RecentProjectsStore::init_with_file`・`TrustStore::init_with_file` を使い、利用者のデータディレクトリに書かない。プロジェクトのウィンドウを操作するテストは、開く前にそのディレクトリを信頼しておく（信頼の確認ダイアログがアクションを受けてしまう）。Git のテストは `git::test_repo` で一時ディレクトリにリポジトリを作る（利用者の Git の設定を読まない）。
+- 起動時は `gpui_kit::application().with_assets(assets::Assets).with_quit_mode(QuitMode::Explicit)` → `gpui_kit::init` → `file_tree::init` → `editor_tabs::init` → `terminal::init` → `terminal_tabs::init` → `git_log::init` → `RecentProjectsStore::init` → `TrustStore::init` → `windows::init` の順に呼び、最後に `windows::open_welcome` か `windows::open_project` でウィンドウを開く。アセットがないとアイコンが描かれない。
+- テストは `test-support` を足した `gpui-kit` の dev-dependency で書く。dev-dependency のバージョンとフィーチャーは、通常の依存と揃える。テストでは `RecentProjectsStore::init_with_file`・`TrustStore::init_with_file` を使い、利用者のデータディレクトリに書かない。プロジェクトのウィンドウを操作するテストは、開く前にそのディレクトリを信頼しておく（信頼の確認ダイアログがアクションを受けてしまう）。シェルを動かすテストは `/bin/sh` を起動し（利用者のシェルの設定を読まない）、PTY を読むスレッドから起こされるので、最初に `allow_parking` を呼ぶ。Git のテストは `git::test_repo` で一時ディレクトリにリポジトリを作る（利用者の Git の設定を読まない）。
 - 起動中のアプリを操作・撮影するときは、`driver` フィーチャーを付けて gpui-kit の driver を使う（`GPUI_KIT_DRIVER=stdin cargo run --features driver < 手順のファイル`）。driver の `drag` コマンドではペインの境界がつかめないので、境界は `move`・`down`・`move`・`up` に分けて動かす。
 - release のビルドは `strip`・fat LTO にしている（バイナリの大きさのため）。
 - lint の設定は `Cargo.toml` の `[lints]`（clippy は `pedantic` まで有効）、整形の設定は `rustfmt.toml` に置く。
@@ -47,9 +48,12 @@ cargo fmt                   # 整形
   - 終了（メニュー・ショートカット・Dock）が決まった後は、ウィンドウが閉じても何もしない。
 - ウィンドウを閉じるアクション（`CloseWindow`・`CloseProject`）は、アプリ全体ではなく各ウィンドウのルートのビュー（`Welcome`・`Workbench`）が受ける。そのためビューは開いたときに自分にフォーカスを置く。`cx.active_window()` で閉じる先を探さない（driver で操作するとウィンドウが前面に出ず、取れない）。
 - キーの割り当ては、同じキーをほかの文脈でも使うなら、文脈（`Welcome`・`Workbench` などの `key_context`）を付ける。GPUI は文脈のない割り当てを最も深い文脈と同じ深さとして扱うので、どの文脈の割り当てよりも勝ってしまう。⌘W は、ウェルカム画面ではウィンドウを閉じ、プロジェクトのウィンドウでは前面のタブを閉じる（タブがなければウィンドウを閉じる）。
+  - タブの操作のキー（⌘W・⌘T・⌘⇧[・⌘⇧]）は、エディタ（`EditorTabs`）とターミナル（`TerminalTabs`）で同じキーを使い、フォーカスのある側のタブに効かせる。それぞれの文脈に割り当て、`Workbench` の文脈の ⌘W はエディタのタブに向ける。
+  - ターミナル（`Terminal` の文脈）は、キーを割り当ての後の `key_down` で受けるので、割り当てのあるキーはシェルに届かない。シェルに渡すべきキー（Ctrl の組み合わせ・Esc など）を、ターミナルの中で効く文脈に割り当てない。
 - 最近開いたプロジェクト（`src/recent_projects.rs`）と信頼したプロジェクト（`src/trust.rs`）はグローバルに持ち、OS のアプリのデータディレクトリ（macOS は `~/Library/Application Support/kanata-ide/`）に 1 行 1 パスで保存する。読み書きと、バックグラウンドで順番に書く仕組みは `src/app_data.rs` が持つ。
 - 制限モード: 信頼していないプロジェクト（正規化したパスで完全一致。親・子には及ばない）では、プロジェクトの中身に従ってプログラムを実行しうる機能を使わない。
   - Git は呼ばない（`.git/config` の設定で任意のコマンドが動くため。設定を個別に無効にする方式はとらない）。言語サーバーも起動しない。
+  - ターミナルは使える（利用者のシェルを、利用者が打ったとおりに動かすだけなので）。
   - 開いたときに確かめるダイアログを出し、制限モードの間は帯を出す。「ファイル」メニューから信頼を取り消せる。
 - テーマのライト・ダークは OS の外観に合わせ、起動中の切り替えにも追従する（`src/appearance.rs`。ウィンドウを開くときに呼ぶ）。アプリ側のテーマ設定はまだない。
 - `src/workbench.rs` の `Workbench` が画面の骨組みのビューで、描画と入力の受け口になる。状態は次の 2 つに分け、どちらも GPUI のウィンドウに依存しない純粋なロジックとして単体テストする。
@@ -70,6 +74,11 @@ cargo fmt                   # 整形
   - TypeScript には `--runExternalCode` を渡さない（プロジェクトのプラグインを動かさない）。
   - エディタは列を文字で、サーバーは UTF-16 など（`positionEncoding`）で数えるので、位置は `lsp/position.rs` で必ず変換する。エディタはスニペットを展開できないので、補完ではスニペットを求めない。
   - 送るパラメータの最上位の `null` は除く（`null` を拒むサーバーがある）。
+- ターミナルは `src/terminal_tabs.rs` の `TerminalTabs`（下パネル。タブごとに `src/terminal.rs` の `TerminalView`）。⌥F12（`ToggleTerminal`）で開いてフォーカスを移し、フォーカスがあれば閉じる。シェルが終わるとタブを閉じ、最後のタブが閉じるとパネルも閉じる。
+  - PTY は `terminal/pty.rs` が rustix で開き、利用者のログインシェルを新しいセッションで起動する（`unsafe` はここの `pre_exec` だけ）。出力はバックグラウンドのスレッドで読み、解釈は main スレッドで行う（libghostty-vt の端末は `Send` でない）。
+  - エミュレーションは `terminal/emulator.rs` が libghostty-vt を包む。描く内容（`Frame`）・キーやマウスの符号化・貼り付け・選択は、ここで GPUI に依存しない純粋なロジックとして単体テストする。描画は `terminal/element.rs`。
+  - 打った文字は入力の受け口（`EntityInputHandler`）から受ける（IME で日本語を打てるように）。`key_down` で符号化するのは、特殊なキーと Ctrl の組み合わせだけ（`terminal/keys.rs`）。macOS の Option は Meta として扱わない（JIS の `¥`・`\` などを打つため）。
+  - PTY は Unix の仕組みで開くので、Windows には対応していない（ビルドも通らない）。
 - ツールウィンドウは `workbench/tool_window.rs` の `ToolWindow` に列挙し、中身は `Workbench::render_tool_content` で振り分ける。機能を実装するときは、そのバリアントのサンプル（`render_sample`）を置き換える。
 - `src/file_tree.rs` の `FileTree` がファイルツリー。巨大なディレクトリ（`node_modules` など）でもリソースを食わないよう、次を崩さない。
   - ディレクトリは展開したときに直下の 1 階層だけを、バックグラウンドで読む（`file_tree/listing.rs`）。再帰的に走査しない。エントリの種類は readdir の結果で決め、stat するのはシンボリックリンクだけにする。
