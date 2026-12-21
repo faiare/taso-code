@@ -38,7 +38,10 @@ actions!(
         /// アプリを終える。
         Quit,
         /// 開いているプロジェクトの信頼を取り消して、制限モードに戻す。プロジェクトのウィンドウが受ける。
-        RevokeTrust
+        RevokeTrust,
+        /// ターミナルを開いてフォーカスを移す。フォーカスがターミナルにあれば閉じる。
+        /// プロジェクトのウィンドウが受ける。
+        ToggleTerminal
     ]
 );
 
@@ -75,6 +78,8 @@ pub fn init(cx: &mut App) {
         KeyBinding::new(close, CloseWindow, Some(welcome::CONTEXT)),
         // プロジェクトのウィンドウでは、前面のタブを閉じる。タブがなければウィンドウを閉じる。
         KeyBinding::new(close, CloseTab, Some(workbench::CONTEXT)),
+        // JetBrains 系 IDE と同じキー。
+        KeyBinding::new("alt-f12", ToggleTerminal, Some(workbench::CONTEXT)),
         KeyBinding::new(quit, Quit, None),
     ]);
     cx.on_action(|_: &OpenProject, cx| prompt_for_project(cx));
@@ -89,6 +94,7 @@ pub fn init(cx: &mut App) {
             MenuItem::separator(),
             MenuItem::action("このプロジェクトの信頼を取り消す", RevokeTrust),
         ]),
+        Menu::new("表示").items([MenuItem::action("ターミナル", ToggleTerminal)]),
     ]);
 
     // Dock などから終了したときも、閉じていくウィンドウに反応しない。
