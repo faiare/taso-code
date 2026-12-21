@@ -1,0 +1,334 @@
+//! コミットのログと、1 つのコミットの詳細。
+
+/// `log -z` の書式。コミットを NUL で、項目を US（0x1f）で区切る。
+pub(super) const FORMAT: &str = "--format=%H%x1f%P%x1f%an%x1f%at%x1f%ad%x1f%s";
+
+/// `show -s -z` の書式。項目を NUL で区切り、最後に本文を置く。
+pub(super) const DETAILS_FORMAT: &str =
+    "--format=%H%x00%P%x00%an <%ae>%x00%ad%x00%cn <%ce>%x00%cd%x00%B";
+
+/// ログの 1 行に出すコミット。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Commit {
+    oid: String,
+    parents: Vec<String>,
+    author: String,
+    /// 作成日時の UNIX 時刻（秒）。
+    timestamp: i64,
+    /// 作成日時を利用者の地域の時刻で書いたもの。
+    date: String,
+    subject: String,
+}
+
+impl Commit {
+    pub fn oid(&self) -> &str {
+        &self.oid
+    }
+
+    pub fn short_oid(&self) -> &str {
+        short(&self.oid)
+    }
+
+    pub fn parents(&self) -> &[String] {
+        &self.parents
+    }
+
+    pub fn author(&self) -> &str {
+        &self.author
+    }
+
+    pub fn timestamp(&self) -> i64 {
+        self.timestamp
+    }
+
+    pub fn date(&self) -> &str {
+        &self.date
+    }
+
+    pub fn subject(&self) -> &str {
+        &self.subject
+    }
+
+    pub fn is_merge(&self) -> bool {
+        self.parents.len() > 1
+    }
+}
+
+pub(super) fn parse_log(output: &str) -> Vec<Commit> {
+    output
+        .split('\0')
+        .filter_map(|record| {
+            // 2 件目からは、前のコミットとの間に改行が入る。
+            let record = record.trim_start_matches('\n');
+            let mut fields = record.split('\x1f');
+            let oid = fields.next()?.to_owned();
+            if oid.is_empty() {
+                return None;
+            }
+            let parents = fields
+                .next()?
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect();
+            let author = fields.next()?.to_owned();
+            let timestamp = fields.next()?.parse().ok()?;
+            let date = fields.next()?.to_owned();
+            let subject = fields.next()?.to_owned();
+            Some(Commit {
+                oid,
+                parents,
+                author,
+                timestamp,
+                date,
+                subject,
+            })
+        })
+        .collect()
+}
+
+/// コミットの詳細。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitDetails {
+    oid: String,
+    parents: Vec<String>,
+    author: String,
+    author_date: String,
+    committer: String,
+    commit_date: String,
+    message: String,
+    changes: Vec<ChangedFile>,
+}
+
+impl CommitDetails {
+    pub fn oid(&self) -> &str {
+        &self.oid
+    }
+
+    pub fn parents(&self) -> &[String] {
+        &self.parents
+    }
+
+    pub fn author(&self) -> &str {
+        &self.author
+    }
+
+    pub fn author_date(&self) -> &str {
+        &self.author_date
+    }
+
+    pub fn committer(&self) -> &str {
+        &self.committer
+    }
+
+    pub fn commit_date(&self) -> &str {
+        &self.commit_date
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    pub fn changes(&self) -> &[ChangedFile] {
+        &self.changes
+    }
+
+    pub(super) fn set_changes(&mut self, changes: Vec<ChangedFile>) {
+        self.changes = changes;
+    }
+}
+
+pub(super) fn parse_details(output: &str) -> Option<CommitDetails> {
+    let mut fields = output.splitn(7, '\0');
+    let oid = fields.next()?.trim().to_owned();
+    let parents = fields
+        .next()?
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    let author = fields.next()?.to_owned();
+    let author_date = fields.next()?.to_owned();
+    let committer = fields.next()?.to_owned();
+    let commit_date = fields.next()?.to_owned();
+    let message = fields.next()?.trim_end_matches(['\0', '\n']).to_owned();
+    Some(CommitDetails {
+        oid,
+        parents,
+        author,
+        author_date,
+        committer,
+        commit_date,
+        message,
+        changes: Vec::new(),
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeKind {
+    Added,
+    Modified,
+    Deleted,
+    Renamed,
+    Copied,
+    /// ファイルの種類（通常のファイル・シンボリックリンクなど）が変わった、ほか。
+    Other,
+}
+
+impl ChangeKind {
+    /// 一覧に添える 1 文字。
+    pub fn letter(self) -> &'static str {
+        match self {
+            Self::Added => "A",
+            Self::Modified => "M",
+            Self::Deleted => "D",
+            Self::Renamed => "R",
+            Self::Copied => "C",
+            Self::Other => "T",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Added => "追加",
+            Self::Modified => "変更",
+            Self::Deleted => "削除",
+            Self::Renamed => "名前の変更",
+            Self::Copied => "コピー",
+            Self::Other => "種類の変更",
+        }
+    }
+}
+
+/// コミットで変わったファイル。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangedFile {
+    kind: ChangeKind,
+    /// リポジトリの最上位からのパス。
+    path: String,
+    /// 名前の変更・コピーの元のパス。
+    old_path: Option<String>,
+}
+
+impl ChangedFile {
+    pub fn kind(&self) -> ChangeKind {
+        self.kind
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub fn old_path(&self) -> Option<&str> {
+        self.old_path.as_deref()
+    }
+}
+
+/// `diff-tree -z --name-status` の出力を読む。
+pub(super) fn parse_name_status(output: &str) -> Vec<ChangedFile> {
+    let mut fields = output.split('\0').filter(|field| !field.is_empty());
+    let mut changes = Vec::new();
+    while let Some(status) = fields.next() {
+        let kind = match status.as_bytes().first() {
+            Some(b'A') => ChangeKind::Added,
+            Some(b'M') => ChangeKind::Modified,
+            Some(b'D') => ChangeKind::Deleted,
+            Some(b'R') => ChangeKind::Renamed,
+            Some(b'C') => ChangeKind::Copied,
+            _ => ChangeKind::Other,
+        };
+        let (old_path, path) = if matches!(kind, ChangeKind::Renamed | ChangeKind::Copied) {
+            let Some(old) = fields.next() else { break };
+            let Some(new) = fields.next() else { break };
+            (Some(old.to_owned()), new.to_owned())
+        } else {
+            let Some(path) = fields.next() else { break };
+            (None, path.to_owned())
+        };
+        changes.push(ChangedFile {
+            kind,
+            path,
+            old_path,
+        });
+    }
+    changes
+}
+
+/// コミットハッシュの先頭 8 文字。
+pub fn short(oid: &str) -> &str {
+    oid.get(..8).unwrap_or(oid)
+}
+
+/// 日時を「3 分前」のように今からの隔たりで書く。1 週間より前なら `date` の日付の部分を返す。
+pub fn relative_time(now: i64, timestamp: i64, date: &str) -> String {
+    const MINUTE: i64 = 60;
+    const HOUR: i64 = 60 * MINUTE;
+    const DAY: i64 = 24 * HOUR;
+    let elapsed = now - timestamp;
+    if elapsed < MINUTE {
+        // 時計のずれで未来の日時になっていても「たった今」とする。
+        "たった今".to_owned()
+    } else if elapsed < HOUR {
+        format!("{} 分前", elapsed / MINUTE)
+    } else if elapsed < DAY {
+        format!("{} 時間前", elapsed / HOUR)
+    } else if elapsed < 7 * DAY {
+        format!("{} 日前", elapsed / DAY)
+    } else {
+        date.split(' ').next().unwrap_or(date).to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ChangeKind, parse_details, parse_log, parse_name_status, relative_time};
+
+    #[test]
+    fn parses_log_records() {
+        let output = "aaa\x1fbbb ccc\x1fAlice\x1f100\x1f2026/01/02 03:04\x1fMerge it\0\
+                      \nbbb\x1f\x1fBob\x1f50\x1f2026/01/01 00:00\x1fFirst\0";
+        let commits = parse_log(output);
+        assert_eq!(commits.len(), 2);
+        assert_eq!(commits[0].parents(), ["bbb", "ccc"]);
+        assert!(commits[0].is_merge());
+        assert_eq!(commits[0].subject(), "Merge it");
+        assert_eq!(commits[1].oid(), "bbb");
+        assert!(commits[1].parents().is_empty());
+        assert_eq!(commits[1].author(), "Bob");
+        assert_eq!(commits[1].timestamp(), 50);
+    }
+
+    #[test]
+    fn parses_details_with_a_multiline_message() {
+        let output = "aaa\0bbb\0A <a@x>\0d1\0C <c@x>\0d2\0Subject\n\nBody line\n\0";
+        let details = parse_details(output).unwrap();
+        assert_eq!(details.oid(), "aaa");
+        assert_eq!(details.parents(), ["bbb"]);
+        assert_eq!(details.author(), "A <a@x>");
+        assert_eq!(details.committer(), "C <c@x>");
+        assert_eq!(details.commit_date(), "d2");
+        assert_eq!(details.message(), "Subject\n\nBody line");
+    }
+
+    #[test]
+    fn parses_name_status_with_renames() {
+        let output = "M\0src/a.rs\0R087\0old.rs\0new.rs\0A\0b c.txt\0D\0gone\0";
+        let changes = parse_name_status(output);
+        assert_eq!(changes.len(), 4);
+        assert_eq!(changes[0].kind(), ChangeKind::Modified);
+        assert_eq!(changes[1].kind(), ChangeKind::Renamed);
+        assert_eq!(changes[1].old_path(), Some("old.rs"));
+        assert_eq!(changes[1].path(), "new.rs");
+        assert_eq!(changes[2].path(), "b c.txt");
+        assert_eq!(changes[3].kind(), ChangeKind::Deleted);
+    }
+
+    #[test]
+    fn relative_time_steps_up_by_unit() {
+        let date = "2026/01/02 03:04";
+        assert_eq!(relative_time(1_000, 1_000, date), "たった今");
+        assert_eq!(relative_time(1_000, 2_000, date), "たった今");
+        assert_eq!(relative_time(1_000 + 125, 1_000, date), "2 分前");
+        assert_eq!(relative_time(1_000 + 3 * 3_600, 1_000, date), "3 時間前");
+        assert_eq!(relative_time(1_000 + 2 * 86_400, 1_000, date), "2 日前");
+        assert_eq!(relative_time(1_000 + 8 * 86_400, 1_000, date), "2026/01/02");
+    }
+}

@@ -1,6 +1,7 @@
 mod appearance;
 mod assets;
 mod file_tree;
+mod git;
 mod recent_projects;
 mod welcome;
 mod windows;

@@ -1,0 +1,539 @@
+//! Git のリポジトリを読み書きする。
+//!
+//! ライブラリ（libgit2・gitoxide）を埋め込まず、利用者の `git` コマンドを呼ぶ。
+//! バイナリと起動時間を増やさずに済み、SSH・認証ヘルパー・`~/.gitconfig` の設定も
+//! 利用者がターミナルで使うときと同じように効く。
+//!
+//! どの関数も子プロセスの終わりを待つので、UI のスレッドではなくバックグラウンドで呼ぶ。
+
+pub mod graph;
+mod log;
+mod operation;
+mod refs;
+
+use std::ffi::OsStr;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+pub use log::{ChangeKind, ChangedFile, Commit, CommitDetails, relative_time};
+pub use operation::{Operation, ResetMode};
+pub use refs::{Head, Ref, RefKind};
+
+/// 一覧に出す日時の書式。利用者の地域の時刻で出す。
+const DATE_FORMAT: &str = "--date=format-local:%Y/%m/%d %H:%M";
+
+/// `git` が失敗したときの知らせ。`git` が標準エラーに書いた文をそのまま持つ。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitError(String);
+
+impl GitError {
+    fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
+impl fmt::Display for GitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for GitError {}
+
+pub type Result<T> = std::result::Result<T, GitError>;
+
+/// ある時点のリポジトリの様子。ブランチ・タグとログをまとめて読む。
+#[derive(Clone, Debug, Default)]
+pub struct Snapshot {
+    head: Head,
+    refs: Vec<Ref>,
+    remotes: Vec<String>,
+    commits: Vec<Commit>,
+    /// `commits` が読む上限に達して、まだ古いコミットがありうるか。
+    truncated: bool,
+}
+
+impl Snapshot {
+    pub fn head(&self) -> &Head {
+        &self.head
+    }
+
+    pub fn refs(&self) -> &[Ref] {
+        &self.refs
+    }
+
+    pub fn remotes(&self) -> &[String] {
+        &self.remotes
+    }
+
+    pub fn commits(&self) -> &[Commit] {
+        &self.commits
+    }
+
+    pub fn truncated(&self) -> bool {
+        self.truncated
+    }
+
+    /// 名前が `name` のローカルブランチ。
+    pub fn local_branch(&self, name: &str) -> Option<&Ref> {
+        self.refs
+            .iter()
+            .find(|r| r.kind() == RefKind::LocalBranch && r.name() == name)
+    }
+
+    /// 上流のないブランチをプッシュする先。`origin` があればそれ、なければ最初のリモート。
+    pub fn default_remote(&self) -> Option<&str> {
+        self.remotes
+            .iter()
+            .find(|remote| *remote == "origin")
+            .or_else(|| self.remotes.first())
+            .map(String::as_str)
+    }
+}
+
+/// 作業ツリーを持つ Git のリポジトリ。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Repository {
+    workdir: PathBuf,
+}
+
+impl Repository {
+    /// `dir` を含むリポジトリを探す。リポジトリの中でない、または `git` がなければ `None`。
+    pub fn discover(dir: &Path) -> Option<Self> {
+        let output = git_command(dir)
+            .args(["rev-parse", "--show-toplevel"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let top = String::from_utf8(output.stdout).ok()?;
+        Some(Self {
+            workdir: PathBuf::from(top.trim_end_matches('\n')),
+        })
+    }
+
+    pub fn workdir(&self) -> &Path {
+        &self.workdir
+    }
+
+    /// HEAD・ブランチ・タグ・リモートと、新しい方から `log_limit` 件のコミットを読む。
+    pub fn snapshot(&self, log_limit: usize) -> Result<Snapshot> {
+        let head = self.head()?;
+        let refs = refs::parse_refs(&self.run([
+            "for-each-ref",
+            refs::FORMAT,
+            "refs/heads",
+            "refs/remotes",
+            "refs/tags",
+        ])?);
+        let remotes = self
+            .run(["remote"])?
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        // コミットがまだなければ、読むログもない。
+        let mut commits = if refs.is_empty() && head.oid().is_none() {
+            Vec::new()
+        } else {
+            // 1 件多く読んで、上限の先にまだあるかを知る。
+            let count = format!("--max-count={}", log_limit + 1);
+            log::parse_log(&self.run([
+                "log",
+                "--branches",
+                "--remotes",
+                "--tags",
+                "HEAD",
+                "--date-order",
+                "-z",
+                &count,
+                log::FORMAT,
+                DATE_FORMAT,
+            ])?)
+        };
+        let truncated = commits.len() > log_limit;
+        commits.truncate(log_limit);
+        Ok(Snapshot {
+            head,
+            refs,
+            remotes,
+            commits,
+            truncated,
+        })
+    }
+
+    fn head(&self) -> Result<Head> {
+        let oid = self
+            .run_allowing_failure(["rev-parse", "--verify", "-q", "HEAD"])
+            .map(|oid| oid.trim().to_owned());
+        let branch = self
+            .run_allowing_failure(["symbolic-ref", "-q", "--short", "HEAD"])
+            .map(|name| name.trim().to_owned());
+        Ok(match (branch, oid) {
+            (Some(name), oid) => Head::Branch { name, oid },
+            (None, Some(oid)) => Head::Detached { oid },
+            (None, None) => return Err(GitError::new("HEAD を読めません")),
+        })
+    }
+
+    /// コミット `oid` のメッセージと、最初の親から変わったファイル。
+    pub fn commit_details(&self, oid: &str) -> Result<CommitDetails> {
+        let header = self.run(["show", "-s", "-z", log::DETAILS_FORMAT, DATE_FORMAT, oid])?;
+        let mut details = log::parse_details(&header)
+            .ok_or_else(|| GitError::new(format!("コミット {oid} を読めません")))?;
+        let changes = match details.parents().first() {
+            Some(parent) => self.run([
+                "diff-tree",
+                "-r",
+                "-z",
+                "-M",
+                "--name-status",
+                "--no-commit-id",
+                parent,
+                oid,
+            ])?,
+            None => self.run([
+                "diff-tree",
+                "-r",
+                "-z",
+                "-M",
+                "--name-status",
+                "--no-commit-id",
+                "--root",
+                oid,
+            ])?,
+        };
+        details.set_changes(log::parse_name_status(&changes));
+        Ok(details)
+    }
+
+    /// 操作を実行する。成功したら `git` の出力を返す。
+    pub fn run_operation(&self, operation: &Operation) -> Result<String> {
+        self.run(operation.args())
+    }
+
+    /// `git` を実行して標準出力を返す。失敗したら標準エラーの文をエラーにする。
+    fn run<I, S>(&self, args: I) -> Result<String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        run(git_command(&self.workdir).args(args))
+    }
+
+    /// 失敗しうる問い合わせ（HEAD がない、など）。失敗したら `None`。
+    fn run_allowing_failure<I, S>(&self, args: I) -> Option<String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        self.run(args).ok()
+    }
+}
+
+/// `url` のリポジトリを `dest` にクローンする。`dest` はまだないか、空のディレクトリ。
+pub fn clone(url: &str, dest: &Path) -> Result<()> {
+    let parent = dest
+        .parent()
+        .ok_or_else(|| GitError::new("クローン先のディレクトリが正しくありません"))?;
+    // `--` の後に置くので、`-` で始まる URL もオプションとしては読まれない。
+    run(git_command(parent)
+        .args(["clone", "--"])
+        .arg(url)
+        .arg(dest))
+    .map(drop)
+}
+
+/// URL の末尾からリポジトリの名前を取る（`https://host/a/b.git` なら `b`）。
+pub fn repository_name(url: &str) -> Option<&str> {
+    let trimmed = url.trim().trim_end_matches('/');
+    let last = trimmed.rsplit(['/', ':', '\\']).next()?;
+    let name = last.strip_suffix(".git").unwrap_or(last);
+    (!name.is_empty() && name != "." && name != "..").then_some(name)
+}
+
+fn git_command(dir: &Path) -> Command {
+    let mut command = Command::new("git");
+    command
+        .arg("-C")
+        .arg(dir)
+        // 端末で認証情報を尋ねて止まらないようにする（認証ヘルパーは使える）。
+        .env("GIT_TERMINAL_PROMPT", "0")
+        // マージやリバートでエディタを開かせない。
+        .env("GIT_EDITOR", "true")
+        // 色やページャーの設定に出力を左右させない。
+        .args(["-c", "color.ui=never", "-c", "core.quotePath=false"])
+        .env("GIT_PAGER", "cat")
+        .stdin(Stdio::null());
+    command
+}
+
+fn run(command: &mut Command) -> Result<String> {
+    let output = command
+        .output()
+        .map_err(|error| GitError::new(format!("git を実行できません: {error}")))?;
+    if output.status.success() {
+        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let message = stderr.trim();
+    Err(GitError::new(if message.is_empty() {
+        format!("git が失敗しました（{}）", output.status)
+    } else {
+        message.to_owned()
+    }))
+}
+
+#[cfg(test)]
+pub(crate) mod test_repo {
+    //! テスト用のリポジトリを一時ディレクトリに作る。
+
+    use std::path::Path;
+    use std::process::Command;
+
+    /// `git` を実行し、失敗したらテストを止める。標準出力を返す。
+    pub fn git(dir: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    /// `main` に 1 件コミットしたリポジトリ。
+    pub fn init() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-q", "-b", "main"]);
+        git(dir.path(), &["config", "user.name", "Tester"]);
+        git(dir.path(), &["config", "user.email", "tester@example.com"]);
+        git(dir.path(), &["config", "commit.gpgsign", "false"]);
+        commit(dir.path(), "README.md", "Initial commit");
+        dir
+    }
+
+    /// `file` に `message` を書き足してコミットする。
+    pub fn commit(dir: &Path, file: &str, message: &str) {
+        let path = dir.join(file);
+        let mut contents = std::fs::read_to_string(&path).unwrap_or_default();
+        contents.push_str(message);
+        contents.push('\n');
+        std::fs::write(&path, contents).unwrap();
+        git(dir, &["add", file]);
+        git(dir, &["commit", "-q", "-m", message]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_repo::{commit, git, init};
+    use super::{Head, Operation, RefKind, Repository, repository_name};
+
+    #[test]
+    fn discover_finds_the_top_of_the_work_tree() {
+        let dir = init();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let repo = Repository::discover(&dir.path().join("sub")).unwrap();
+        assert_eq!(
+            repo.workdir().canonicalize().unwrap(),
+            dir.path().canonicalize().unwrap()
+        );
+    }
+
+    #[test]
+    fn discover_returns_none_outside_a_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(Repository::discover(dir.path()), None);
+    }
+
+    #[test]
+    fn snapshot_reads_head_branches_and_log() {
+        let dir = init();
+        git(dir.path(), &["switch", "-q", "-c", "feature/x"]);
+        commit(dir.path(), "a.txt", "Add a");
+        git(dir.path(), &["tag", "v1"]);
+        let repo = Repository::discover(dir.path()).unwrap();
+
+        let snapshot = repo.snapshot(100).unwrap();
+        assert!(matches!(snapshot.head(), Head::Branch { name, .. } if name == "feature/x"));
+        let branches: Vec<_> = snapshot
+            .refs()
+            .iter()
+            .filter(|r| r.kind() == RefKind::LocalBranch)
+            .map(super::Ref::name)
+            .collect();
+        assert_eq!(branches, ["feature/x", "main"]);
+        assert!(
+            snapshot
+                .refs()
+                .iter()
+                .any(|r| r.kind() == RefKind::Tag && r.name() == "v1")
+        );
+        let subjects: Vec<_> = snapshot.commits().iter().map(|c| c.subject()).collect();
+        assert_eq!(subjects, ["Add a", "Initial commit"]);
+        assert!(!snapshot.truncated());
+    }
+
+    #[test]
+    fn snapshot_stops_at_the_limit() {
+        let dir = init();
+        commit(dir.path(), "a.txt", "Second");
+        commit(dir.path(), "a.txt", "Third");
+        let repo = Repository::discover(dir.path()).unwrap();
+
+        let snapshot = repo.snapshot(2).unwrap();
+        assert_eq!(snapshot.commits().len(), 2);
+        assert!(snapshot.truncated());
+    }
+
+    #[test]
+    fn snapshot_of_an_empty_repository_has_no_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-q", "-b", "main"]);
+        let repo = Repository::discover(dir.path()).unwrap();
+
+        let snapshot = repo.snapshot(10).unwrap();
+        assert!(matches!(snapshot.head(), Head::Branch { name, oid: None } if name == "main"));
+        assert!(snapshot.commits().is_empty());
+    }
+
+    #[test]
+    fn commit_details_lists_changed_files() {
+        let dir = init();
+        commit(dir.path(), "src.rs", "Add source\n\nLonger body.");
+        let repo = Repository::discover(dir.path()).unwrap();
+        let oid = repo.snapshot(10).unwrap().commits()[0].oid().to_owned();
+
+        let details = repo.commit_details(&oid).unwrap();
+        assert_eq!(details.message(), "Add source\n\nLonger body.");
+        assert_eq!(details.author(), "Tester <tester@example.com>");
+        let paths: Vec<_> = details.changes().iter().map(|c| c.path()).collect();
+        assert_eq!(paths, ["src.rs"]);
+
+        // 親のないコミットも読める。
+        let root = repo.snapshot(10).unwrap().commits()[1].oid().to_owned();
+        let details = repo.commit_details(&root).unwrap();
+        assert_eq!(details.changes().len(), 1);
+    }
+
+    #[test]
+    fn operations_change_the_repository() {
+        let dir = init();
+        let repo = Repository::discover(dir.path()).unwrap();
+        repo.run_operation(&Operation::CreateBranch {
+            name: "topic".into(),
+            start: "main".into(),
+            checkout: true,
+        })
+        .unwrap();
+        commit(dir.path(), "t.txt", "Topic work");
+        repo.run_operation(&Operation::Checkout {
+            branch: "main".into(),
+        })
+        .unwrap();
+        repo.run_operation(&Operation::Merge {
+            rev: "topic".into(),
+        })
+        .unwrap();
+        repo.run_operation(&Operation::RenameBranch {
+            from: "topic".into(),
+            to: "done".into(),
+        })
+        .unwrap();
+        repo.run_operation(&Operation::DeleteBranch {
+            name: "done".into(),
+            force: false,
+        })
+        .unwrap();
+
+        let snapshot = repo.snapshot(10).unwrap();
+        assert!(matches!(snapshot.head(), Head::Branch { name, .. } if name == "main"));
+        assert_eq!(snapshot.commits()[0].subject(), "Topic work");
+        assert!(snapshot.local_branch("done").is_none());
+    }
+
+    #[test]
+    fn failed_operations_report_what_git_said() {
+        let dir = init();
+        let repo = Repository::discover(dir.path()).unwrap();
+        let error = repo
+            .run_operation(&Operation::Checkout {
+                branch: "missing".into(),
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("missing"), "{error}");
+    }
+
+    #[test]
+    fn push_and_pull_go_through_the_remote() {
+        let remote = tempfile::tempdir().unwrap();
+        git(remote.path(), &["init", "-q", "--bare", "-b", "main"]);
+        let dir = init();
+        git(
+            dir.path(),
+            &["remote", "add", "origin", remote.path().to_str().unwrap()],
+        );
+        let repo = Repository::discover(dir.path()).unwrap();
+        repo.run_operation(&Operation::Push {
+            branch: "main".into(),
+            remote: "origin".into(),
+            set_upstream: true,
+        })
+        .unwrap();
+
+        let snapshot = repo.snapshot(10).unwrap();
+        assert_eq!(snapshot.default_remote(), Some("origin"));
+        let main = snapshot.local_branch("main").unwrap();
+        assert_eq!(main.upstream(), Some("origin/main"));
+        assert!(
+            snapshot
+                .refs()
+                .iter()
+                .any(|r| r.kind() == RefKind::RemoteBranch && r.name() == "origin/main")
+        );
+        repo.run_operation(&Operation::Fetch).unwrap();
+        repo.run_operation(&Operation::Pull).unwrap();
+    }
+
+    #[test]
+    fn clone_copies_a_repository() {
+        let source = init();
+        let parent = tempfile::tempdir().unwrap();
+        let dest = parent.path().join("copy");
+        super::clone(source.path().to_str().unwrap(), &dest).unwrap();
+        assert!(dest.join("README.md").is_file());
+
+        // 同じ場所にもう一度はクローンできない。
+        assert!(super::clone(source.path().to_str().unwrap(), &dest).is_err());
+    }
+
+    #[test]
+    fn repository_name_is_the_last_path_segment_without_git() {
+        assert_eq!(
+            repository_name("https://github.com/owner/repo.git"),
+            Some("repo")
+        );
+        assert_eq!(
+            repository_name("git@github.com:owner/repo.git"),
+            Some("repo")
+        );
+        assert_eq!(repository_name("git@host:repo"), Some("repo"));
+        assert_eq!(repository_name("/srv/git/project/"), Some("project"));
+        assert_eq!(repository_name("https://host/"), Some("host"));
+        assert_eq!(repository_name(""), None);
+        assert_eq!(repository_name("https://host/.."), None);
+    }
+}
