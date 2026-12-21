@@ -23,3 +23,9 @@ tempfile = "3"
 [features]
 # gpui-kit の driver で起動中のアプリを操作・撮影する（デバッグビルド用）。
 driver = ["gpui-kit/driver"]
+
+# 配布するバイナリを小さくする（記号を落とし、クレートをまたいで最適化する）。
+# release のビルドは遅くなるが、ふだんの debug ビルドには影響しない。
+[profile.release]
+strip = true
+lto = true
