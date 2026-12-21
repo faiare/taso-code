@@ -15,3 +15,10 @@ unimplemented = "warn"
 
 [dependencies]
 gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
+
+[dev-dependencies]
+gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-pre", "component", "assets", "test-support"] }
+
+[features]
+# gpui-kit の driver で起動中のアプリを操作・撮影する（デバッグビルド用）。
+driver = ["gpui-kit/driver"]
