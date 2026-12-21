@@ -5,14 +5,14 @@ mod tabs;
 use std::path::{Path, PathBuf};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Editor, EditorState, InputEvent, TabSize};
+use gpui_kit::component::input::{Editor, EditorState, InputEvent, Position, Rope, TabSize};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
     ActiveTheme as _, IconName, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    App, AppContext as _, Context, ElementId, Entity, FocusHandle, Focusable,
+    App, AppContext as _, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render, SharedString,
     Styled as _, Subscription, Task, Window, actions, div, prelude::FluentBuilder as _,
 };
@@ -46,6 +46,21 @@ pub fn init(cx: &mut App) {
     ]);
 }
 
+/// 開いたファイルの出来事。言語サーバーなど、ファイルの中身を見るものに知らせる。
+pub enum EditorTabsEvent {
+    Opened {
+        path: PathBuf,
+        editor: Entity<EditorState>,
+    },
+    Saved(Entity<EditorState>),
+    Closed(Entity<EditorState>),
+}
+
+impl EventEmitter<EditorTabsEvent> for EditorTabs {}
+
+/// 開いたファイルのどこにカーソルを置くか。テキストから位置を決める。
+pub type Placement = Box<dyn FnOnce(&Rope) -> Position>;
+
 pub struct EditorTabs {
     tabs: Tabs<OpenFile>,
     /// 読み込み中のファイル。続けてクリックされても 2 つ開かない。
@@ -72,8 +87,20 @@ impl EditorTabs {
 
     /// `path` を開いて前面に出す。開いていればそのタブを前面に出す。
     pub fn open(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_at(path, None, window, cx);
+    }
+
+    /// `path` を開いて前面に出し、`placement` があればそこにカーソルを置く。
+    pub fn open_at(
+        &mut self,
+        path: PathBuf,
+        placement: Option<Placement>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(ix) = self.tabs.position(|file| file.path == path) {
             self.activate(ix, window, cx);
+            self.place_cursor(ix, placement, window, cx);
             return;
         }
         if self.loading.contains(&path) {
@@ -90,7 +117,10 @@ impl EditorTabs {
             this.update_in(cx, |this, window, cx| {
                 this.loading.retain(|loading| *loading != path);
                 match loaded {
-                    Ok(text) => this.insert(path, text, window, cx),
+                    Ok(text) => {
+                        let ix = this.insert(path, text, window, cx);
+                        this.place_cursor(ix, placement, window, cx);
+                    }
                     Err(error) => window.push_notification(
                         Notification::error(error.to_string())
                             .title(format!("{} を開けません", display_name(&path))),
@@ -103,7 +133,36 @@ impl EditorTabs {
         .detach();
     }
 
-    fn insert(&mut self, path: PathBuf, text: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn place_cursor(
+        &mut self,
+        ix: usize,
+        placement: Option<Placement>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(placement), Some(file)) = (placement, self.tabs.get(ix)) else {
+            return;
+        };
+        file.state.update(cx, |state, cx| {
+            let position = placement(state.text());
+            state.set_cursor_position(position, window, cx);
+        });
+    }
+
+    /// 開いているファイルと、そのエディタ。
+    pub fn editors(&self) -> impl Iterator<Item = (&Path, &Entity<EditorState>)> {
+        self.tabs
+            .iter()
+            .map(|file| (file.path.as_path(), &file.state))
+    }
+
+    fn insert(
+        &mut self,
+        path: PathBuf,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
         let language = document::language_for(&path);
         let tab_size = TabSize {
             tab_size: document::indent_width(language),
@@ -128,6 +187,10 @@ impl EditorTabs {
                 }
             }
         });
+        cx.emit(EditorTabsEvent::Opened {
+            path: path.clone(),
+            editor: state.clone(),
+        });
         let ix = self.tabs.insert(OpenFile {
             name: display_name(&path).into(),
             path,
@@ -136,6 +199,7 @@ impl EditorTabs {
             _changes: changes,
         });
         self.activate(ix, window, cx);
+        ix
     }
 
     fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -177,6 +241,7 @@ impl EditorTabs {
                         && let Some(file) = this.tabs.get_mut(ix)
                     {
                         file.revision.saved(at);
+                        cx.emit(EditorTabsEvent::Saved(state.clone()));
                         cx.notify();
                     }
                     true
@@ -288,7 +353,9 @@ impl EditorTabs {
     }
 
     fn close(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.tabs.remove(ix);
+        if let Some(file) = self.tabs.remove(ix) {
+            cx.emit(EditorTabsEvent::Closed(file.state));
+        }
         if let Some(active) = self.tabs.active() {
             self.activate(active, window, cx);
         } else {

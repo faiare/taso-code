@@ -29,12 +29,13 @@ use gpui_kit::{
 
 use std::path::PathBuf;
 
-use crate::editor_tabs::EditorTabs;
+use crate::editor_tabs::{EditorTabs, EditorTabsEvent};
 use crate::file_tree::{FileTree, FileTreeEvent};
 use crate::git::{Head, Repository};
 use crate::git_log::GitLog;
 use crate::git_menus;
 use crate::git_state::{GitEvent, GitState};
+use crate::lsp::{self, LanguageServers, LanguageServersEvent};
 use crate::trust::TrustStore;
 use crate::unsaved_dialog;
 use crate::windows::{CloseProject, CloseWindow, RevokeTrust};
@@ -53,7 +54,14 @@ pub struct Workbench {
     file_tree: Entity<FileTree>,
     editor: Entity<EditorTabs>,
     git: GitIntegration,
-    _subscriptions: [Subscription; 2],
+    /// 信頼したプロジェクトでだけ持つ。
+    language_servers: Option<LanguageIntegration>,
+    _subscriptions: [Subscription; 3],
+}
+
+struct LanguageIntegration {
+    servers: Entity<LanguageServers>,
+    _events: Subscription,
 }
 
 /// プロジェクトが Git のリポジトリかどうかと、そうなら Git の状態とツールウィンドウ。
@@ -87,6 +95,7 @@ impl Workbench {
         let trusted = TrustStore::is_trusted(&root, cx);
         if trusted {
             Self::discover_git(root.clone(), window, cx);
+            cx.defer_in(window, Self::start_language_servers);
         } else {
             // ダイアログは、ウィンドウのルート（gpui-component）ができてから開く。
             cx.defer_in(window, |_, window, cx| Self::ask_trust(window, cx));
@@ -110,6 +119,18 @@ impl Workbench {
                     .update(cx, |editor, cx| editor.open(path.clone(), window, cx)),
             },
         );
+        let editor_events = cx.subscribe(&editor, |this, _, event: &EditorTabsEvent, cx| {
+            let Some(language) = &this.language_servers else {
+                return;
+            };
+            language.servers.update(cx, |servers, cx| match event {
+                EditorTabsEvent::Opened { path, editor } => {
+                    servers.open_document(path.clone(), editor.clone(), cx);
+                }
+                EditorTabsEvent::Saved(editor) => servers.saved(editor),
+                EditorTabsEvent::Closed(editor) => servers.close_document(editor),
+            });
+        });
         // ウィンドウの閉じるボタン。未保存の変更があれば、確かめてから閉じる。
         let this = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
@@ -130,7 +151,8 @@ impl Workbench {
             } else {
                 GitIntegration::Restricted
             },
-            _subscriptions: [activation, open_file],
+            language_servers: None,
+            _subscriptions: [activation, open_file, editor_events],
         }
     }
 
@@ -165,7 +187,59 @@ impl Workbench {
         self.trusted = true;
         self.git = GitIntegration::Discovering;
         Self::discover_git(self.root.clone(), window, cx);
+        self.start_language_servers(window, cx);
         cx.notify();
+    }
+
+    /// 言語サーバーを使い始め、開いているファイルを見せる。サーバーは、その言語のファイルを
+    /// 開いたときに起動する。
+    fn start_language_servers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.trusted || self.language_servers.is_some() {
+            return;
+        }
+        let servers = cx.new(|_| LanguageServers::new(self.root.clone()));
+        let events = cx.subscribe_in(
+            &servers,
+            window,
+            |this, _, event: &LanguageServersEvent, window, cx| match event {
+                LanguageServersEvent::Notice { title, message } => window.push_notification(
+                    Notification::warning(message.clone()).title(title.clone()),
+                    cx,
+                ),
+                LanguageServersEvent::OpenLocation {
+                    path,
+                    position,
+                    encoding,
+                } => {
+                    let (position, encoding) = (*position, *encoding);
+                    this.editor.update(cx, |editor, cx| {
+                        editor.open_at(
+                            path.clone(),
+                            Some(Box::new(move |text| {
+                                lsp::to_editor_position(text, position, encoding)
+                            })),
+                            window,
+                            cx,
+                        );
+                    });
+                }
+            },
+        );
+        let open: Vec<_> = self
+            .editor
+            .read(cx)
+            .editors()
+            .map(|(path, editor)| (path.to_path_buf(), editor.clone()))
+            .collect();
+        servers.update(cx, |servers, cx| {
+            for (path, editor) in open {
+                servers.open_document(path, editor, cx);
+            }
+        });
+        self.language_servers = Some(LanguageIntegration {
+            servers,
+            _events: events,
+        });
     }
 
     /// 信頼を取り消して、制限モードに戻す。
@@ -173,6 +247,10 @@ impl Workbench {
         TrustStore::revoke(&self.root, cx);
         self.trusted = false;
         self.git = GitIntegration::Restricted;
+        // 落とすと、言語サーバーのプロセスを止める。
+        if let Some(language) = self.language_servers.take() {
+            language.servers.update(cx, LanguageServers::detach_editors);
+        }
         cx.notify();
     }
 
