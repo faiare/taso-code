@@ -120,12 +120,15 @@ cargo fmt                   # 整形
   - 応答を待っている要求は、待つ側が捨てるとサーバーに取りやめを知らせる（`client.rs` の `InFlight`）。要らなくなった要求の Future を持ち続けない。
   - 定義へ移動した先の行は、中央に寄せる（`editor_scroll::center_cursor`。部品は、ぎりぎり見えるところまでしかスクロールしない）。同じファイルの中の移動は部品が、ほかのファイルへの移動は `EditorTabs::open_at` が行うので、両方から呼ぶ。
   - 定義へ移動は、⌘ クリックも `editor_tabs.rs` の `go_to_clicked_definition` でキーと同じアクションに渡す（部品に任せると、マウスを重ねて尋ねた答えが届く前のクリックは捨てられる）。定義の問い合わせは、同じ単語の間は `DocumentProvider` が使い回す。
+    - 語に重ねて出る説明のカードは、近くの行を覆ってクリックを遮る。⌘ を押したら `Workbench` が閉じる（`EditorTabs::close_hover`）。
+    - 準備中のサーバー（`Server::is_preparing`）があれば、空の答えを返さずに待ち、準備が進むたびに尋ね直す（`lsp/definitions.rs`）。読み込み中のサーバーは、実在する定義も「ない」と即座に答えるため。`content modified` のエラーも尋ね直す（rust-analyzer が、読み込み終えた直後に返す）。定義の受け口は、サーバーの起動前からエディタに付ける。
+    - 準備の状態（`servers`・`indexing`・`loading`）を変えたら、必ず `readiness_changed` を呼ぶ（呼ばないと、待っている移動が進まず、ステータスバーの表示も残る）。rust-analyzer の読み込みは、進み具合でなく `experimental/serverStatus` の `quiescent` で知る。
 - ターミナルは `src/terminal_tabs.rs` の `TerminalTabs`（下パネル。タブごとに `src/terminal.rs` の `TerminalView`）。⌥F12（`ToggleTerminal`）で開いてフォーカスを移し、フォーカスがあれば閉じる。シェルが終わるとタブを閉じ、最後のタブが閉じるとパネルも閉じる。
   - PTY は `terminal/pty.rs` が rustix で開き、利用者のログインシェルを新しいセッションで起動する（アプリの `unsafe` は、ここの `pre_exec` と `resource_usage.rs` のメモリの読み取りだけ）。アプリがシグナルを無視する状態で起動されても Ctrl+C が効くよう、シェルのシグナルの扱いは既定に戻す。出力はバックグラウンドのスレッドで読み、解釈は main スレッドで行う（libghostty-vt の端末は `Send` でない）。
   - エミュレーションは `terminal/emulator.rs` が libghostty-vt を包む。描く内容（`Frame`）・キーやマウスの符号化・貼り付け・選択は、ここで GPUI に依存しない純粋なロジックとして単体テストする。描画は `terminal/element.rs`。
   - 打った文字は入力の受け口（`EntityInputHandler`）から受ける（IME で日本語を打てるように）。`key_down` で符号化するのは、特殊なキーと Ctrl の組み合わせだけ（`terminal/keys.rs`）。macOS の Option は Meta として扱わない（JIS の `¥`・`\` などを打つため）。
   - PTY は Unix の仕組みで開くので、Windows には対応していない（ビルドも通らない）。
-- ステータスバーは `src/status_bar.rs` の `StatusBar`。左にアプリ自身（子プロセスは含まない）の CPU とメモリ（`src/resource_usage.rs`）と言語サーバーのダウンロードの進み具合（`LanguageServers::downloads`）、右に前面のエディタのカーソルの位置と選択の大きさを出す。
+- ステータスバーは `src/status_bar.rs` の `StatusBar`。左にアプリ自身（子プロセスは含まない）の CPU とメモリ（`src/resource_usage.rs`）と言語サーバーのダウンロードの進み具合（`LanguageServers::downloads`）・準備中のサーバー（`preparing`）、右に前面のエディタのカーソルの位置と選択の大きさを出す。
   - 使用量は、ウィンドウがアクティブな間だけ `SAMPLE_INTERVAL` ごとに測り、表示が変わるときだけ描き直す。アプリを放置しても動き続けるタイマーは、これだけにする。
   - driver で操作するウィンドウはアクティブにならないので、使用量は「–」のままになり、`cargo perf` にも計測の分は入らない。
 - 利用者への知らせは `src/notifications.rs` の `Notice` を `cx.emit` で発行し、`window.push_notification` を直接呼ばない。`Workbench` が `show_notices` で受け、トーストと通知のツールウィンドウの両方に出す。知らせを出すエンティティを足したら、`EventEmitter<Notice>` を実装して `show_notices` につなぐ（つながないと、何も出ない）。

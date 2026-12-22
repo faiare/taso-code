@@ -24,9 +24,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, App, AppContext as _, Axis, Context, DragMoveEvent, Empty, Entity, EventEmitter,
-    FocusHandle, Focusable as _, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
-    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
-    div, prelude::FluentBuilder as _, px,
+    FocusHandle, Focusable as _, InteractiveElement as _, IntoElement, ModifiersChangedEvent,
+    ParentElement as _, Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, Window, div, prelude::FluentBuilder as _, px,
 };
 
 use std::path::{Path, PathBuf};
@@ -1141,6 +1141,12 @@ impl Render for Workbench {
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
+            // 説明のカードは近くの行を覆い、クリックを遮る。定義へ移動できるよう、⌘ を押したら閉じる。
+            .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
+                if event.modifiers.secondary(cx) {
+                    this.editor.update(cx, EditorTabs::close_hover);
+                }
+            }))
             .on_action(cx.listener(Self::revoke_trust))
             .on_action(cx.listener(Self::toggle_terminal))
             .on_action(cx.listener(Self::select_open_file))

@@ -707,6 +707,13 @@ impl EditorTabs {
         Some(&self.tabs.active_item()?.file()?.state)
     }
 
+    /// 前面のエディタの、語に重ねて出た説明のカードを閉じ、出そうとしているものも取りやめる。
+    pub fn close_hover(&mut self, cx: &mut Context<Self>) {
+        if let Some(editor) = self.active_editor().cloned() {
+            editor.update(cx, EditorState::clear_hover_state);
+        }
+    }
+
     /// `from` が `to` に移った。`from` か、その中のファイルのタブを新しいパスに合わせる。
     pub fn path_renamed(&mut self, from: &Path, to: &Path, cx: &mut Context<Self>) {
         for tab in self.tabs.iter_mut() {
