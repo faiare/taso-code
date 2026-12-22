@@ -120,18 +120,20 @@ impl<T: ProjectState> ProjectStateStore<T> {
             generation: 0,
             dirty: false,
         });
-        cx.on_app_quit(|cx| {
-            if cx.global::<Self>().dirty {
-                Self::save(cx);
+        cx.on_app_quit(Self::flush).detach();
+    }
+
+    /// 待っている保存をすぐに始める。返した Future は、書き終えると終わる。
+    pub fn flush(cx: &mut App) -> impl Future<Output = ()> + use<T> {
+        if cx.global::<Self>().dirty {
+            Self::save(cx);
+        }
+        let saving = cx.global::<Self>().writer.pending();
+        async move {
+            if let Some(saving) = saving {
+                saving.await;
             }
-            let saving = cx.global_mut::<Self>().writer.take_pending();
-            async move {
-                if let Some(saving) = saving {
-                    saving.await;
-                }
-            }
-        })
-        .detach();
+        }
     }
 
     /// `root` の、最後に記録した状態。
