@@ -1,0 +1,28 @@
+name: macOS
+
+# main へのプッシュのほか、PR に `macos` ラベルを付けたとき（付いている間は、プッシュのたび）と、
+# ブランチを選んだ手動の実行で動かす。
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# 同じ PR に続けてプッシュしたら、古い実行を止める。main では、コミットごとの結果を残す。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    name: macOS
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'macos')
+    uses: ./.github/workflows/check.yml
+    with:
+      # macOS 27（xcode-27）のランナーは割り当てられないまま打ち切られることがあるので、
+      # 台数の多い macOS 26 を使う。
+      runner: macos-26

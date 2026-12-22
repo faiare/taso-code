@@ -1283,6 +1283,8 @@ mod tests {
         );
     }
 
+    // macOS の `git` は、分解した形の名前を合成した形で扱う。ほかの OS では別の名前になる。
+    #[cfg(target_os = "macos")]
     #[test]
     fn ignore_works_for_a_decomposed_japanese_name() {
         let dir = init();
