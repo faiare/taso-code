@@ -45,6 +45,17 @@ impl<T> Tabs<T> {
         self.items.get(self.active?)
     }
 
+    /// 並びを空にし、入っていたものと前面の位置を返す。
+    pub fn take(&mut self) -> (Vec<T>, Option<usize>) {
+        (std::mem::take(&mut self.items), self.active.take())
+    }
+
+    /// 並びを `items` に置き換え、`active` を前面に出す（範囲外なら先頭）。
+    pub fn replace(&mut self, items: Vec<T>, active: usize) {
+        self.active = (!items.is_empty()).then_some(if active < items.len() { active } else { 0 });
+        self.items = items;
+    }
+
     /// 前面のタブの右に `item` を足して前面に出し、その位置を返す。
     pub fn insert(&mut self, item: T) -> usize {
         let ix = self.active.map_or(self.items.len(), |active| active + 1);
