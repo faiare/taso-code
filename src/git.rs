@@ -10,15 +10,17 @@ pub mod graph;
 mod log;
 mod operation;
 mod refs;
+mod status;
 
 use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 
-pub use log::{ChangeKind, Commit, CommitDetails, relative_time};
+pub use log::{ChangeKind, ChangedFile, Commit, CommitDetails, relative_time};
 pub use operation::{Operation, ResetMode, short_rev};
 pub use refs::{Head, Ref, RefKind};
+pub use status::WorkingChanges;
 
 /// 一覧に出す日時の書式。利用者の地域の時刻で出す。
 const DATE_FORMAT: &str = "--date=format-local:%Y/%m/%d %H:%M";
@@ -43,7 +45,7 @@ impl std::error::Error for GitError {}
 
 pub type Result<T> = std::result::Result<T, GitError>;
 
-/// ある時点のリポジトリの様子。ブランチ・タグとログをまとめて読む。
+/// ある時点のリポジトリの様子。ブランチ・タグ、ログ、コミットしていない変更をまとめて読む。
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     head: Head,
@@ -52,6 +54,7 @@ pub struct Snapshot {
     commits: Vec<Commit>,
     /// `commits` が読む上限に達して、まだ古いコミットがありうるか。
     truncated: bool,
+    changes: WorkingChanges,
 }
 
 impl Snapshot {
@@ -73,6 +76,11 @@ impl Snapshot {
 
     pub fn truncated(&self) -> bool {
         self.truncated
+    }
+
+    /// コミットしていない変更。
+    pub fn changes(&self) -> &WorkingChanges {
+        &self.changes
     }
 
     /// 名前が `name` のローカルブランチ。
@@ -146,12 +154,22 @@ impl Repository {
         };
         let truncated = commits.len() > log_limit;
         commits.truncate(log_limit);
+        let changes = status::parse_status(&self.run([
+            // 読むだけなので、ほかの `git` の邪魔になるロックを取らない。
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--find-renames",
+        ])?);
         Ok(Snapshot {
             head,
             refs,
             remotes,
             commits,
             truncated,
+            changes,
         })
     }
 
@@ -258,19 +276,26 @@ fn git_command(dir: &Path) -> Command {
 }
 
 fn run(command: &mut Command) -> Result<String> {
-    let output = command
-        .output()
-        .map_err(|error| GitError::new(format!("git を実行できません: {error}")))?;
+    let output = command.output().map_err(|error| cannot_run(&error))?;
     if output.status.success() {
         return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
     }
+    Err(failure(&output))
+}
+
+fn cannot_run(error: &std::io::Error) -> GitError {
+    GitError::new(format!("git を実行できません: {error}"))
+}
+
+/// 失敗で終わった `git` が標準エラーに書いた文。
+fn failure(output: &Output) -> GitError {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let message = stderr.trim();
-    Err(GitError::new(if message.is_empty() {
+    GitError::new(if message.is_empty() {
         format!("git が失敗しました（{}）", output.status)
     } else {
         message.to_owned()
-    }))
+    })
 }
 
 #[cfg(test)]

@@ -165,11 +165,32 @@ pub enum ChangeKind {
     Deleted,
     Renamed,
     Copied,
+    /// 追跡していない。
+    Untracked,
+    /// 競合している。
+    Unmerged,
     /// ファイルの種類（通常のファイル・シンボリックリンクなど）が変わった、ほか。
     Other,
 }
 
 impl ChangeKind {
+    /// `git` の出す 1 文字の状態から決める。
+    pub(super) fn from_code(code: u8) -> Self {
+        match code {
+            b'A' => Self::Added,
+            b'M' => Self::Modified,
+            b'D' => Self::Deleted,
+            b'R' => Self::Renamed,
+            b'C' => Self::Copied,
+            _ => Self::Other,
+        }
+    }
+
+    /// 元のパスを持つ変更か。
+    pub(super) fn has_old_path(self) -> bool {
+        matches!(self, Self::Renamed | Self::Copied)
+    }
+
     /// 一覧に添える 1 文字。
     pub fn letter(self) -> &'static str {
         match self {
@@ -178,12 +199,14 @@ impl ChangeKind {
             Self::Deleted => "D",
             Self::Renamed => "R",
             Self::Copied => "C",
+            Self::Untracked => "?",
+            Self::Unmerged => "U",
             Self::Other => "T",
         }
     }
 }
 
-/// コミットで変わったファイル。
+/// 変わったファイル。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChangedFile {
     kind: ChangeKind,
@@ -194,6 +217,14 @@ pub struct ChangedFile {
 }
 
 impl ChangedFile {
+    pub(super) fn new(kind: ChangeKind, path: impl Into<String>, old_path: Option<String>) -> Self {
+        Self {
+            kind,
+            path: path.into(),
+            old_path,
+        }
+    }
+
     pub fn kind(&self) -> ChangeKind {
         self.kind
     }
@@ -212,15 +243,11 @@ pub(super) fn parse_name_status(output: &str) -> Vec<ChangedFile> {
     let mut fields = output.split('\0').filter(|field| !field.is_empty());
     let mut changes = Vec::new();
     while let Some(status) = fields.next() {
-        let kind = match status.as_bytes().first() {
-            Some(b'A') => ChangeKind::Added,
-            Some(b'M') => ChangeKind::Modified,
-            Some(b'D') => ChangeKind::Deleted,
-            Some(b'R') => ChangeKind::Renamed,
-            Some(b'C') => ChangeKind::Copied,
-            _ => ChangeKind::Other,
-        };
-        let (old_path, path) = if matches!(kind, ChangeKind::Renamed | ChangeKind::Copied) {
+        let kind = status
+            .as_bytes()
+            .first()
+            .map_or(ChangeKind::Other, |code| ChangeKind::from_code(*code));
+        let (old_path, path) = if kind.has_old_path() {
             let Some(old) = fields.next() else { break };
             let Some(new) = fields.next() else { break };
             (Some(old.to_owned()), new.to_owned())
@@ -228,11 +255,7 @@ pub(super) fn parse_name_status(output: &str) -> Vec<ChangedFile> {
             let Some(path) = fields.next() else { break };
             (None, path.to_owned())
         };
-        changes.push(ChangedFile {
-            kind,
-            path,
-            old_path,
-        });
+        changes.push(ChangedFile::new(kind, path, old_path));
     }
     changes
 }

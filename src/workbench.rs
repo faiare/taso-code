@@ -126,6 +126,12 @@ impl Workbench {
             },
         );
         let editor_events = cx.subscribe(&editor, |this, _, event: &EditorTabsEvent, cx| {
+            // 保存すると、コミットしていない変更が変わる。
+            if let (EditorTabsEvent::Saved(_), GitIntegration::Repository { state, .. }) =
+                (event, &this.git)
+            {
+                state.update(cx, GitState::refresh);
+            }
             let Some(language) = &this.language_servers else {
                 return;
             };
