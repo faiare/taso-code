@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## プロジェクトの現状と目標
 
-- 現状: `gpui-kit`（GPUI と UI コンポーネント集 `gpui-component` をまとめたクレート）で作った、JetBrains 系 IDE に倣う画面がある。起動するとウェルカム画面（プロジェクトを開く・Git でクローンする入口と最近のプロジェクト）が出て、プロジェクトを開くと画面の骨組み（タイトルバー、左右のアイコンストリップ、左・中央・右のペイン、下パネル）のウィンドウになる。ツールウィンドウのうち中身があるのはプロジェクトのファイルツリー（Git の状態の表示・ファイルの作成や移動などの操作を含む）と Git（ブランチとタグの一覧・グラフ付きのログ・絞り込みと検索・コミットの詳細・コミットしていない変更の一覧とステージ・ファイルごとの履歴）で、ほかはサンプル。タイトルバーには現在のブランチと、そのメニュー（プル・プッシュ・ブランチの操作など）を出す。中央のペインはタブで開くエディタ（ハイライト・保存、言語サーバーによる診断・補完・ホバー・定義へ移動）と、ファイルの新旧の比較。下パネルのターミナルもタブで開く。言語サーバーは rust-analyzer、TypeScript 7 の `tsc --lsp`、vtsls（TypeScript 6 以前）、HTML・CSS・JSON（vscode-langservers-extracted）、Phpactor。信頼していないプロジェクトは制限モードで開く。Rust edition 2024。
+- 現状: `gpui-kit`（GPUI と UI コンポーネント集 `gpui-component` をまとめたクレート）で作った、JetBrains 系 IDE に倣う画面がある。起動するとウェルカム画面（プロジェクトを開く・Git でクローンする入口と最近のプロジェクト）が出て、プロジェクトを開くと画面の骨組み（タイトルバー、左右のアイコンストリップ、左・中央・右のペイン、下パネル、ステータスバー）のウィンドウになる。ツールウィンドウのうち中身があるのはプロジェクトのファイルツリー（Git の状態の表示・ファイルの作成や移動などの操作を含む）と Git（ブランチとタグの一覧・グラフ付きのログ・絞り込みと検索・コミットの詳細・コミットしていない変更の一覧とステージ・ファイルごとの履歴）で、ほかはサンプル。タイトルバーには現在のブランチと、そのメニュー（プル・プッシュ・ブランチの操作など）を出す。中央のペインはタブで開くエディタ（ハイライト・保存、言語サーバーによる診断・補完・ホバー・定義へ移動）と、ファイルの新旧の比較。下パネルのターミナルもタブで開く。言語サーバーは rust-analyzer、TypeScript 7 の `tsc --lsp`、vtsls（TypeScript 6 以前）、HTML・CSS・JSON（vscode-langservers-extracted）、Phpactor。信頼していないプロジェクトは制限モードで開く。Rust edition 2024。
 - 目標: GPUI ベースの超軽量 IDE。予定している主要機能は次の 3 つ。
   - ファイルツリー
   - Git ツリー（変更ファイル・ステータスの表示）
@@ -34,7 +34,7 @@ cargo fmt                   # 整形
 - RSS と CPU の退行テストは `tests/perf/`（macOS だけ）。最適化したビルド（`perf` プロファイルとフィーチャー）のアプリを driver で操作し、外から測る。
   - CPU は時間でなく命令数で比べる。上限は `BUDGETS` で、実測の最大に CPU は 1〜2 割、RSS は 5% ほどを足した値。意図した変更で超えたときだけ、実測し直して上げる。
   - ウィンドウが出るが、フォーカスは奪わない。並行して 2 つ動かさない。driver の `wait` は描画を進めることがあるので、アイドルの計測では使わない。
-  - ウィンドウが隠れていると描画が省かれ、描き直しの繰り返しを見逃す。それは `src/e2e/idle.rs` が、タイマーと次のフレームを待つ処理が残らないことで確かめる。
+  - ウィンドウが隠れていると描画が省かれ、描き直しの繰り返しを見逃す。それは `src/e2e/idle.rs` が、タイマーと次のフレームを待つ処理が残らない（前面のウィンドウでは、ステータスバーの計測だけが残る）ことで確かめる。
 - 起動中のアプリを操作・撮影するときは、`driver` フィーチャーを付けて gpui-kit の driver を使う（`GPUI_KIT_DRIVER=stdin cargo run --features driver < 手順のファイル`）。driver の `drag` コマンドではペインの境界がつかめないので、境界は `move`・`down`・`move`・`up` に分けて動かす。
 - release のビルドは `strip`・fat LTO にしている（バイナリの大きさのため）。
 - アプリのアイコンは `macos/app-icon.svg` だけを正とし、`.icns` はリポジトリに置かない（`macos/bundle.sh` が macOS 標準の `sips`・`iconutil` で毎回作る）。アプリにアイコンが付くのはバンドルから起動したときだけで、`cargo run` では付かない。
@@ -95,10 +95,13 @@ cargo fmt                   # 整形
   - エディタは列を文字で、サーバーは UTF-16 など（`positionEncoding`）で数えるので、位置は `lsp/position.rs` で必ず変換する。エディタはスニペットを展開できないので、補完ではスニペットを求めない。
   - 送るパラメータの最上位の `null` は除く（`null` を拒むサーバーがある）。
 - ターミナルは `src/terminal_tabs.rs` の `TerminalTabs`（下パネル。タブごとに `src/terminal.rs` の `TerminalView`）。⌥F12（`ToggleTerminal`）で開いてフォーカスを移し、フォーカスがあれば閉じる。シェルが終わるとタブを閉じ、最後のタブが閉じるとパネルも閉じる。
-  - PTY は `terminal/pty.rs` が rustix で開き、利用者のログインシェルを新しいセッションで起動する（アプリの `unsafe` はここの `pre_exec` だけ）。出力はバックグラウンドのスレッドで読み、解釈は main スレッドで行う（libghostty-vt の端末は `Send` でない）。
+  - PTY は `terminal/pty.rs` が rustix で開き、利用者のログインシェルを新しいセッションで起動する（アプリの `unsafe` は、ここの `pre_exec` と `resource_usage.rs` のメモリの読み取りだけ）。出力はバックグラウンドのスレッドで読み、解釈は main スレッドで行う（libghostty-vt の端末は `Send` でない）。
   - エミュレーションは `terminal/emulator.rs` が libghostty-vt を包む。描く内容（`Frame`）・キーやマウスの符号化・貼り付け・選択は、ここで GPUI に依存しない純粋なロジックとして単体テストする。描画は `terminal/element.rs`。
   - 打った文字は入力の受け口（`EntityInputHandler`）から受ける（IME で日本語を打てるように）。`key_down` で符号化するのは、特殊なキーと Ctrl の組み合わせだけ（`terminal/keys.rs`）。macOS の Option は Meta として扱わない（JIS の `¥`・`\` などを打つため）。
   - PTY は Unix の仕組みで開くので、Windows には対応していない（ビルドも通らない）。
+- ステータスバーは `src/status_bar.rs` の `StatusBar`。左にアプリ自身（子プロセスは含まない）の CPU とメモリ（`src/resource_usage.rs`）、右に前面のエディタのカーソルの位置と選択の大きさを出す。
+  - 使用量は、ウィンドウがアクティブな間だけ `SAMPLE_INTERVAL` ごとに測り、表示が変わるときだけ描き直す。アプリを放置しても動き続けるタイマーは、これだけにする。
+  - driver で操作するウィンドウはアクティブにならないので、使用量は「–」のままになり、`cargo perf` にも計測の分は入らない。
 - ツールウィンドウは `workbench/tool_window.rs` の `ToolWindow` に列挙し、中身は `Workbench::render_tool_content` で振り分ける。機能を実装するときは、そのバリアントのサンプル（`render_sample`）を置き換える。
 - ファイルの変更は `src/file_watcher.rs` の `FileWatcher`（`notify`）が見張り、まとめて `FileChanges` で知らせる。`Workbench` が受けて、ファイルツリー・エディタ・`GitState` の `files_changed` に渡す。見張るだけなので制限モードでも動かす。
   - 変更が大量でもメモリが増えないよう、覚えるパスに上限を置く。超えたら `needs_rescan` になるので、受ける側は必ず両方に対応する。

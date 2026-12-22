@@ -5,6 +5,7 @@
 //! その下に下パネルを置く。左右のペインと下パネルにはツールウィンドウを 1 つずつ開ける。
 //! ストリップのアイコンはクリックで開閉し、ドラッグで別の辺へ移せる。
 //! 左ストリップの上半分が左ペイン、下半分が下パネル、右ストリップが右ペインに対応する。
+//! ウィンドウの下端にはステータスバーを出す。
 
 mod dock_sizes;
 mod layout;
@@ -38,6 +39,7 @@ use crate::git_log::{GitLog, GitLogEvent, LogPaneSizes};
 use crate::git_menus;
 use crate::git_state::{GitEvent, GitState};
 use crate::lsp::{self, DownloadOffer, LanguageServers, LanguageServersEvent};
+use crate::status_bar::StatusBar;
 use crate::terminal::Program;
 use crate::terminal_tabs::{TerminalTabs, TerminalTabsEvent};
 use crate::trust::TrustStore;
@@ -67,6 +69,7 @@ pub struct Workbench {
     file_tree: Entity<FileTree>,
     editor: Entity<EditorTabs>,
     terminal: Entity<TerminalTabs>,
+    status_bar: Entity<StatusBar>,
     git: GitIntegration,
     /// 信頼したプロジェクトでだけ持つ。
     language_servers: Option<LanguageIntegration>,
@@ -138,27 +141,7 @@ impl Workbench {
         let file_tree = cx.new(|cx| FileTree::new(root.clone(), cx));
         let editor = cx.new(EditorTabs::new);
         let open_file = cx.subscribe_in(&file_tree, window, Self::file_tree_event);
-        let editor_events = cx.subscribe(&editor, |this, _, event: &EditorTabsEvent, cx| {
-            // 保存すると、コミットしていない変更が変わる。
-            if let (EditorTabsEvent::Saved(_), GitIntegration::Repository { state, .. }) =
-                (event, &this.git)
-            {
-                state.update(cx, GitState::refresh);
-            }
-            let Some(language) = &this.language_servers else {
-                return;
-            };
-            language.servers.update(cx, |servers, cx| match event {
-                EditorTabsEvent::Opened { path, editor } => {
-                    servers.open_document(path.clone(), editor.clone(), cx);
-                }
-                EditorTabsEvent::Saved(editor) => servers.saved(editor),
-                EditorTabsEvent::Closed(editor) => servers.close_document(editor),
-                EditorTabsEvent::Renamed { path, editor } => {
-                    servers.rename_document(path.clone(), editor, cx);
-                }
-            });
-        });
+        let editor_events = cx.subscribe(&editor, Self::editor_event);
         // 見張るだけならプロジェクトの中身を実行しないので、制限モードでも使う。
         let watcher = cx.new(|cx| FileWatcher::new(root.clone(), cx));
         let file_changes = cx.subscribe_in(&watcher, window, Self::files_changed);
@@ -175,6 +158,7 @@ impl Workbench {
                 }
             },
         );
+        let status_bar = cx.new(|cx| StatusBar::new(&editor, window, cx));
         // ウィンドウの閉じるボタン。未保存の変更があれば、確かめてから閉じる。
         let this = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
@@ -193,6 +177,7 @@ impl Workbench {
             file_tree,
             editor,
             terminal,
+            status_bar,
             git: if trusted {
                 GitIntegration::Discovering
             } else {
@@ -245,6 +230,33 @@ impl Workbench {
             log_panes: self.log_panes,
         };
         PaneStateStore::record(self.root.clone(), self.saved_panes.clone(), cx);
+    }
+
+    fn editor_event(
+        &mut self,
+        _: Entity<EditorTabs>,
+        event: &EditorTabsEvent,
+        cx: &mut Context<Self>,
+    ) {
+        // 保存すると、コミットしていない変更が変わる。
+        if let (EditorTabsEvent::Saved(_), GitIntegration::Repository { state, .. }) =
+            (event, &self.git)
+        {
+            state.update(cx, GitState::refresh);
+        }
+        let Some(language) = &self.language_servers else {
+            return;
+        };
+        language.servers.update(cx, |servers, cx| match event {
+            EditorTabsEvent::Opened { path, editor } => {
+                servers.open_document(path.clone(), editor.clone(), cx);
+            }
+            EditorTabsEvent::Saved(editor) => servers.saved(editor),
+            EditorTabsEvent::Closed(editor) => servers.close_document(editor),
+            EditorTabsEvent::Renamed { path, editor } => {
+                servers.rename_document(path.clone(), editor, cx);
+            }
+        });
     }
 
     fn file_tree_event(
@@ -1018,6 +1030,7 @@ impl Render for Workbench {
             .child(self.render_title_bar(cx))
             .children(self.render_restricted_banner(cx))
             .child(body)
+            .child(self.status_bar.clone())
     }
 }
 

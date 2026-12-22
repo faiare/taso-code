@@ -19,6 +19,8 @@ mod lsp;
 mod name_dialog;
 mod project_states;
 mod recent_projects;
+mod resource_usage;
+mod status_bar;
 mod tabs;
 mod terminal;
 mod terminal_tabs;
