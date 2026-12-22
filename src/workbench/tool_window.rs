@@ -6,7 +6,7 @@ use super::layout::DockSide;
 
 /// 辺に置いてアイコンで開閉するツールウィンドウ。
 ///
-/// プロジェクトと Git 以外の中身はまだサンプルで、それぞれの機能を実装するときに置き換える。
+/// 「問題」の中身はまだサンプルで、機能を実装するときに置き換える。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolWindow {
     Project,

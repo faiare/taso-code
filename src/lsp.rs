@@ -23,9 +23,7 @@ use std::time::Duration;
 use futures::StreamExt as _;
 use futures::channel::mpsc as async_mpsc;
 use gpui_kit::component::input::{EditorState, InputEditsEvent, Rope};
-use gpui_kit::{
-    App, AppContext as _, Context, Entity, EventEmitter, SharedString, Subscription, Task, Window,
-};
+use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, Subscription, Task, Window};
 use lsp_types::notification::{
     DidChangeTextDocument, DidChangeWatchedFiles, DidCloseTextDocument, DidOpenTextDocument,
     DidSaveTextDocument, Initialized, Notification as _, Progress, PublishDiagnostics,
@@ -50,6 +48,7 @@ use serde_json::Value;
 
 use crate::file_watcher::FileChanges;
 use crate::languages;
+use crate::notifications::Notice;
 use client::{LanguageServer, ServerMessage};
 use combined::CombinedProvider;
 pub use download::Package;
@@ -69,13 +68,6 @@ pub enum LanguageServersEvent {
     /// サーバーが見つからないので、ダウンロードしてよいかを利用者に尋ねる。
     /// よければ [`LanguageServers::download`] を呼ぶ。
     OfferDownload(DownloadOffer),
-    /// 利用者に知らせる。
-    Notice {
-        title: SharedString,
-        message: SharedString,
-    },
-    /// Laravel のアプリと分かり、Laravel LSP を使い始めた。
-    LaravelEnabled,
 }
 
 /// ダウンロードを尋ねるときに見せること。一緒に使うものは、1 度にまとめて尋ねる。
@@ -235,6 +227,7 @@ impl ServerView {
 }
 
 impl EventEmitter<LanguageServersEvent> for LanguageServers {}
+impl EventEmitter<Notice> for LanguageServers {}
 
 impl LanguageServers {
     pub fn new(root: PathBuf, servers_dir: Option<PathBuf>) -> Self {
@@ -631,7 +624,12 @@ impl LanguageServers {
                 }
                 if kind == ServerKind::Laravel && !this.laravel_announced {
                     this.laravel_announced = true;
-                    cx.emit(LanguageServersEvent::LaravelEnabled);
+                    cx.emit(
+                        Notice::info(
+                            "ルート・設定・ビューなどの補完・診断・定義へ移動を使えます。",
+                        )
+                        .title("Laravel LSP を有効にしました"),
+                    );
                 }
             })
             .ok();
@@ -708,10 +706,7 @@ impl LanguageServers {
         self.servers.insert(kind, Server::Unavailable);
         self.disconnect(kind, cx);
         if let Some(message) = message {
-            cx.emit(LanguageServersEvent::Notice {
-                title: format!("{} を使えません", kind.name()).into(),
-                message: message.into(),
-            });
+            cx.emit(Notice::warning(message).title(format!("{} を使えません", kind.name())));
         }
     }
 
@@ -1137,7 +1132,7 @@ pub(crate) mod tests {
     use lsp_types::Position;
     use serde_json::{Value, json};
 
-    use super::{LanguageServers, LanguageServersEvent, transport};
+    use super::{LanguageServers, transport};
     use crate::editor_tabs::EditorTabs;
 
     const FAKE_ENV: &str = "TASO_FAKE_LSP";
@@ -1607,15 +1602,7 @@ pub(crate) mod tests {
         let handle = open_window(cx).await;
         let editor = new_editor(cx, handle, "let a = 1;\n");
         let servers = cx.update(|cx| cx.new(|_| LanguageServers::new(project.root.clone(), None)));
-        let notices = std::rc::Rc::new(std::cell::Cell::new(0));
-        let _subscription = cx.update(|cx| {
-            let notices = notices.clone();
-            cx.subscribe(&servers, move |_, event: &LanguageServersEvent, _| {
-                if matches!(event, LanguageServersEvent::Notice { .. }) {
-                    notices.set(notices.get() + 1);
-                }
-            })
-        });
+        let notices = crate::notifications::record_notices(&servers, cx);
 
         cx.update(|cx| {
             servers.update(cx, |servers, cx| {
@@ -1632,7 +1619,7 @@ pub(crate) mod tests {
             })
         });
 
-        assert_eq!(notices.get(), 0);
+        assert!(notices.borrow().is_empty());
         assert!(!project.log.exists());
         assert_eq!(diagnostic_count(cx, &editor), 0);
     }

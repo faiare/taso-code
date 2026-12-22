@@ -14,15 +14,10 @@ use crate::git::{
     CommitDetails, Comparison, HistoryTarget, LogScope, Operation, PathHistory, Ref, Reload,
     Repository, Snapshot, TreeStatus, WorkingChanges,
 };
+use crate::notifications::Notice;
 
 /// 一度に読むコミットの数。続きは「さらに読み込む」で同じ数ずつ足す。
 pub const LOG_PAGE: usize = 1_000;
-
-/// 操作の結果。ビューが受けて利用者に知らせる。
-pub enum GitEvent {
-    Succeeded(String),
-    Failed { title: String, message: String },
-}
 
 /// 読み込んだ様子と、ログの各行のグラフ。
 #[derive(Clone, Default)]
@@ -100,7 +95,7 @@ pub struct GitState {
     running: Option<String>,
 }
 
-impl EventEmitter<GitEvent> for GitState {}
+impl EventEmitter<Notice> for GitState {}
 
 impl GitState {
     pub fn new(repository: Repository, cx: &mut Context<Self>) -> Self {
@@ -244,13 +239,12 @@ impl GitState {
                 match result {
                     Ok(_) => {
                         if let Some(label) = operation.success_label() {
-                            cx.emit(GitEvent::Succeeded(label));
+                            cx.emit(Notice::success(label));
                         }
                     }
-                    Err(error) => cx.emit(GitEvent::Failed {
-                        title: failure_title(&operation),
-                        message: error.to_string(),
-                    }),
+                    Err(error) => {
+                        cx.emit(Notice::error(error.to_string()).title(failure_title(&operation)));
+                    }
                 }
                 this.refresh(cx);
             })
@@ -273,10 +267,9 @@ impl GitState {
                 .await;
             this.update(cx, |this, cx| {
                 if let Err(error) = result {
-                    cx.emit(GitEvent::Failed {
-                        title: ".gitignore に書き足せませんでした".to_owned(),
-                        message: error.to_string(),
-                    });
+                    cx.emit(
+                        Notice::error(error.to_string()).title(".gitignore に書き足せませんでした"),
+                    );
                 }
                 this.reload(Reload::Changes, cx);
             })
@@ -330,10 +323,11 @@ fn failure_title(operation: &Operation) -> String {
 mod tests {
     use gpui_kit::{AppContext as _, Entity, TestAppContext};
 
-    use super::{GitEvent, GitState, failure_title};
+    use super::{GitState, failure_title};
     use crate::file_watcher::FileChanges;
     use crate::git::test_repo::{commit, git, init};
     use crate::git::{Head, LogScope, Operation, RefKind, Repository, Stage};
+    use crate::notifications::record_notices;
 
     fn open(cx: &mut TestAppContext, dir: &std::path::Path) -> Entity<GitState> {
         let repository = Repository::discover(dir).unwrap();
@@ -364,17 +358,7 @@ mod tests {
     fn running_an_operation_reports_and_reloads(cx: &mut TestAppContext) {
         let dir = init();
         let state = open(cx, dir.path());
-        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-        cx.update(|cx| {
-            let events = events.clone();
-            cx.subscribe(&state, move |_, event: &GitEvent, _| {
-                events.borrow_mut().push(match event {
-                    GitEvent::Succeeded(message) => format!("ok: {message}"),
-                    GitEvent::Failed { title, .. } => format!("failed: {title}"),
-                });
-            })
-            .detach();
-        });
+        let notices = record_notices(&state, cx);
 
         state.update(cx, |state, cx| {
             state.run(
@@ -398,12 +382,14 @@ mod tests {
         });
         cx.run_until_parked();
 
-        assert_eq!(
-            *events.borrow(),
-            [
-                "ok: ブランチ topic を作りました",
-                "failed: missing をチェックアウトできませんでした"
-            ]
+        let notices = notices.borrow();
+        let [created, failed] = notices.as_slice() else {
+            panic!("{notices:?}");
+        };
+        assert_eq!(created, "ブランチ topic を作りました");
+        assert!(
+            failed.starts_with("missing をチェックアウトできませんでした: "),
+            "{failed}"
         );
         cx.update(|cx| {
             let state = state.read(cx);

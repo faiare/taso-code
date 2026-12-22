@@ -20,10 +20,9 @@ use std::time::{Duration, Instant};
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::menu::ContextMenuExt as _;
-use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex};
 use gpui_kit::{
     App, AppContext as _, ClickEvent, Context, ElementId, Entity, EventEmitter, ExternalPaths,
     FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent,
@@ -36,6 +35,7 @@ use crate::file_ops::describe_paths;
 use crate::file_watcher::FileChanges;
 use crate::git::{Comparison, HistoryTarget, PathStatus};
 use crate::git_state::GitState;
+use crate::notifications::Notice;
 use actions::{
     Copy, CopyPath, Cut, Duplicate, ExtendNext, ExtendPrevious, MoveToTrash, NewFile, Paste, Redo,
     Rename, SelectAll, SelectOnlyCurrent, Undo,
@@ -139,6 +139,7 @@ pub enum FileTreeEvent {
 }
 
 impl EventEmitter<FileTreeEvent> for FileTree {}
+impl EventEmitter<Notice> for FileTree {}
 
 pub struct FileTree {
     root: PathBuf,
@@ -468,16 +469,16 @@ impl FileTree {
         self.reveal_selected(cx);
     }
 
-    fn toggle_selected(&mut self, _: &ToggleSelected, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_selected(&mut self, _: &ToggleSelected, _: &mut Window, cx: &mut Context<Self>) {
         if self.rows.has_multiple_selected() {
-            self.open_selected_files(window, cx);
+            self.open_selected_files(cx);
         } else if let Some(ix) = self.rows.selected() {
             self.toggle_or_open(ix, cx);
         }
     }
 
     /// 選んでいるファイルをすべて開く。多すぎるときは、選び間違いとみなして開かない。
-    fn open_selected_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_selected_files(&mut self, cx: &mut Context<Self>) {
         let files: Vec<PathBuf> = self
             .rows
             .selected_rows()
@@ -487,10 +488,9 @@ impl FileTree {
             })
             .collect();
         if files.len() > MAX_OPEN {
-            window.push_notification(
-                Notification::warning(format!("一度に開けるのは {MAX_OPEN} 個までです")),
-                cx,
-            );
+            cx.emit(Notice::warning(format!(
+                "一度に開けるのは {MAX_OPEN} 個までです"
+            )));
             return;
         }
         for file in files {
@@ -1686,7 +1686,6 @@ mod tests {
 
     #[gpui_kit::test]
     async fn enter_opens_nothing_when_too_many_files_are_selected(cx: &mut TestAppContext) {
-        use gpui_kit::component::WindowExt as _;
         let dir = tempfile::tempdir().unwrap();
         for number in 0..=MAX_OPEN {
             fs::write(dir.path().join(format!("{number:02}.txt")), "").unwrap();
@@ -1695,14 +1694,12 @@ mod tests {
         click(cx, handle, row_id(&dir.path().join("00.txt")));
         press(cx, handle, SELECT_ALL_KEY);
         let opened = record_opens(cx, &tree);
+        let notices = crate::notifications::record_notices(&tree, cx);
 
         press(cx, handle, "enter");
 
         assert!(opened.borrow().is_empty());
-        let notifications = cx
-            .update_window(handle, |_, window, cx| window.notifications(cx).len())
-            .unwrap();
-        assert_eq!(notifications, 1);
+        assert_eq!(notices.borrow().len(), 1);
 
         // 上限ちょうどなら開ける。
         toggle_click(cx, handle, &dir.path().join("00.txt"));
