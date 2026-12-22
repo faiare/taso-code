@@ -16,9 +16,9 @@ use gpui_kit::{
     Subscription, Task, WeakEntity, Window, div,
 };
 
-use crate::document;
 use crate::git::{ChangeKind, Comparison, Revisions, short_rev};
 use crate::git_state::{GitState, Loaded};
+use crate::languages;
 
 pub struct DiffView {
     comparison: Comparison,
@@ -120,7 +120,7 @@ impl DiffView {
 
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let comparison = self.comparison.clone();
-        let language = document::language_for(Path::new(comparison.file().path()));
+        let language = languages::language_for(Path::new(comparison.file().path()));
         let Ok(patch) = self
             .git
             .update(cx, |git, cx| git.patch(comparison.clone(), cx))

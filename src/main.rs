@@ -15,6 +15,7 @@ mod git_dialogs;
 mod git_log;
 mod git_menus;
 mod git_state;
+mod languages;
 mod lsp;
 mod name_dialog;
 mod project_states;
