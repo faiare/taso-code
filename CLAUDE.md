@@ -21,6 +21,7 @@ cargo test                  # 全テスト
 cargo test <名前の一部>      # 名前でテストを絞り込んで実行
 cargo clippy --all-targets --all-features -- -D warnings  # lint（警告もエラー扱い）
 cargo fmt                   # 整形
+./macos/bundle.sh           # release ビルドから macOS のアプリ（target/release/Kanata IDE.app）を組み立てる
 ```
 
 - macOS でビルドするには、Xcode 本体と Metal Toolchain（`xcodebuild -downloadComponent MetalToolchain`）が要る。GPUI がビルド時に Metal のシェーダーをコンパイルするため。
@@ -30,6 +31,7 @@ cargo fmt                   # 整形
 - テストは `test-support` を足した `gpui-kit` の dev-dependency で書く。dev-dependency のバージョンとフィーチャーは、通常の依存と揃える。テストでは `RecentProjectsStore::init_with_file`・`TrustStore::init_with_file`・`WindowStateStore::init_with_file` を使い、利用者のデータディレクトリに書かない。プロジェクトのウィンドウを操作するテストは、開く前にそのディレクトリを信頼しておく（信頼の確認ダイアログがアクションを受けてしまう）。シェルを動かすテストは `/bin/sh` を起動し（利用者のシェルの設定を読まない）、PTY を読むスレッドから起こされるので、最初に `allow_parking` を呼ぶ。Git のテストは `git::test_repo` で一時ディレクトリにリポジトリを作る（利用者の Git の設定を読まない）。
 - 起動中のアプリを操作・撮影するときは、`driver` フィーチャーを付けて gpui-kit の driver を使う（`GPUI_KIT_DRIVER=stdin cargo run --features driver < 手順のファイル`）。driver の `drag` コマンドではペインの境界がつかめないので、境界は `move`・`down`・`move`・`up` に分けて動かす。
 - release のビルドは `strip`・fat LTO にしている（バイナリの大きさのため）。
+- アプリのアイコンは `macos/app-icon.svg` だけを正とし、`.icns` はリポジトリに置かない（`macos/bundle.sh` が macOS 標準の `sips`・`iconutil` で毎回作る）。アプリにアイコンが付くのはバンドルから起動したときだけで、`cargo run` では付かない。
 - lint の設定は `Cargo.toml` の `[lints]`（clippy は `pedantic` まで有効）、整形の設定は `rustfmt.toml` に置く。
 - `.claude/settings.json` の hook が、`.rs` を編集するたびに rustfmt を実行し、Rust の未コミットの変更があれば応答の終了時に `cargo fmt --check` を実行する（失敗すると Claude は止まらずに修正を続ける）。clippy はコミット前のフック `.githooks/pre-commit` が fmt とあわせて実行する。クローンした後に一度 `git config core.hooksPath .githooks` で有効にする。
 
