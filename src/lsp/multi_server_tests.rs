@@ -2,7 +2,7 @@
 //!
 //! どちらも偽のサーバー（`super::tests::fake_language_server`）を動かす。Phpactor は偽の `php` を、
 //! Laravel LSP はインストール先に置いたスクリプトを通す。ネットワークは使わない。
-//! どちらのスクリプトも、受け取った `XDG_CACHE_HOME` をログの隣のファイルに書く。
+//! どちらのスクリプトも、受け取った `XDG_CACHE_HOME`・`XDG_CONFIG_HOME` をログの隣のファイルに書く。
 
 use std::cell::RefCell;
 use std::fs;
@@ -41,9 +41,11 @@ fn script(path: &Path, log: &Path, config: &Value) {
             "#!/bin/sh\nexport TASO_FAKE_LSP=1\nexport TASO_FAKE_LSP_LOG='{}'\n\
              export TASO_FAKE_LSP_CONFIG='{config}'\n\
              printf '%s' \"${{XDG_CACHE_HOME-}}\" > '{}'\n\
+             printf '%s' \"${{XDG_CONFIG_HOME-}}\" > '{}'\n\
              exec '{}' --exact lsp::tests::fake_language_server --nocapture -q\n",
             log.display(),
             cache_home_file(log).display(),
+            config_home_file(log).display(),
             std::env::current_exe().unwrap().display()
         ),
     )
@@ -54,6 +56,11 @@ fn script(path: &Path, log: &Path, config: &Value) {
 /// `log` のサーバーが受け取った `XDG_CACHE_HOME` を書くファイル。
 fn cache_home_file(log: &Path) -> PathBuf {
     log.with_extension("cache-home")
+}
+
+/// `log` のサーバーが受け取った `XDG_CONFIG_HOME` を書くファイル。
+fn config_home_file(log: &Path) -> PathBuf {
+    log.with_extension("config-home")
 }
 
 fn make_app(dir: &Path) {
@@ -1038,5 +1045,55 @@ async fn only_phpactor_is_given_the_place_of_its_index(cx: &mut TestAppContext) 
     assert_eq!(
         cache_home(&fixture.laravel_log),
         std::env::var("XDG_CACHE_HOME").unwrap_or_default()
+    );
+}
+
+#[gpui_kit::test]
+async fn only_phpactor_is_given_the_stubs_for_laravel(cx: &mut TestAppContext) {
+    let fixture = Fixture::laravel(&json!({}), &pushing(&[]));
+    fs::create_dir_all(fixture.root.join("config")).unwrap();
+    fs::write(
+        fixture.root.join("config/app.php"),
+        "<?php\nreturn [\n    'aliases' => [\n        'DB' => Illuminate\\Support\\Facades\\DB::class,\n    ],\n];\n",
+    )
+    .unwrap();
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    session.open(cx, window, &fixture.root.join("routes/web.php"), "<?php\n");
+    wait_until(cx, |_| {
+        !opened(&fixture.phpactor_log).is_empty() && !opened(&fixture.laravel_log).is_empty()
+    });
+
+    let config_home = |log: &Path| fs::read_to_string(config_home_file(log)).unwrap();
+    let given = PathBuf::from(config_home(&fixture.phpactor_log));
+    assert!(given.starts_with(&fixture.servers_dir), "{given:?}");
+    let config = fs::read_to_string(given.join("phpactor/phpactor.json")).unwrap();
+    let config: Value = serde_json::from_str(&config).unwrap();
+    let stubs = config["indexer.stub_paths"].as_array().unwrap();
+    let index = Path::new(stubs.last().unwrap().as_str().unwrap());
+    let aliases = fs::read_to_string(index.join("aliases.php")).unwrap();
+    assert!(
+        aliases.contains("class DB extends \\Illuminate\\Support\\Facades\\DB {}"),
+        "{aliases}"
+    );
+    // Laravel LSP には、アプリの環境のまま。
+    assert_eq!(
+        config_home(&fixture.laravel_log),
+        std::env::var("XDG_CONFIG_HOME").unwrap_or_default()
+    );
+}
+
+#[gpui_kit::test]
+async fn a_php_project_without_laravel_keeps_the_config_of_the_user(cx: &mut TestAppContext) {
+    let fixture = Fixture::empty();
+    fixture.add_php(&json!({}));
+    fixture.install_phpactor();
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    session.open(cx, window, &fixture.root.join("index.php"), "<?php\n");
+    wait_until(cx, |_| !opened(&fixture.phpactor_log).is_empty());
+    assert_eq!(
+        fs::read_to_string(config_home_file(&fixture.phpactor_log)).unwrap(),
+        std::env::var("XDG_CONFIG_HOME").unwrap_or_default()
     );
 }
