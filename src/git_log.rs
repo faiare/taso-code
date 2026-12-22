@@ -1314,6 +1314,7 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
+    use gpui_kit::component::WindowExt as _;
     use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
     use gpui_kit::{
         AnyWindowHandle, AppContext as _, Bounds, ElementId, Entity, MouseButton, TestAppContext,
@@ -1853,5 +1854,362 @@ mod tests {
         cx.run_until_parked();
 
         assert_eq!(shown_subjects(cx, &log), ["Rename to new"]);
+    }
+
+    /// `HEAD` のブランチ名。離れていれば `HEAD`。
+    fn head_branch(dir: &std::path::Path) -> String {
+        git(dir, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .trim()
+            .to_owned()
+    }
+
+    /// `main` の手前のコミットから分かれた `topic` があるリポジトリ。
+    fn forked_repo() -> tempfile::TempDir {
+        let dir = init();
+        git(dir.path(), &["switch", "-q", "-c", "topic"]);
+        commit(dir.path(), "topic.txt", "On topic");
+        git(dir.path(), &["switch", "-q", "main"]);
+        commit(dir.path(), "main.txt", "On main");
+        dir
+    }
+
+    fn has_dialog(cx: &mut TestAppContext, handle: AnyWindowHandle) -> bool {
+        cx.update_window(handle, |_, window, cx| window.has_active_dialog(cx))
+            .unwrap()
+    }
+
+    /// 読み上げの名前が `label` の要素の中央を、左ボタンで押す。
+    fn click_label(cx: &mut TestAppContext, handle: AnyWindowHandle, label: &str) {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let item = window.find_by_label(label).bounds().center();
+            window.pointer_down(item, MouseButton::Left, cx);
+            window.pointer_up(item, MouseButton::Left, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn press(cx: &mut TestAppContext, handle: AnyWindowHandle, key: &str) {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press(key, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn type_text(cx: &mut TestAppContext, handle: AnyWindowHandle, text: &str) {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.input(text, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn is_selected(cx: &mut TestAppContext, handle: AnyWindowHandle, id: &str) -> bool {
+        let id = ElementId::Name(id.to_owned().into());
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.find(id).selected() == Some(true)
+        })
+        .unwrap()
+    }
+
+    #[gpui_kit::test]
+    async fn clicking_a_branch_selects_its_commit_without_checking_it_out(cx: &mut TestAppContext) {
+        let dir = forked_repo();
+        let (handle, log) = open(cx, dir.path()).await;
+        let topic = oid_of(cx, &log, "On topic");
+
+        click(cx, handle, "ref:local:topic");
+
+        assert_eq!(selected(cx, &log), Some(topic));
+        assert!(is_selected(cx, handle, "ref:local:topic"));
+        assert_eq!(head_branch(dir.path()), "main");
+        assert!(!has_dialog(cx, handle));
+    }
+
+    #[gpui_kit::test]
+    async fn double_clicking_a_branch_checks_it_out(cx: &mut TestAppContext) {
+        let dir = forked_repo();
+        let (handle, _log) = open(cx, dir.path()).await;
+
+        double_click(cx, handle, "ref:local:topic");
+
+        assert_eq!(head_branch(dir.path()), "topic");
+        assert!(!has_dialog(cx, handle));
+    }
+
+    #[gpui_kit::test]
+    async fn double_clicking_the_commit_of_a_branch_switches_to_the_branch(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = forked_repo();
+        let (handle, log) = open(cx, dir.path()).await;
+        let topic = oid_of(cx, &log, "On topic");
+
+        double_click(cx, handle, &topic);
+
+        assert_eq!(head_branch(dir.path()), "topic");
+        assert!(!has_dialog(cx, handle));
+    }
+
+    #[gpui_kit::test]
+    async fn double_clicking_a_commit_without_a_branch_asks_before_leaving_the_branch(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = forked_repo();
+        let (handle, log) = open(cx, dir.path()).await;
+        let initial = oid_of(cx, &log, "Initial commit");
+
+        double_click(cx, handle, &initial);
+
+        assert!(has_dialog(cx, handle));
+        assert_eq!(head_branch(dir.path()), "main");
+
+        click_label(cx, handle, "チェックアウト");
+
+        assert_eq!(head_branch(dir.path()), "HEAD");
+        assert_eq!(git(dir.path(), &["rev-parse", "HEAD"]).trim(), initial);
+    }
+
+    /// 追跡している `a.txt`・`b.txt`・`c.txt` を書き換えたリポジトリ。
+    fn modified_repo() -> tempfile::TempDir {
+        let dir = init();
+        for file in ["a.txt", "b.txt", "c.txt"] {
+            commit(dir.path(), file, file);
+        }
+        for file in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(dir.path().join(file), "work\n").unwrap();
+        }
+        dir
+    }
+
+    fn staged_files(dir: &std::path::Path) -> Vec<String> {
+        git(dir, &["diff", "--cached", "--name-only"])
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[gpui_kit::test]
+    async fn a_changed_file_is_compared_by_enter_but_not_by_a_single_click(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = modified_repo();
+        let (handle, log) = open(cx, dir.path()).await;
+        let events = comparisons(cx, &log);
+
+        click(cx, handle, "change:unstaged:b.txt");
+        assert!(is_selected(cx, handle, "change:unstaged:b.txt"));
+        assert!(events.borrow().is_empty());
+
+        press(cx, handle, "enter");
+
+        assert_eq!(
+            events.borrow().iter().map(target).collect::<Vec<_>>(),
+            [(&Revisions::Unstaged, ChangeKind::Modified, "b.txt")]
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn space_stages_the_file_and_selects_the_next_unstaged_one(cx: &mut TestAppContext) {
+        let dir = modified_repo();
+        let (handle, _log) = open(cx, dir.path()).await;
+        click(cx, handle, "change:unstaged:b.txt");
+
+        press(cx, handle, "space");
+
+        assert_eq!(staged_files(dir.path()), ["b.txt"]);
+        assert!(is_selected(cx, handle, "change:unstaged:c.txt"));
+
+        // 続けて押せる。末尾を移した後は、残った末尾を選ぶ。
+        press(cx, handle, "space");
+
+        assert_eq!(staged_files(dir.path()), ["b.txt", "c.txt"]);
+        assert!(is_selected(cx, handle, "change:unstaged:a.txt"));
+    }
+
+    #[gpui_kit::test]
+    async fn keys_typed_in_the_file_search_neither_stage_nor_compare(cx: &mut TestAppContext) {
+        let dir = modified_repo();
+        let (handle, log) = open(cx, dir.path()).await;
+        let events = comparisons(cx, &log);
+        click(cx, handle, "change:unstaged:b.txt");
+        let find = if cfg!(target_os = "macos") {
+            "cmd-f"
+        } else {
+            "ctrl-f"
+        };
+
+        press(cx, handle, find);
+        press(cx, handle, "space");
+        press(cx, handle, "enter");
+
+        assert_eq!(staged_files(dir.path()), [] as [String; 0]);
+        assert!(events.borrow().is_empty());
+        // 打った先は、ファイルの検索欄。
+        type_text(cx, handle, "c.txt");
+        assert_eq!(change_ids(cx, &log), ["change:unstaged:c.txt"]);
+    }
+
+    #[gpui_kit::test]
+    async fn searching_file_names_narrows_the_changed_files(cx: &mut TestAppContext) {
+        let dir = changed_repo();
+        let (handle, log) = open(cx, dir.path()).await;
+        click(cx, handle, "change:unstaged:new.txt");
+        press(
+            cx,
+            handle,
+            if cfg!(target_os = "macos") {
+                "cmd-f"
+            } else {
+                "ctrl-f"
+            },
+        );
+
+        type_text(cx, handle, "readme");
+
+        assert_eq!(
+            change_ids(cx, &log),
+            ["change:staged:README.md", "change:unstaged:README.md"]
+        );
+        assert!(!has(cx, handle, "change:unstaged:new.txt"));
+    }
+
+    /// 2000 年の Alice のコミットの上に、今の Tester のコミットがあるリポジトリ。
+    fn authors_repo() -> tempfile::TempDir {
+        let dir = init();
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["commit", "-q", "--allow-empty", "-m", "By Alice"])
+            .env("GIT_AUTHOR_NAME", "Alice")
+            .env("GIT_AUTHOR_EMAIL", "alice@example.com")
+            .env("GIT_AUTHOR_DATE", "946684800 +0000")
+            .env("GIT_COMMITTER_NAME", "Alice")
+            .env("GIT_COMMITTER_EMAIL", "alice@example.com")
+            .env("GIT_COMMITTER_DATE", "946684800 +0000")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .expect("run git");
+        assert!(status.success());
+        commit(dir.path(), "a.txt", "Latest");
+        dir
+    }
+
+    /// 絞り込みのメニューを開いて、`label` の項目を選ぶ。
+    fn choose_filter(cx: &mut TestAppContext, handle: AnyWindowHandle, label: &str) {
+        click(cx, handle, "filter");
+        click_label(cx, handle, label);
+    }
+
+    #[gpui_kit::test]
+    async fn filtering_by_author_can_be_cleared_by_its_chip(cx: &mut TestAppContext) {
+        let dir = authors_repo();
+        let (handle, log) = open(cx, dir.path()).await;
+        let alice = oid_of(cx, &log, "By Alice");
+        assert!(!has(cx, handle, "clear-author"));
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.right_click(ElementId::Name(alice.clone().into()), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        click_label(cx, handle, "「Alice」のコミットだけを表示");
+
+        assert_eq!(shown_subjects(cx, &log), ["By Alice"]);
+
+        click(cx, handle, "clear-author");
+
+        assert_eq!(shown_subjects(cx, &log).len(), 3);
+        assert!(!has(cx, handle, "clear-author"));
+    }
+
+    #[gpui_kit::test]
+    async fn filtering_by_period_can_be_cleared_by_its_chip(cx: &mut TestAppContext) {
+        let dir = authors_repo();
+        let (handle, log) = open(cx, dir.path()).await;
+
+        choose_filter(cx, handle, "過去 24 時間");
+
+        let shown = shown_subjects(cx, &log);
+        assert!(shown.contains(&"Latest".to_owned()), "{shown:?}");
+        assert!(!shown.contains(&"By Alice".to_owned()), "{shown:?}");
+
+        click(cx, handle, "clear-period");
+
+        assert_eq!(shown_subjects(cx, &log).len(), 3);
+        assert!(!has(cx, handle, "clear-period"));
+    }
+
+    #[gpui_kit::test]
+    async fn narrowing_to_the_current_branch_can_be_cleared_by_its_chip(cx: &mut TestAppContext) {
+        let dir = forked_repo();
+        let (handle, log) = open(cx, dir.path()).await;
+        assert!(!has(cx, handle, "clear-scope"));
+
+        choose_filter(cx, handle, "現在のブランチ");
+
+        assert_eq!(shown_subjects(cx, &log), ["On main", "Initial commit"]);
+
+        click(cx, handle, "clear-scope");
+
+        assert_eq!(shown_subjects(cx, &log).len(), 3);
+        assert!(!has(cx, handle, "clear-scope"));
+    }
+
+    /// コミットに並べる名前の、`(名前, 現在のブランチか, 上流も同じか)`。
+    fn chips_of(dir: &std::path::Path) -> Vec<(String, bool, bool)> {
+        let repository = Repository::discover(dir).unwrap();
+        let snapshot = repository.snapshot(10).unwrap();
+        let head = snapshot.head().oid();
+        let refs: Vec<_> = snapshot
+            .refs()
+            .iter()
+            .filter(|r| Some(r.oid()) == head)
+            .collect();
+        super::ref_chips(&refs, snapshot.head().branch())
+            .into_iter()
+            .map(|chip| (chip.r.name().to_owned(), chip.current, chip.synced))
+            .collect()
+    }
+
+    fn chip(name: &str, current: bool, synced: bool) -> (String, bool, bool) {
+        (name.to_owned(), current, synced)
+    }
+
+    #[test]
+    fn ref_chips_fold_the_upstream_and_order_current_local_remote_and_tag() {
+        let remote = tempfile::tempdir().unwrap();
+        git(remote.path(), &["init", "-q", "--bare", "-b", "main"]);
+        let dir = init();
+        let path = dir.path();
+        git(
+            path,
+            &["remote", "add", "origin", remote.path().to_str().unwrap()],
+        );
+        git(path, &["push", "-q", "-u", "origin", "main"]);
+        git(path, &["tag", "v1"]);
+        git(path, &["branch", "aaa"]);
+        git(path, &["update-ref", "refs/remotes/origin/other", "main"]);
+
+        assert_eq!(
+            chips_of(path),
+            [
+                chip("main", true, true),
+                chip("aaa", false, false),
+                chip("origin/other", false, false),
+                chip("v1", false, false),
+            ]
+        );
+
+        // 上流が別のコミットにあれば、印を付けない。
+        commit(path, "a.txt", "Ahead");
+        assert_eq!(chips_of(path), [chip("main", true, false)]);
     }
 }

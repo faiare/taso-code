@@ -398,7 +398,8 @@ pub fn compact_age(now: i64, timestamp: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        ChangeKind, ChangedFile, parse_details, parse_log, parse_name_status, relative_time,
+        ChangeKind, ChangedFile, compact_age, parse_details, parse_log, parse_name_status,
+        relative_time,
     };
 
     #[test]
@@ -465,5 +466,35 @@ mod tests {
 
             assert_eq!(file.dir_and_name(), expected, "{path}");
         }
+    }
+
+    #[test]
+    fn compact_age_steps_up_at_each_boundary() {
+        const MINUTE: i64 = 60;
+        const HOUR: i64 = 60 * MINUTE;
+        const DAY: i64 = 24 * HOUR;
+        let then = 1_000_000;
+        for (elapsed, expected) in [
+            (0, "今"),
+            (MINUTE - 1, "今"),
+            (MINUTE, "1分"),
+            (HOUR - 1, "59分"),
+            (HOUR, "1時間"),
+            (DAY - 1, "23時間"),
+            (DAY, "1日"),
+            (30 * DAY - 1, "29日"),
+            (30 * DAY, "1か月"),
+            (365 * DAY - 1, "12か月"),
+            (365 * DAY, "1年"),
+            (2 * 365 * DAY, "2年"),
+        ] {
+            assert_eq!(compact_age(then + elapsed, then), expected, "{elapsed}");
+        }
+    }
+
+    #[test]
+    fn compact_age_of_a_future_time_is_now() {
+        assert_eq!(compact_age(1_000, 1_001), "今");
+        assert_eq!(compact_age(1_000, 1_000_000_000), "今");
     }
 }

@@ -251,7 +251,10 @@ fn checkout_operation(r: &Ref, snapshot: &Snapshot) -> Option<Operation> {
                 }
             })
         }
-        RefKind::Tag => Some(Operation::CheckoutRevision { rev: name }),
+        // 同じ名前のブランチがあると、短い名前ではそちらが選ばれる。
+        RefKind::Tag => Some(Operation::CheckoutRevision {
+            rev: format!("refs/tags/{name}"),
+        }),
     }
 }
 
@@ -702,6 +705,7 @@ fn discard_item(target: &Target, paths: Vec<String>) -> PopupMenuItem {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+    use std::sync::Arc;
 
     use gpui_kit::component::WindowExt as _;
     use gpui_kit::component::menu::ContextMenuExt as _;
@@ -712,10 +716,13 @@ mod tests {
         WindowOptions, div, point, px,
     };
 
-    use super::{file_items, push_operation};
+    use super::{
+        checkout_operation, commit_checkout_operation, file_items, push_operation,
+        toggle_staged_operation,
+    };
     use crate::git::test_repo::{commit, git, init};
-    use crate::git::{Operation, Repository, Stage};
-    use crate::git_state::GitState;
+    use crate::git::{Comparison, Operation, Ref, RefKind, Repository, Revisions, Stage};
+    use crate::git_state::{GitState, Loaded};
 
     #[test]
     fn push_sets_the_upstream_only_when_there_is_none() {
@@ -1025,5 +1032,258 @@ mod tests {
                 .iter()
                 .any(|label| label == "解決済みとしてステージ")
         );
+    }
+
+    /// `dir` を読み込んだ結果。
+    fn loaded(cx: &mut TestAppContext, dir: &Path) -> Arc<Loaded> {
+        let repository = Repository::discover(dir).unwrap();
+        let state = cx.new(|cx| GitState::new(repository, cx));
+        cx.run_until_parked();
+        cx.read(|cx| state.read(cx).loaded().clone())
+    }
+
+    fn rev(dir: &Path, name: &str) -> String {
+        git(dir, &["rev-parse", name]).trim().to_owned()
+    }
+
+    fn find<'a>(loaded: &'a Loaded, kind: RefKind, name: &str) -> &'a Ref {
+        loaded
+            .snapshot()
+            .refs()
+            .iter()
+            .find(|r| r.kind() == kind && r.name() == name)
+            .expect("ref")
+    }
+
+    fn checkout(branch: &str) -> Operation {
+        Operation::Checkout {
+            branch: branch.into(),
+        }
+    }
+
+    fn checkout_remote(remote_branch: &str, local: &str) -> Operation {
+        Operation::CheckoutRemote {
+            remote_branch: remote_branch.into(),
+            local: local.into(),
+        }
+    }
+
+    fn checkout_revision(rev: &str) -> Operation {
+        Operation::CheckoutRevision { rev: rev.into() }
+    }
+
+    /// `main` の先頭を指す `refs/remotes/` の下のブランチを作る。
+    fn remote_branch(dir: &Path, name: &str, start: &str) {
+        git(dir, &["update-ref", &format!("refs/remotes/{name}"), start]);
+    }
+
+    #[gpui_kit::test]
+    fn checking_out_a_ref_switches_to_its_branch(cx: &mut TestAppContext) {
+        let dir = init();
+        git(dir.path(), &["branch", "topic"]);
+        git(dir.path(), &["tag", "v1"]);
+        remote_branch(dir.path(), "origin/topic", "main");
+        remote_branch(dir.path(), "origin/feature/new", "main");
+        let loaded = loaded(cx, dir.path());
+        let operation =
+            |kind, name| checkout_operation(find(&loaded, kind, name), loaded.snapshot());
+
+        assert_eq!(operation(RefKind::LocalBranch, "main"), None);
+        assert_eq!(
+            operation(RefKind::LocalBranch, "topic"),
+            Some(checkout("topic"))
+        );
+        assert_eq!(
+            operation(RefKind::RemoteBranch, "origin/topic"),
+            Some(checkout("topic"))
+        );
+        assert_eq!(
+            operation(RefKind::RemoteBranch, "origin/feature/new"),
+            Some(checkout_remote("origin/feature/new", "feature/new"))
+        );
+        assert_eq!(
+            operation(RefKind::Tag, "v1"),
+            Some(checkout_revision("refs/tags/v1"))
+        );
+    }
+
+    #[gpui_kit::test]
+    fn checking_out_the_head_commit_does_nothing(cx: &mut TestAppContext) {
+        let dir = init();
+        git(dir.path(), &["branch", "topic"]);
+        let head = rev(dir.path(), "HEAD");
+
+        assert_eq!(
+            commit_checkout_operation(&loaded(cx, dir.path()), &head),
+            None
+        );
+
+        // ブランチを離れていて、そのコミットを指すブランチもないとき。
+        git(dir.path(), &["switch", "-q", "--detach"]);
+        commit(dir.path(), "a.txt", "Detached");
+        let head = rev(dir.path(), "HEAD");
+        assert_eq!(
+            commit_checkout_operation(&loaded(cx, dir.path()), &head),
+            None
+        );
+    }
+
+    #[gpui_kit::test]
+    fn checking_out_a_commit_prefers_its_only_branch(cx: &mut TestAppContext) {
+        let dir = init();
+        let first = rev(dir.path(), "HEAD");
+        git(dir.path(), &["branch", "topic"]);
+        // 同じコミットのタグとリモートブランチは、数えない。
+        git(dir.path(), &["tag", "v1"]);
+        remote_branch(dir.path(), "origin/other", &first);
+        commit(dir.path(), "a.txt", "Second");
+
+        assert_eq!(
+            commit_checkout_operation(&loaded(cx, dir.path()), &first),
+            Some(checkout("topic"))
+        );
+    }
+
+    #[gpui_kit::test]
+    fn checking_out_a_commit_with_only_a_remote_branch_tracks_it(cx: &mut TestAppContext) {
+        let dir = init();
+        let first = rev(dir.path(), "HEAD");
+        remote_branch(dir.path(), "origin/topic", &first);
+        commit(dir.path(), "a.txt", "Second");
+
+        assert_eq!(
+            commit_checkout_operation(&loaded(cx, dir.path()), &first),
+            Some(checkout_remote("origin/topic", "topic"))
+        );
+    }
+
+    #[gpui_kit::test]
+    fn checking_out_a_commit_without_one_clear_branch_leaves_the_branch(cx: &mut TestAppContext) {
+        let dir = init();
+        let plain = rev(dir.path(), "HEAD");
+        commit(dir.path(), "a.txt", "Two locals");
+        let locals = rev(dir.path(), "HEAD");
+        git(dir.path(), &["branch", "one"]);
+        git(dir.path(), &["branch", "two"]);
+        commit(dir.path(), "b.txt", "Two remotes");
+        let remotes = rev(dir.path(), "HEAD");
+        remote_branch(dir.path(), "origin/x", &remotes);
+        remote_branch(dir.path(), "origin/y", &remotes);
+        commit(dir.path(), "c.txt", "Outdated local");
+        // 同じ名前のローカルブランチ `one` は、別のコミットを指している。
+        let diverged = rev(dir.path(), "HEAD");
+        remote_branch(dir.path(), "origin/one", &diverged);
+        commit(dir.path(), "d.txt", "Head");
+        let loaded = loaded(cx, dir.path());
+
+        for oid in [plain, locals, remotes, diverged] {
+            assert_eq!(
+                commit_checkout_operation(&loaded, &oid),
+                Some(checkout_revision(&oid))
+            );
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_current_branch_stays_current_when_a_tag_shares_its_name(cx: &mut TestAppContext) {
+        let dir = init();
+        git(dir.path(), &["tag", "main"]);
+        let loaded = loaded(cx, dir.path());
+
+        let main = find(&loaded, RefKind::LocalBranch, "main");
+
+        assert_eq!(loaded.snapshot().head().branch(), Some("main"));
+        assert_eq!(checkout_operation(main, loaded.snapshot()), None);
+    }
+
+    #[gpui_kit::test]
+    fn checking_out_a_tag_goes_to_the_tag_even_if_a_branch_shares_its_name(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = init();
+        git(dir.path(), &["tag", "same"]);
+        let tagged = rev(dir.path(), "HEAD");
+        git(dir.path(), &["switch", "-q", "-c", "same"]);
+        commit(dir.path(), "a.txt", "On the branch");
+        git(dir.path(), &["switch", "-q", "main"]);
+        let loaded = loaded(cx, dir.path());
+
+        let tag = find(&loaded, RefKind::Tag, "same");
+        let operation = checkout_operation(tag, loaded.snapshot()).expect("operation");
+        let repository = Repository::discover(dir.path()).unwrap();
+        repository.run_operation(&operation).unwrap();
+
+        assert_eq!(rev(dir.path(), "HEAD"), tagged);
+    }
+
+    /// 同じ見出しの下の比較。
+    fn working(dir: &Path, revisions: &Revisions) -> Vec<Comparison> {
+        let repository = Repository::discover(dir).unwrap();
+        let changes = repository.changes().unwrap();
+        let files = match revisions {
+            Revisions::Staged => changes.staged(),
+            Revisions::Unstaged => changes.unstaged(),
+            Revisions::Commit { .. } => panic!("not a working change"),
+        };
+        files
+            .iter()
+            .map(|file| Comparison::new(revisions.clone(), file.clone()))
+            .collect()
+    }
+
+    fn paths_of(operation: Option<Operation>) -> (&'static str, Vec<String>) {
+        let (label, mut paths) = match operation {
+            Some(Operation::Stage { paths }) => ("stage", paths),
+            Some(Operation::Unstage { paths }) => ("unstage", paths),
+            other => panic!("unexpected operation: {other:?}"),
+        };
+        paths.sort();
+        (label, paths)
+    }
+
+    #[test]
+    fn toggling_one_conflicted_file_stages_it_but_toggling_many_leaves_conflicts() {
+        let dir = conflicted_repo();
+        let all = working(dir.path(), &Revisions::Unstaged);
+        let conflicted: Vec<Comparison> = all
+            .iter()
+            .filter(|comparison| comparison.file().path() == "README.md")
+            .cloned()
+            .collect();
+
+        assert_eq!(
+            paths_of(toggle_staged_operation(&conflicted)),
+            ("stage", vec!["README.md".to_owned()])
+        );
+        assert_eq!(
+            paths_of(toggle_staged_operation(&all)),
+            ("stage", vec!["new.txt".to_owned()])
+        );
+    }
+
+    #[test]
+    fn toggling_a_staged_rename_unstages_both_paths() {
+        let dir = init();
+        git(dir.path(), &["mv", "README.md", "NEW.md"]);
+
+        let operation = toggle_staged_operation(&working(dir.path(), &Revisions::Staged));
+
+        assert_eq!(
+            paths_of(operation),
+            ("unstage", vec!["NEW.md".to_owned(), "README.md".to_owned()])
+        );
+    }
+
+    #[test]
+    fn toggling_the_changes_of_a_commit_or_nothing_does_nothing() {
+        let dir = init();
+        let repository = Repository::discover(dir.path()).unwrap();
+        let oid = rev(dir.path(), "HEAD");
+        let details = repository.commit_details(&oid).unwrap();
+        let revisions = Revisions::Commit { oid, parent: None };
+        let comparison = Comparison::new(revisions, details.changes()[0].clone());
+
+        assert_eq!(toggle_staged_operation(&[comparison]), None);
+        assert_eq!(toggle_staged_operation(&[]), None);
     }
 }
