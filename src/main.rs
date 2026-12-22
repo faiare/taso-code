@@ -1,6 +1,7 @@
 mod app_data;
 mod appearance;
 mod assets;
+mod diff_view;
 mod document;
 mod editor_tabs;
 mod file_tree;

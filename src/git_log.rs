@@ -18,20 +18,22 @@ use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::list::ListItem;
-use gpui_kit::component::menu::ContextMenuExt as _;
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tree::{TreeEntry, TreeEvent, TreeState, tree};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, ElementId, Entity, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, KeyBinding, MouseButton, ParentElement as _, Render,
-    Role, ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-    Task, UniformListScrollHandle, Window, actions, div, prelude::FluentBuilder as _, px,
-    uniform_list,
+    AnyElement, App, AppContext as _, Context, ElementId, Entity, EventEmitter, FocusHandle,
+    Focusable, InteractiveElement as _, IntoElement, KeyBinding, MouseButton, ParentElement as _,
+    Render, Role, ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, UniformListScrollHandle, Window, actions, div, prelude::FluentBuilder as _,
+    px, uniform_list,
 };
 
-use crate::git::{ChangeKind, ChangedFile, CommitDetails, Ref, RefKind, relative_time};
+use crate::git::{
+    ChangeKind, ChangedFile, CommitDetails, Comparison, Ref, RefKind, Revisions, relative_time,
+};
 use crate::git_menus;
 use crate::git_state::{GitState, Loaded};
 use branch_tree::Node;
@@ -50,6 +52,13 @@ pub fn init(cx: &mut App) {
     ]);
 }
 
+pub enum GitLogEvent {
+    /// 変更の一覧で選んだファイルの新旧を比べる。
+    Compare(Comparison),
+}
+
+impl EventEmitter<GitLogEvent> for GitLog {}
+
 /// 右に出すもの。
 enum Details {
     /// コミットしていない変更。
@@ -65,7 +74,7 @@ enum ChangeRow {
     File {
         /// 行の `ElementId`。同じファイルがステージ済みと未ステージの両方に並ぶことがある。
         id: SharedString,
-        file: ChangedFile,
+        comparison: Comparison,
     },
 }
 
@@ -212,13 +221,13 @@ impl GitLog {
     /// 右に出しているものに合わせて、変更の一覧の行を作り直す。
     fn rebuild_change_rows(&mut self) {
         let mut rows = Vec::new();
-        let mut section = |key: &str, title: &str, files: &[ChangedFile]| {
+        let mut section = |key: &str, title: &str, revisions: &Revisions, files: &[ChangedFile]| {
             rows.push(ChangeRow::Heading(
                 format!("{title}（{}）", files.len()).into(),
             ));
             rows.extend(files.iter().map(|file| ChangeRow::File {
                 id: format!("change:{key}:{}", file.path()).into(),
-                file: file.clone(),
+                comparison: Comparison::new(revisions.clone(), file.clone()),
             }));
         };
         match &self.details {
@@ -226,13 +235,34 @@ impl GitLog {
                 let loaded = self.loaded();
                 let changes = loaded.snapshot().changes();
                 if !changes.staged().is_empty() {
-                    section("staged", "ステージ済み", changes.staged());
+                    section(
+                        "staged",
+                        "ステージ済み",
+                        &Revisions::Staged,
+                        changes.staged(),
+                    );
                 }
                 if !changes.unstaged().is_empty() {
-                    section("unstaged", "ステージしていない変更", changes.unstaged());
+                    section(
+                        "unstaged",
+                        "ステージしていない変更",
+                        &Revisions::Unstaged,
+                        changes.unstaged(),
+                    );
                 }
             }
-            Details::Loaded(details) => section("commit", "変更されたファイル", details.changes()),
+            Details::Loaded(details) => {
+                let revisions = Revisions::Commit {
+                    oid: details.oid().to_owned(),
+                    parent: details.parents().first().cloned(),
+                };
+                section(
+                    "commit",
+                    "変更されたファイル",
+                    &revisions,
+                    details.changes(),
+                );
+            }
             Details::Loading | Details::Failed(_) => {}
         }
         self.change_rows = Rc::new(rows);
@@ -524,7 +554,9 @@ impl GitLog {
                             .iter()
                             .map(|row| match row {
                                 ChangeRow::Heading(title) => render_change_heading(title, cx),
-                                ChangeRow::File { id, file } => render_changed_file(id, file, cx),
+                                ChangeRow::File { id, comparison } => {
+                                    render_changed_file(id, comparison, cx)
+                                }
                             })
                             .collect::<Vec<_>>()
                     }),
@@ -796,8 +828,16 @@ fn render_change_heading(title: &SharedString, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-/// 変更の一覧の、ファイルの行。
-fn render_changed_file(id: &SharedString, file: &ChangedFile, cx: &App) -> AnyElement {
+/// 変更の一覧の、ファイルの行。クリックか右クリックメニューで、新旧の比較を開く。
+fn render_changed_file(
+    id: &SharedString,
+    comparison: &Comparison,
+    cx: &Context<GitLog>,
+) -> AnyElement {
+    let file = comparison.file();
+    let clicked = comparison.clone();
+    let from_menu = comparison.clone();
+    let this = cx.entity().downgrade();
     let (dir, name) = file.path().rsplit_once('/').unwrap_or(("", file.path()));
     ListItem::new(ElementId::Name(id.clone()))
         .h(px(ROW_HEIGHT))
@@ -830,6 +870,21 @@ fn render_changed_file(id: &SharedString, file: &ChangedFile, cx: &App) -> AnyEl
                         }),
                 ),
         )
+        .on_click(cx.listener(move |_, _, _, cx| {
+            cx.emit(GitLogEvent::Compare(clicked.clone()));
+        }))
+        .context_menu(move |menu, _, _| {
+            let this = this.clone();
+            let comparison = from_menu.clone();
+            menu.item(
+                PopupMenuItem::new("変更前と比較").on_click(move |_, _, cx| {
+                    this.update(cx, |_, cx| {
+                        cx.emit(GitLogEvent::Compare(comparison.clone()));
+                    })
+                    .ok();
+                }),
+            )
+        })
         .into_any_element()
 }
 

@@ -32,7 +32,7 @@ use std::path::PathBuf;
 use crate::editor_tabs::{CloseTab, EditorTabs, EditorTabsEvent};
 use crate::file_tree::{FileTree, FileTreeEvent};
 use crate::git::{Head, Repository};
-use crate::git_log::GitLog;
+use crate::git_log::{GitLog, GitLogEvent};
 use crate::git_menus;
 use crate::git_state::{GitEvent, GitState};
 use crate::lsp::{self, DownloadOffer, LanguageServers, LanguageServersEvent};
@@ -81,7 +81,7 @@ enum GitIntegration {
     Repository {
         state: Entity<GitState>,
         log: Entity<GitLog>,
-        _subscriptions: [Subscription; 2],
+        _subscriptions: [Subscription; 3],
     },
 }
 
@@ -313,10 +313,12 @@ impl Workbench {
     }
 
     /// 信頼を取り消して、制限モードに戻す。
-    fn revoke_trust(&mut self, _: &RevokeTrust, _: &mut Window, cx: &mut Context<Self>) {
+    fn revoke_trust(&mut self, _: &RevokeTrust, window: &mut Window, cx: &mut Context<Self>) {
         TrustStore::revoke(&self.root, cx);
         self.trusted = false;
         self.git = GitIntegration::Restricted;
+        self.editor
+            .update(cx, |editor, cx| editor.close_diffs(window, cx));
         // 落とすと、言語サーバーのプロセスを止める。
         if let Some(language) = self.language_servers.take() {
             language.servers.update(cx, LanguageServers::detach_editors);
@@ -445,10 +447,18 @@ impl Workbench {
             };
             window.push_notification(notification, cx);
         });
+        let compare = cx.subscribe_in(&log, window, {
+            let state = state.clone();
+            move |this, _, event: &GitLogEvent, window, cx| match event {
+                GitLogEvent::Compare(comparison) => this.editor.update(cx, |editor, cx| {
+                    editor.open_diff(comparison.clone(), &state, window, cx);
+                }),
+            }
+        });
         GitIntegration::Repository {
             state,
             log,
-            _subscriptions: [redraw, notify],
+            _subscriptions: [redraw, notify, compare],
         }
     }
 

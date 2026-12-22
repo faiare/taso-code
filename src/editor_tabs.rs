@@ -1,4 +1,5 @@
 //! 中央のペイン。開いたファイルをタブに並べ、前面のタブをエディタで編集する。
+//! ファイルの新旧の比較（`DiffView`）も、同じ並びのタブに出す。
 
 mod revision;
 
@@ -17,7 +18,10 @@ use gpui_kit::{
     Styled as _, Subscription, Task, Window, actions, div, prelude::FluentBuilder as _,
 };
 
+use crate::diff_view::DiffView;
 use crate::document;
+use crate::git::Comparison;
+use crate::git_state::GitState;
 use crate::tabs::Tabs;
 use crate::unsaved_dialog;
 use revision::Revision;
@@ -71,10 +75,36 @@ impl EventEmitter<EditorTabsEvent> for EditorTabs {}
 pub type Placement = Box<dyn FnOnce(&Rope) -> Position>;
 
 pub struct EditorTabs {
-    tabs: Tabs<OpenFile>,
+    tabs: Tabs<OpenTab>,
     /// 読み込み中のファイル。続けてクリックされても 2 つ開かない。
     loading: Vec<PathBuf>,
     focus_handle: FocusHandle,
+}
+
+enum OpenTab {
+    File(OpenFile),
+    Diff(Entity<DiffView>),
+}
+
+impl OpenTab {
+    /// 編集しているファイル。比較のタブなら `None`。
+    fn file(&self) -> Option<&OpenFile> {
+        match self {
+            Self::File(file) => Some(file),
+            Self::Diff(_) => None,
+        }
+    }
+
+    fn file_mut(&mut self) -> Option<&mut OpenFile> {
+        match self {
+            Self::File(file) => Some(file),
+            Self::Diff(_) => None,
+        }
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.file().is_some_and(|file| file.revision.is_dirty())
+    }
 }
 
 struct OpenFile {
@@ -107,7 +137,10 @@ impl EditorTabs {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(ix) = self.tabs.position(|file| file.path == path) {
+        if let Some(ix) = self
+            .tabs
+            .position(|tab| tab.file().is_some_and(|file| file.path == path))
+        {
             self.activate(ix, window, cx);
             self.place_cursor(ix, placement, window, cx);
             return;
@@ -142,6 +175,43 @@ impl EditorTabs {
         .detach();
     }
 
+    /// `comparison` の新旧の比較を開いて前面に出す。開いていればそのタブを前面に出す。
+    pub fn open_diff(
+        &mut self,
+        comparison: Comparison,
+        git: &Entity<GitState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let open = self.tabs.position(|tab| match tab {
+            OpenTab::Diff(view) => view.read(cx).comparison().is_same_target(&comparison),
+            OpenTab::File(_) => false,
+        });
+        let ix = open.unwrap_or_else(|| {
+            let view = cx.new(|cx| DiffView::new(comparison, git, window, cx));
+            self.tabs.insert(OpenTab::Diff(view))
+        });
+        self.activate(ix, window, cx);
+    }
+
+    /// 比較のタブをすべて閉じる。
+    pub fn close_diffs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        while let Some(ix) = self.tabs.position(|tab| matches!(tab, OpenTab::Diff(_))) {
+            self.close(ix, window, cx);
+        }
+    }
+
+    /// `ix` のタブで編集しているファイル。
+    fn file(&self, ix: usize) -> Option<&OpenFile> {
+        self.tabs.get(ix)?.file()
+    }
+
+    /// `state` で編集しているファイルのタブの位置。
+    fn position_of(&self, state: &Entity<EditorState>) -> Option<usize> {
+        self.tabs
+            .position(|tab| tab.file().is_some_and(|file| file.state == *state))
+    }
+
     fn place_cursor(
         &mut self,
         ix: usize,
@@ -149,7 +219,7 @@ impl EditorTabs {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (Some(placement), Some(file)) = (placement, self.tabs.get(ix)) else {
+        let (Some(placement), Some(file)) = (placement, self.file(ix)) else {
             return;
         };
         file.state.update(cx, |state, cx| {
@@ -162,6 +232,7 @@ impl EditorTabs {
     pub fn editors(&self) -> impl Iterator<Item = (&Path, &Entity<EditorState>)> {
         self.tabs
             .iter()
+            .filter_map(OpenTab::file)
             .map(|file| (file.path.as_path(), &file.state))
     }
 
@@ -186,8 +257,8 @@ impl EditorTabs {
         });
         let changes = cx.subscribe(&state, |this, state, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change)
-                && let Some(ix) = this.tabs.position(|file| file.state == state)
-                && let Some(file) = this.tabs.get_mut(ix)
+                && let Some(ix) = this.position_of(&state)
+                && let Some(file) = this.tabs.get_mut(ix).and_then(OpenTab::file_mut)
             {
                 let was_dirty = file.revision.is_dirty();
                 file.revision.edited();
@@ -200,21 +271,27 @@ impl EditorTabs {
             path: path.clone(),
             editor: state.clone(),
         });
-        let ix = self.tabs.insert(OpenFile {
+        let ix = self.tabs.insert(OpenTab::File(OpenFile {
             name: display_name(&path).into(),
             path,
             state,
             revision: Revision::default(),
             _changes: changes,
-        });
+        }));
         self.activate(ix, window, cx);
         ix
     }
 
     fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.tabs.activate(ix);
-        if let Some(file) = self.tabs.active_item() {
-            file.state.update(cx, |state, cx| state.focus(window, cx));
+        match self.tabs.active_item() {
+            Some(OpenTab::File(file)) => {
+                file.state.update(cx, |state, cx| state.focus(window, cx));
+            }
+            Some(OpenTab::Diff(view)) => {
+                view.update(cx, |view, cx| view.focus(window, cx));
+            }
+            None => {}
         }
         cx.notify();
     }
@@ -229,15 +306,12 @@ impl EditorTabs {
 
     /// 未保存の変更があるファイルの数。
     pub fn unsaved_count(&self) -> usize {
-        self.tabs
-            .iter()
-            .filter(|file| file.revision.is_dirty())
-            .count()
+        self.tabs.iter().filter(|tab| tab.is_dirty()).count()
     }
 
     /// `ix` のファイルを保存する。終わると、保存できたかを返す。失敗は通知に出す。
     fn save_at(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> Task<bool> {
-        let Some(file) = self.tabs.get(ix) else {
+        let Some(file) = self.file(ix) else {
             return Task::ready(false);
         };
         let path = file.path.clone();
@@ -254,8 +328,8 @@ impl EditorTabs {
             this.update_in(cx, |this, window, cx| match result {
                 Ok(()) => {
                     // 保存している間にタブを閉じていたら、記録するものはない。
-                    if let Some(ix) = this.tabs.position(|file| file.state == state)
-                        && let Some(file) = this.tabs.get_mut(ix)
+                    if let Some(ix) = this.position_of(&state)
+                        && let Some(file) = this.tabs.get_mut(ix).and_then(OpenTab::file_mut)
                     {
                         file.revision.saved(at);
                         cx.emit(EditorTabsEvent::Saved(state.clone()));
@@ -279,11 +353,7 @@ impl EditorTabs {
     /// 未保存のファイルをすべて保存する。終わると、すべて保存できたかを返す。
     pub fn save_all(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<bool> {
         let dirty: Vec<usize> = (0..self.tabs.len())
-            .filter(|ix| {
-                self.tabs
-                    .get(*ix)
-                    .is_some_and(|file| file.revision.is_dirty())
-            })
+            .filter(|ix| self.tabs.get(*ix).is_some_and(OpenTab::is_dirty))
             .collect();
         let saves: Vec<Task<bool>> = dirty
             .into_iter()
@@ -322,13 +392,11 @@ impl EditorTabs {
 
     /// `ix` のタブを閉じる。未保存の変更があれば、保存するかを確かめる。
     fn request_close(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(file) = self.tabs.get(ix) else {
-            return;
-        };
-        if !file.revision.is_dirty() {
+        // 未保存の変更がなければ、確かめずに閉じる。
+        let Some(file) = self.file(ix).filter(|file| file.revision.is_dirty()) else {
             self.close(ix, window, cx);
             return;
-        }
+        };
         let state = file.state.clone();
         let this = cx.entity().downgrade();
         let on_save = {
@@ -337,7 +405,7 @@ impl EditorTabs {
             move |window: &mut Window, cx: &mut App| {
                 let state = state.clone();
                 this.update(cx, |this, cx| {
-                    let Some(ix) = this.tabs.position(|file| file.state == state) else {
+                    let Some(ix) = this.position_of(&state) else {
                         return;
                     };
                     let save = this.save_at(ix, window, cx);
@@ -374,13 +442,13 @@ impl EditorTabs {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(ix) = self.tabs.position(|file| file.state == *state) {
+        if let Some(ix) = self.position_of(state) {
             self.close(ix, window, cx);
         }
     }
 
     fn close(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(file) = self.tabs.remove(ix) {
+        if let Some(OpenTab::File(file)) = self.tabs.remove(ix) {
             cx.emit(EditorTabsEvent::Closed(file.state));
         }
         if let Some(active) = self.tabs.active() {
@@ -391,20 +459,27 @@ impl EditorTabs {
         }
     }
 
-    fn render_tab(ix: usize, file: &OpenFile, cx: &Context<Self>) -> Tab {
-        let dirty = file.revision.is_dirty();
-        let close = Button::new(ElementId::Name(
-            format!("close:{}", file.path.display()).into(),
-        ))
-        .ghost()
-        .xsmall()
-        .icon(IconName::Close)
-        .tooltip("閉じる")
-        .on_click(cx.listener(move |this, _, window, cx| {
-            cx.stop_propagation();
-            this.request_close(ix, window, cx);
-        }));
-        Tab::new().label(file.name.clone()).suffix(
+    fn render_tab(ix: usize, tab: &OpenTab, cx: &Context<Self>) -> Tab {
+        let dirty = tab.is_dirty();
+        let (label, key) = match tab {
+            OpenTab::File(file) => (file.name.clone(), file.path.display().to_string()),
+            OpenTab::Diff(view) => {
+                let view = view.read(cx);
+                let title = view.title();
+                let key = format!("diff:{title}:{}", view.comparison().file().path());
+                (title, key)
+            }
+        };
+        let close = Button::new(ElementId::Name(format!("close:{key}").into()))
+            .ghost()
+            .xsmall()
+            .icon(IconName::Close)
+            .tooltip("閉じる")
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.request_close(ix, window, cx);
+            }));
+        Tab::new().label(label).suffix(
             h_flex()
                 .gap_1()
                 .when(dirty, |this| {
@@ -454,7 +529,13 @@ impl Render for EditorTabs {
                 .text_color(cx.theme().muted_foreground)
                 .child("開いているファイルはありません");
         };
-        let editor = Editor::new(&active.state).bordered(false).size_full();
+        let body = match active {
+            OpenTab::File(file) => Editor::new(&file.state)
+                .bordered(false)
+                .size_full()
+                .into_any_element(),
+            OpenTab::Diff(view) => view.clone().into_any_element(),
+        };
         content
             .child(
                 TabBar::new("editor-tab-bar")
@@ -476,10 +557,10 @@ impl Render for EditorTabs {
                         self.tabs
                             .iter()
                             .enumerate()
-                            .map(|(ix, file)| Self::render_tab(ix, file, cx)),
+                            .map(|(ix, tab)| Self::render_tab(ix, tab, cx)),
                     ),
             )
-            .child(div().flex_1().min_h_0().child(editor))
+            .child(div().flex_1().min_h_0().child(body))
     }
 }
 
@@ -580,12 +661,15 @@ mod tests {
     fn active(cx: &TestAppContext, tabs: &Entity<EditorTabs>) -> Option<(String, String)> {
         cx.read(|cx| {
             let tabs = tabs.read(cx);
-            tabs.tabs.active_item().map(|file| {
-                (
-                    file.name.to_string(),
-                    file.state.read(cx).value().to_string(),
-                )
-            })
+            tabs.tabs
+                .active_item()
+                .and_then(super::OpenTab::file)
+                .map(|file| {
+                    (
+                        file.name.to_string(),
+                        file.state.read(cx).value().to_string(),
+                    )
+                })
         })
     }
 

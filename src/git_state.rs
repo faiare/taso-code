@@ -9,7 +9,7 @@ use std::sync::Arc;
 use gpui_kit::{AppContext as _, Context, EventEmitter, Task};
 
 use crate::git::graph::{self, GraphRow};
-use crate::git::{CommitDetails, Operation, Ref, Repository, Snapshot};
+use crate::git::{CommitDetails, Comparison, Operation, Ref, Repository, Snapshot};
 
 /// 一度に読むコミットの数。続きは「さらに読み込む」で同じ数ずつ足す。
 pub const LOG_PAGE: usize = 1_000;
@@ -189,6 +189,16 @@ impl GitState {
     ) -> Task<crate::git::Result<CommitDetails>> {
         let repository = self.repository.clone();
         cx.background_spawn(async move { repository.commit_details(&oid) })
+    }
+
+    /// `comparison` のパッチをバックグラウンドで読む。
+    pub fn patch(
+        &self,
+        comparison: Comparison,
+        cx: &mut Context<Self>,
+    ) -> Task<crate::git::Result<String>> {
+        let repository = self.repository.clone();
+        cx.background_spawn(async move { repository.patch(&comparison) })
     }
 }
 

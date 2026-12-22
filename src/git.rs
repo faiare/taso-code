@@ -6,6 +6,7 @@
 //!
 //! どの関数も子プロセスの終わりを待つので、UI のスレッドではなくバックグラウンドで呼ぶ。
 
+mod comparison;
 pub mod graph;
 mod log;
 mod operation;
@@ -14,9 +15,11 @@ mod status;
 
 use std::ffi::OsStr;
 use std::fmt;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+pub use comparison::{Comparison, Revisions};
 pub use log::{ChangeKind, ChangedFile, Commit, CommitDetails, relative_time};
 pub use operation::{Operation, ResetMode, short_rev};
 pub use refs::{Head, Ref, RefKind};
@@ -24,6 +27,9 @@ pub use status::WorkingChanges;
 
 /// 一覧に出す日時の書式。利用者の地域の時刻で出す。
 const DATE_FORMAT: &str = "--date=format-local:%Y/%m/%d %H:%M";
+
+/// 比較を表示できるパッチの大きさの上限。
+const MAX_PATCH_BYTES: usize = 16 * 1024 * 1024;
 
 /// `git` が失敗したときの知らせ。`git` が標準エラーに書いた文をそのまま持つ。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -216,6 +222,42 @@ impl Repository {
         };
         details.set_changes(log::parse_name_status(&changes));
         Ok(details)
+    }
+
+    /// `comparison` のパッチ。違いがなければ空。
+    pub fn patch(&self, comparison: &Comparison) -> Result<String> {
+        let mut child = git_command(&self.workdir)
+            .args(comparison.args())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| cannot_run(&error))?;
+        // 上限を超えたら読むのをやめる。巨大なファイルを丸ごとメモリに載せない。
+        let mut patch = Vec::new();
+        let read = child.stdout.take().map_or(Ok(0), |stdout| {
+            stdout
+                .take(MAX_PATCH_BYTES as u64 + 1)
+                .read_to_end(&mut patch)
+        });
+        if read.is_err() || patch.len() > MAX_PATCH_BYTES {
+            child.kill().ok();
+            child.wait().ok();
+            return Err(match read {
+                Err(error) => cannot_run(&error),
+                Ok(_) => GitError::new(format!(
+                    "ファイルが大きすぎるため、比較を表示できません（上限 {} MB）",
+                    MAX_PATCH_BYTES / 1024 / 1024
+                )),
+            });
+        }
+        let output = child
+            .wait_with_output()
+            .map_err(|error| cannot_run(&error))?;
+        // `--no-index` は、違いがあると 1 で終わる。
+        if !output.status.success() && (output.status.code() != Some(1) || patch.is_empty()) {
+            return Err(failure(&output));
+        }
+        Ok(String::from_utf8_lossy(&patch).into_owned())
     }
 
     /// 操作を実行する。成功したら `git` の出力を返す。
