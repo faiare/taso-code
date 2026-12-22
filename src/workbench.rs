@@ -83,6 +83,28 @@ struct LanguageIntegration {
     _events: Subscription,
 }
 
+/// ダウンロードを尋ねるダイアログの説明。
+fn describe_offer(offer: &DownloadOffer) -> String {
+    let mut lines =
+        vec!["見つからない言語サーバーがあります。ダウンロードして使いますか？".to_owned()];
+    for item in &offer.items {
+        lines.push(format!(
+            "{}: {}（{}、約 {} MB）",
+            item.name, item.source, item.version, item.megabytes
+        ));
+    }
+    if offer.items.len() > 1 {
+        let total: u32 = offer.items.iter().map(|item| item.megabytes).sum();
+        lines.push(format!("合計: 約 {total} MB"));
+    }
+    lines.push(format!("保存先: {}", offer.destination.display()));
+    lines.push(
+        "ダウンロードしたファイルは、アプリに組み込んだハッシュと一致するときだけ使います。"
+            .to_owned(),
+    );
+    lines.join("\n")
+}
+
 /// プロジェクトが Git のリポジトリかどうかと、そうなら Git の状態とツールウィンドウ。
 enum GitIntegration {
     /// 制限モード。Git はリポジトリの設定（`.git/config`）に従ってコマンドを実行できるので、
@@ -405,33 +427,35 @@ impl Workbench {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let kind = offer.kind;
-        let name = offer.name;
-        let description = format!(
-            "{name} が見つかりません。ダウンロードして使いますか？\n\
-             取得元: {}（{}、約 {} MB）\n\
-             保存先: {}\n\
-             ダウンロードしたファイルは、アプリに組み込んだハッシュと一致するときだけ使います。",
-            offer.source,
-            offer.version,
-            offer.megabytes,
-            offer.destination.display(),
-        );
+        let packages: Vec<_> = offer.items.iter().map(|item| item.package).collect();
+        let names = offer
+            .items
+            .iter()
+            .map(|item| item.name)
+            .collect::<Vec<_>>()
+            .join(" と ");
+        let description = describe_offer(offer);
         window.open_alert_dialog(cx, move |alert, _, _| {
             let servers = servers.clone();
+            let packages = packages.clone();
+            let names = names.clone();
             alert
-                .title(format!("{name} をダウンロードしますか？"))
+                .title(format!("{names} をダウンロードしますか？"))
                 .description(description.clone())
                 .confirm()
                 .ok_text("ダウンロード")
                 .cancel_text("使わない")
                 .on_ok(move |_, window, cx| {
                     window.push_notification(
-                        Notification::info(format!("{name} をダウンロードしています…")),
+                        Notification::info(format!("{names} をダウンロードしています…")),
                         cx,
                     );
                     servers
-                        .update(cx, |servers, cx| servers.download(kind, cx))
+                        .update(cx, |servers, cx| {
+                            for package in &packages {
+                                servers.download(*package, cx);
+                            }
+                        })
                         .ok();
                     true
                 })

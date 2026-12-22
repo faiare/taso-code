@@ -44,7 +44,7 @@ use lsp_types::{
 use crate::languages;
 use client::{LanguageServer, ServerMessage};
 use combined::CombinedProvider;
-use download::Package;
+pub use download::Package;
 pub use position::{Encoding, to_editor as to_editor_position};
 use providers::DocumentProvider;
 use servers::Located;
@@ -68,14 +68,18 @@ pub enum LanguageServersEvent {
     },
 }
 
-/// ダウンロードを尋ねるときに見せること。
+/// ダウンロードを尋ねるときに見せること。一緒に使うものは、1 度にまとめて尋ねる。
 pub struct DownloadOffer {
-    pub kind: ServerKind,
+    pub items: Vec<DownloadItem>,
+    pub destination: PathBuf,
+}
+
+pub struct DownloadItem {
+    pub package: Package,
     pub name: &'static str,
     pub source: &'static str,
     pub version: &'static str,
     pub megabytes: u32,
-    pub destination: PathBuf,
 }
 
 /// 1 つのプロジェクトの言語サーバーと、それに見せているファイル。
@@ -273,12 +277,16 @@ impl LanguageServers {
             _edits: edits,
         });
         let ix = self.documents.len() - 1;
+        let mut missing = Vec::new();
         for kind in kinds {
             match self.servers.get(kind) {
-                None => self.start(*kind, self.documents[ix].path.clone(), cx),
+                None => missing.push(*kind),
                 Some(Server::Running(_)) => self.open_on_server(ix, *kind, cx),
                 Some(Server::Starting | Server::Offered(_) | Server::Unavailable) => {}
             }
+        }
+        if !missing.is_empty() {
+            self.start(missing, self.documents[ix].path.clone(), cx);
         }
     }
 
@@ -356,61 +364,92 @@ impl LanguageServers {
         self.servers.clear();
     }
 
-    /// `kind` のサーバーを探して起動する。プロジェクトや `PATH` になく、ダウンロードした
-    /// ものもなければ、ダウンロードしてよいかを尋ねる。
-    fn start(&mut self, kind: ServerKind, file: PathBuf, cx: &mut Context<Self>) {
-        self.servers.insert(kind, Server::Starting);
+    /// `kinds` のサーバーを探して起動する。プロジェクトや `PATH` になく、ダウンロードした
+    /// ものもなければ、ダウンロードしてよいかをまとめて尋ねる。
+    fn start(&mut self, kinds: Vec<ServerKind>, file: PathBuf, cx: &mut Context<Self>) {
+        for kind in &kinds {
+            self.servers.insert(*kind, Server::Starting);
+        }
         let root = self.root.clone();
         let search_path = self.search_path.clone();
         let servers_dir = self.servers_dir.clone();
         cx.spawn(async move |this, cx| {
             let located = cx
                 .background_spawn(async move {
-                    servers::locate(kind, &file, &root, &search_path, servers_dir.as_deref())
+                    kinds
+                        .into_iter()
+                        .map(|kind| {
+                            let located = servers::locate(
+                                kind,
+                                &file,
+                                &root,
+                                &search_path,
+                                servers_dir.as_deref(),
+                            );
+                            (kind, located)
+                        })
+                        .collect::<Vec<_>>()
                 })
                 .await;
-            this.update(cx, |this, cx| match located {
-                Located::Ready(launch) => this.run(kind, launch, cx),
-                Located::Download(package) => this.offer_download(kind, package, cx),
-                Located::Unavailable(message) => this.unavailable(kind, message, cx),
+            this.update(cx, |this, cx| {
+                let mut downloads = Vec::new();
+                let mut notified = false;
+                for (kind, located) in located {
+                    match located {
+                        Located::Ready(launch) => this.run(kind, launch, cx),
+                        Located::Download(package) => downloads.push((kind, package)),
+                        Located::Unavailable(message) => {
+                            // 一緒に使うサーバーは同じ理由（PHP がないなど）で使えないので、
+                            // 1 度だけ知らせる。
+                            let message = message.filter(|_| !notified);
+                            notified |= message.is_some();
+                            this.unavailable(kind, message, cx);
+                        }
+                    }
+                }
+                this.offer_downloads(downloads, cx);
             })
             .ok();
         })
         .detach();
     }
 
-    fn offer_download(&mut self, kind: ServerKind, package: Package, cx: &mut Context<Self>) {
-        let (Some(servers_dir), Some(artifact)) = (&self.servers_dir, download::artifact(package))
-        else {
-            self.unavailable(kind, None, cx);
-            return;
-        };
-        // HTML・CSS・JSON は 1 つのパッケージを分け合う。尋ねている最中なら、重ねて尋ねない。
-        let asked = self
-            .servers
-            .values()
-            .any(|server| matches!(server, Server::Offered(offered) if *offered == package));
-        self.servers.insert(kind, Server::Offered(package));
-        if asked {
-            return;
+    fn offer_downloads(&mut self, downloads: Vec<(ServerKind, Package)>, cx: &mut Context<Self>) {
+        let mut items: Vec<DownloadItem> = Vec::new();
+        for (kind, package) in downloads {
+            let Some(artifact) = download::artifact(package).filter(|_| self.servers_dir.is_some())
+            else {
+                self.unavailable(kind, None, cx);
+                continue;
+            };
+            // HTML・CSS・JSON は 1 つのパッケージを分け合う。尋ねている最中なら、重ねて尋ねない。
+            let asked = self
+                .servers
+                .values()
+                .any(|server| matches!(server, Server::Offered(offered) if *offered == package));
+            self.servers.insert(kind, Server::Offered(package));
+            if !asked {
+                items.push(DownloadItem {
+                    package,
+                    name: artifact.name,
+                    source: artifact.source,
+                    version: artifact.version,
+                    megabytes: artifact.megabytes,
+                });
+            }
         }
-        cx.emit(LanguageServersEvent::OfferDownload(DownloadOffer {
-            kind,
-            name: artifact.name,
-            source: artifact.source,
-            version: artifact.version,
-            megabytes: artifact.megabytes,
-            destination: servers_dir.clone(),
-        }));
+        if let Some(destination) = self.servers_dir.clone()
+            && !items.is_empty()
+        {
+            cx.emit(LanguageServersEvent::OfferDownload(DownloadOffer {
+                items,
+                destination,
+            }));
+        }
     }
 
-    /// 尋ねた `kind` のサーバーをダウンロードして起動する。同じパッケージを待っている
-    /// ほかのサーバーも起動する。
-    pub fn download(&mut self, kind: ServerKind, cx: &mut Context<Self>) {
-        let Some(Server::Offered(package)) = self.servers.get(&kind) else {
-            return;
-        };
-        let package = *package;
+    /// 尋ねた `package` をダウンロードして、それを待っているサーバーを起動する。
+    pub fn download(&mut self, package: Package, cx: &mut Context<Self>) {
         let (Some(servers_dir), Some(artifact)) =
             (self.servers_dir.clone(), download::artifact(package))
         else {
@@ -422,6 +461,9 @@ impl LanguageServers {
             .filter(|(_, server)| matches!(server, Server::Offered(offered) if *offered == package))
             .map(|(kind, _)| *kind)
             .collect();
+        if kinds.is_empty() {
+            return;
+        }
         for kind in &kinds {
             self.servers.insert(*kind, Server::Starting);
         }
