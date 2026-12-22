@@ -27,8 +27,8 @@ cargo fmt                   # 整形
 - macOS でビルドするには、Xcode 本体と Metal Toolchain（`xcodebuild -downloadComponent MetalToolchain`）が要る。GPUI がビルド時に Metal のシェーダーをコンパイルするため。
 - ビルドには Zig 0.17 も要る。ターミナルの `libghostty-vt` が Ghostty の libghostty-vt をビルドして静的に組み込むため。crates.io の版は Zig 0.15 を求めるので、上流のコミットに `rev` で固定している。上げるときは、その版が求める Zig を確かめる。
 - GPUI は `gpui-kit` 経由でだけ使う（`gpui`・`gpui_platform` を直接依存に加えず、`gpui_kit::*` から import する）。`gpui-kit` は既定フィーチャーを切り、`gpui-pre`・`component`・`assets` だけを有効にしている。`x11`・`web-threads` は Linux・wasm 向けなので入れていない。
-- 起動時は `gpui_kit::application().with_assets(assets::Assets).with_quit_mode(QuitMode::Explicit)` → `gpui_kit::init` → `set_locale("ja")`（部品の文言を日本語にする） → `file_watcher::init` → `file_tree::init` → `editor_tabs::init` → `terminal::init` → `terminal_tabs::init` → `git_log::init` → `RecentProjectsStore::init` → `TrustStore::init` → `WindowStateStore::init` → `windows::init` の順に呼び、最後に `windows::open_welcome` か `windows::open_project` でウィンドウを開く。アセットがないとアイコンが描かれない。
-- テストは `test-support` を足した `gpui-kit` の dev-dependency で書く。dev-dependency のバージョンとフィーチャーは、通常の依存と揃える。テストでは `RecentProjectsStore::init_with_file`・`TrustStore::init_with_file`・`WindowStateStore::init_with_file` を使い、利用者のデータディレクトリに書かない。プロジェクトのウィンドウを操作するテストは、開く前にそのディレクトリを信頼しておく（信頼の確認ダイアログがアクションを受けてしまう）。シェルを動かすテストは `/bin/sh` を起動し（利用者のシェルの設定を読まない）、PTY を読むスレッドから起こされるので、最初に `allow_parking` を呼ぶ。ファイルの見張りも別のスレッドから届くので、`file_watcher::init` を呼ばなければ動かない。見張りそのものを確かめるテストだけが、`allow_parking` とあわせて呼ぶ（ほかは `files_changed` に `FileChanges::of` を渡す）。ゴミ箱への移動は利用者のゴミ箱に入るので、テストで実行しない（作成・コピーの取り消しもゴミ箱に移す）。Git のテストは `git::test_repo` で一時ディレクトリにリポジトリを作る（利用者の Git の設定を読まない）。
+- 起動時は `gpui_kit::application().with_assets(assets::Assets).with_quit_mode(QuitMode::Explicit)` → `gpui_kit::init` → `set_locale("ja")`（部品の文言を日本語にする） → `file_watcher::init` → `file_tree::init` → `editor_tabs::init` → `terminal::init` → `terminal_tabs::init` → `git_log::init` → `RecentProjectsStore::init` → `TrustStore::init` → `WindowStateStore::init` → `PaneStateStore::init` → `windows::init` の順に呼び、最後に `windows::open_welcome` か `windows::open_project` でウィンドウを開く。アセットがないとアイコンが描かれない。
+- テストは `test-support` を足した `gpui-kit` の dev-dependency で書く。dev-dependency のバージョンとフィーチャーは、通常の依存と揃える。テストでは `RecentProjectsStore::init_with_file`・`TrustStore::init_with_file`・`WindowStateStore::init_with_file`・`PaneStateStore::init_with_file` を使い、利用者のデータディレクトリに書かない。プロジェクトのウィンドウを操作するテストは、開く前にそのディレクトリを信頼しておく（信頼の確認ダイアログがアクションを受けてしまう）。シェルを動かすテストは `/bin/sh` を起動し（利用者のシェルの設定を読まない）、PTY を読むスレッドから起こされるので、最初に `allow_parking` を呼ぶ。ファイルの見張りも別のスレッドから届くので、`file_watcher::init` を呼ばなければ動かない。見張りそのものを確かめるテストだけが、`allow_parking` とあわせて呼ぶ（ほかは `files_changed` に `FileChanges::of` を渡す）。ゴミ箱への移動は利用者のゴミ箱に入るので、テストで実行しない（作成・コピーの取り消しもゴミ箱に移す）。Git のテストは `git::test_repo` で一時ディレクトリにリポジトリを作る（利用者の Git の設定を読まない）。
 - 起動中のアプリを操作・撮影するときは、`driver` フィーチャーを付けて gpui-kit の driver を使う（`GPUI_KIT_DRIVER=stdin cargo run --features driver < 手順のファイル`）。driver の `drag` コマンドではペインの境界がつかめないので、境界は `move`・`down`・`move`・`up` に分けて動かす。
 - release のビルドは `strip`・fat LTO にしている（バイナリの大きさのため）。
 - アプリのアイコンは `macos/app-icon.svg` だけを正とし、`.icns` はリポジトリに置かない（`macos/bundle.sh` が macOS 標準の `sips`・`iconutil` で毎回作る）。アプリにアイコンが付くのはバンドルから起動したときだけで、`cargo run` では付かない。
@@ -53,8 +53,9 @@ cargo fmt                   # 整形
   - タブの操作のキー（⌘W・⌘T・⌘⇧[・⌘⇧]）は、エディタ（`EditorTabs`）とターミナル（`TerminalTabs`）で同じキーを使い、フォーカスのある側のタブに効かせる。それぞれの文脈に割り当て、`Workbench` の文脈の ⌘W はエディタのタブに向ける。
   - ターミナル（`Terminal` の文脈）は、キーを割り当ての後の `key_down` で受けるので、割り当てのあるキーはシェルに届かない。シェルに渡すべきキー（Ctrl の組み合わせ・Esc など）を、ターミナルの中で効く文脈に割り当てない。
 - 最近開いたプロジェクト（`src/recent_projects.rs`）と信頼したプロジェクト（`src/trust.rs`）はグローバルに持ち、OS のアプリのデータディレクトリ（macOS は `~/Library/Application Support/taso-code/`）に 1 行 1 パスで保存する。読み書きと、バックグラウンドで順番に書く仕組みは `src/app_data.rs` が持つ。
+- プロジェクトごとに覚える状態（ウィンドウ・ペイン）は、`src/project_states.rs` の `ProjectStateStore`（グローバル）に `ProjectState` を実装した型で載せる。記録すると、少し待ってからアプリのデータディレクトリに保存する（1 行 1 プロジェクト）。
 - プロジェクトのウィンドウは、プロジェクトごとに閉じたときの状態（通常・最大化・フルスクリーンと大きさ・位置）で開き直す。
-  - 状態は `src/window_state.rs` の `WindowStateStore`（グローバル）が、ウィンドウの境界が変わるたびに記録し、少し待ってからアプリのデータディレクトリに保存する。位置はディスプレイを原点にした座標で持ち、ディスプレイは UUID で覚える（`DisplayId` は再起動で変わる）。
+  - 状態（`src/window_state.rs` の `WindowStateStore`）は、ウィンドウの境界が変わるたびに記録する。位置はディスプレイを原点にした座標で持ち、ディスプレイは UUID で覚える（`DisplayId` は再起動で変わる）。
   - 開くときの置き場所は `windows/placement.rs` の純粋なロジックで決めて単体テストする。覚えたディスプレイがなければ前面のウィンドウのディスプレイ（なければメイン）に移し、どの場合も見える範囲（`visible_bounds`）に大きさと位置を詰める。覚えた状態がなければそのディスプレイの中央に置き、開いているウィンドウと左上が重なればずらす。最後のプロジェクトを閉じて戻るウェルカム画面は、そのプロジェクトのディスプレイに出す。
   - 起動中のディスプレイの抜き差し・ズーム・フルスクリーンの Space は OS に任せ、自前で追わない。
 - 制限モード: 信頼していないプロジェクト（正規化したパスで完全一致。親・子には及ばない）では、プロジェクトの中身に従ってプログラムを実行しうる機能を使わない。
@@ -64,7 +65,10 @@ cargo fmt                   # 整形
 - テーマのライト・ダークは OS の外観に合わせ、起動中の切り替えにも追従する（`src/appearance.rs`。ウィンドウを開くときに呼ぶ）。アプリ側のテーマ設定はまだない。
 - `src/workbench.rs` の `Workbench` が画面の骨組みのビューで、描画と入力の受け口になる。状態は次の 2 つに分け、どちらも GPUI のウィンドウに依存しない純粋なロジックとして単体テストする。
   - `workbench/layout.rs`: どのツールウィンドウをどの辺（左・右・下）に置き、どれを開いているか。1 つの辺で開けるのは 1 つだけ。
-  - `workbench/dock_sizes.rs`: ペインの幅・下パネルの高さ。閉じている間も値を残し、中央のエディタの最小の大きさを残すように丸める。
+  - `workbench/dock_sizes.rs`: ペインの幅・下パネルの高さ。閉じている間も値を残し、中央のエディタの最小の大きさを残すように丸める。ウィンドウに収まらないときは描く大きさ（`shown`）だけを詰め、覚えた値は変えない。
+- ツールウィンドウの配置と開閉・ペインの大きさ・Git のツールウィンドウの中のペインの幅は、プロジェクトごとに覚える（`workbench/saved_panes.rs` の `PaneStateStore`）。`Workbench` が自分の `notify` を見て、変わっていれば記録するので、これらを変えたら必ず `cx.notify()` を呼ぶ。
+  - ターミナルを開いた状態で閉じたプロジェクトは、開き直すとシェルを起動する（フォーカスは移さない）。制限モードでは、シェルがプロンプトの表示などで `git` を動かしうるので、ターミナルを閉じた状態で開く。
+  - ツールウィンドウ・辺の `key` は保存に使うので変えない。
 - プロジェクトのウィンドウは gpui-kit の `TitleBar` を使い、タイトルバーは `Workbench` が描く（`windows::open_project` で `TitleBar::title_bar_options()` を渡す）。
 - ペインの開閉とリサイズは自前の状態と単独の `resize_handle` で行う。`ResizablePanelGroup` の `visible(false)` は、最初の描画で隠れていたパネルの既定サイズを捨てるので使わない。
 - エディタは `src/editor_tabs.rs` の `EditorTabs`（中央のペイン）。gpui-component の `Editor`・`EditorState` を使い、ファイルツリーの `FileTreeEvent::Open` で開く。
@@ -106,6 +110,7 @@ cargo fmt                   # 整形
   - `git` を呼ぶのは `git` モジュールだけで、子プロセスを待つのでバックグラウンドで呼ぶ。出力の解析（`git/refs.rs`・`git/log.rs`）、操作の引数（`git/operation.rs`）、グラフのレーン割り当て（`git/graph.rs`）は純粋な関数として単体テストする。
   - 利用者が入れた名前・リビジョンは `--` の後か、オプションと取り違えない位置に置く。`GIT_TERMINAL_PROMPT=0`・`GIT_EDITOR=true` で、端末の入力やエディタを待って止まらないようにする。
   - プロジェクトごとの状態は `src/git_state.rs` の `GitState`（エンティティ）が持つ。読み込み・操作はこれを通し、操作は同時に 1 つだけ。結果は `GitEvent` で知らせ、`Workbench` が通知に出す。ウィンドウが前面に戻るたびに読み直す。ファイルの変更では、影響する範囲（`Reload`）だけを読み直し、無視しているパスと `.git` の中のオブジェクト・ロックでは読み直さない。
+  - ログ（`GitLog`）の左右のペインは、収まる限り幅を固定する（`fixed`）。ウィンドウに合わせて伸び縮みさせると、覚えた幅が開くたびにずれる。
   - ログは一度に `LOG_PAGE` 件だけ読み、続きは「さらに読み込む」で足す。
   - ファイル・ディレクトリの履歴は、`GitLog` がログの代わりに並べる（`show_history`）。並べるコミットは必ず `GitLog::commits` から取る。名前を変える前のコミットでは、当時のパス（`PathHistory::files`）で比べる。
   - コミットしていない変更（`git/status.rs`）はログと一緒に読むほか、これだけを読み直せる（`Reload::Changes`）。
