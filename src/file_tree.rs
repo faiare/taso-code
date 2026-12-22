@@ -7,25 +7,31 @@
 mod file_icon;
 mod listing;
 mod rows;
+mod status_color;
 
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex};
 use gpui_kit::{
-    App, AppContext as _, Context, ElementId, EventEmitter, FocusHandle, Focusable,
+    App, AppContext as _, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render, Role,
-    ScrollStrategy, SharedString, StatefulInteractiveElement, Styled as _, UniformListScrollHandle,
-    Window, actions, div, px, uniform_list,
+    ScrollStrategy, SharedString, StatefulInteractiveElement, Styled as _, Subscription,
+    UniformListScrollHandle, Window, actions, div, prelude::FluentBuilder as _, px, uniform_list,
 };
 
 use crate::file_watcher::FileChanges;
+use crate::git::PathStatus;
+use crate::git_state::GitState;
 use file_icon::{directory_icon, file_icon};
 use listing::read_listing;
 use rows::{DirState, Row, RowKind, VisibleRows};
+use status_color::status_color;
 
 actions!(
     file_tree,
@@ -67,8 +73,15 @@ pub struct FileTree {
     rows: VisibleRows,
     /// 読んでいるディレクトリ。値は、読んでいる間にもう一度読むよう頼まれたか。
     loading: HashMap<PathBuf, bool>,
+    /// 信頼した Git のリポジトリでだけ持つ。行に状態を出す。
+    git: Option<GitLink>,
     focus_handle: FocusHandle,
     scroll_handle: UniformListScrollHandle,
+}
+
+struct GitLink {
+    state: Entity<GitState>,
+    _redraw: Subscription,
 }
 
 impl FileTree {
@@ -79,11 +92,27 @@ impl FileTree {
         let mut this = Self {
             rows,
             loading: HashMap::new(),
+            git: None,
             focus_handle: cx.focus_handle(),
             scroll_handle: UniformListScrollHandle::default(),
         };
         this.load(root_dir, cx);
         this
+    }
+
+    /// 行に出す Git の状態の元を決める。`None` なら Git を使わない。
+    pub fn set_git(&mut self, state: Option<Entity<GitState>>, cx: &mut Context<Self>) {
+        self.git = state.map(|state| GitLink {
+            _redraw: cx.observe(&state, |_, _, cx| cx.notify()),
+            state,
+        });
+        cx.notify();
+    }
+
+    fn git_status(&self, path: &Path, cx: &App) -> Option<PathStatus> {
+        let state = self.git.as_ref()?.state.read(cx);
+        let path = state.repository().repo_path(path)?;
+        state.loaded().tree_status().get(&path)
     }
 
     /// `dir` の直下をバックグラウンドで読み、読めたら行に反映する。
@@ -216,37 +245,28 @@ impl FileTree {
 
     fn render_row(&self, ix: usize, row: &Row, cx: &mut Context<Self>) -> ListItem {
         let muted = cx.theme().muted_foreground;
-        // `expanded` はディレクトリだけが持つ。
-        let (id, expanded, icon, label): (SharedString, _, _, SharedString) = match row.kind() {
-            RowKind::Directory { path, name, state } => {
-                let expanded = *state != DirState::Collapsed;
-                (
-                    path.to_string_lossy().into_owned().into(),
-                    Some(expanded),
-                    Some(directory_icon(expanded)),
-                    name.clone(),
-                )
-            }
-            RowKind::File { path, name } => (
-                path.to_string_lossy().into_owned().into(),
-                None,
-                Some(file_icon(name)),
-                name.clone(),
-            ),
-            RowKind::Omitted { dir, count } => (
-                format!("{}#omitted", dir.to_string_lossy()).into(),
-                None,
-                None,
-                format!("ほか {count} 件は表示していません").into(),
-            ),
-            RowKind::Unreadable { dir, message } => (
-                format!("{}#unreadable", dir.to_string_lossy()).into(),
-                None,
-                None,
-                format!("読み込めません: {message}").into(),
-            ),
-        };
+        let (id, expanded, icon, label) = describe(row);
         let selected = self.rows.selected() == Some(ix);
+        // プロジェクト全体の状態は、ルートの行に付けても情報にならない。
+        let status = row
+            .path()
+            .filter(|_| row.depth() > 0)
+            .and_then(|path| self.git_status(path, cx));
+        let color = status.map(|status| status_color(status.stage(), cx.theme().is_dark()));
+        let accessible_label = status.map_or_else(
+            || label.clone(),
+            |status| format!("{label}、{}", status.description()).into(),
+        );
+        let badge = status
+            .filter(|status| !status.badge().is_empty())
+            .map(|status| {
+                div()
+                    .id("git-status")
+                    .flex_none()
+                    .text_xs()
+                    .child(status.badge())
+                    .tooltip(move |window, cx| Tooltip::new(status.description()).build(window, cx))
+            });
         let chevron = expanded.map(|expanded| {
             if expanded {
                 IconName::ChevronDown
@@ -270,12 +290,14 @@ impl FileTree {
             .disabled(!row.is_selectable())
             .selected(selected)
             .role(Role::TreeItem)
-            .accessibility_label(label.clone())
+            .accessibility_label(accessible_label)
             .aria_selected(selected)
             .child(
                 h_flex()
+                    .w_full()
                     .gap_1()
                     .min_w_0()
+                    .when_some(color, gpui_kit::Styled::text_color)
                     .child(
                         div()
                             .flex_none()
@@ -292,16 +314,51 @@ impl FileTree {
                     )
                     .child(
                         div()
+                            .flex_1()
                             .min_w_0()
                             .truncate()
                             .child(label),
-                    ),
+                    )
+                    .children(badge),
             )
             .on_click(cx.listener(move |this, _, window, cx| this.click_row(ix, window, cx)));
         match expanded {
             Some(expanded) => item.aria_expanded(expanded),
             None => item,
         }
+    }
+}
+
+/// 行の ID・開閉の状態（ディレクトリだけが持つ）・アイコン・表示する文。
+fn describe(row: &Row) -> (SharedString, Option<bool>, Option<AssetIcon>, SharedString) {
+    match row.kind() {
+        RowKind::Directory { path, name, state } => {
+            let expanded = *state != DirState::Collapsed;
+            (
+                path.to_string_lossy().into_owned().into(),
+                Some(expanded),
+                Some(directory_icon(expanded)),
+                name.clone(),
+            )
+        }
+        RowKind::File { path, name } => (
+            path.to_string_lossy().into_owned().into(),
+            None,
+            Some(file_icon(name)),
+            name.clone(),
+        ),
+        RowKind::Omitted { dir, count } => (
+            format!("{}#omitted", dir.to_string_lossy()).into(),
+            None,
+            None,
+            format!("ほか {count} 件は表示していません").into(),
+        ),
+        RowKind::Unreadable { dir, message } => (
+            format!("{}#unreadable", dir.to_string_lossy()).into(),
+            None,
+            None,
+            format!("読み込めません: {message}").into(),
+        ),
     }
 }
 

@@ -12,6 +12,7 @@ mod log;
 mod operation;
 mod refs;
 mod status;
+mod tree_status;
 
 use std::ffi::OsStr;
 use std::fmt;
@@ -24,6 +25,7 @@ pub use log::{ChangeKind, ChangedFile, Commit, CommitDetails, relative_time};
 pub use operation::{Operation, ResetMode, short_rev};
 pub use refs::{Head, Ref, RefKind};
 pub use status::WorkingChanges;
+pub use tree_status::{PathStatus, Stage, TreeStatus};
 
 /// 一覧に出す日時の書式。利用者の地域の時刻で出す。
 const DATE_FORMAT: &str = "--date=format-local:%Y/%m/%d %H:%M";
@@ -89,6 +91,15 @@ impl Snapshot {
         &self.changes
     }
 
+    pub fn set_changes(&mut self, changes: WorkingChanges) {
+        self.changes = changes;
+    }
+
+    /// ファイルツリーに出す、パスごとの状態。
+    pub fn tree_status(&self) -> TreeStatus {
+        TreeStatus::new(&self.changes)
+    }
+
     /// 名前が `name` のローカルブランチ。
     pub fn local_branch(&self, name: &str) -> Option<&Ref> {
         self.refs
@@ -110,22 +121,106 @@ impl Snapshot {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Repository {
     workdir: PathBuf,
+    /// 開いたディレクトリ。作業ツリーの最上位か、その中。
+    root: PathBuf,
+    /// 作業ツリーの最上位から見た `root`。最上位なら空、そうでなければ `/` で終わる。
+    prefix: String,
+    /// `git` がリポジトリの状態を書くディレクトリ（`.git`）。`git worktree` で作った作業ツリーなら、
+    /// その専用のものと、共有のものの 2 つ。
+    git_dirs: Vec<PathBuf>,
+}
+
+/// ファイルの変更を受けて、読み直すべき範囲。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Reload {
+    /// コミットしていない変更だけ。
+    Changes,
+    /// ブランチ・ログも含めたすべて。
+    All,
 }
 
 impl Repository {
     /// `dir` を含むリポジトリを探す。リポジトリの中でない、または `git` がなければ `None`。
     pub fn discover(dir: &Path) -> Option<Self> {
         let output = git_command(dir)
-            .args(["rev-parse", "--show-toplevel"])
+            .args([
+                "rev-parse",
+                "--path-format=absolute",
+                "--show-toplevel",
+                "--show-prefix",
+                "--absolute-git-dir",
+                "--git-common-dir",
+            ])
             .output()
             .ok()?;
         if !output.status.success() {
             return None;
         }
-        let top = String::from_utf8(output.stdout).ok()?;
+        let output = String::from_utf8(output.stdout).ok()?;
+        let mut lines = output.split('\n');
+        let workdir = PathBuf::from(lines.next()?);
+        let prefix = lines.next()?.to_owned();
+        // `git` はシンボリックリンクを解決したパスを出すので、`dir` の中なら `dir` の形に戻す。
+        let real = dir.canonicalize().ok()?;
+        let mut git_dirs: Vec<PathBuf> = lines
+            .take(2)
+            .map(|path| {
+                Path::new(path)
+                    .strip_prefix(&real)
+                    .map_or_else(|_| PathBuf::from(path), |relative| dir.join(relative))
+            })
+            .collect();
+        git_dirs.dedup();
         Some(Self {
-            workdir: PathBuf::from(top.trim_end_matches('\n')),
+            workdir,
+            root: dir.to_path_buf(),
+            prefix,
+            git_dirs,
         })
+    }
+
+    /// 開いたディレクトリの外にあって、別に見張らないと変化に気づけない `.git`。
+    pub fn outside_git_dir(&self) -> Option<&Path> {
+        // 作業ツリー専用のものは、共有のものの中にある。
+        self.git_dirs
+            .last()
+            .map(PathBuf::as_path)
+            .filter(|dir| !dir.starts_with(&self.root))
+    }
+
+    /// 開いたディレクトリの中の `path` の、リポジトリの最上位からの相対パス。
+    pub fn repo_path(&self, path: &Path) -> Option<String> {
+        let relative = path.strip_prefix(&self.root).ok()?;
+        let path = format!("{}{}", self.prefix, relative.to_string_lossy());
+        Some(path.trim_end_matches('/').to_owned())
+    }
+
+    /// `path` が変わったときに読み直すべき範囲。何にも影響しなければ `None`。
+    pub fn reload_for(&self, path: &Path, status: &TreeStatus) -> Option<Reload> {
+        if let Some(inside) = self
+            .git_dirs
+            .iter()
+            .find_map(|dir| path.strip_prefix(dir).ok())
+        {
+            return reload_for_git_file(inside);
+        }
+        let path = self.repo_path(path)?;
+        (!status.is_ignored(&path)).then_some(Reload::Changes)
+    }
+
+    /// コミットしていない変更と、無視しているパスを読む。
+    pub fn changes(&self) -> Result<WorkingChanges> {
+        Ok(status::parse_status(&self.run([
+            // 読むだけなので、ほかの `git` の邪魔になるロックを取らない。
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            // 無視しているディレクトリは、中を見ずに 1 件で出る。
+            "--ignored=matching",
+            "--find-renames",
+        ])?))
     }
 
     /// HEAD・ブランチ・タグ・リモートと、新しい方から `log_limit` 件のコミットを読む。
@@ -160,15 +255,7 @@ impl Repository {
         };
         let truncated = commits.len() > log_limit;
         commits.truncate(log_limit);
-        let changes = status::parse_status(&self.run([
-            // 読むだけなので、ほかの `git` の邪魔になるロックを取らない。
-            "--no-optional-locks",
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--untracked-files=all",
-            "--find-renames",
-        ])?);
+        let changes = self.changes()?;
         Ok(Snapshot {
             head,
             refs,
@@ -287,6 +374,23 @@ impl Repository {
         S: AsRef<OsStr>,
     {
         self.run(args).ok()
+    }
+}
+
+/// `.git` の中の `path` が変わったときに読み直すべき範囲。オブジェクトやロックのように、
+/// 書かれるたびに読み直しても得るもののないファイルは `None`。
+fn reload_for_git_file(path: &Path) -> Option<Reload> {
+    if path
+        .extension()
+        .is_some_and(|extension| extension == "lock")
+    {
+        return None;
+    }
+    let first = path.components().next()?.as_os_str().to_str()?;
+    match first {
+        "HEAD" | "packed-refs" | "refs" | "reftable" | "config" => Some(Reload::All),
+        "index" | "info" | "MERGE_HEAD" => Some(Reload::Changes),
+        _ => None,
     }
 }
 

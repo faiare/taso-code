@@ -8,8 +8,12 @@ use std::sync::Arc;
 
 use gpui_kit::{AppContext as _, Context, EventEmitter, Task};
 
+use crate::file_watcher::FileChanges;
 use crate::git::graph::{self, GraphRow};
-use crate::git::{CommitDetails, Comparison, Operation, Ref, Repository, Snapshot};
+use crate::git::{
+    CommitDetails, Comparison, Operation, Ref, Reload, Repository, Snapshot, TreeStatus,
+    WorkingChanges,
+};
 
 /// 一度に読むコミットの数。続きは「さらに読み込む」で同じ数ずつ足す。
 pub const LOG_PAGE: usize = 1_000;
@@ -21,9 +25,10 @@ pub enum GitEvent {
 }
 
 /// 読み込んだ様子と、ログの各行のグラフ。
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Loaded {
     snapshot: Snapshot,
+    tree_status: TreeStatus,
     graph: Vec<GraphRow>,
     /// コミットを指すブランチ・タグの、`snapshot.refs()` での位置。
     refs_by_oid: HashMap<String, Vec<usize>>,
@@ -42,10 +47,24 @@ impl Loaded {
             refs_by_oid.entry(r.oid().to_owned()).or_default().push(ix);
         }
         Self {
+            tree_status: snapshot.tree_status(),
             snapshot,
             graph,
             refs_by_oid,
         }
+    }
+
+    /// コミットしていない変更だけを差し替えたもの。
+    fn with_changes(&self, changes: WorkingChanges) -> Self {
+        let mut loaded = self.clone();
+        loaded.snapshot.set_changes(changes);
+        loaded.tree_status = loaded.snapshot.tree_status();
+        loaded
+    }
+
+    /// ファイルツリーに出す、パスごとの状態。
+    pub fn tree_status(&self) -> &TreeStatus {
+        &self.tree_status
     }
 
     pub fn snapshot(&self) -> &Snapshot {
@@ -74,8 +93,8 @@ pub struct GitState {
     /// 読み込みに失敗したときの知らせ。
     load_error: Option<String>,
     loading: Option<Task<()>>,
-    /// 読み込み中に読み直しを頼まれた。終わったらもう一度読む。
-    reload_pending: bool,
+    /// 読み込み中に頼まれた読み直し。終わったらもう一度読む。
+    reload_pending: Option<Reload>,
     /// 実行中の操作の説明。操作は同時に 1 つだけ。
     running: Option<String>,
 }
@@ -90,11 +109,15 @@ impl GitState {
             log_limit: LOG_PAGE,
             load_error: None,
             loading: None,
-            reload_pending: false,
+            reload_pending: None,
             running: None,
         };
         state.refresh(cx);
         state
+    }
+
+    pub fn repository(&self) -> &Repository {
+        &self.repository
     }
 
     pub fn loaded(&self) -> &Arc<Loaded> {
@@ -115,15 +138,44 @@ impl GitState {
 
     /// リポジトリを読み直す。読み込み中なら、終わってからもう一度読む。
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.reload(Reload::All, cx);
+    }
+
+    /// ファイルの変更を受けて、影響する範囲だけを読み直す。
+    pub fn files_changed(&mut self, changes: &FileChanges, cx: &mut Context<Self>) {
+        let reload = if changes.needs_rescan() {
+            Some(Reload::All)
+        } else {
+            let status = self.loaded.tree_status();
+            changes
+                .paths()
+                .iter()
+                .filter_map(|path| self.repository.reload_for(path, status))
+                .max()
+        };
+        if let Some(reload) = reload {
+            self.reload(reload, cx);
+        }
+    }
+
+    fn reload(&mut self, reload: Reload, cx: &mut Context<Self>) {
         if self.loading.is_some() {
-            self.reload_pending = true;
+            self.reload_pending = self.reload_pending.max(Some(reload));
             return;
         }
         let repository = self.repository.clone();
         let limit = self.log_limit;
+        let current = self.loaded.clone();
         self.loading = Some(cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { repository.snapshot(limit).map(Loaded::new) })
+                .background_spawn(async move {
+                    match reload {
+                        Reload::All => repository.snapshot(limit).map(Loaded::new),
+                        Reload::Changes => repository
+                            .changes()
+                            .map(|changes| current.with_changes(changes)),
+                    }
+                })
                 .await;
             this.update(cx, |this, cx| {
                 this.loading = None;
@@ -134,8 +186,8 @@ impl GitState {
                     }
                     Err(error) => this.load_error = Some(error.to_string()),
                 }
-                if std::mem::take(&mut this.reload_pending) {
-                    this.refresh(cx);
+                if let Some(reload) = this.reload_pending.take() {
+                    this.reload(reload, cx);
                 }
                 cx.notify();
             })

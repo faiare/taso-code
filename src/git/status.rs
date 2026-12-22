@@ -7,6 +7,7 @@ use super::log::{ChangeKind, ChangedFile};
 pub struct WorkingChanges {
     staged: Vec<ChangedFile>,
     unstaged: Vec<ChangedFile>,
+    ignored: Vec<String>,
 }
 
 impl WorkingChanges {
@@ -19,6 +20,12 @@ impl WorkingChanges {
     /// 競合しているファイルも入る。
     pub fn unstaged(&self) -> &[ChangedFile] {
         &self.unstaged
+    }
+
+    /// 無視しているパス。リポジトリの最上位からの相対パスで、ディレクトリなら `/` で終わる。
+    /// 無視しているディレクトリの中身は出ない。
+    pub fn ignored(&self) -> &[String] {
+        &self.ignored
     }
 }
 
@@ -38,7 +45,7 @@ pub(super) fn parse_status(output: &str) -> WorkingChanges {
             .any(|code| matches!(code, b'R' | b'C'))
             .then(|| records.next().unwrap_or_default().to_owned());
         match codes {
-            "!!" => {}
+            "!!" => changes.ignored.push(path.to_owned()),
             "??" => changes
                 .unstaged
                 .push(ChangedFile::new(ChangeKind::Untracked, path, None)),

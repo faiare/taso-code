@@ -84,6 +84,8 @@ enum GitIntegration {
     Repository {
         state: Entity<GitState>,
         log: Entity<GitLog>,
+        /// `.git` がプロジェクトの外にあるときの見張り。
+        _outside_watcher: Option<(Entity<FileWatcher>, Subscription)>,
         _subscriptions: [Subscription; 3],
     },
 }
@@ -206,6 +208,9 @@ impl Workbench {
             .update(cx, |tree, cx| tree.files_changed(changes, cx));
         self.editor
             .update(cx, |editor, cx| editor.files_changed(changes, window, cx));
+        if let GitIntegration::Repository { state, .. } = &self.git {
+            state.update(cx, |state, cx| state.files_changed(changes, cx));
+        }
     }
 
     /// 信頼するかを確かめる。
@@ -343,6 +348,7 @@ impl Workbench {
         TrustStore::revoke(&self.root, cx);
         self.trusted = false;
         self.git = GitIntegration::Restricted;
+        self.file_tree.update(cx, |tree, cx| tree.set_git(None, cx));
         self.editor
             .update(cx, |editor, cx| editor.close_diffs(window, cx));
         // 落とすと、言語サーバーのプロセスを止める。
@@ -444,10 +450,20 @@ impl Workbench {
                 .background_spawn(async move { Repository::discover(&root) })
                 .await;
             this.update_in(cx, |this, window, cx| {
+                // 確かめている間に信頼を取り消していたら、Git を使わない。
+                if !this.trusted {
+                    return;
+                }
                 this.git = match repository {
                     Some(repository) => Self::attach_git(repository, window, cx),
                     None => GitIntegration::None,
                 };
+                let state = match &this.git {
+                    GitIntegration::Repository { state, .. } => Some(state.clone()),
+                    _ => None,
+                };
+                this.file_tree
+                    .update(cx, |tree, cx| tree.set_git(state, cx));
                 cx.notify();
             })
             .ok();
@@ -460,6 +476,11 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> GitIntegration {
+        let outside_watcher = repository.outside_git_dir().map(|dir| {
+            let watcher = cx.new(|cx| FileWatcher::new(dir.to_path_buf(), cx));
+            let changes = cx.subscribe_in(&watcher, window, Self::files_changed);
+            (watcher, changes)
+        });
         let state = cx.new(|cx| GitState::new(repository, cx));
         let log = cx.new(|cx| GitLog::new(state.clone(), window, cx));
         // タイトルバーのブランチを描き直す。
@@ -484,6 +505,7 @@ impl Workbench {
         GitIntegration::Repository {
             state,
             log,
+            _outside_watcher: outside_watcher,
             _subscriptions: [redraw, notify, compare],
         }
     }
