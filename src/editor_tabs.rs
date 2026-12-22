@@ -5,7 +5,10 @@ mod revision;
 
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
+use futures::lock::Mutex;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
     Editor, EditorState, GoToDefinition, InputEvent, InputHitArea, Position, Rope, RopeExt as _,
@@ -24,6 +27,7 @@ use gpui_kit::{
 };
 
 use crate::diff_view::DiffView;
+use crate::document::{LoadError, SaveOverError};
 use crate::file_ops::display_name;
 use crate::file_watcher::FileChanges;
 use crate::git::Comparison;
@@ -48,6 +52,9 @@ actions!(
 );
 
 const CONTEXT: &str = "EditorTabs";
+
+/// 編集が止まってから、自動で保存するまでの時間。
+const AUTO_SAVE_DELAY: Duration = Duration::from_secs(1);
 
 pub fn init(cx: &mut App) {
     let (save, close, next, previous) = if cfg!(target_os = "macos") {
@@ -126,9 +133,21 @@ struct OpenFile {
     revision: Revision,
     /// 最後に読むか書いたときの、ディスク上の中身の指紋。外で変えられたかを見分ける。
     on_disk: u64,
-    /// ディスクとやり取りした回数。これより前に始めた読み込みの結果は古いので使わない。
-    disk_turn: u64,
+    /// このファイルのディスクとのやり取りを 1 つずつにする。結果を反映し終えるまで持つ。
+    disk: Arc<Mutex<()>>,
+    /// 自動保存を止めているか。外での変更とぶつかったか、保存に失敗した後、解消するまで止める。
+    auto_save_paused: bool,
+    /// 編集が止まるのを待っている自動保存。次の編集で置き換える。
+    auto_save: Option<Task<()>>,
     _changes: Subscription,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SaveMode {
+    /// 利用者が頼んだ保存。外での変更を上書きし、なくなったファイルは作り直す。
+    Explicit,
+    /// 自動保存。未保存の変更があり、ディスクの中身が最後に見たときのままなら書く。
+    Auto,
 }
 
 impl EditorTabs {
@@ -222,6 +241,12 @@ impl EditorTabs {
         self.tabs.get(ix)?.file()
     }
 
+    /// `state` で編集しているファイル。
+    fn file_of(&mut self, state: &Entity<EditorState>) -> Option<&mut OpenFile> {
+        let ix = self.position_of(state)?;
+        self.tabs.get_mut(ix)?.file_mut()
+    }
+
     /// `state` で編集しているファイルのタブの位置。
     fn position_of(&self, state: &Entity<EditorState>) -> Option<usize> {
         self.tabs
@@ -272,18 +297,24 @@ impl EditorTabs {
                 .soft_wrap(false)
                 .default_value(text)
         });
-        let changes = cx.subscribe(&state, |this, state, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change)
-                && let Some(ix) = this.position_of(&state)
-                && let Some(file) = this.tabs.get_mut(ix).and_then(OpenTab::file_mut)
-            {
-                let was_dirty = file.revision.is_dirty();
-                file.revision.edited();
-                if !was_dirty {
-                    cx.notify();
+        let changes = cx.subscribe_in(
+            &state,
+            window,
+            |this, state, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change)
+                    && let Some(file) = this.file_of(state)
+                {
+                    let was_dirty = file.revision.is_dirty();
+                    file.revision.edited();
+                    // 止めている間も待たせる（手動の保存で再開したとき、保存中の編集を残さない）。
+                    file.auto_save
+                        .replace(Self::auto_save_later(state.clone(), window, cx));
+                    if !was_dirty {
+                        cx.notify();
+                    }
                 }
-            }
-        });
+            },
+        );
         cx.emit(EditorTabsEvent::Opened {
             path: path.clone(),
             editor: state.clone(),
@@ -294,7 +325,9 @@ impl EditorTabs {
             state,
             revision: Revision::default(),
             on_disk,
-            disk_turn: 0,
+            disk: Arc::default(),
+            auto_save_paused: false,
+            auto_save: None,
             _changes: changes,
         }));
         self.activate(ix, window, cx);
@@ -328,43 +361,96 @@ impl EditorTabs {
         self.tabs.iter().filter(|tab| tab.is_dirty()).count()
     }
 
-    /// `ix` のファイルを保存する。終わると、保存できたかを返す。失敗は通知に出す。
-    fn save_at(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> Task<bool> {
+    /// 編集が止まったまま `AUTO_SAVE_DELAY` が過ぎたら、`state` のファイルを自動で保存する。
+    fn auto_save_later(
+        state: Entity<EditorState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(AUTO_SAVE_DELAY).await;
+            this.update_in(cx, |this, window, cx| {
+                if let Some(ix) = this.position_of(&state) {
+                    // 始めた保存は、次の編集でこの待ちが捨てられても終わらせる。
+                    this.save_at(ix, SaveMode::Auto, window, cx).detach();
+                }
+            })
+            .ok();
+        })
+    }
+
+    /// `ix` のファイルを保存する。終わると、保存できたか（書くものがなかったときも含む）を返す。
+    /// 失敗は通知に出す。
+    fn save_at(
+        &mut self,
+        ix: usize,
+        mode: SaveMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<bool> {
         let Some(file) = self.file(ix) else {
             return Task::ready(false);
         };
-        let path = file.path.clone();
         let state = file.state.clone();
-        let text = state.read(cx).value();
-        let at = file.revision.start_save();
-        let written = fingerprint(&text);
+        let disk = file.disk.clone();
         cx.spawn_in(window, async move |this, cx| {
+            let _turn = disk.lock().await;
+            // 順番を待つ間に、編集・名前の変更・ほかの保存がありうるので、ここで中身とパスを決める。
+            let Ok(Some((path, text, at, on_disk))) = this.update(cx, |this, cx| {
+                let file = this.file_of(&state)?;
+                if mode == SaveMode::Auto && (file.auto_save_paused || !file.revision.is_dirty()) {
+                    return None;
+                }
+                let text = state.read(cx).value();
+                Some((
+                    file.path.clone(),
+                    text,
+                    file.revision.start_save(),
+                    file.on_disk,
+                ))
+            }) else {
+                return true;
+            };
+            let written = fingerprint(&text);
             let result = cx
-                .background_spawn({
-                    let path = path.clone();
-                    async move { document::save(&path, &text) }
+                .background_spawn(async move {
+                    match mode {
+                        SaveMode::Explicit => document::save(&path, &text)
+                            .map_err(|error| SaveOverError::Failed(LoadError::Io(error))),
+                        SaveMode::Auto => document::save_over(&path, &text, |current| {
+                            fingerprint(current) == on_disk
+                        }),
+                    }
                 })
                 .await;
             this.update_in(cx, |this, window, cx| match result {
                 Ok(()) => {
                     // 保存している間にタブを閉じていたら、記録するものはない。
-                    if let Some(ix) = this.position_of(&state)
-                        && let Some(file) = this.tabs.get_mut(ix).and_then(OpenTab::file_mut)
-                    {
+                    if let Some(file) = this.file_of(&state) {
                         file.revision.saved(at);
                         file.on_disk = written;
-                        file.disk_turn += 1;
+                        file.auto_save_paused = false;
                         cx.emit(EditorTabsEvent::Saved(state.clone()));
                         cx.notify();
                     }
                     true
                 }
-                Err(error) => {
-                    window.push_notification(
-                        Notification::error(error.to_string())
-                            .title(format!("{} を保存できません", display_name(&path))),
-                        cx,
-                    );
+                Err(SaveOverError::Changed(text)) => {
+                    this.sync_with_disk(&state, text, window, cx);
+                    false
+                }
+                Err(SaveOverError::Failed(error)) => {
+                    if let Some(file) = this.file_of(&state) {
+                        // 編集のたびに同じ失敗を知らせない。
+                        file.auto_save_paused = true;
+                        window.push_notification(
+                            Notification::error(format!(
+                                "{error}。手動で保存できるまで、自動保存を止めます。"
+                            ))
+                            .title(format!("{} を保存できません", file.name)),
+                            cx,
+                        );
+                    }
                     false
                 }
             })
@@ -435,13 +521,16 @@ impl EditorTabs {
                         .ancestors()
                         .any(|ancestor| changes.paths().contains(ancestor))
             })
-            .map(|file| {
-                file.disk_turn += 1;
-                (file.path.clone(), file.state.clone(), file.disk_turn)
-            })
+            .map(|file| (file.state.clone(), file.disk.clone()))
             .collect();
-        for (path, state, turn) in touched {
+        for (state, disk) in touched {
             cx.spawn_in(window, async move |this, cx| {
+                let _turn = disk.lock().await;
+                let Ok(Some(path)) = this.update(cx, |this, _| {
+                    this.file_of(&state).map(|file| file.path.clone())
+                }) else {
+                    return;
+                };
                 // 消えたり、開けない中身になったりしていたら、開いている内容を残す。
                 let Ok(text) = cx
                     .background_spawn(async move { document::load(&path) })
@@ -450,7 +539,7 @@ impl EditorTabs {
                     return;
                 };
                 this.update_in(cx, |this, window, cx| {
-                    this.sync_with_disk(&state, text, turn, window, cx);
+                    this.sync_with_disk(&state, text, window, cx);
                 })
                 .ok();
             })
@@ -458,41 +547,35 @@ impl EditorTabs {
         }
     }
 
-    /// ディスク上の中身が `text` だと分かったので、エディタを合わせる。`turn` は、読み始めたときの
-    /// `disk_turn`。その後に保存したか読み直しを始めていたら、何もしない。
+    /// ディスク上の中身が `text` だと分かったので、エディタを合わせる。読み始めてから
+    /// ここまで、`OpenFile::disk` のロックを持っていること。
     fn sync_with_disk(
         &mut self,
         state: &Entity<EditorState>,
         text: String,
-        turn: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(file) = self
-            .position_of(state)
-            .and_then(|ix| self.tabs.get_mut(ix))
-            .and_then(OpenTab::file_mut)
-        else {
+        let Some(file) = self.file_of(state) else {
             return;
         };
-        if file.disk_turn != turn {
-            return;
-        }
         let on_disk = fingerprint(&text);
         if file.on_disk == on_disk {
             return;
         }
         file.on_disk = on_disk;
         if state.read(cx).value() == text {
-            // 自分の保存か、同じ編集が外でも行われた。
+            // 同じ編集が外でも行われた。
             file.revision.saved(file.revision.start_save());
+            file.auto_save_paused = false;
             cx.notify();
             return;
         }
         if file.revision.is_dirty() {
+            file.auto_save_paused = true;
             window.push_notification(
                 Notification::warning(
-                    "未保存の変更があるため、読み直していません。保存すると、外での変更を上書きします。",
+                    "未保存の変更があるため、読み直さず、自動保存も止めています。保存すると、外での変更を上書きします。",
                 )
                 .title(format!("{} がほかのアプリで変更されました", file.name)),
                 cx,
@@ -514,10 +597,9 @@ impl EditorTabs {
         let this = cx.entity().downgrade();
         cx.defer(move |cx| {
             this.update(cx, |this, cx| {
-                if let Some(ix) = this.position_of(&state)
-                    && let Some(file) = this.tabs.get_mut(ix).and_then(OpenTab::file_mut)
-                {
+                if let Some(file) = this.file_of(&state) {
                     file.revision.saved(file.revision.start_save());
+                    file.auto_save_paused = false;
                     cx.notify();
                 }
             })
@@ -527,12 +609,30 @@ impl EditorTabs {
 
     /// 未保存のファイルをすべて保存する。終わると、すべて保存できたかを返す。
     pub fn save_all(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<bool> {
+        self.save_dirty(SaveMode::Explicit, window, cx)
+    }
+
+    /// 編集が止まるのを待っている自動保存を、すぐに行う。自動では保存できない変更は、
+    /// 終わった後も未保存のまま残る。
+    pub fn flush(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
+        let saves = self.save_dirty(SaveMode::Auto, window, cx);
+        cx.background_spawn(async move {
+            saves.await;
+        })
+    }
+
+    fn save_dirty(
+        &mut self,
+        mode: SaveMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<bool> {
         let dirty: Vec<usize> = (0..self.tabs.len())
             .filter(|ix| self.tabs.get(*ix).is_some_and(OpenTab::is_dirty))
             .collect();
         let saves: Vec<Task<bool>> = dirty
             .into_iter()
-            .map(|ix| self.save_at(ix, window, cx))
+            .map(|ix| self.save_at(ix, mode, window, cx))
             .collect();
         cx.background_spawn(async move {
             let mut all = true;
@@ -545,7 +645,7 @@ impl EditorTabs {
 
     fn save(&mut self, _: &Save, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(ix) = self.tabs.active() {
-            self.save_at(ix, window, cx).detach();
+            self.save_at(ix, SaveMode::Explicit, window, cx).detach();
         }
     }
 
@@ -556,7 +656,7 @@ impl EditorTabs {
         }
     }
 
-    /// 前面のタブを閉じる（未保存の変更があれば確かめる）。タブがなければ `false`。
+    /// 前面のタブを閉じる（未保存の変更があれば保存する）。タブがなければ `false`。
     pub fn close_active(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(ix) = self.tabs.active() else {
             return false;
@@ -565,7 +665,8 @@ impl EditorTabs {
         true
     }
 
-    /// `ix` のタブを閉じる。未保存の変更があれば、保存するかを確かめる。
+    /// `ix` のタブを閉じる。未保存の変更があれば保存してから閉じ、自動では保存できなければ、
+    /// 保存するかを確かめる。
     fn request_close(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         // 未保存の変更がなければ、確かめずに閉じる。
         let Some(file) = self.file(ix).filter(|file| file.revision.is_dirty()) else {
@@ -573,6 +674,21 @@ impl EditorTabs {
             return;
         };
         let state = file.state.clone();
+        if !file.auto_save_paused {
+            let save = self.save_at(ix, SaveMode::Auto, window, cx);
+            cx.spawn_in(window, async move |this, cx| {
+                save.await;
+                this.update_in(cx, |this, window, cx| {
+                    // 保存できていれば閉じる。できなければ自動保存が止まっているので、確かめる。
+                    if let Some(ix) = this.position_of(&state) {
+                        this.request_close(ix, window, cx);
+                    }
+                })
+                .ok();
+            })
+            .detach();
+            return;
+        }
         let this = cx.entity().downgrade();
         let on_save = {
             let this = this.clone();
@@ -583,7 +699,7 @@ impl EditorTabs {
                     let Some(ix) = this.position_of(&state) else {
                         return;
                     };
-                    let save = this.save_at(ix, window, cx);
+                    let save = this.save_at(ix, SaveMode::Explicit, window, cx);
                     cx.spawn_in(window, async move |this, cx| {
                         if save.await {
                             this.update_in(cx, |this, window, cx| {
@@ -797,7 +913,7 @@ mod tests {
     };
     use lsp_types::LocationLink;
 
-    use super::EditorTabs;
+    use super::{AUTO_SAVE_DELAY, EditorTabs};
     use crate::file_watcher::FileChanges;
     use crate::git::test_repo::{git, init};
     use crate::git::{Comparison, Repository, Revisions};
@@ -1020,11 +1136,39 @@ mod tests {
         assert!(!has(cx, handle, "discard"));
     }
 
+    /// 未保存のファイルを外でも書き換えて、自動では保存できない状態を作る。見張りの知らせは
+    /// 届いていないので、閉じるときの保存で初めて気づく。
+    async fn conflicting_file(
+        cx: &mut TestAppContext,
+    ) -> (
+        tempfile::TempDir,
+        PathBuf,
+        AnyWindowHandle,
+        Entity<EditorTabs>,
+    ) {
+        let (dir, path, handle, tabs) = dirty_file(cx).await;
+        fs::write(&path, "outside").unwrap();
+        (dir, path, handle, tabs)
+    }
+
     #[gpui_kit::test]
-    async fn closing_a_dirty_tab_asks_and_discard_removes_it_without_writing(
+    async fn closing_a_dirty_tab_saves_it_at_once_without_asking(cx: &mut TestAppContext) {
+        let (_dir, path, handle, tabs) = dirty_file(cx).await;
+        let edited = active(cx, &tabs).unwrap().1;
+
+        // テストの時計は進めないので、自動保存の待ちは過ぎない。
+        press(cx, handle, CLOSE_KEY);
+        wait_until(cx, |cx| tab_count(cx, &tabs) == 0);
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+        assert!(!has(cx, handle, "discard"));
+    }
+
+    #[gpui_kit::test]
+    async fn closing_a_conflicting_tab_asks_and_discard_removes_it_without_writing(
         cx: &mut TestAppContext,
     ) {
-        let (_dir, path, handle, tabs) = dirty_file(cx).await;
+        let (_dir, path, handle, tabs) = conflicting_file(cx).await;
 
         press(cx, handle, CLOSE_KEY);
 
@@ -1032,35 +1176,42 @@ mod tests {
         assert!(has(cx, handle, "discard"));
         assert!(has(cx, handle, "cancel"));
         assert!(has(cx, handle, "save"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "outside");
 
         click(cx, handle, "discard");
 
         assert_eq!(tab_count(cx, &tabs), 0);
-        assert_eq!(fs::read_to_string(&path).unwrap(), "hello");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "outside");
         assert!(!has(cx, handle, "discard"));
     }
 
     #[gpui_kit::test]
     async fn cancelling_the_close_dialog_keeps_the_dirty_tab(cx: &mut TestAppContext) {
-        let (_dir, path, handle, tabs) = dirty_file(cx).await;
+        let (_dir, path, handle, tabs) = conflicting_file(cx).await;
 
         press(cx, handle, CLOSE_KEY);
         click(cx, handle, "cancel");
 
         assert_eq!(tab_count(cx, &tabs), 1);
         assert_eq!(unsaved(cx, &tabs), 1);
-        assert_eq!(fs::read_to_string(&path).unwrap(), "hello");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "outside");
         assert!(!has(cx, handle, "discard"));
     }
 
     #[gpui_kit::test]
-    async fn clicking_the_close_button_of_a_dirty_tab_opens_the_dialog(cx: &mut TestAppContext) {
-        let (_dir, path, handle, tabs) = dirty_file(cx).await;
+    async fn the_close_button_of_a_conflicting_tab_asks_and_save_overwrites(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, path, handle, tabs) = conflicting_file(cx).await;
+        let edited = active(cx, &tabs).unwrap().1;
 
         click(cx, handle, close_button(&path));
 
         assert_eq!(tab_count(cx, &tabs), 1);
-        assert!(has(cx, handle, "discard"));
+        click(cx, handle, "save");
+        wait_until(cx, |cx| tab_count(cx, &tabs) == 0);
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), edited);
     }
 
     #[gpui_kit::test]
@@ -1075,6 +1226,118 @@ mod tests {
 
         assert_eq!(tab_count(cx, &tabs), 0);
         assert!(cx.update(|cx| cx.windows()).contains(&handle));
+    }
+
+    // ---- 自動保存 ----
+
+    /// テストの時計を進め、その間に始まる処理を終わらせる。
+    fn advance(cx: &mut TestAppContext, duration: Duration) {
+        cx.executor().advance_clock(duration);
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    async fn an_edit_is_saved_after_typing_stops_for_the_delay(cx: &mut TestAppContext) {
+        let (_dir, path, handle, tabs) = dirty_file(cx).await;
+        // 待ちの 6 割で打ち足すと、最初の編集から待ち以上が過ぎても保存しない。
+        let part = AUTO_SAVE_DELAY * 3 / 5;
+        advance(cx, part);
+        type_text(cx, handle, "Y");
+        advance(cx, part);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "hello");
+        assert_eq!(unsaved(cx, &tabs), 1);
+
+        advance(cx, AUTO_SAVE_DELAY * 2 / 5);
+        wait_until(cx, |cx| unsaved(cx, &tabs) == 0);
+
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            active(cx, &tabs).unwrap().1
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn auto_save_stops_on_an_outside_change_until_saved_explicitly(cx: &mut TestAppContext) {
+        let (_dir, path, handle, tabs) = dirty_file(cx).await;
+        // 見張りが知らせる前に、自動保存の時間が来る。
+        fs::write(&path, "outside").unwrap();
+
+        advance(cx, AUTO_SAVE_DELAY);
+        wait_until(cx, |cx| notification_count(cx, handle) == 1);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "outside");
+        assert_eq!(unsaved(cx, &tabs), 1);
+
+        // 後から届く通知でも、次の編集でも、警告を重ねず、上書きしない。
+        files_changed(cx, handle, &tabs, &path);
+        type_text(cx, handle, "Y");
+        advance(cx, AUTO_SAVE_DELAY);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "outside");
+        assert_eq!(unsaved(cx, &tabs), 1);
+        assert_eq!(notification_count(cx, handle), 1);
+
+        press(cx, handle, SAVE_KEY);
+        wait_until(cx, |cx| unsaved(cx, &tabs) == 0);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            active(cx, &tabs).unwrap().1
+        );
+
+        type_text(cx, handle, "Z");
+        advance(cx, AUTO_SAVE_DELAY);
+        wait_until(cx, |cx| unsaved(cx, &tabs) == 0);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            active(cx, &tabs).unwrap().1
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn auto_save_does_not_recreate_a_deleted_file_until_saved_explicitly(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, path, handle, tabs) = dirty_file(cx).await;
+        fs::remove_file(&path).unwrap();
+
+        advance(cx, AUTO_SAVE_DELAY);
+        wait_until(cx, |cx| notification_count(cx, handle) == 1);
+        type_text(cx, handle, "Y");
+        advance(cx, AUTO_SAVE_DELAY);
+        assert!(!path.exists());
+        assert_eq!(unsaved(cx, &tabs), 1);
+        assert_eq!(notification_count(cx, handle), 1);
+
+        press(cx, handle, SAVE_KEY);
+        wait_until(cx, |cx| unsaved(cx, &tabs) == 0);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            active(cx, &tabs).unwrap().1
+        );
+
+        type_text(cx, handle, "Z");
+        advance(cx, AUTO_SAVE_DELAY);
+        wait_until(cx, |cx| unsaved(cx, &tabs) == 0);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            active(cx, &tabs).unwrap().1
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn auto_save_after_a_rename_writes_to_the_new_path(cx: &mut TestAppContext) {
+        let (dir, path, _handle, tabs) = dirty_file(cx).await;
+        let renamed = dir.path().join("renamed.txt");
+        // 自動保存を待っている間に、名前が変わる。
+        fs::rename(&path, &renamed).unwrap();
+        cx.update(|cx| tabs.update(cx, |tabs, cx| tabs.path_renamed(&path, &renamed, cx)));
+
+        advance(cx, AUTO_SAVE_DELAY);
+        wait_until(cx, |cx| unsaved(cx, &tabs) == 0);
+
+        assert_eq!(
+            fs::read_to_string(&renamed).unwrap(),
+            active(cx, &tabs).unwrap().1
+        );
+        assert!(!path.exists());
     }
 
     // ---- ファイルの新旧の比較 ----

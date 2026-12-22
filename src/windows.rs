@@ -106,7 +106,7 @@ pub fn init(shell: Program, cx: &mut App) {
     cx.on_action(|_: &OpenProject, cx| prompt_for_project(cx));
     // アクションはウィンドウの更新の中で届き、その間はそのウィンドウを読み書きできない。
     // 確認を出すのも保存するのも、更新が終わってから行う。
-    cx.on_action(|_: &Quit, cx| cx.defer(quit_if_saved));
+    cx.on_action(|_: &Quit, cx| cx.defer(save_and_quit));
     cx.set_menus([
         Menu::new(APP_NAME).items([MenuItem::action(format!("{APP_NAME} を終了"), Quit)]),
         Menu::new("ファイル").items([
@@ -160,10 +160,9 @@ fn quit(cx: &mut App) {
     cx.quit();
 }
 
-/// 未保存の変更がなければ終える。あれば、そのウィンドウを前面に出して保存するかを確かめる。
-fn quit_if_saved(cx: &mut App) {
-    let unsaved: Vec<(AnyWindowHandle, Entity<Workbench>)> = cx
-        .global::<Windows>()
+/// 未保存の変更があるプロジェクトのウィンドウ。
+fn unsaved_windows(cx: &App) -> Vec<(AnyWindowHandle, Entity<Workbench>)> {
+    cx.global::<Windows>()
         .workbenches
         .iter()
         .filter_map(|(window, workbench)| {
@@ -172,7 +171,37 @@ fn quit_if_saved(cx: &mut App) {
                 .then(|| Some((handle(*window, cx)?, workbench)))
                 .flatten()
         })
+        .collect()
+}
+
+/// 未保存の変更を保存してから終える。自動では保存できない変更が残れば、保存するかを確かめる。
+fn save_and_quit(cx: &mut App) {
+    let flushes: Vec<Task<()>> = unsaved_windows(cx)
+        .iter()
+        .filter_map(|(handle, workbench)| {
+            handle
+                .update(cx, |_, window, cx| {
+                    workbench.update(cx, |workbench, cx| workbench.flush(window, cx))
+                })
+                .ok()
+        })
         .collect();
+    if flushes.is_empty() {
+        quit_if_saved(cx);
+        return;
+    }
+    cx.spawn(async move |cx| {
+        for flush in flushes {
+            flush.await;
+        }
+        cx.update(quit_if_saved);
+    })
+    .detach();
+}
+
+/// 未保存の変更がなければ終える。あれば、そのウィンドウを前面に出して保存するかを確かめる。
+fn quit_if_saved(cx: &mut App) {
+    let unsaved = unsaved_windows(cx);
     let Some((first, _)) = unsaved.first().cloned() else {
         quit(cx);
         return;

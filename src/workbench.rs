@@ -181,7 +181,7 @@ impl Workbench {
             },
         );
         let status_bar = cx.new(|cx| StatusBar::new(&editor, window, cx));
-        // ウィンドウの閉じるボタン。未保存の変更があれば、確かめてから閉じる。
+        // ウィンドウの閉じるボタン。未保存の変更があれば、保存してから閉じる。
         let this = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
             this.update(cx, |this, cx| this.close_if_saved(window, cx))
@@ -605,13 +605,33 @@ impl Workbench {
             .update(cx, |editor, cx| editor.save_all(window, cx))
     }
 
-    /// 未保存の変更がなければ `true`（そのまま閉じてよい）。あれば保存するかを確かめ、
-    /// 選ばれたとおりに保存・破棄してからウィンドウを閉じ、`false` を返す。
+    /// 待っている自動保存をすぐに行う。自動では保存できない変更は、未保存のまま残る。
+    pub fn flush(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
+        self.editor
+            .update(cx, |editor, cx| editor.flush(window, cx))
+    }
+
+    /// 未保存の変更がなければ `true`（そのまま閉じてよい）。あれば `false` を返し、保存してから
+    /// ウィンドウを閉じる。自動では保存できない変更が残れば、保存するかを確かめる。
     fn close_if_saved(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let unsaved = self.unsaved_count(cx);
-        if unsaved == 0 {
+        if self.unsaved_count(cx) == 0 {
             return true;
         }
+        let flush = self.flush(window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            flush.await;
+            this.update_in(cx, |this, window, cx| match this.unsaved_count(cx) {
+                0 => window.remove_window(),
+                unsaved => Self::confirm_close(unsaved, window, cx),
+            })
+            .ok();
+        })
+        .detach();
+        false
+    }
+
+    /// 未保存の変更を保存するかを確かめ、選ばれたとおりに保存・破棄してからウィンドウを閉じる。
+    fn confirm_close(unsaved: usize, window: &mut Window, cx: &mut Context<Self>) {
         let this = cx.entity().downgrade();
         unsaved_dialog::confirm(
             format!("{unsaved} 件のファイルに未保存の変更があります"),
@@ -632,7 +652,6 @@ impl Workbench {
             window,
             cx,
         );
-        false
     }
 
     fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
