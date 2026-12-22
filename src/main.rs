@@ -41,6 +41,8 @@ fn main() -> ExitCode {
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
+            // 部品の文言も、アプリの画面に合わせて日本語で出す。
+            gpui_kit::component::set_locale("ja");
             file_tree::init(cx);
             editor_tabs::init(cx);
             terminal::init(cx);

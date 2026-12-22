@@ -185,24 +185,22 @@ impl DiffView {
         cx.notify();
     }
 
-    /// 左右それぞれの版の名前。
-    fn revision_names(&self) -> (SharedString, SharedString) {
+    /// 左右それぞれの版の名前。左は、比べる版がなければ `None`。
+    fn revision_names(&self) -> (Option<SharedString>, SharedString) {
         match self.comparison.revisions() {
             Revisions::Commit { oid, parent } => (
-                parent.as_deref().map_or_else(
-                    || "なし".into(),
-                    |parent| short_rev(parent).to_owned().into(),
-                ),
+                parent
+                    .as_deref()
+                    .map(|parent| short_rev(parent).to_owned().into()),
                 short_rev(oid).to_owned().into(),
             ),
-            Revisions::Staged => ("HEAD".into(), "ステージ済み".into()),
+            Revisions::Staged => (Some("HEAD".into()), "ステージ済み".into()),
             Revisions::Unstaged => (
                 match self.comparison.file().kind() {
-                    ChangeKind::Untracked => "なし",
-                    ChangeKind::Unmerged => "自分の側",
-                    _ => "ステージ済み",
-                }
-                .into(),
+                    ChangeKind::Untracked => None,
+                    ChangeKind::Unmerged => Some("自分の側".into()),
+                    _ => Some("ステージ済み".into()),
+                },
                 "作業ツリー".into(),
             ),
         }
@@ -258,7 +256,10 @@ impl DiffView {
             .border_b_1()
             .border_color(cx.theme().border)
             .text_sm()
-            .child(side(old_name, file.old_path().unwrap_or(file.path())))
+            .child(match old_name {
+                Some(name) => side(name, file.old_path().unwrap_or(file.path())),
+                None => side("なし".into(), ""),
+            })
             .child(side(new_name, file.path()).children(buttons))
     }
 
