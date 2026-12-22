@@ -3,10 +3,13 @@
 
 mod revision;
 
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Editor, EditorState, InputEvent, Position, Rope, TabSize};
+use gpui_kit::component::input::{
+    Editor, EditorState, InputEvent, Position, Rope, RopeExt as _, TabSize,
+};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
@@ -20,6 +23,7 @@ use gpui_kit::{
 
 use crate::diff_view::DiffView;
 use crate::document;
+use crate::file_watcher::FileChanges;
 use crate::git::Comparison;
 use crate::git_state::GitState;
 use crate::tabs::Tabs;
@@ -112,6 +116,10 @@ struct OpenFile {
     name: SharedString,
     state: Entity<EditorState>,
     revision: Revision,
+    /// 最後に読むか書いたときの、ディスク上の中身の指紋。外で変えられたかを見分ける。
+    on_disk: u64,
+    /// ディスクとやり取りした回数。これより前に始めた読み込みの結果は古いので使わない。
+    disk_turn: u64,
     _changes: Subscription,
 }
 
@@ -248,6 +256,7 @@ impl EditorTabs {
             tab_size: document::indent_width(language),
             hard_tabs: document::uses_hard_tabs(&text),
         };
+        let on_disk = fingerprint(&text);
         let state = cx.new(|cx| {
             EditorState::new(window, cx)
                 .language(language)
@@ -276,6 +285,8 @@ impl EditorTabs {
             path,
             state,
             revision: Revision::default(),
+            on_disk,
+            disk_turn: 0,
             _changes: changes,
         }));
         self.activate(ix, window, cx);
@@ -318,6 +329,7 @@ impl EditorTabs {
         let state = file.state.clone();
         let text = state.read(cx).value();
         let at = file.revision.start_save();
+        let written = fingerprint(&text);
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_spawn({
@@ -332,6 +344,8 @@ impl EditorTabs {
                         && let Some(file) = this.tabs.get_mut(ix).and_then(OpenTab::file_mut)
                     {
                         file.revision.saved(at);
+                        file.on_disk = written;
+                        file.disk_turn += 1;
                         cx.emit(EditorTabsEvent::Saved(state.clone()));
                         cx.notify();
                     }
@@ -348,6 +362,115 @@ impl EditorTabs {
             })
             .unwrap_or(false)
         })
+    }
+
+    /// 開いているファイルが外で変えられていたら読み直す。未保存の変更があるファイルは、
+    /// 書き換えずに知らせる。
+    pub fn files_changed(
+        &mut self,
+        changes: &FileChanges,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let touched: Vec<_> = self
+            .tabs
+            .iter_mut()
+            .filter_map(OpenTab::file_mut)
+            .filter(|file| {
+                changes.needs_rescan()
+                    || file
+                        .path
+                        .ancestors()
+                        .any(|ancestor| changes.paths().contains(ancestor))
+            })
+            .map(|file| {
+                file.disk_turn += 1;
+                (file.path.clone(), file.state.clone(), file.disk_turn)
+            })
+            .collect();
+        for (path, state, turn) in touched {
+            cx.spawn_in(window, async move |this, cx| {
+                // 消えたり、開けない中身になったりしていたら、開いている内容を残す。
+                let Ok(text) = cx
+                    .background_spawn(async move { document::load(&path) })
+                    .await
+                else {
+                    return;
+                };
+                this.update_in(cx, |this, window, cx| {
+                    this.sync_with_disk(&state, text, turn, window, cx);
+                })
+                .ok();
+            })
+            .detach();
+        }
+    }
+
+    /// ディスク上の中身が `text` だと分かったので、エディタを合わせる。`turn` は、読み始めたときの
+    /// `disk_turn`。その後に保存したか読み直しを始めていたら、何もしない。
+    fn sync_with_disk(
+        &mut self,
+        state: &Entity<EditorState>,
+        text: String,
+        turn: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(file) = self
+            .position_of(state)
+            .and_then(|ix| self.tabs.get_mut(ix))
+            .and_then(OpenTab::file_mut)
+        else {
+            return;
+        };
+        if file.disk_turn != turn {
+            return;
+        }
+        let on_disk = fingerprint(&text);
+        if file.on_disk == on_disk {
+            return;
+        }
+        file.on_disk = on_disk;
+        if state.read(cx).value() == text {
+            // 自分の保存か、同じ編集が外でも行われた。
+            file.revision.saved(file.revision.start_save());
+            cx.notify();
+            return;
+        }
+        if file.revision.is_dirty() {
+            window.push_notification(
+                Notification::warning(
+                    "未保存の変更があるため、読み直していません。保存すると、外での変更を上書きします。",
+                )
+                .title(format!("{} がほかのアプリで変更されました", file.name)),
+                cx,
+            );
+            return;
+        }
+        state.update(cx, |state, cx| {
+            let cursor = state.cursor_position();
+            let scroll = state.scroll_offset();
+            state.replace_all(text, window, cx);
+            // フォーカスを奪わないよう、`set_cursor_position` は使わない。
+            let offset = state.text().position_to_offset(&cursor);
+            state.set_selected_range(offset..offset, cx);
+            state.set_scroll_offset(scroll, cx);
+        });
+        // 置き換えは編集として届く（言語サーバーに伝わり、取り消しもできる）。届いた後に、
+        // 保存済みとして扱う。
+        let state = state.clone();
+        let this = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            this.update(cx, |this, cx| {
+                if let Some(ix) = this.position_of(&state)
+                    && let Some(file) = this.tabs.get_mut(ix).and_then(OpenTab::file_mut)
+                {
+                    file.revision.saved(file.revision.start_save());
+                    cx.notify();
+                }
+            })
+            .ok();
+        });
     }
 
     /// 未保存のファイルをすべて保存する。終わると、すべて保存できたかを返す。
@@ -495,6 +618,12 @@ impl EditorTabs {
     }
 }
 
+fn fingerprint(text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
 fn display_name(path: &Path) -> String {
     path.file_name().map_or_else(
         || path.display().to_string(),
@@ -569,6 +698,8 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
+    use gpui_kit::component::WindowExt as _;
+    use gpui_kit::component::input::{EditorState, Position};
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
         AnyWindowHandle, AppContext as _, Bounds, ElementId, Entity, KeyBinding, TestAppContext,
@@ -576,6 +707,7 @@ mod tests {
     };
 
     use super::EditorTabs;
+    use crate::file_watcher::FileChanges;
     use crate::git::test_repo::{git, init};
     use crate::git::{Comparison, Repository, Revisions};
     use crate::git_state::GitState;
@@ -1000,5 +1132,124 @@ mod tests {
             active(cx, &tabs).map(|(name, _)| name).as_deref(),
             Some("README.md")
         );
+    }
+
+    // ---- 外で起きた変更の反映 ----
+
+    /// `path` が外で変わったと知らせ、読み直しが終わるまで進める。
+    fn files_changed(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        tabs: &Entity<EditorTabs>,
+        path: &Path,
+    ) {
+        let changes = FileChanges::of([path.to_path_buf()]);
+        cx.update_window(handle, |_, window, cx| {
+            tabs.update(cx, |tabs, cx| tabs.files_changed(&changes, window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        render(cx, handle);
+    }
+
+    fn notification_count(cx: &mut TestAppContext, handle: AnyWindowHandle) -> usize {
+        cx.update_window(handle, |_, window, cx| window.notifications(cx).len())
+            .unwrap()
+    }
+
+    /// 前面のファイルのエディタ。
+    fn active_editor(cx: &TestAppContext, tabs: &Entity<EditorTabs>) -> Entity<EditorState> {
+        cx.read(|cx| {
+            tabs.read(cx)
+                .tabs
+                .active_item()
+                .and_then(super::OpenTab::file)
+                .map(|file| file.state.clone())
+                .expect("active file")
+        })
+    }
+
+    #[gpui_kit::test]
+    async fn a_clean_file_changed_outside_is_reloaded_and_keeps_the_cursor(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.txt");
+        fs::write(&path, "one\ntwo\nthree").unwrap();
+        let (handle, tabs) = setup(cx).await;
+        open_file(cx, handle, &tabs, &path, 1);
+        let editor = active_editor(cx, &tabs);
+        cx.update_window(handle, |_, window, cx| {
+            editor.update(cx, |state, cx| {
+                state.set_cursor_position(Position::new(1, 2), window, cx);
+            });
+        })
+        .unwrap();
+        fs::write(&path, "ONE\nTWO\nTHREE\nFOUR").unwrap();
+
+        files_changed(cx, handle, &tabs, &path);
+
+        assert_eq!(active(cx, &tabs).unwrap().1, "ONE\nTWO\nTHREE\nFOUR");
+        assert_eq!(unsaved(cx, &tabs), 0);
+        assert_eq!(
+            cx.read(|cx| editor.read(cx).cursor_position()),
+            Position::new(1, 2)
+        );
+        assert_eq!(notification_count(cx, handle), 0);
+    }
+
+    #[gpui_kit::test]
+    async fn an_unsaved_file_changed_outside_is_not_overwritten_and_warns_once(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, path, handle, tabs) = dirty_file(cx).await;
+        let edited = active(cx, &tabs).unwrap().1;
+        fs::write(&path, "outside").unwrap();
+
+        files_changed(cx, handle, &tabs, &path);
+        // 中身が変わっていない通知では、もう一度知らせない。
+        files_changed(cx, handle, &tabs, &path);
+
+        assert_eq!(active(cx, &tabs).unwrap().1, edited);
+        assert_eq!(unsaved(cx, &tabs), 1);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "outside");
+        assert_eq!(notification_count(cx, handle), 1);
+    }
+
+    #[gpui_kit::test]
+    async fn the_change_made_by_saving_is_not_treated_as_an_outside_change(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, path, handle, tabs) = dirty_file(cx).await;
+        press(cx, handle, SAVE_KEY);
+        assert_eq!(unsaved(cx, &tabs), 0);
+        // 保存の通知が届く前に、続きを打っている。
+        type_text(cx, handle, "Y");
+        let edited = active(cx, &tabs).unwrap().1;
+
+        files_changed(cx, handle, &tabs, &path);
+
+        assert_eq!(active(cx, &tabs).unwrap().1, edited);
+        assert_eq!(unsaved(cx, &tabs), 1);
+        assert_eq!(notification_count(cx, handle), 0);
+    }
+
+    #[gpui_kit::test]
+    async fn the_tab_of_a_deleted_file_stays_with_its_content(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.txt");
+        fs::write(&path, "hello").unwrap();
+        let (handle, tabs) = setup(cx).await;
+        open_file(cx, handle, &tabs, &path, 1);
+        fs::remove_file(&path).unwrap();
+
+        files_changed(cx, handle, &tabs, &path);
+
+        assert_eq!(tab_count(cx, &tabs), 1);
+        assert_eq!(
+            active(cx, &tabs),
+            Some(("note.txt".to_owned(), "hello".to_owned()))
+        );
+        assert_eq!(unsaved(cx, &tabs), 0);
     }
 }

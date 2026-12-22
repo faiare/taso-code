@@ -4043,6 +4043,7 @@ dependencies = [
  "gpui-kit",
  "libghostty-vt",
  "lsp-types",
+ "notify",
  "rustix",
  "serde",
  "serde_json",

@@ -31,6 +31,7 @@ use std::path::PathBuf;
 
 use crate::editor_tabs::{CloseTab, EditorTabs, EditorTabsEvent};
 use crate::file_tree::{FileTree, FileTreeEvent};
+use crate::file_watcher::{FileChanges, FileWatcher};
 use crate::git::{Head, Repository};
 use crate::git_log::{GitLog, GitLogEvent};
 use crate::git_menus;
@@ -62,7 +63,9 @@ pub struct Workbench {
     git: GitIntegration,
     /// 信頼したプロジェクトでだけ持つ。
     language_servers: Option<LanguageIntegration>,
-    _subscriptions: [Subscription; 4],
+    /// プロジェクトのディレクトリの見張り。
+    _watcher: Entity<FileWatcher>,
+    _subscriptions: [Subscription; 5],
 }
 
 struct LanguageIntegration {
@@ -143,6 +146,9 @@ impl Workbench {
                 EditorTabsEvent::Closed(editor) => servers.close_document(editor),
             });
         });
+        // 見張るだけならプロジェクトの中身を実行しないので、制限モードでも使う。
+        let watcher = cx.new(|cx| FileWatcher::new(root.clone(), cx));
+        let file_changes = cx.subscribe_in(&watcher, window, Self::files_changed);
         // ターミナルは、制限モードでも使える（利用者自身のシェルを動かすだけなので）。
         let terminal = cx.new(|cx| TerminalTabs::new(Program::login_shell(), root.clone(), cx));
         let terminal_events = cx.subscribe_in(
@@ -178,8 +184,28 @@ impl Workbench {
                 GitIntegration::Restricted
             },
             language_servers: None,
-            _subscriptions: [activation, open_file, editor_events, terminal_events],
+            _watcher: watcher,
+            _subscriptions: [
+                activation,
+                open_file,
+                editor_events,
+                terminal_events,
+                file_changes,
+            ],
         }
+    }
+
+    fn files_changed(
+        &mut self,
+        _: &Entity<FileWatcher>,
+        changes: &FileChanges,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.file_tree
+            .update(cx, |tree, cx| tree.files_changed(changes, cx));
+        self.editor
+            .update(cx, |editor, cx| editor.files_changed(changes, window, cx));
     }
 
     /// 信頼するかを確かめる。

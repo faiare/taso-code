@@ -8,8 +8,9 @@ mod file_icon;
 mod listing;
 mod rows;
 
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -21,6 +22,7 @@ use gpui_kit::{
     Window, actions, div, px, uniform_list,
 };
 
+use crate::file_watcher::FileChanges;
 use file_icon::{directory_icon, file_icon};
 use listing::read_listing;
 use rows::{DirState, Row, RowKind, VisibleRows};
@@ -63,6 +65,8 @@ impl EventEmitter<FileTreeEvent> for FileTree {}
 
 pub struct FileTree {
     rows: VisibleRows,
+    /// 読んでいるディレクトリ。値は、読んでいる間にもう一度読むよう頼まれたか。
+    loading: HashMap<PathBuf, bool>,
     focus_handle: FocusHandle,
     scroll_handle: UniformListScrollHandle,
 }
@@ -72,17 +76,27 @@ impl FileTree {
     pub fn new(root: PathBuf, cx: &mut Context<Self>) -> Self {
         let mut rows = VisibleRows::new(root);
         let root_dir = rows.expand(0);
-        Self::load(root_dir, cx);
-        Self {
+        let mut this = Self {
             rows,
+            loading: HashMap::new(),
             focus_handle: cx.focus_handle(),
             scroll_handle: UniformListScrollHandle::default(),
-        }
+        };
+        this.load(root_dir, cx);
+        this
     }
 
-    /// `dir` の直下をバックグラウンドで読み、読めたら行に差し込む。
-    fn load(dir: Option<PathBuf>, cx: &mut Context<Self>) {
+    /// `dir` の直下をバックグラウンドで読み、読めたら行に反映する。
+    ///
+    /// 同じディレクトリを並べて読まない。読んでいる間に頼まれたら、終わってからもう一度読む
+    /// （先に始めた方が古い一覧で上書きしないように）。
+    fn load(&mut self, dir: Option<PathBuf>, cx: &mut Context<Self>) {
         let Some(dir) = dir else { return };
+        if let Some(again) = self.loading.get_mut(&dir) {
+            *again = true;
+            return;
+        }
+        self.loading.insert(dir.clone(), false);
         cx.spawn(async move |this, cx| {
             let listing = cx
                 .background_spawn({
@@ -92,12 +106,53 @@ impl FileTree {
                 .await;
             // ビューが閉じていれば結果は要らない。
             this.update(cx, |this, cx| {
-                this.rows.finish_loading(&dir, listing);
-                cx.notify();
+                let again = this.loading.remove(&dir).unwrap_or(false);
+                if this.rows.apply_listing(&dir, listing) {
+                    cx.notify();
+                }
+                if again {
+                    this.load(Some(dir), cx);
+                }
             })
             .ok();
         })
         .detach();
+    }
+
+    /// 外で起きた変更を、開いているディレクトリに反映する。
+    pub fn files_changed(&mut self, changes: &FileChanges, cx: &mut Context<Self>) {
+        if changes.needs_rescan() {
+            self.reload(cx);
+            return;
+        }
+        // パスの追加・削除は親の一覧に現れる。ディレクトリ自身のパスで届くこともある。
+        let touched: BTreeSet<&Path> = changes
+            .paths()
+            .iter()
+            .flat_map(|path| [Some(path.as_path()), path.parent()])
+            .flatten()
+            .collect();
+        let dirs = self.open_dirs(|dir| touched.contains(dir));
+        for dir in dirs {
+            self.load(Some(dir), cx);
+        }
+    }
+
+    /// 開いているディレクトリをすべて読み直す。
+    pub fn reload(&mut self, cx: &mut Context<Self>) {
+        for dir in self.open_dirs(|_| true) {
+            self.load(Some(dir), cx);
+        }
+    }
+
+    /// 開いているディレクトリ。読んでいる途中のものも、読んだ後に変わったかもしれないので含める。
+    fn open_dirs(&self, filter: impl Fn(&Path) -> bool) -> BTreeSet<PathBuf> {
+        self.rows
+            .expanded_dirs()
+            .chain(self.loading.keys().map(PathBuf::as_path))
+            .filter(|dir| filter(dir))
+            .map(Path::to_path_buf)
+            .collect()
     }
 
     fn click_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -112,7 +167,7 @@ impl FileTree {
             cx.emit(FileTreeEvent::Open(path.clone()));
         } else {
             let dir = self.rows.toggle(ix);
-            Self::load(dir, cx);
+            self.load(dir, cx);
         }
         cx.notify();
     }
@@ -129,7 +184,7 @@ impl FileTree {
 
     fn expand_or_descend(&mut self, _: &ExpandOrDescend, _: &mut Window, cx: &mut Context<Self>) {
         let dir = self.rows.expand_or_descend();
-        Self::load(dir, cx);
+        self.load(dir, cx);
         self.reveal_selected(cx);
     }
 
@@ -298,6 +353,7 @@ mod tests {
 
     use super::rows::{DirState, RowKind};
     use super::{FileTree, FileTreeEvent, init};
+    use crate::file_watcher::FileChanges;
 
     /// ```text
     /// root
@@ -602,5 +658,113 @@ mod tests {
             assert!(window.try_find(ElementId::Name(id.into())).is_some());
         })
         .unwrap();
+    }
+
+    // ---- 外で起きた変更の反映 ----
+
+    /// ルートと `alpha` を開いたツリー。
+    async fn open_with_alpha(
+        cx: &mut TestAppContext,
+        root: &Path,
+    ) -> (AnyWindowHandle, Entity<FileTree>) {
+        let (handle, tree) = open(cx, root).await;
+        cx.run_until_parked();
+        render(cx, handle);
+        click(cx, handle, row_id(&root.join("alpha")));
+        (handle, tree)
+    }
+
+    fn files_changed(cx: &mut TestAppContext, tree: &Entity<FileTree>, paths: &[PathBuf]) {
+        let changes = FileChanges::of(paths.iter().cloned());
+        cx.update(|cx| tree.update(cx, |tree, cx| tree.files_changed(&changes, cx)));
+        cx.run_until_parked();
+    }
+
+    /// ルートの行を除いた、行の名前。
+    fn entries(cx: &TestAppContext, tree: &Entity<FileTree>) -> Vec<String> {
+        names(cx, tree).split_off(1)
+    }
+
+    #[gpui_kit::test]
+    async fn a_change_in_an_open_directory_updates_its_rows(cx: &mut TestAppContext) {
+        let dir = project();
+        let (_handle, tree) = open_with_alpha(cx, dir.path()).await;
+        let added = dir.path().join("alpha/added.txt");
+        let removed = dir.path().join("alpha/inner.txt");
+        fs::write(&added, "").unwrap();
+        fs::remove_file(&removed).unwrap();
+
+        files_changed(cx, &tree, &[added, removed]);
+
+        assert_eq!(entries(cx, &tree), ["alpha", "added.txt", "beta.txt"]);
+    }
+
+    #[gpui_kit::test]
+    async fn a_change_reported_as_the_directory_itself_rereads_it(cx: &mut TestAppContext) {
+        let dir = project();
+        let (_handle, tree) = open_with_alpha(cx, dir.path()).await;
+        let alpha = dir.path().join("alpha");
+        fs::write(alpha.join("added.txt"), "").unwrap();
+
+        files_changed(cx, &tree, &[alpha]);
+
+        assert_eq!(
+            entries(cx, &tree),
+            ["alpha", "added.txt", "inner.txt", "beta.txt"]
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn a_change_in_a_closed_directory_reads_nothing(cx: &mut TestAppContext) {
+        let dir = project();
+        let (handle, tree) = open(cx, dir.path()).await;
+        cx.run_until_parked();
+        render(cx, handle);
+        let added = dir.path().join("alpha/added.txt");
+        fs::write(&added, "").unwrap();
+        let changes = FileChanges::of([added]);
+
+        let reading = cx.update(|cx| {
+            tree.update(cx, |tree, cx| {
+                tree.files_changed(&changes, cx);
+                tree.loading.len()
+            })
+        });
+        cx.run_until_parked();
+
+        assert_eq!(reading, 0);
+        assert_eq!(entries(cx, &tree), ["alpha", "beta.txt"]);
+    }
+
+    #[gpui_kit::test]
+    async fn changes_that_need_a_rescan_reread_every_open_directory(cx: &mut TestAppContext) {
+        let dir = project();
+        let (_handle, tree) = open_with_alpha(cx, dir.path()).await;
+        fs::write(dir.path().join("alpha/added.txt"), "").unwrap();
+        fs::write(dir.path().join("gamma.txt"), "").unwrap();
+        // 上限を超える数のパスは、どこが変わったかを捨てて「読み直す」になる。
+        let many: Vec<PathBuf> = (0..5_000)
+            .map(|n| PathBuf::from(format!("/elsewhere/{n}")))
+            .collect();
+
+        files_changed(cx, &tree, &many);
+
+        assert_eq!(
+            entries(cx, &tree),
+            ["alpha", "added.txt", "inner.txt", "beta.txt", "gamma.txt"]
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn reload_rereads_every_open_directory(cx: &mut TestAppContext) {
+        let dir = project();
+        let (_handle, tree) = open_with_alpha(cx, dir.path()).await;
+        fs::remove_file(dir.path().join("alpha/inner.txt")).unwrap();
+        fs::remove_file(dir.path().join("beta.txt")).unwrap();
+
+        cx.update(|cx| tree.update(cx, FileTree::reload));
+        cx.run_until_parked();
+
+        assert_eq!(entries(cx, &tree), ["alpha"]);
     }
 }
