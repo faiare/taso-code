@@ -14,6 +14,7 @@ mod git_menus;
 mod git_state;
 mod lsp;
 mod name_dialog;
+mod project_states;
 mod recent_projects;
 mod tabs;
 mod terminal;
