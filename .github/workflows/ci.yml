@@ -40,10 +40,39 @@ jobs:
         run: cargo fmt --all -- --check
 
       # libghostty-vt のビルドに使う。Zig のキャッシュは target の中にできるので、rust-cache に任せる。
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
-        with:
-          version: 0.17.1
-          use-cache: false
+      # 版を上げるときは、https://ziglang.org/download/index.json の aarch64-macos のハッシュも差し替える。
+      # ziglang.org は遅いことがあるので、公式の一覧（https://ziglang.org/download/community-mirrors.txt）
+      # にあるミラーを先に試す。どこから取っても、中身はハッシュで確かめる。
+      - name: Install Zig
+        env:
+          ZIG_VERSION: 0.17.1
+          ZIG_SHA256: 75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d
+        run: |
+          name="zig-aarch64-macos-$ZIG_VERSION"
+          archive="$RUNNER_TEMP/$name.tar.xz"
+          installed=false
+          for base in \
+            https://zig.chainsafe.dev \
+            https://zig.squirl.dev \
+            https://zig.vortan.dev/zig \
+            "https://ziglang.org/download/$ZIG_VERSION"
+          do
+            echo "Downloading from $base"
+            if curl --fail --silent --show-error --location --proto '=https' \
+                --connect-timeout 10 --max-time 120 --output "$archive" "$base/$name.tar.xz" \
+              && echo "$ZIG_SHA256  $archive" | shasum -a 256 --check
+            then
+              installed=true
+              break
+            fi
+          done
+          if [ "$installed" != true ]; then
+            echo "::error::Zig $ZIG_VERSION could not be downloaded"
+            exit 1
+          fi
+          tar -xJf "$archive" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/$name/zig" version
+          echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
 
       # キャッシュの容量を PR ごとの保存で使い切らないよう、保存は main だけで行う。
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
