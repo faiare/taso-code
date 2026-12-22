@@ -3,6 +3,10 @@
 /// `log -z` の書式。コミットを NUL で、項目を US（0x1f）で区切る。
 pub(super) const FORMAT: &str = "--format=%H%x1f%P%x1f%an%x1f%at%x1f%ad%x1f%s";
 
+/// パスを絞った `log -z --name-status` の書式。コミットを RS（0x1e）で、項目を US で区切り、
+/// 最後の US の後に、変わったファイルが続く。
+pub(super) const HISTORY_FORMAT: &str = "--format=%x1e%H%x1f%P%x1f%an%x1f%at%x1f%ad%x1f%s%x1f";
+
 /// `show -s -z` の書式。項目を NUL で区切り、最後に本文を置く。
 pub(super) const DETAILS_FORMAT: &str =
     "--format=%H%x00%P%x00%an <%ae>%x00%ad%x00%cn <%ce>%x00%cd%x00%B";
@@ -55,31 +59,102 @@ pub(super) fn parse_log(output: &str) -> Vec<Commit> {
         .split('\0')
         .filter_map(|record| {
             // 2 件目からは、前のコミットとの間に改行が入る。
-            let record = record.trim_start_matches('\n');
-            let mut fields = record.split('\x1f');
-            let oid = fields.next()?.to_owned();
-            if oid.is_empty() {
-                return None;
-            }
-            let parents = fields
-                .next()?
-                .split_whitespace()
-                .map(str::to_owned)
-                .collect();
-            let author = fields.next()?.to_owned();
-            let timestamp = fields.next()?.parse().ok()?;
-            let date = fields.next()?.to_owned();
-            let subject = fields.next()?.to_owned();
-            Some(Commit {
-                oid,
-                parents,
-                author,
-                timestamp,
-                date,
-                subject,
-            })
+            parse_commit(&mut record.trim_start_matches('\n').split('\x1f'))
         })
         .collect()
+}
+
+fn parse_commit<'a>(fields: &mut impl Iterator<Item = &'a str>) -> Option<Commit> {
+    let oid = fields.next()?.to_owned();
+    if oid.is_empty() {
+        return None;
+    }
+    Some(Commit {
+        oid,
+        parents: fields
+            .next()?
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect(),
+        author: fields.next()?.to_owned(),
+        timestamp: fields.next()?.parse().ok()?,
+        date: fields.next()?.to_owned(),
+        subject: fields.next()?.to_owned(),
+    })
+}
+
+/// 履歴を調べる、ファイルかディレクトリ。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryTarget {
+    /// リポジトリの最上位からのパス。
+    path: String,
+    is_dir: bool,
+}
+
+impl HistoryTarget {
+    pub fn new(path: impl Into<String>, is_dir: bool) -> Self {
+        Self {
+            path: path.into(),
+            is_dir,
+        }
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub fn is_dir(&self) -> bool {
+        self.is_dir
+    }
+}
+
+/// ファイルかディレクトリを変えたコミット。新しい順。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PathHistory {
+    commits: Vec<Commit>,
+    /// `commits` のそれぞれで変わった、対象のファイル。
+    files: Vec<Vec<ChangedFile>>,
+    /// 読む上限に達して、まだ古いコミットがありうるか。
+    truncated: bool,
+}
+
+impl PathHistory {
+    pub(super) fn parse(output: &str, limit: usize) -> Self {
+        let (mut commits, mut files): (Vec<_>, Vec<_>) = output
+            .split('\x1e')
+            .filter_map(|record| {
+                let mut fields = record.splitn(7, '\x1f');
+                let commit = parse_commit(&mut fields)?;
+                // 書式と一覧の間には、NUL と改行が入る。
+                let files = fields.next()?.trim_start_matches(['\0', '\n']);
+                Some((commit, parse_name_status(files)))
+            })
+            .unzip();
+        let truncated = commits.len() > limit;
+        commits.truncate(limit);
+        files.truncate(limit);
+        Self {
+            commits,
+            files,
+            truncated,
+        }
+    }
+
+    pub fn commits(&self) -> &[Commit] {
+        &self.commits
+    }
+
+    pub fn truncated(&self) -> bool {
+        self.truncated
+    }
+
+    /// コミット `oid` で変わった、対象のファイル。名前を変える前のコミットなら、当時のパス。
+    pub fn files(&self, oid: &str) -> &[ChangedFile] {
+        self.commits
+            .iter()
+            .position(|commit| commit.oid == oid)
+            .map_or(&[], |ix| &self.files[ix])
+    }
 }
 
 /// コミットの詳細。

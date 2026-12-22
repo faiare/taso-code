@@ -3,6 +3,7 @@
 //! 持つのは見えている行だけで、折りたたんだディレクトリの子は捨てる。
 //! 展開すると直下を読み直すので、使うメモリは開いているディレクトリの直下の数で決まる。
 
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -62,7 +63,16 @@ impl Row {
         matches!(self.kind, RowKind::Directory { .. } | RowKind::File { .. })
     }
 
-    fn dir_state(&self) -> Option<DirState> {
+    /// ディレクトリかファイルのパス。お知らせの行なら `None`。
+    pub fn path(&self) -> Option<&Path> {
+        match &self.kind {
+            RowKind::Directory { path, .. } | RowKind::File { path, .. } => Some(path),
+            RowKind::Omitted { .. } | RowKind::Unreadable { .. } => None,
+        }
+    }
+
+    /// ディレクトリの開閉の状態。ディレクトリでなければ `None`。
+    pub fn dir_state(&self) -> Option<DirState> {
         match self.kind {
             RowKind::Directory { state, .. } => Some(state),
             _ => None,
@@ -73,7 +83,13 @@ impl Row {
 /// ルートのディレクトリから始まる、見えている行の並びと選択。
 pub struct VisibleRows {
     rows: Vec<Row>,
+    /// 選択の中心の行。矢印キーで動き、1 つを対象にする操作はこれに効く。
     selected: Option<usize>,
+    /// 複数を選んでいるときの、選んでいるすべてのパス（`selected` の行も含む）。1 つなら空。
+    /// 見えている行のものだけを持つ。
+    marked: HashSet<PathBuf>,
+    /// 範囲で選ぶときの起点。1 つを選び直すと、その行になる。
+    anchor: Option<PathBuf>,
 }
 
 impl VisibleRows {
@@ -93,6 +109,8 @@ impl VisibleRows {
                 },
             }],
             selected: None,
+            marked: HashSet::new(),
+            anchor: None,
         }
     }
 
@@ -104,30 +122,229 @@ impl VisibleRows {
         self.rows.get(ix)
     }
 
+    /// `path` のディレクトリかファイルの行。
+    pub fn position(&self, path: &Path) -> Option<usize> {
+        self.rows.iter().position(|row| row.path() == Some(path))
+    }
+
+    /// 開いている（読み終えた）ディレクトリ。
+    pub fn expanded_dirs(&self) -> impl Iterator<Item = &Path> {
+        self.rows
+            .iter()
+            .filter(|row| row.dir_state() == Some(DirState::Expanded))
+            .filter_map(Row::path)
+    }
+
     pub fn selected(&self) -> Option<usize> {
         self.selected
     }
 
-    /// `ix` の行を選ぶ。選べない行や範囲外なら何もしない。
+    /// `ix` の行を選んでいるか。複数を選んでいれば、そのどれでも `true`。
+    pub fn is_selected(&self, ix: usize) -> bool {
+        self.selected == Some(ix)
+            || (!self.marked.is_empty()
+                && self
+                    .rows
+                    .get(ix)
+                    .and_then(Row::path)
+                    .is_some_and(|path| self.marked.contains(path)))
+    }
+
+    /// 選んでいるすべての行。上から順に並ぶ。
+    pub fn selected_rows(&self) -> impl Iterator<Item = &Row> {
+        // 1 つだけなら、すべての行を調べずに済ませる。
+        let range = match self.selected {
+            Some(ix) if self.marked.is_empty() => ix..ix + 1,
+            None => 0..0,
+            Some(_) => 0..self.rows.len(),
+        };
+        range
+            .filter(|ix| self.is_selected(*ix))
+            .filter_map(|ix| self.rows.get(ix))
+    }
+
+    /// 2 つ以上を選んでいるか。
+    pub fn has_multiple_selected(&self) -> bool {
+        self.marked.len() > 1
+    }
+
+    /// `ix` の行だけを選ぶ。選べない行や範囲外なら何もしない。
     pub fn select(&mut self, ix: usize) {
         if self.rows.get(ix).is_some_and(Row::is_selectable) {
             self.selected = Some(ix);
+            self.marked.clear();
+            self.anchor = None;
         }
+    }
+
+    /// 選んでいる行のうち、`ix` を中心にする。ほかの選択は残す。
+    pub fn focus_selected(&mut self, ix: usize) {
+        if self.is_selected(ix) {
+            self.selected = Some(ix);
+        }
+    }
+
+    /// 複数の選択を、中心の行だけに戻す。
+    pub fn select_only_current(&mut self) {
+        if let Some(ix) = self.selected {
+            self.select(ix);
+        }
+    }
+
+    /// 起点から `ix` までのすべての行を選ぶ。起点は動かない。
+    pub fn extend_to(&mut self, ix: usize) {
+        if !self.rows.get(ix).is_some_and(Row::is_selectable) {
+            return;
+        }
+        let anchor = self
+            .anchor
+            .as_deref()
+            .and_then(|path| self.position(path))
+            .or(self.selected)
+            .unwrap_or(ix);
+        self.anchor = self.path_at(anchor);
+        self.marked = self.rows[anchor.min(ix)..=anchor.max(ix)]
+            .iter()
+            .filter_map(|row| row.path().map(Path::to_path_buf))
+            .collect();
+        self.selected = Some(ix);
+    }
+
+    /// 選択を、次の選べる行まで広げる（起点より上なら縮める）。
+    pub fn extend_next(&mut self) {
+        if let Some(ix) = self.next_selectable() {
+            self.extend_to(ix);
+        }
+    }
+
+    /// 選択を、前の選べる行まで広げる（起点より下なら縮める）。
+    pub fn extend_previous(&mut self) {
+        if let Some(ix) = self.previous_selectable() {
+            self.extend_to(ix);
+        }
+    }
+
+    /// `ix` の行を選択に足すか、選んでいれば外す。最後の 1 つは外さない。
+    pub fn toggle_selected(&mut self, ix: usize) {
+        let Some(path) = self.path_at(ix) else { return };
+        if self.marked.is_empty() {
+            self.marked
+                .extend(self.selected.and_then(|ix| self.path_at(ix)));
+        }
+        if !self.marked.remove(&path) {
+            self.marked.insert(path.clone());
+            self.selected = Some(ix);
+        } else if self.marked.is_empty() {
+            self.marked.insert(path.clone());
+        } else if self.selected == Some(ix) {
+            self.selected = self.marked_near(ix);
+        }
+        self.anchor = Some(path);
+    }
+
+    /// ルートを除く、見えているすべての行を選ぶ。
+    pub fn select_all(&mut self) {
+        let marked: HashSet<PathBuf> = self.rows[1..]
+            .iter()
+            .filter_map(|row| row.path().map(Path::to_path_buf))
+            .collect();
+        if marked.is_empty() {
+            return;
+        }
+        self.marked = marked;
+        if self.selected.is_none_or(|ix| ix == 0) {
+            self.selected = self.marked_near(0);
+        }
+        self.anchor = None;
+    }
+
+    fn path_at(&self, ix: usize) -> Option<PathBuf> {
+        self.rows.get(ix)?.path().map(Path::to_path_buf)
+    }
+
+    /// 複数選んでいる行のうち、`ix` に最も近いもの。
+    fn marked_near(&self, ix: usize) -> Option<usize> {
+        (0..self.rows.len())
+            .filter(|candidate| {
+                self.rows[*candidate]
+                    .path()
+                    .is_some_and(|path| self.marked.contains(path))
+            })
+            .min_by_key(|candidate| candidate.abs_diff(ix))
+    }
+
+    /// 見えなくなった行を、複数の選択から外す。
+    fn forget_hidden(&mut self) {
+        if self.marked.is_empty() {
+            return;
+        }
+        let mut marked = std::mem::take(&mut self.marked);
+        self.marked = self
+            .rows
+            .iter()
+            .filter_map(|row| marked.take(row.path()?))
+            .collect();
     }
 
     /// 次の選べる行を選ぶ。何も選んでいなければ先頭。末尾では止まる。
     pub fn select_next(&mut self) {
-        let start = self.selected.map_or(0, |ix| ix + 1);
-        if let Some(ix) = (start..self.rows.len()).find(|ix| self.rows[*ix].is_selectable()) {
-            self.selected = Some(ix);
+        if let Some(ix) = self.next_selectable() {
+            self.select(ix);
         }
+    }
+
+    fn next_selectable(&self) -> Option<usize> {
+        let start = self.selected.map_or(0, |ix| ix + 1);
+        (start..self.rows.len()).find(|ix| self.rows[*ix].is_selectable())
     }
 
     /// 前の選べる行を選ぶ。何も選んでいなければ末尾。先頭では止まる。
     pub fn select_previous(&mut self) {
+        if let Some(ix) = self.previous_selectable() {
+            self.select(ix);
+        }
+    }
+
+    fn previous_selectable(&self) -> Option<usize> {
         let end = self.selected.unwrap_or(self.rows.len());
-        if let Some(ix) = (0..end).rev().find(|ix| self.rows[*ix].is_selectable()) {
-            self.selected = Some(ix);
+        (0..end).rev().find(|ix| self.rows[*ix].is_selectable())
+    }
+
+    /// 最初の行（ルート）を選ぶ。
+    pub fn select_first(&mut self) {
+        self.select(0);
+    }
+
+    /// 最後の選べる行を選ぶ。
+    pub fn select_last(&mut self) {
+        if let Some(ix) = self.rows.iter().rposition(Row::is_selectable) {
+            self.select(ix);
+        }
+    }
+
+    /// 名前が `prefix` で始まる行を、`from` の行から下へ（末尾まで行ったら先頭から）探して選ぶ。
+    /// 大文字・小文字は区別しない。
+    pub fn select_by_prefix(&mut self, prefix: &str, from: usize) {
+        let prefix = prefix.to_lowercase();
+        let found = (from..self.rows.len())
+            .chain(0..from.min(self.rows.len()))
+            .find(|ix| match &self.rows[*ix].kind {
+                RowKind::Directory { name, .. } | RowKind::File { name, .. } => {
+                    name.to_lowercase().starts_with(&prefix)
+                }
+                RowKind::Omitted { .. } | RowKind::Unreadable { .. } => false,
+            });
+        if let Some(ix) = found {
+            self.select(ix);
+        }
+    }
+
+    /// ルートの直下より深い行をすべて閉じる。
+    pub fn collapse_all(&mut self) {
+        let mut ix = 1;
+        while ix < self.rows.len() {
+            self.collapse(ix);
+            ix += 1;
         }
     }
 
@@ -145,7 +362,8 @@ impl VisibleRows {
     }
 
     /// `ix` のディレクトリを折りたたみ、子孫の行を捨てる。
-    /// 捨てた行を選んでいたら、選択は `ix` に移る。
+    /// 捨てた行を選んでいたら、選択は `ix` に移る。複数を選んでいて中心の行を捨てたら、
+    /// `ix` だけを選ぶ（選んでいないディレクトリが、ほかの選択に混ざらないように）。
     pub fn collapse(&mut self, ix: usize) {
         let Some(Row {
             depth,
@@ -158,15 +376,12 @@ impl VisibleRows {
         let depth = *depth;
         let end = self.subtree_end(ix, depth);
         self.rows.drain(ix + 1..end);
-        self.selected = self.selected.map(|selected| {
-            if selected >= end {
-                selected - (end - ix - 1)
-            } else if selected > ix {
-                ix
-            } else {
-                selected
-            }
-        });
+        match self.selected {
+            Some(selected) if selected >= end => self.selected = Some(selected - (end - ix - 1)),
+            Some(selected) if selected > ix => self.select(ix),
+            _ => {}
+        }
+        self.forget_hidden();
     }
 
     /// `ix` のディレクトリが折りたたまれていれば展開し（読むべきパスを返す）、
@@ -181,75 +396,93 @@ impl VisibleRows {
         }
     }
 
-    /// 読み込み中の `dir` に、読んだ結果を子の行として差し込む。
+    /// 開いているか読み込み中の `dir` の直下を、読んだ結果に合わせる。行が変わったら `true`。
     ///
+    /// 読み直しなら、残っているサブディレクトリは開いたままにし、選択も同じパスに保つ。
+    /// 選んでいたパスが消えたら、同じ位置に来た行（なければ `dir`）を選ぶ。複数を選んでいて
+    /// ほかが残っていれば、その中から選ぶ。
     /// 読んでいる間に折りたたまれていたら、結果は捨てる。
-    pub fn finish_loading(&mut self, dir: &Path, result: io::Result<Listing>) {
-        let Some(ix) = self.rows.iter().position(|row| {
-            matches!(
-                &row.kind,
-                RowKind::Directory { path, state: DirState::Loading, .. } if path == dir
-            )
-        }) else {
-            return;
+    pub fn apply_listing(&mut self, dir: &Path, result: io::Result<Listing>) -> bool {
+        let Some(ix) = self.position(dir) else {
+            return false;
         };
-        let depth = self.rows[ix].depth + 1;
-        let children: Vec<Row> = match result {
-            Ok(listing) => {
-                let (entries, omitted) = listing.into_parts();
-                let mut children: Vec<Row> = entries
-                    .into_iter()
-                    .map(|entry| {
-                        let path = dir.join(entry.name());
-                        let name = SharedString::from(entry.name().to_string_lossy().into_owned());
-                        let kind = if entry.is_dir() {
-                            RowKind::Directory {
-                                path,
-                                name,
-                                state: DirState::Collapsed,
-                            }
-                        } else {
-                            RowKind::File { path, name }
-                        };
-                        Row { depth, kind }
-                    })
-                    .collect();
-                if omitted > 0 {
-                    children.push(Row {
-                        depth,
-                        kind: RowKind::Omitted {
-                            dir: dir.to_path_buf(),
-                            count: omitted,
-                        },
-                    });
-                }
-                children
-            }
-            Err(error) => vec![Row {
-                depth,
-                kind: RowKind::Unreadable {
-                    dir: dir.to_path_buf(),
-                    message: error.to_string().into(),
-                },
-            }],
+        let was_loading = match self.rows[ix].dir_state() {
+            Some(DirState::Loading) => true,
+            Some(DirState::Expanded) => false,
+            Some(DirState::Collapsed) | None => return false,
         };
+        let depth = self.rows[ix].depth;
+        let start = ix + 1;
+        let end = self.subtree_end(ix, depth);
+        let mut open = self.open_subtrees(start, end, depth + 1);
+        let rows: Vec<Row> = child_rows(dir, depth + 1, result)
+            .into_iter()
+            .flat_map(|row| {
+                row.dir_state()
+                    .and(row.path())
+                    .and_then(|path| open.remove(path))
+                    .unwrap_or_else(|| vec![row])
+            })
+            .collect();
         if let RowKind::Directory { state, .. } = &mut self.rows[ix].kind {
             *state = DirState::Expanded;
         }
-        let inserted = children.len();
-        let at = ix + 1;
-        self.rows.splice(at..at, children);
-        if let Some(selected) = self.selected.as_mut()
-            && *selected > ix
-        {
-            *selected += inserted;
+        if self.rows[start..end] == rows[..] {
+            return was_loading;
         }
+        let new_end = start + rows.len();
+        let selected = self.selected;
+        let selected_path = selected
+            .filter(|selected| (start..end).contains(selected))
+            .and_then(|selected| self.rows[selected].path().map(Path::to_path_buf));
+        self.rows.splice(start..end, rows);
+        self.selected = match (selected, selected_path) {
+            (Some(selected), Some(path)) => Some(
+                (start..new_end)
+                    .find(|ix| self.rows[*ix].path() == Some(&path))
+                    .or_else(|| {
+                        (start..new_end.min(selected + 1))
+                            .rev()
+                            .find(|ix| self.rows[*ix].is_selectable())
+                    })
+                    .unwrap_or(ix),
+            ),
+            (Some(selected), None) if selected >= end => Some(selected - end + new_end),
+            (selected, _) => selected,
+        };
+        self.forget_hidden();
+        // 位置で選び直した行が、選んでいなかったものなら、残っている選択に混ぜない。
+        if let Some(ix) = self.selected
+            && !self.marked.is_empty()
+            && !self
+                .path_at(ix)
+                .is_some_and(|path| self.marked.contains(&path))
+        {
+            self.selected = self.marked_near(ix);
+        }
+        true
+    }
+
+    /// `start..end` にある深さ `depth` のディレクトリのうち、閉じていないものの行と子孫。
+    fn open_subtrees(&self, start: usize, end: usize, depth: usize) -> HashMap<PathBuf, Vec<Row>> {
+        (start..end)
+            .filter(|ix| self.rows[*ix].depth == depth)
+            .filter_map(|ix| {
+                let row = &self.rows[ix];
+                if row.dir_state()? == DirState::Collapsed {
+                    return None;
+                }
+                let rows = self.rows[ix..self.subtree_end(ix, depth)].to_vec();
+                Some((row.path()?.to_path_buf(), rows))
+            })
+            .collect()
     }
 
     /// 選んでいるディレクトリが折りたたまれていれば展開し（読むべきパスを返す）、
     /// 開いていれば最初の子を選ぶ。
     pub fn expand_or_descend(&mut self) -> Option<PathBuf> {
         let ix = self.selected?;
+        self.select(ix);
         match self.rows[ix].dir_state()? {
             DirState::Collapsed => self.expand(ix),
             DirState::Loading => None,
@@ -271,11 +504,12 @@ impl VisibleRows {
     /// そうでなければ親のディレクトリを選ぶ。
     pub fn collapse_or_ascend(&mut self) {
         let Some(ix) = self.selected else { return };
+        self.select(ix);
         match self.rows[ix].dir_state() {
             Some(DirState::Loading | DirState::Expanded) => self.collapse(ix),
             Some(DirState::Collapsed) | None => {
                 if let Some(parent) = self.parent(ix) {
-                    self.selected = Some(parent);
+                    self.select(parent);
                 }
             }
         }
@@ -296,6 +530,50 @@ impl VisibleRows {
             .position(|row| row.depth <= depth)
             .map_or(self.rows.len(), |offset| ix + 1 + offset)
     }
+}
+
+/// `dir` の直下を読んだ結果を、深さ `depth` の行にしたもの。
+fn child_rows(dir: &Path, depth: usize, result: io::Result<Listing>) -> Vec<Row> {
+    let listing = match result {
+        Ok(listing) => listing,
+        Err(error) => {
+            return vec![Row {
+                depth,
+                kind: RowKind::Unreadable {
+                    dir: dir.to_path_buf(),
+                    message: error.to_string().into(),
+                },
+            }];
+        }
+    };
+    let (entries, omitted) = listing.into_parts();
+    let mut rows: Vec<Row> = entries
+        .into_iter()
+        .map(|entry| {
+            let path = dir.join(entry.name());
+            let name = SharedString::from(entry.name().to_string_lossy().into_owned());
+            let kind = if entry.is_dir() {
+                RowKind::Directory {
+                    path,
+                    name,
+                    state: DirState::Collapsed,
+                }
+            } else {
+                RowKind::File { path, name }
+            };
+            Row { depth, kind }
+        })
+        .collect();
+    if omitted > 0 {
+        rows.push(Row {
+            depth,
+            kind: RowKind::Omitted {
+                dir: dir.to_path_buf(),
+                count: omitted,
+            },
+        });
+    }
+    rows
 }
 
 #[cfg(test)]
@@ -323,7 +601,7 @@ mod tests {
     /// `dir` を展開して `entries` を読み終えた状態にする。
     fn load(rows: &mut VisibleRows, ix: usize, entries: &[(&str, bool)], omitted: usize) {
         let dir = rows.expand(ix).expect("expandable directory");
-        rows.finish_loading(&dir, Ok(listing(entries, omitted)));
+        rows.apply_listing(&dir, Ok(listing(entries, omitted)));
     }
 
     /// 行の名前（お知らせ行は種類名）と深さを並べたもの。
@@ -389,7 +667,7 @@ mod tests {
 
         let mut rows = VisibleRows::new(root());
         let dir = rows.expand(0).unwrap();
-        rows.finish_loading(&dir, Err(io::Error::other("boom")));
+        rows.apply_listing(&dir, Err(io::Error::other("boom")));
         assert!(!rows.row(1).unwrap().is_selectable());
     }
 
@@ -473,7 +751,7 @@ mod tests {
     fn finish_loading_error_inserts_an_unreadable_row_and_expands() {
         let mut rows = VisibleRows::new(root());
         let dir = rows.expand(0).unwrap();
-        rows.finish_loading(&dir, Err(io::Error::other("boom")));
+        rows.apply_listing(&dir, Err(io::Error::other("boom")));
         assert_eq!(rows.len(), 2);
         assert_eq!(state(&rows, 0), DirState::Expanded);
         let RowKind::Unreadable { dir, message } = rows.row(1).unwrap().kind() else {
@@ -488,19 +766,19 @@ mod tests {
     fn finish_loading_is_ignored_when_not_loading() {
         let mut rows = VisibleRows::new(root());
         // 展開を求めていない。
-        rows.finish_loading(&root(), Ok(listing(&[("f", false)], 0)));
+        rows.apply_listing(&root(), Ok(listing(&[("f", false)], 0)));
         assert_eq!(rows.len(), 1);
 
         // 読んでいる間に折りたたまれた。
         let dir = rows.expand(0).unwrap();
         rows.collapse(0);
-        rows.finish_loading(&dir, Ok(listing(&[("f", false)], 0)));
+        rows.apply_listing(&dir, Ok(listing(&[("f", false)], 0)));
         assert_eq!(rows.len(), 1);
         assert_eq!(state(&rows, 0), DirState::Collapsed);
 
         // 別のパス。
         rows.expand(0);
-        rows.finish_loading(Path::new("/other"), Ok(listing(&[("f", false)], 0)));
+        rows.apply_listing(Path::new("/other"), Ok(listing(&[("f", false)], 0)));
         assert_eq!(rows.len(), 1);
         assert_eq!(state(&rows, 0), DirState::Loading);
     }
@@ -736,5 +1014,513 @@ mod tests {
         assert_eq!(rows.parent(2), Some(1));
         assert_eq!(rows.parent(3), Some(0));
         assert_eq!(rows.parent(99), None);
+    }
+
+    // ---- 開いているディレクトリの読み直し ----
+
+    /// `dir` を読み直した結果を反映し、行が変わったかを返す。
+    fn reread(rows: &mut VisibleRows, dir: &str, entries: &[(&str, bool)]) -> bool {
+        rows.apply_listing(Path::new(dir), Ok(listing(entries, 0)))
+    }
+
+    /// 深さと名前の組を、`outline` と比べられる形にする。
+    fn labels(expected: &[(usize, &str)]) -> Vec<(usize, String)> {
+        expected
+            .iter()
+            .map(|(depth, name)| (*depth, (*name).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn the_first_listing_of_an_empty_directory_reports_a_change() {
+        let mut rows = VisibleRows::new(root());
+        rows.expand(0);
+        assert!(reread(&mut rows, "/proj", &[]));
+    }
+
+    #[test]
+    fn rereading_adds_new_entries_in_order() {
+        let mut rows = sample();
+
+        let changed = reread(
+            &mut rows,
+            "/proj",
+            &[("a", true), ("b.txt", false), ("aa.txt", false)],
+        );
+
+        assert!(changed);
+        assert_eq!(
+            outline(&rows),
+            labels(&[
+                (0, "proj"),
+                (1, "a"),
+                (2, "x.txt"),
+                (1, "aa.txt"),
+                (1, "b.txt")
+            ])
+        );
+    }
+
+    #[test]
+    fn rereading_removes_deleted_entries() {
+        let mut rows = sample();
+
+        assert!(reread(&mut rows, "/proj", &[("a", true)]));
+
+        assert_eq!(
+            outline(&rows),
+            labels(&[(0, "proj"), (1, "a"), (2, "x.txt")])
+        );
+    }
+
+    #[test]
+    fn rereading_an_unchanged_directory_reports_no_change() {
+        let mut rows = sample();
+        rows.select(2);
+        let before = outline(&rows);
+
+        let changed = reread(&mut rows, "/proj", &[("a", true), ("b.txt", false)]);
+
+        assert!(!changed);
+        assert_eq!(outline(&rows), before);
+        assert_eq!(rows.selected(), Some(2));
+    }
+
+    #[test]
+    fn rereading_keeps_open_and_loading_subdirectories_and_their_descendants() {
+        let mut rows = VisibleRows::new(root());
+        load(&mut rows, 0, &[("a", true), ("z", true)], 0);
+        load(&mut rows, 1, &[("c", true)], 0);
+        load(&mut rows, 2, &[("deep.txt", false)], 0);
+        rows.expand(4); // z は読み込み中。
+
+        assert!(reread(
+            &mut rows,
+            "/proj",
+            &[("a", true), ("z", true), ("new", false)]
+        ));
+
+        assert_eq!(
+            outline(&rows),
+            labels(&[
+                (0, "proj"),
+                (1, "a"),
+                (2, "c"),
+                (3, "deep.txt"),
+                (1, "z"),
+                (1, "new")
+            ])
+        );
+        assert_eq!(state(&rows, 1), DirState::Expanded);
+        assert_eq!(state(&rows, 2), DirState::Expanded);
+        assert_eq!(state(&rows, 4), DirState::Loading);
+    }
+
+    #[test]
+    fn rereading_drops_the_descendants_of_a_directory_that_became_a_file() {
+        let mut rows = sample();
+
+        assert!(reread(
+            &mut rows,
+            "/proj",
+            &[("a", false), ("b.txt", false)]
+        ));
+
+        assert_eq!(
+            outline(&rows),
+            labels(&[(0, "proj"), (1, "a"), (1, "b.txt")])
+        );
+        assert_eq!(rows.row(1).unwrap().dir_state(), None);
+    }
+
+    #[test]
+    fn rereading_keeps_the_selection_on_the_same_path() {
+        let mut rows = sample();
+        rows.select(2); // a/x.txt
+
+        reread(&mut rows, "/proj", &[("0", true), ("a", true)]);
+
+        assert_eq!(rows.selected(), rows.position(Path::new("/proj/a/x.txt")));
+        assert_eq!(rows.selected(), Some(3));
+    }
+
+    #[test]
+    fn rereading_selects_the_row_that_took_the_place_of_a_removed_selection() {
+        let mut rows = VisibleRows::new(root());
+        load(&mut rows, 0, &[("a", false), ("b", false), ("c", false)], 0);
+        rows.select(2); // b
+
+        reread(&mut rows, "/proj", &[("a", false), ("c", false)]);
+
+        assert_eq!(rows.selected(), rows.position(Path::new("/proj/c")));
+    }
+
+    #[test]
+    fn rereading_selects_the_directory_when_no_row_can_take_the_removed_selection() {
+        let mut rows = sample();
+        rows.select(2); // a/x.txt
+
+        reread(&mut rows, "/proj/a", &[]);
+
+        assert_eq!(rows.selected(), Some(1));
+    }
+
+    #[test]
+    fn rereading_shifts_a_selection_that_follows_the_directory() {
+        let mut rows = sample();
+        rows.select(3); // b.txt
+
+        reread(&mut rows, "/proj/a", &[("x.txt", false), ("y.txt", false)]);
+        assert_eq!(rows.selected(), Some(4));
+
+        reread(&mut rows, "/proj/a", &[]);
+        assert_eq!(rows.selected(), Some(2));
+        assert_eq!(outline(&rows)[2].1, "b.txt");
+    }
+
+    #[test]
+    fn rereading_a_collapsed_directory_is_ignored() {
+        let mut rows = sample();
+        rows.collapse(1);
+        let before = outline(&rows);
+
+        let changed = reread(&mut rows, "/proj/a", &[("y.txt", false)]);
+
+        assert!(!changed);
+        assert_eq!(outline(&rows), before);
+        assert_eq!(state(&rows, 1), DirState::Collapsed);
+    }
+
+    #[test]
+    fn a_directory_that_became_unreadable_shows_a_notice_instead_of_its_children() {
+        let mut rows = sample();
+        rows.select(2); // a/x.txt
+
+        let changed = rows.apply_listing(Path::new("/proj/a"), Err(io::Error::other("boom")));
+
+        assert!(changed);
+        assert_eq!(
+            outline(&rows),
+            labels(&[(0, "proj"), (1, "a"), (2, "unreadable"), (1, "b.txt")])
+        );
+        assert_eq!(rows.selected(), Some(1));
+    }
+
+    #[test]
+    fn position_finds_only_visible_paths() {
+        let mut rows = sample();
+        assert_eq!(rows.position(Path::new("/proj/a/x.txt")), Some(2));
+        rows.collapse(1);
+        assert_eq!(rows.position(Path::new("/proj/a/x.txt")), None);
+    }
+
+    #[test]
+    fn expanded_dirs_lists_only_directories_that_finished_loading() {
+        let mut rows = VisibleRows::new(root());
+        load(&mut rows, 0, &[("a", true), ("b", true), ("c", true)], 0);
+        load(&mut rows, 1, &[], 0);
+        rows.expand(2); // b は読み込み中。
+
+        assert_eq!(
+            rows.expanded_dirs().collect::<Vec<_>>(),
+            [Path::new("/proj"), Path::new("/proj/a")]
+        );
+    }
+
+    #[test]
+    fn select_first_and_last_skip_notice_rows() {
+        let mut rows = VisibleRows::new(root());
+        load(&mut rows, 0, &[("a", false), ("b", false)], 3);
+
+        rows.select_last();
+        assert_eq!(rows.selected(), Some(2));
+        rows.select_first();
+        assert_eq!(rows.selected(), Some(0));
+    }
+
+    #[test]
+    fn select_by_prefix_searches_downwards_wraps_and_ignores_case() {
+        let mut rows = VisibleRows::new(root());
+        // proj, Alpha, alps, beta, お知らせ（一覧は名前順に並ぶ）
+        let entries = [("Alpha", false), ("alps", false), ("beta", false)];
+        load(&mut rows, 0, &entries, 1);
+
+        rows.select_by_prefix("AL", 0);
+        assert_eq!(rows.selected(), Some(1));
+        rows.select_by_prefix("al", 2);
+        assert_eq!(rows.selected(), Some(2));
+        rows.select_by_prefix("al", 3);
+        assert_eq!(rows.selected(), Some(1));
+        rows.select_by_prefix("be", 0);
+        assert_eq!(rows.selected(), Some(3));
+        // 範囲を超えた開始位置でも、先頭から探す。
+        rows.select_by_prefix("p", 99);
+        assert_eq!(rows.selected(), Some(0));
+        // 見つからなければ、選択はそのまま。お知らせの行は名前で選べない。
+        for prefix in ["zzz", "ほか"] {
+            rows.select_by_prefix(prefix, 0);
+            assert_eq!(rows.selected(), Some(0), "{prefix}");
+        }
+    }
+
+    #[test]
+    fn collapse_all_leaves_the_root_open_and_moves_the_selection_up() {
+        let mut rows = VisibleRows::new(root());
+        load(&mut rows, 0, &[("a", true), ("b", true), ("c", false)], 0);
+        load(&mut rows, 2, &[("y", false)], 0);
+        load(&mut rows, 1, &[("x", true)], 0);
+        load(&mut rows, 2, &[("deep", false)], 0);
+        // a/x/deep を選んでおく。
+        rows.select(3);
+
+        rows.collapse_all();
+
+        assert_eq!(
+            outline(&rows),
+            [
+                (0, "proj".into()),
+                (1, "a".into()),
+                (1, "b".into()),
+                (1, "c".into())
+            ]
+        );
+        assert_eq!(state(&rows, 0), DirState::Expanded);
+        assert_eq!(state(&rows, 1), DirState::Collapsed);
+        assert_eq!(state(&rows, 2), DirState::Collapsed);
+        assert_eq!(rows.selected(), Some(1));
+    }
+
+    // ---- 複数の選択 ----
+
+    /// proj
+    ///   a.txt, b.txt, c.txt, d.txt
+    ///   （ほか 2 件のお知らせ）
+    fn flat() -> VisibleRows {
+        let mut rows = VisibleRows::new(root());
+        load(
+            &mut rows,
+            0,
+            &[
+                ("a.txt", false),
+                ("b.txt", false),
+                ("c.txt", false),
+                ("d.txt", false),
+            ],
+            2,
+        );
+        rows
+    }
+
+    /// 選んでいる行の名前を、上から並べたもの。
+    fn chosen(rows: &VisibleRows) -> Vec<String> {
+        rows.selected_rows()
+            .map(|row| {
+                let name = row.path().unwrap().file_name().unwrap();
+                name.to_string_lossy().into_owned()
+            })
+            .collect()
+    }
+
+    /// 中心の行の名前。
+    fn center(rows: &VisibleRows) -> String {
+        outline(rows)[rows.selected().unwrap()].1.clone()
+    }
+
+    #[test]
+    fn extending_keeps_the_anchor_and_shrinks_when_the_direction_turns() {
+        let mut rows = flat();
+        rows.select(2); // b
+        rows.extend_next();
+        rows.extend_next();
+        assert_eq!(chosen(&rows), ["b.txt", "c.txt", "d.txt"]);
+        assert_eq!(center(&rows), "d.txt");
+        assert!(rows.has_multiple_selected());
+
+        rows.extend_previous();
+        assert_eq!(chosen(&rows), ["b.txt", "c.txt"]);
+        rows.extend_previous();
+        rows.extend_previous();
+        assert_eq!(chosen(&rows), ["a.txt", "b.txt"]);
+        assert_eq!(center(&rows), "a.txt");
+
+        rows.extend_to(4);
+        assert_eq!(chosen(&rows), ["b.txt", "c.txt", "d.txt"]);
+    }
+
+    #[test]
+    fn a_range_never_contains_a_notice_row() {
+        let mut rows = flat();
+        rows.select(3); // c
+        rows.extend_to(5); // お知らせの行
+        assert_eq!(chosen(&rows), ["c.txt"]);
+        rows.extend_next();
+        rows.extend_next();
+        assert_eq!(chosen(&rows), ["c.txt", "d.txt"]);
+        assert_eq!(center(&rows), "d.txt");
+        assert!(!rows.is_selected(5));
+    }
+
+    #[test]
+    fn toggling_adds_a_row_and_removes_a_selected_one() {
+        let mut rows = flat();
+        rows.select(1);
+        rows.toggle_selected(3);
+        assert_eq!(chosen(&rows), ["a.txt", "c.txt"]);
+        assert_eq!(center(&rows), "c.txt");
+
+        // 中心でない行を外しても、中心は動かない。
+        rows.toggle_selected(1);
+        assert_eq!(chosen(&rows), ["c.txt"]);
+        assert_eq!(center(&rows), "c.txt");
+
+        rows.toggle_selected(5); // お知らせの行
+        assert_eq!(chosen(&rows), ["c.txt"]);
+    }
+
+    #[test]
+    fn toggling_off_the_center_moves_it_to_the_nearest_selected_row() {
+        let mut rows = flat();
+        rows.select(1); // a
+        rows.toggle_selected(4); // d
+        rows.toggle_selected(3); // c
+
+        rows.toggle_selected(3);
+
+        assert_eq!(chosen(&rows), ["a.txt", "d.txt"]);
+        assert_eq!(center(&rows), "d.txt");
+    }
+
+    #[test]
+    fn the_last_selected_row_cannot_be_toggled_off() {
+        let mut rows = flat();
+        rows.select(2);
+        rows.toggle_selected(2);
+        assert_eq!(chosen(&rows), ["b.txt"]);
+        assert_eq!(rows.selected(), Some(2));
+    }
+
+    #[test]
+    fn select_all_takes_every_entry_except_the_root() {
+        for start in [None, Some(0), Some(3)] {
+            let mut rows = flat();
+            if let Some(ix) = start {
+                rows.select(ix);
+            }
+
+            rows.select_all();
+
+            assert_eq!(chosen(&rows), ["a.txt", "b.txt", "c.txt", "d.txt"]);
+            assert!(!rows.is_selected(0), "{start:?}");
+            // 中心は、ルートでなければ動かない。
+            let expected = if start == Some(3) { 3 } else { 1 };
+            assert_eq!(rows.selected(), Some(expected), "{start:?}");
+        }
+
+        // ルートしかなければ、何も変わらない。
+        let mut rows = VisibleRows::new(root());
+        rows.select_all();
+        assert_eq!(rows.selected(), None);
+    }
+
+    #[test]
+    fn moving_or_selecting_returns_to_a_single_row() {
+        type Move = fn(&mut VisibleRows);
+        let moves: [(&str, Move, &str); 4] = [
+            ("select", |rows| rows.select(1), "a.txt"),
+            ("next", VisibleRows::select_next, "d.txt"),
+            ("previous", VisibleRows::select_previous, "b.txt"),
+            ("only current", VisibleRows::select_only_current, "c.txt"),
+        ];
+        for (what, act, expected) in moves {
+            let mut rows = flat();
+            rows.select(1);
+            rows.extend_to(3); // a..c、中心は c
+
+            act(&mut rows);
+
+            assert_eq!(chosen(&rows), [expected], "{what}");
+            assert!(!rows.has_multiple_selected(), "{what}");
+            // 次の範囲は、選び直した行から始まる。
+            let ix = rows.selected().unwrap();
+            rows.extend_to(ix);
+            assert_eq!(chosen(&rows), [expected], "{what}");
+        }
+    }
+
+    #[test]
+    fn focus_selected_moves_the_center_only_within_the_selection() {
+        let mut rows = flat();
+        rows.select(1);
+        rows.extend_to(3);
+
+        rows.focus_selected(2);
+        assert_eq!(rows.selected(), Some(2));
+        rows.focus_selected(4);
+        assert_eq!(rows.selected(), Some(2));
+        assert_eq!(chosen(&rows), ["a.txt", "b.txt", "c.txt"]);
+    }
+
+    #[test]
+    fn rereading_keeps_the_selection_and_drops_only_removed_paths() {
+        let mut rows = flat();
+        rows.select(1);
+        rows.toggle_selected(2);
+        rows.toggle_selected(4); // a, b, d、中心は d
+
+        reread(
+            &mut rows,
+            "/proj",
+            &[
+                ("0.txt", false),
+                ("a.txt", false),
+                ("c.txt", false),
+                ("d.txt", false),
+            ],
+        );
+
+        assert_eq!(chosen(&rows), ["a.txt", "d.txt"]);
+        assert_eq!(center(&rows), "d.txt");
+    }
+
+    #[test]
+    fn losing_the_center_on_reread_does_not_select_another_row() {
+        let mut rows = flat();
+        rows.select(1);
+        rows.toggle_selected(3); // a, c、中心は c
+
+        // c の位置には、選んでいなかった d が来る。
+        reread(
+            &mut rows,
+            "/proj",
+            &[("a.txt", false), ("b.txt", false), ("d.txt", false)],
+        );
+
+        assert_eq!(chosen(&rows), ["a.txt"]);
+        assert_eq!(center(&rows), "a.txt");
+    }
+
+    #[test]
+    fn collapsing_drops_the_selection_inside_the_directory() {
+        // proj, a, x.txt, b.txt
+        let mut rows = sample();
+        rows.select(2); // x
+        rows.toggle_selected(3); // x, b、中心は b
+
+        rows.collapse(1);
+
+        assert_eq!(chosen(&rows), ["b.txt"]);
+        assert_eq!(center(&rows), "b.txt");
+    }
+
+    #[test]
+    fn collapsing_over_the_center_selects_only_the_directory() {
+        let mut rows = sample();
+        rows.select(3); // b
+        rows.toggle_selected(2); // x, b、中心は x
+
+        rows.collapse(1);
+
+        assert_eq!(chosen(&rows), ["a"]);
+        assert_eq!(rows.selected(), Some(1));
     }
 }

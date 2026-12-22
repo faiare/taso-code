@@ -14,6 +14,7 @@ gpui_kit::assets::icon_assets!(
         CloudDownload,
         GitBranch,
         GitGraph,
+        RotateCcwClock,
         Tag,
         // ファイルの種類。
         FileArchive,
@@ -28,6 +29,9 @@ gpui_kit::assets::icon_assets!(
         FileType,
         FileVideoCamera,
         ShieldAlert,
+        // プロジェクトのツールウィンドウ。
+        ChevronsDownUp,
+        LocateFixed,
     ]
 );
 

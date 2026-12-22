@@ -12,18 +12,22 @@ mod log;
 mod operation;
 mod refs;
 mod status;
+mod tree_status;
 
 use std::ffi::OsStr;
 use std::fmt;
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 pub use comparison::{Comparison, Revisions};
-pub use log::{ChangeKind, ChangedFile, Commit, CommitDetails, relative_time};
+pub use log::{
+    ChangeKind, ChangedFile, Commit, CommitDetails, HistoryTarget, PathHistory, relative_time,
+};
 pub use operation::{Operation, ResetMode, short_rev};
 pub use refs::{Head, Ref, RefKind};
 pub use status::WorkingChanges;
+pub use tree_status::{PathStatus, Stage, TreeStatus};
 
 /// 一覧に出す日時の書式。利用者の地域の時刻で出す。
 const DATE_FORMAT: &str = "--date=format-local:%Y/%m/%d %H:%M";
@@ -89,6 +93,15 @@ impl Snapshot {
         &self.changes
     }
 
+    pub fn set_changes(&mut self, changes: WorkingChanges) {
+        self.changes = changes;
+    }
+
+    /// ファイルツリーに出す、パスごとの状態。
+    pub fn tree_status(&self) -> TreeStatus {
+        TreeStatus::new(&self.changes)
+    }
+
     /// 名前が `name` のローカルブランチ。
     pub fn local_branch(&self, name: &str) -> Option<&Ref> {
         self.refs
@@ -110,22 +123,106 @@ impl Snapshot {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Repository {
     workdir: PathBuf,
+    /// 開いたディレクトリ。作業ツリーの最上位か、その中。
+    root: PathBuf,
+    /// 作業ツリーの最上位から見た `root`。最上位なら空、そうでなければ `/` で終わる。
+    prefix: String,
+    /// `git` がリポジトリの状態を書くディレクトリ（`.git`）。`git worktree` で作った作業ツリーなら、
+    /// その専用のものと、共有のものの 2 つ。
+    git_dirs: Vec<PathBuf>,
+}
+
+/// ファイルの変更を受けて、読み直すべき範囲。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Reload {
+    /// コミットしていない変更だけ。
+    Changes,
+    /// ブランチ・ログも含めたすべて。
+    All,
 }
 
 impl Repository {
     /// `dir` を含むリポジトリを探す。リポジトリの中でない、または `git` がなければ `None`。
     pub fn discover(dir: &Path) -> Option<Self> {
         let output = git_command(dir)
-            .args(["rev-parse", "--show-toplevel"])
+            .args([
+                "rev-parse",
+                "--path-format=absolute",
+                "--show-toplevel",
+                "--show-prefix",
+                "--absolute-git-dir",
+                "--git-common-dir",
+            ])
             .output()
             .ok()?;
         if !output.status.success() {
             return None;
         }
-        let top = String::from_utf8(output.stdout).ok()?;
+        let output = String::from_utf8(output.stdout).ok()?;
+        let mut lines = output.split('\n');
+        let workdir = PathBuf::from(lines.next()?);
+        let prefix = lines.next()?.to_owned();
+        // `git` はシンボリックリンクを解決したパスを出すので、`dir` の中なら `dir` の形に戻す。
+        let real = dir.canonicalize().ok()?;
+        let mut git_dirs: Vec<PathBuf> = lines
+            .take(2)
+            .map(|path| {
+                Path::new(path)
+                    .strip_prefix(&real)
+                    .map_or_else(|_| PathBuf::from(path), |relative| dir.join(relative))
+            })
+            .collect();
+        git_dirs.dedup();
         Some(Self {
-            workdir: PathBuf::from(top.trim_end_matches('\n')),
+            workdir,
+            root: dir.to_path_buf(),
+            prefix,
+            git_dirs,
         })
+    }
+
+    /// 開いたディレクトリの外にあって、別に見張らないと変化に気づけない `.git`。
+    pub fn outside_git_dir(&self) -> Option<&Path> {
+        // 作業ツリー専用のものは、共有のものの中にある。
+        self.git_dirs
+            .last()
+            .map(PathBuf::as_path)
+            .filter(|dir| !dir.starts_with(&self.root))
+    }
+
+    /// 開いたディレクトリの中の `path` の、リポジトリの最上位からの相対パス。
+    pub fn repo_path(&self, path: &Path) -> Option<String> {
+        let relative = path.strip_prefix(&self.root).ok()?;
+        let path = format!("{}{}", self.prefix, relative.to_string_lossy());
+        Some(path.trim_end_matches('/').to_owned())
+    }
+
+    /// `path` が変わったときに読み直すべき範囲。何にも影響しなければ `None`。
+    pub fn reload_for(&self, path: &Path, status: &TreeStatus) -> Option<Reload> {
+        if let Some(inside) = self
+            .git_dirs
+            .iter()
+            .find_map(|dir| path.strip_prefix(dir).ok())
+        {
+            return reload_for_git_file(inside);
+        }
+        let path = self.repo_path(path)?;
+        (!status.is_ignored(&path)).then_some(Reload::Changes)
+    }
+
+    /// コミットしていない変更と、無視しているパスを読む。
+    pub fn changes(&self) -> Result<WorkingChanges> {
+        Ok(status::parse_status(&self.run([
+            // 読むだけなので、ほかの `git` の邪魔になるロックを取らない。
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            // 無視しているディレクトリは、中を見ずに 1 件で出る。
+            "--ignored=matching",
+            "--find-renames",
+        ])?))
     }
 
     /// HEAD・ブランチ・タグ・リモートと、新しい方から `log_limit` 件のコミットを読む。
@@ -160,15 +257,7 @@ impl Repository {
         };
         let truncated = commits.len() > log_limit;
         commits.truncate(log_limit);
-        let changes = status::parse_status(&self.run([
-            // 読むだけなので、ほかの `git` の邪魔になるロックを取らない。
-            "--no-optional-locks",
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--untracked-files=all",
-            "--find-renames",
-        ])?);
+        let changes = self.changes()?;
         Ok(Snapshot {
             head,
             refs,
@@ -224,6 +313,37 @@ impl Repository {
         Ok(details)
     }
 
+    /// 今のブランチで `target` を変えたコミットを、新しい方から `limit` 件読む。ファイルなら、
+    /// 名前を変える前までさかのぼる。
+    pub fn path_history(&self, target: &HistoryTarget, limit: usize) -> Result<PathHistory> {
+        // コミットがまだなければ、読む履歴もない。
+        if self.head()?.oid().is_none() {
+            return Ok(PathHistory::default());
+        }
+        // 1 件多く読んで、上限の先にまだあるかを知る。
+        let count = format!("--max-count={}", limit + 1);
+        let mut args = vec![
+            // パスに含まれる `*` などを、パターンとして読ませない。
+            "--literal-pathspecs",
+            "log",
+            "-z",
+            "--name-status",
+            "--no-ext-diff",
+            "--diff-merges=first-parent",
+            // 利用者が `log.showRoot` を切っていても、最初のコミットの変更を出す。
+            "--root",
+            &count,
+            log::HISTORY_FORMAT,
+            DATE_FORMAT,
+        ];
+        // `--follow` は、1 つのファイルにしか使えない。
+        if !target.is_dir() {
+            args.push("--follow");
+        }
+        args.extend(["HEAD", "--", target.path()]);
+        Ok(PathHistory::parse(&self.run(args)?, limit))
+    }
+
     /// `comparison` のパッチ。違いがなければ空。
     pub fn patch(&self, comparison: &Comparison) -> Result<String> {
         let file = comparison.file();
@@ -271,6 +391,33 @@ impl Repository {
         self.run(operation.args())
     }
 
+    /// `path`（最上位からの相対パス）を無視するよう、最上位の `.gitignore` に書き足す。
+    pub fn ignore(&self, path: &str, is_dir: bool) -> Result<()> {
+        // `git` はディレクトリへのリンクをファイルとして扱うので、`/` を付けると一致しない。
+        let is_dir = is_dir && !self.workdir.join(path).is_symlink();
+        // 名前の形も、`git` が比べる形に揃える。
+        let pattern = ignore_pattern(&tree_status::compose(path), is_dir)
+            .ok_or_else(|| GitError::new("改行を含む名前は .gitignore に書けません"))?;
+        let file = self.workdir.join(".gitignore");
+        let failed = |error: std::io::Error| GitError::new(error.to_string());
+        let current = match std::fs::read(&file) {
+            Ok(current) => current,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(failed(error)),
+        };
+        // 最後の行が改行で終わっていなければ、その行につながらないようにする。
+        let separator = match current.last() {
+            None | Some(b'\n') => "",
+            Some(_) => "\n",
+        };
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&file)
+            .and_then(|mut file| file.write_all(format!("{separator}{pattern}\n").as_bytes()))
+            .map_err(failed)
+    }
+
     /// `git` を実行して標準出力を返す。失敗したら標準エラーの文をエラーにする。
     fn run<I, S>(&self, args: I) -> Result<String>
     where
@@ -287,6 +434,42 @@ impl Repository {
         S: AsRef<OsStr>,
     {
         self.run(args).ok()
+    }
+}
+
+/// `path` だけに一致する `.gitignore` の行。書けない名前なら `None`。
+fn ignore_pattern(path: &str, is_dir: bool) -> Option<String> {
+    if path.contains(['\n', '\r']) {
+        return None;
+    }
+    let mut pattern = String::from("/");
+    for character in path.chars() {
+        // 末尾の空白は読み飛ばされ、ほかはパターンとして読まれる。
+        if matches!(character, '*' | '?' | '[' | '\\' | ' ') {
+            pattern.push('\\');
+        }
+        pattern.push(character);
+    }
+    if is_dir {
+        pattern.push('/');
+    }
+    Some(pattern)
+}
+
+/// `.git` の中の `path` が変わったときに読み直すべき範囲。オブジェクトやロックのように、
+/// 書かれるたびに読み直しても得るもののないファイルは `None`。
+fn reload_for_git_file(path: &Path) -> Option<Reload> {
+    if path
+        .extension()
+        .is_some_and(|extension| extension == "lock")
+    {
+        return None;
+    }
+    let first = path.components().next()?.as_os_str().to_str()?;
+    match first {
+        "HEAD" | "packed-refs" | "refs" | "reftable" | "config" => Some(Reload::All),
+        "index" | "info" | "MERGE_HEAD" => Some(Reload::Changes),
+        _ => None,
     }
 }
 
@@ -404,8 +587,8 @@ mod tests {
 
     use super::test_repo::{commit, git, init};
     use super::{
-        ChangeKind, Comparison, Head, MAX_PATCH_BYTES, Operation, RefKind, Repository, Revisions,
-        repository_name,
+        ChangeKind, Comparison, Head, HistoryTarget, MAX_PATCH_BYTES, Operation, PathHistory,
+        RefKind, Reload, Repository, Revisions, repository_name,
     };
 
     /// コミットしていない変更のうち、`path` の比較。
@@ -904,5 +1087,590 @@ mod tests {
         assert_eq!(repository_name("https://host/"), Some("host"));
         assert_eq!(repository_name(""), None);
         assert_eq!(repository_name("https://host/.."), None);
+    }
+
+    // ---- ファイルツリー向けの、パス・読み直し・無視・ステージ ----
+
+    /// `sub` を開いたプロジェクトとして見つけたリポジトリ。
+    fn discover_sub(dir: &Path) -> Repository {
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        Repository::discover(&dir.join("sub")).unwrap()
+    }
+
+    /// `changes()` の、種類とパスの組。
+    fn listed(files: &[super::ChangedFile]) -> Vec<(ChangeKind, String)> {
+        files
+            .iter()
+            .map(|file| (file.kind(), file.path().to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn repo_path_is_relative_to_the_top_even_when_a_subdirectory_is_open() {
+        let dir = init();
+        let repo = discover_sub(dir.path());
+        let sub = dir.path().join("sub");
+
+        assert_eq!(repo.repo_path(&sub), Some("sub".to_owned()));
+        assert_eq!(
+            repo.repo_path(&sub.join("a/b.txt")),
+            Some("sub/a/b.txt".to_owned())
+        );
+        assert_eq!(repo.repo_path(&dir.path().join("README.md")), None);
+    }
+
+    #[test]
+    fn reload_for_depends_on_what_changed() {
+        let dir = init();
+        write(dir.path(), ".gitignore", "target/\n");
+        std::fs::create_dir(dir.path().join("target")).unwrap();
+        write(dir.path(), "target/app", "");
+        let repo = Repository::discover(dir.path()).unwrap();
+        let status = repo.snapshot(10).unwrap().tree_status();
+
+        for (path, expected) in [
+            ("README.md", Some(Reload::Changes)),
+            ("new/file", Some(Reload::Changes)),
+            (".gitignore", Some(Reload::Changes)),
+            ("target", None),
+            ("target/app", None),
+            ("target/added", None),
+            (".git/index", Some(Reload::Changes)),
+            (".git/info/exclude", Some(Reload::Changes)),
+            (".git/MERGE_HEAD", Some(Reload::Changes)),
+            (".git/HEAD", Some(Reload::All)),
+            (".git/refs/heads/topic", Some(Reload::All)),
+            (".git/packed-refs", Some(Reload::All)),
+            (".git/config", Some(Reload::All)),
+            (".git/objects/ab/cdef", None),
+            (".git/logs/HEAD", None),
+            (".git/index.lock", None),
+            (".git/refs/heads/topic.lock", None),
+            (".git", None),
+        ] {
+            assert_eq!(
+                repo.reload_for(&dir.path().join(path), &status),
+                expected,
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_git_dir_above_the_open_directory_needs_its_own_watcher() {
+        let dir = init();
+        let top = Repository::discover(dir.path()).unwrap();
+        let sub = discover_sub(dir.path());
+
+        assert_eq!(top.outside_git_dir(), None);
+        let outside = sub.outside_git_dir().expect("outside .git");
+        assert_eq!(
+            outside.canonicalize().unwrap(),
+            dir.path().join(".git").canonicalize().unwrap()
+        );
+        assert_eq!(
+            sub.reload_for(&outside.join("index"), &super::TreeStatus::default()),
+            Some(Reload::Changes)
+        );
+    }
+
+    #[test]
+    fn a_linked_work_tree_watches_the_shared_git_dir_and_reads_its_own_index() {
+        let dir = init();
+        let parent = tempfile::tempdir().unwrap();
+        let linked = parent.path().join("linked");
+        git(
+            dir.path(),
+            &["worktree", "add", "-q", linked.to_str().unwrap()],
+        );
+        let repo = Repository::discover(&linked).unwrap();
+        let status = super::TreeStatus::default();
+
+        let shared = repo.outside_git_dir().expect("outside .git").to_path_buf();
+
+        assert_eq!(
+            shared.canonicalize().unwrap(),
+            dir.path().join(".git").canonicalize().unwrap()
+        );
+        // 専用のディレクトリの index と、共有のブランチの両方に気づく。
+        let own = shared.join("worktrees/linked/index");
+        assert_eq!(repo.reload_for(&own, &status), Some(Reload::Changes));
+        let branch = shared.join("refs/heads/linked");
+        assert_eq!(repo.reload_for(&branch, &status), Some(Reload::All));
+    }
+
+    #[test]
+    fn ignore_makes_git_ignore_exactly_the_given_path() {
+        let dir = init();
+        // 改行で終わっていない、すでにある .gitignore。
+        write(dir.path(), ".gitignore", "*.log");
+        std::fs::create_dir(dir.path().join("out")).unwrap();
+        let names = [
+            "a*.txt",
+            "q?.txt",
+            "[x].txt",
+            "back\\slash",
+            "with space",
+            "trailing ",
+            "#hash",
+            "!bang",
+        ];
+        // パターンとして読まれていれば、一緒に無視されてしまう名前。
+        let others = ["ab.txt", "qx.txt", "x.txt"];
+        for name in names.iter().chain(&others) {
+            write(dir.path(), name, "");
+        }
+        write(dir.path(), "out/file", "");
+        write(dir.path(), "kept.log", "");
+        let repo = Repository::discover(dir.path()).unwrap();
+
+        for name in names {
+            repo.ignore(name, false).unwrap();
+        }
+        repo.ignore("out", true).unwrap();
+
+        let changes = repo.changes().unwrap();
+        for name in names.iter().copied().chain(["out/", "kept.log"]) {
+            assert!(
+                changes.ignored().iter().any(|path| path == name),
+                "{name:?}: {:?}",
+                changes.ignored()
+            );
+        }
+        for other in others {
+            assert!(changes.unstaged_file(other).is_some(), "{other}");
+        }
+    }
+
+    #[test]
+    fn ignore_creates_the_top_gitignore_and_rejects_line_breaks() {
+        let dir = init();
+        let repo = discover_sub(dir.path());
+
+        repo.ignore("sub/a.tmp", false).unwrap();
+        assert!(repo.ignore("sub/a\nb", false).is_err());
+
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(".gitignore")).unwrap(),
+            "/sub/a.tmp\n"
+        );
+    }
+
+    #[test]
+    fn ignore_works_for_a_decomposed_japanese_name() {
+        let dir = init();
+        let name = "\u{304b}\u{3099}.txt";
+        write(dir.path(), name, "");
+        let repo = Repository::discover(dir.path()).unwrap();
+
+        repo.ignore(&repo.repo_path(&dir.path().join(name)).unwrap(), false)
+            .unwrap();
+
+        assert_eq!(
+            listed(repo.changes().unwrap().unstaged()).len(),
+            1,
+            ".gitignore だけ"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ignore_works_for_a_link_to_a_directory() {
+        let dir = init();
+        std::fs::create_dir(dir.path().join("real")).unwrap();
+        std::os::unix::fs::symlink("real", dir.path().join("link")).unwrap();
+        let repo = Repository::discover(dir.path()).unwrap();
+
+        // ファイルツリーは、ディレクトリへのリンクをディレクトリとして渡す。
+        repo.ignore("link", true).unwrap();
+
+        assert!(repo.changes().unwrap().unstaged_file("link").is_none());
+    }
+
+    #[test]
+    fn staging_and_unstaging_take_a_path_literally() {
+        let dir = init();
+        write(dir.path(), "a*.txt", "");
+        write(dir.path(), "ab.txt", "");
+        let repo = Repository::discover(dir.path()).unwrap();
+
+        repo.run_operation(&Operation::Stage {
+            paths: vec!["a*.txt".into()],
+        })
+        .unwrap();
+        assert_eq!(
+            listed(repo.changes().unwrap().staged()),
+            [(ChangeKind::Added, "a*.txt".to_owned())]
+        );
+
+        git(dir.path(), &["add", "ab.txt"]);
+        repo.run_operation(&Operation::Unstage {
+            paths: vec!["a*.txt".into()],
+        })
+        .unwrap();
+        assert_eq!(
+            listed(repo.changes().unwrap().staged()),
+            [(ChangeKind::Added, "ab.txt".to_owned())]
+        );
+    }
+
+    #[test]
+    fn unstaging_a_rename_with_both_paths_restores_the_index() {
+        let dir = init();
+        git(dir.path(), &["mv", "README.md", "NEW.md"]);
+        let repo = Repository::discover(dir.path()).unwrap();
+
+        repo.run_operation(&Operation::Unstage {
+            paths: vec!["NEW.md".into(), "README.md".into()],
+        })
+        .unwrap();
+
+        let changes = repo.changes().unwrap();
+        assert_eq!(listed(changes.staged()), []);
+        // 作業ツリーは名前を変えたまま。
+        assert!(dir.path().join("NEW.md").is_file());
+        assert!(!dir.path().join("README.md").exists());
+    }
+
+    #[test]
+    fn unstaging_works_before_the_first_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-q", "-b", "main"]);
+        write(dir.path(), "a.txt", "a");
+        git(dir.path(), &["add", "a.txt"]);
+        let repo = Repository::discover(dir.path()).unwrap();
+
+        repo.run_operation(&Operation::Unstage {
+            paths: vec!["a.txt".into()],
+        })
+        .unwrap();
+
+        let changes = repo.changes().unwrap();
+        assert_eq!(listed(changes.staged()), []);
+        assert_eq!(
+            listed(changes.unstaged()),
+            [(ChangeKind::Untracked, "a.txt".to_owned())]
+        );
+    }
+
+    #[test]
+    fn discarding_returns_to_the_index_and_keeps_untracked_files() {
+        let dir = init();
+        std::fs::create_dir(dir.path().join("d")).unwrap();
+        commit(dir.path(), "d/a.txt", "committed");
+        write(dir.path(), "d/a.txt", "staged\n");
+        git(dir.path(), &["add", "d/a.txt"]);
+        write(dir.path(), "d/a.txt", "work\n");
+        write(dir.path(), "d/new.txt", "new\n");
+        write(dir.path(), "README.md", "outside\n");
+        let repo = Repository::discover(dir.path()).unwrap();
+
+        repo.run_operation(&Operation::Discard {
+            paths: vec!["d".into()],
+        })
+        .unwrap();
+
+        let read = |file: &str| std::fs::read_to_string(dir.path().join(file)).unwrap();
+        assert_eq!(read("d/a.txt"), "staged\n");
+        assert_eq!(read("d/new.txt"), "new\n");
+        assert_eq!(read("README.md"), "outside\n");
+    }
+
+    fn file_history(repo: &Repository, path: &str) -> PathHistory {
+        repo.path_history(&HistoryTarget::new(path, false), 100)
+            .unwrap()
+    }
+
+    fn subjects(history: &PathHistory) -> Vec<&str> {
+        history
+            .commits()
+            .iter()
+            .map(super::Commit::subject)
+            .collect()
+    }
+
+    /// 履歴の `ix` 番目のコミットで変わった、対象のファイル（種類・元のパス・パス）。
+    fn history_files(history: &PathHistory, ix: usize) -> Vec<(ChangeKind, Option<&str>, &str)> {
+        history
+            .files(history.commits()[ix].oid())
+            .iter()
+            .map(|file| (file.kind(), file.old_path(), file.path()))
+            .collect()
+    }
+
+    /// 履歴の `ix` 番目のコミットの、比較のパッチ。画面と同じく、最初の親と比べる。
+    fn history_patch(repo: &Repository, history: &PathHistory, ix: usize) -> String {
+        let commit = &history.commits()[ix];
+        let revisions = Revisions::Commit {
+            oid: commit.oid().to_owned(),
+            parent: commit.parents().first().cloned(),
+        };
+        let file = history.files(commit.oid())[0].clone();
+        repo.patch(&Comparison::new(revisions, file)).unwrap()
+    }
+
+    #[test]
+    fn path_history_lists_the_commits_that_changed_the_file_newest_first() {
+        let dir = init();
+        commit(dir.path(), "a.txt", "Add a");
+        commit(dir.path(), "b.txt", "Add b");
+        commit(dir.path(), "a.txt", "Change a");
+        let repo = Repository::discover(dir.path()).unwrap();
+
+        let history = file_history(&repo, "a.txt");
+
+        assert_eq!(subjects(&history), ["Change a", "Add a"]);
+        assert_eq!(
+            history_files(&history, 0),
+            [(ChangeKind::Modified, None, "a.txt")]
+        );
+        assert_eq!(
+            history_files(&history, 1),
+            [(ChangeKind::Added, None, "a.txt")]
+        );
+        assert_eq!(history.files("unknown"), []);
+        assert!(!history.truncated());
+    }
+
+    #[test]
+    fn path_history_follows_a_renamed_file_and_keeps_the_paths_of_that_time() {
+        let dir = init();
+        commit(dir.path(), "old.txt", "Add");
+        git(dir.path(), &["mv", "old.txt", "new.txt"]);
+        git(dir.path(), &["commit", "-q", "-m", "Rename"]);
+        commit(dir.path(), "new.txt", "Change");
+        let repo = Repository::discover(dir.path()).unwrap();
+
+        let history = file_history(&repo, "new.txt");
+
+        assert_eq!(subjects(&history), ["Change", "Rename", "Add"]);
+        assert_eq!(
+            history_files(&history, 1),
+            [(ChangeKind::Renamed, Some("old.txt"), "new.txt")]
+        );
+        assert_eq!(
+            history_files(&history, 2),
+            [(ChangeKind::Added, None, "old.txt")]
+        );
+        // 当時のパスのまま、比較のパッチが読める。
+        let renamed = history_patch(&repo, &history, 1);
+        assert!(has_line(&renamed, "rename from old.txt"), "{renamed}");
+        assert!(has_line(&renamed, "rename to new.txt"), "{renamed}");
+        let added = history_patch(&repo, &history, 2);
+        assert!(has_line(&added, "+++ b/old.txt"), "{added}");
+        assert!(has_line(&added, "+Add"), "{added}");
+    }
+
+    #[test]
+    fn path_history_of_a_directory_has_only_the_files_inside_it() {
+        let dir = init();
+        std::fs::create_dir(dir.path().join("d")).unwrap();
+        commit(dir.path(), "d/a.txt", "Add a");
+        commit(dir.path(), "outside.txt", "Outside");
+        // 名前がディレクトリ名で始まるだけのものは、中ではない。
+        commit(dir.path(), "d.txt", "Sibling");
+        write(dir.path(), "d/b.txt", "b\n");
+        write(dir.path(), "outside.txt", "changed\n");
+        git(dir.path(), &["add", "."]);
+        git(dir.path(), &["commit", "-q", "-m", "Both"]);
+        let repo = Repository::discover(dir.path()).unwrap();
+
+        let history = repo
+            .path_history(&HistoryTarget::new("d", true), 100)
+            .unwrap();
+
+        assert_eq!(subjects(&history), ["Both", "Add a"]);
+        assert_eq!(
+            history_files(&history, 0),
+            [(ChangeKind::Added, None, "d/b.txt")]
+        );
+        assert_eq!(
+            history_files(&history, 1),
+            [(ChangeKind::Added, None, "d/a.txt")]
+        );
+    }
+
+    #[test]
+    fn path_history_stops_at_the_limit_counting_only_matching_commits() {
+        let dir = init();
+        for message in ["First", "Second", "Third"] {
+            commit(dir.path(), "a.txt", message);
+            commit(dir.path(), "other.txt", &format!("Other {message}"));
+        }
+        let repo = Repository::discover(dir.path()).unwrap();
+        let target = HistoryTarget::new("a.txt", false);
+
+        let limited = repo.path_history(&target, 2).unwrap();
+        assert_eq!(subjects(&limited), ["Third", "Second"]);
+        assert!(limited.truncated());
+
+        let exact = repo.path_history(&target, 3).unwrap();
+        assert_eq!(subjects(&exact), ["Third", "Second", "First"]);
+        assert!(!exact.truncated());
+    }
+
+    #[test]
+    fn path_history_is_empty_without_a_commit_of_the_path() {
+        let empty = tempfile::tempdir().unwrap();
+        git(empty.path(), &["init", "-q", "-b", "main"]);
+        write(empty.path(), "a.txt", "a\n");
+        let repo = Repository::discover(empty.path()).unwrap();
+        assert_eq!(file_history(&repo, "a.txt"), PathHistory::default());
+
+        let dir = init();
+        write(dir.path(), "new.txt", "new\n");
+        let repo = Repository::discover(dir.path()).unwrap();
+        assert_eq!(file_history(&repo, "new.txt"), PathHistory::default());
+    }
+
+    #[test]
+    fn path_history_takes_the_name_literally() {
+        for name in ["a*.txt", "-n.txt", ":(top)x"] {
+            let dir = init();
+            commit(dir.path(), "ab.txt", "Other");
+            write(dir.path(), name, "target\n");
+            git(dir.path(), &["--literal-pathspecs", "add", "--", name]);
+            git(dir.path(), &["commit", "-q", "-m", "Target"]);
+            let repo = Repository::discover(dir.path()).unwrap();
+
+            let history = file_history(&repo, name);
+
+            assert_eq!(subjects(&history), ["Target"], "{name}");
+            assert_eq!(
+                history_files(&history, 0),
+                [(ChangeKind::Added, None, name)]
+            );
+        }
+    }
+
+    #[test]
+    fn path_history_reads_a_japanese_name() {
+        let dir = init();
+        std::fs::create_dir(dir.path().join("資料")).unwrap();
+        commit(dir.path(), "資料/使い方ガイド.txt", "追加する");
+        let repo = Repository::discover(dir.path()).unwrap();
+
+        let history = file_history(&repo, "資料/使い方ガイド.txt");
+
+        assert_eq!(subjects(&history), ["追加する"]);
+        assert_eq!(
+            history_files(&history, 0),
+            [(ChangeKind::Added, None, "資料/使い方ガイド.txt")]
+        );
+    }
+
+    #[test]
+    fn path_history_shows_a_resolved_merge_against_its_first_parent() {
+        let dir = init();
+        git(dir.path(), &["switch", "-q", "-c", "other"]);
+        commit(dir.path(), "README.md", "theirs");
+        git(dir.path(), &["switch", "-q", "main"]);
+        commit(dir.path(), "README.md", "ours");
+        let repo = Repository::discover(dir.path()).unwrap();
+        assert!(
+            repo.run_operation(&Operation::Merge {
+                rev: "other".into()
+            })
+            .is_err()
+        );
+        write(dir.path(), "README.md", "Initial commit\nours\ntheirs\n");
+        git(dir.path(), &["add", "README.md"]);
+        git(dir.path(), &["commit", "-q", "-m", "Merge"]);
+
+        let history = file_history(&repo, "README.md");
+
+        assert_eq!(history.commits()[0].subject(), "Merge");
+        assert!(history.commits()[0].is_merge());
+        assert_eq!(
+            history_files(&history, 0),
+            [(ChangeKind::Modified, None, "README.md")]
+        );
+        let mut rest = subjects(&history)[1..].to_vec();
+        rest.sort_unstable();
+        assert_eq!(rest, ["Initial commit", "ours", "theirs"]);
+        let patch = history_patch(&repo, &history, 0);
+        assert!(has_line(&patch, "+theirs"), "{patch}");
+        assert!(has_line(&patch, " ours"), "{patch}");
+    }
+
+    #[test]
+    fn path_history_works_when_a_subdirectory_is_open() {
+        let dir = init();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        commit(dir.path(), "sub/a.txt", "Add a");
+        let repo = discover_sub(dir.path());
+        let target = repo.repo_path(&dir.path().join("sub/a.txt")).unwrap();
+
+        let history = file_history(&repo, &target);
+
+        assert_eq!(subjects(&history), ["Add a"]);
+        let patch = history_patch(&repo, &history, 0);
+        assert!(has_line(&patch, "+Add a"), "{patch}");
+    }
+
+    #[test]
+    fn path_history_keeps_the_first_commit_whatever_the_users_log_settings_are() {
+        let root = tempfile::tempdir().unwrap();
+        git(root.path(), &["init", "-q", "-b", "main"]);
+        std::fs::create_dir(root.path().join("d")).unwrap();
+        write(root.path(), "d/a.txt", "a\n");
+        git(root.path(), &["add", "."]);
+        git(root.path(), &["commit", "-q", "-m", "Root"]);
+        git(root.path(), &["config", "log.showroot", "false"]);
+        let repo = Repository::discover(root.path()).unwrap();
+
+        for target in [
+            HistoryTarget::new("d/a.txt", false),
+            HistoryTarget::new("d", true),
+        ] {
+            let history = repo.path_history(&target, 10).unwrap();
+
+            assert_eq!(subjects(&history), ["Root"], "{target:?}");
+            assert_eq!(
+                history_files(&history, 0),
+                [(ChangeKind::Added, None, "d/a.txt")],
+                "{target:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn operations_on_several_paths_touch_exactly_those_paths() {
+        let dir = init();
+        for file in ["a*.txt", "ab.txt", "b.txt"] {
+            write(dir.path(), file, "1\n");
+        }
+        git(dir.path(), &["add", "."]);
+        git(dir.path(), &["commit", "-q", "-m", "Add"]);
+        for file in ["a*.txt", "ab.txt", "b.txt"] {
+            write(dir.path(), file, "2\n");
+        }
+        let repo = Repository::discover(dir.path()).unwrap();
+        let paths = vec!["a*.txt".to_owned(), "b.txt".to_owned()];
+        let staged = || listed(repo.changes().unwrap().staged());
+
+        repo.run_operation(&Operation::Stage {
+            paths: paths.clone(),
+        })
+        .unwrap();
+        assert_eq!(
+            staged(),
+            [
+                (ChangeKind::Modified, "a*.txt".to_owned()),
+                (ChangeKind::Modified, "b.txt".to_owned()),
+            ]
+        );
+
+        repo.run_operation(&Operation::Unstage {
+            paths: paths.clone(),
+        })
+        .unwrap();
+        assert_eq!(staged(), []);
+
+        repo.run_operation(&Operation::Discard { paths }).unwrap();
+        assert_eq!(
+            listed(repo.changes().unwrap().unstaged()),
+            [(ChangeKind::Modified, "ab.txt".to_owned())]
+        );
     }
 }

@@ -8,8 +8,12 @@ use std::sync::Arc;
 
 use gpui_kit::{AppContext as _, Context, EventEmitter, Task};
 
+use crate::file_watcher::FileChanges;
 use crate::git::graph::{self, GraphRow};
-use crate::git::{CommitDetails, Comparison, Operation, Ref, Repository, Snapshot};
+use crate::git::{
+    CommitDetails, Comparison, HistoryTarget, Operation, PathHistory, Ref, Reload, Repository,
+    Snapshot, TreeStatus, WorkingChanges,
+};
 
 /// 一度に読むコミットの数。続きは「さらに読み込む」で同じ数ずつ足す。
 pub const LOG_PAGE: usize = 1_000;
@@ -21,9 +25,10 @@ pub enum GitEvent {
 }
 
 /// 読み込んだ様子と、ログの各行のグラフ。
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Loaded {
     snapshot: Snapshot,
+    tree_status: TreeStatus,
     graph: Vec<GraphRow>,
     /// コミットを指すブランチ・タグの、`snapshot.refs()` での位置。
     refs_by_oid: HashMap<String, Vec<usize>>,
@@ -42,10 +47,24 @@ impl Loaded {
             refs_by_oid.entry(r.oid().to_owned()).or_default().push(ix);
         }
         Self {
+            tree_status: snapshot.tree_status(),
             snapshot,
             graph,
             refs_by_oid,
         }
+    }
+
+    /// コミットしていない変更だけを差し替えたもの。
+    fn with_changes(&self, changes: WorkingChanges) -> Self {
+        let mut loaded = self.clone();
+        loaded.snapshot.set_changes(changes);
+        loaded.tree_status = loaded.snapshot.tree_status();
+        loaded
+    }
+
+    /// ファイルツリーに出す、パスごとの状態。
+    pub fn tree_status(&self) -> &TreeStatus {
+        &self.tree_status
     }
 
     pub fn snapshot(&self) -> &Snapshot {
@@ -74,8 +93,8 @@ pub struct GitState {
     /// 読み込みに失敗したときの知らせ。
     load_error: Option<String>,
     loading: Option<Task<()>>,
-    /// 読み込み中に読み直しを頼まれた。終わったらもう一度読む。
-    reload_pending: bool,
+    /// 読み込み中に頼まれた読み直し。終わったらもう一度読む。
+    reload_pending: Option<Reload>,
     /// 実行中の操作の説明。操作は同時に 1 つだけ。
     running: Option<String>,
 }
@@ -90,11 +109,15 @@ impl GitState {
             log_limit: LOG_PAGE,
             load_error: None,
             loading: None,
-            reload_pending: false,
+            reload_pending: None,
             running: None,
         };
         state.refresh(cx);
         state
+    }
+
+    pub fn repository(&self) -> &Repository {
+        &self.repository
     }
 
     pub fn loaded(&self) -> &Arc<Loaded> {
@@ -115,15 +138,44 @@ impl GitState {
 
     /// リポジトリを読み直す。読み込み中なら、終わってからもう一度読む。
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.reload(Reload::All, cx);
+    }
+
+    /// ファイルの変更を受けて、影響する範囲だけを読み直す。
+    pub fn files_changed(&mut self, changes: &FileChanges, cx: &mut Context<Self>) {
+        let reload = if changes.needs_rescan() {
+            Some(Reload::All)
+        } else {
+            let status = self.loaded.tree_status();
+            changes
+                .paths()
+                .iter()
+                .filter_map(|path| self.repository.reload_for(path, status))
+                .max()
+        };
+        if let Some(reload) = reload {
+            self.reload(reload, cx);
+        }
+    }
+
+    fn reload(&mut self, reload: Reload, cx: &mut Context<Self>) {
         if self.loading.is_some() {
-            self.reload_pending = true;
+            self.reload_pending = self.reload_pending.max(Some(reload));
             return;
         }
         let repository = self.repository.clone();
         let limit = self.log_limit;
+        let current = self.loaded.clone();
         self.loading = Some(cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { repository.snapshot(limit).map(Loaded::new) })
+                .background_spawn(async move {
+                    match reload {
+                        Reload::All => repository.snapshot(limit).map(Loaded::new),
+                        Reload::Changes => repository
+                            .changes()
+                            .map(|changes| current.with_changes(changes)),
+                    }
+                })
                 .await;
             this.update(cx, |this, cx| {
                 this.loading = None;
@@ -134,8 +186,8 @@ impl GitState {
                     }
                     Err(error) => this.load_error = Some(error.to_string()),
                 }
-                if std::mem::take(&mut this.reload_pending) {
-                    this.refresh(cx);
+                if let Some(reload) = this.reload_pending.take() {
+                    this.reload(reload, cx);
                 }
                 cx.notify();
             })
@@ -166,19 +218,48 @@ impl GitState {
                 .await;
             this.update(cx, |this, cx| {
                 this.running = None;
-                cx.emit(match result {
-                    Ok(_) => GitEvent::Succeeded(operation.success_label()),
-                    Err(error) => GitEvent::Failed {
+                match result {
+                    Ok(_) => {
+                        if let Some(label) = operation.success_label() {
+                            cx.emit(GitEvent::Succeeded(label));
+                        }
+                    }
+                    Err(error) => cx.emit(GitEvent::Failed {
                         title: failure_title(&operation),
                         message: error.to_string(),
-                    },
-                });
+                    }),
+                }
                 this.refresh(cx);
             })
             .ok();
         })
         .detach();
         cx.notify();
+    }
+
+    /// `paths`（とディレクトリか）を無視するよう、リポジトリの最上位の `.gitignore` に書き足す。
+    pub fn ignore(&mut self, paths: Vec<(String, bool)>, cx: &mut Context<Self>) {
+        let repository = self.repository.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    paths
+                        .iter()
+                        .try_for_each(|(path, is_dir)| repository.ignore(path, *is_dir))
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if let Err(error) = result {
+                    cx.emit(GitEvent::Failed {
+                        title: ".gitignore に書き足せませんでした".to_owned(),
+                        message: error.to_string(),
+                    });
+                }
+                this.reload(Reload::Changes, cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// コミット `oid` の詳細をバックグラウンドで読む。
@@ -189,6 +270,17 @@ impl GitState {
     ) -> Task<crate::git::Result<CommitDetails>> {
         let repository = self.repository.clone();
         cx.background_spawn(async move { repository.commit_details(&oid) })
+    }
+
+    /// `target` の履歴を、新しい方から `limit` 件、バックグラウンドで読む。
+    pub fn path_history(
+        &self,
+        target: HistoryTarget,
+        limit: usize,
+        cx: &mut Context<Self>,
+    ) -> Task<crate::git::Result<PathHistory>> {
+        let repository = self.repository.clone();
+        cx.background_spawn(async move { repository.path_history(&target, limit) })
     }
 
     /// `comparison` のパッチをバックグラウンドで読む。
@@ -216,8 +308,9 @@ mod tests {
     use gpui_kit::{AppContext as _, Entity, TestAppContext};
 
     use super::{GitEvent, GitState, failure_title};
+    use crate::file_watcher::FileChanges;
     use crate::git::test_repo::{commit, init};
-    use crate::git::{Head, Operation, Repository};
+    use crate::git::{Head, Operation, Repository, Stage};
 
     fn open(cx: &mut TestAppContext, dir: &std::path::Path) -> Entity<GitState> {
         let repository = Repository::discover(dir).unwrap();
@@ -302,5 +395,65 @@ mod tests {
     #[test]
     fn failure_titles_read_naturally() {
         assert_eq!(failure_title(&Operation::Pull), "プルできませんでした");
+    }
+
+    /// `files_changed` を呼び、読み直しを始めたかを返して、終わらせる。
+    fn change(cx: &mut TestAppContext, state: &Entity<GitState>, path: &std::path::Path) -> bool {
+        let changes = FileChanges::of([path.to_path_buf()]);
+        let reading = state.update(cx, |state, cx| {
+            state.files_changed(&changes, cx);
+            state.is_loading()
+        });
+        cx.run_until_parked();
+        reading
+    }
+
+    #[gpui_kit::test]
+    fn changed_files_update_the_status_but_ignored_ones_read_nothing(cx: &mut TestAppContext) {
+        let dir = init();
+        std::fs::write(dir.path().join(".gitignore"), "*.log\n").unwrap();
+        std::fs::write(dir.path().join("a.log"), "").unwrap();
+        let state = open(cx, dir.path());
+        let stage_of = |cx: &mut TestAppContext, path: &str| {
+            cx.read(|cx| {
+                let status = state.read(cx).loaded().tree_status().get(path);
+                status.map(crate::git::PathStatus::stage)
+            })
+        };
+        assert_eq!(stage_of(cx, "README.md"), None);
+
+        assert!(!change(cx, &state, &dir.path().join("a.log")));
+
+        std::fs::write(dir.path().join("README.md"), "changed\n").unwrap();
+        assert!(change(cx, &state, &dir.path().join("README.md")));
+        assert_eq!(stage_of(cx, "README.md"), Some(Stage::Unstaged));
+
+        crate::git::test_repo::git(dir.path(), &["add", "README.md"]);
+        assert!(change(cx, &state, &dir.path().join(".git/index")));
+        assert_eq!(stage_of(cx, "README.md"), Some(Stage::Staged));
+        cx.read(|cx| assert_eq!(state.read(cx).loaded().snapshot().commits().len(), 1));
+    }
+
+    #[gpui_kit::test]
+    fn ignoring_several_paths_ignores_all_of_them(cx: &mut TestAppContext) {
+        let dir = init();
+        std::fs::write(dir.path().join("a.log"), "").unwrap();
+        std::fs::create_dir(dir.path().join("out")).unwrap();
+        std::fs::write(dir.path().join("out/b.txt"), "").unwrap();
+        std::fs::write(dir.path().join("keep.txt"), "").unwrap();
+        let state = open(cx, dir.path());
+
+        state.update(cx, |state, cx| {
+            state.ignore(vec![("a.log".into(), false), ("out".into(), true)], cx);
+        });
+        cx.run_until_parked();
+
+        cx.read(|cx| {
+            let status = state.read(cx).loaded().tree_status();
+            let stage_of = |path| status.get(path).map(crate::git::PathStatus::stage);
+            assert_eq!(stage_of("a.log"), Some(Stage::Ignored));
+            assert_eq!(stage_of("out/b.txt"), Some(Stage::Ignored));
+            assert_eq!(stage_of("keep.txt"), Some(Stage::Untracked));
+        });
     }
 }

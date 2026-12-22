@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## プロジェクトの現状と目標
 
-- 現状: `gpui-kit`（GPUI と UI コンポーネント集 `gpui-component` をまとめたクレート）で作った、JetBrains 系 IDE に倣う画面がある。起動するとウェルカム画面（プロジェクトを開く・Git でクローンする入口と最近のプロジェクト）が出て、プロジェクトを開くと画面の骨組み（タイトルバー、左右のアイコンストリップ、左・中央・右のペイン、下パネル）のウィンドウになる。ツールウィンドウのうち中身があるのはプロジェクトのファイルツリーと Git（ブランチのツリー・グラフ付きのログ・コミットの詳細・コミットしていない変更の一覧）で、ほかはサンプル。タイトルバーには現在のブランチと、そのメニュー（プル・プッシュ・ブランチの操作など）を出す。中央のペインはタブで開くエディタ（ハイライト・保存、言語サーバーによる診断・補完・ホバー・定義へ移動）と、ファイルの新旧の比較。下パネルのターミナルもタブで開く。言語サーバーは rust-analyzer、TypeScript 7 の `tsc --lsp`、vtsls（TypeScript 6 以前）、HTML・CSS・JSON（vscode-langservers-extracted）、Phpactor。信頼していないプロジェクトは制限モードで開く。Rust edition 2024。
+- 現状: `gpui-kit`（GPUI と UI コンポーネント集 `gpui-component` をまとめたクレート）で作った、JetBrains 系 IDE に倣う画面がある。起動するとウェルカム画面（プロジェクトを開く・Git でクローンする入口と最近のプロジェクト）が出て、プロジェクトを開くと画面の骨組み（タイトルバー、左右のアイコンストリップ、左・中央・右のペイン、下パネル）のウィンドウになる。ツールウィンドウのうち中身があるのはプロジェクトのファイルツリー（Git の状態の表示・ファイルの作成や移動などの操作を含む）と Git（ブランチのツリー・グラフ付きのログ・コミットの詳細・コミットしていない変更の一覧・ファイルごとの履歴）で、ほかはサンプル。タイトルバーには現在のブランチと、そのメニュー（プル・プッシュ・ブランチの操作など）を出す。中央のペインはタブで開くエディタ（ハイライト・保存、言語サーバーによる診断・補完・ホバー・定義へ移動）と、ファイルの新旧の比較。下パネルのターミナルもタブで開く。言語サーバーは rust-analyzer、TypeScript 7 の `tsc --lsp`、vtsls（TypeScript 6 以前）、HTML・CSS・JSON（vscode-langservers-extracted）、Phpactor。信頼していないプロジェクトは制限モードで開く。Rust edition 2024。
 - 目標: GPUI ベースの超軽量 IDE。予定している主要機能は次の 3 つ。
   - ファイルツリー
   - Git ツリー（変更ファイル・ステータスの表示）
@@ -27,8 +27,8 @@ cargo fmt                   # 整形
 - macOS でビルドするには、Xcode 本体と Metal Toolchain（`xcodebuild -downloadComponent MetalToolchain`）が要る。GPUI がビルド時に Metal のシェーダーをコンパイルするため。
 - ビルドには Zig 0.17 も要る。ターミナルの `libghostty-vt` が Ghostty の libghostty-vt をビルドして静的に組み込むため。crates.io の版は Zig 0.15 を求めるので、上流のコミットに `rev` で固定している。上げるときは、その版が求める Zig を確かめる。
 - GPUI は `gpui-kit` 経由でだけ使う（`gpui`・`gpui_platform` を直接依存に加えず、`gpui_kit::*` から import する）。`gpui-kit` は既定フィーチャーを切り、`gpui-pre`・`component`・`assets` だけを有効にしている。`x11`・`web-threads` は Linux・wasm 向けなので入れていない。
-- 起動時は `gpui_kit::application().with_assets(assets::Assets).with_quit_mode(QuitMode::Explicit)` → `gpui_kit::init` → `set_locale("ja")`（部品の文言を日本語にする） → `file_tree::init` → `editor_tabs::init` → `terminal::init` → `terminal_tabs::init` → `git_log::init` → `RecentProjectsStore::init` → `TrustStore::init` → `WindowStateStore::init` → `windows::init` の順に呼び、最後に `windows::open_welcome` か `windows::open_project` でウィンドウを開く。アセットがないとアイコンが描かれない。
-- テストは `test-support` を足した `gpui-kit` の dev-dependency で書く。dev-dependency のバージョンとフィーチャーは、通常の依存と揃える。テストでは `RecentProjectsStore::init_with_file`・`TrustStore::init_with_file`・`WindowStateStore::init_with_file` を使い、利用者のデータディレクトリに書かない。プロジェクトのウィンドウを操作するテストは、開く前にそのディレクトリを信頼しておく（信頼の確認ダイアログがアクションを受けてしまう）。シェルを動かすテストは `/bin/sh` を起動し（利用者のシェルの設定を読まない）、PTY を読むスレッドから起こされるので、最初に `allow_parking` を呼ぶ。Git のテストは `git::test_repo` で一時ディレクトリにリポジトリを作る（利用者の Git の設定を読まない）。
+- 起動時は `gpui_kit::application().with_assets(assets::Assets).with_quit_mode(QuitMode::Explicit)` → `gpui_kit::init` → `set_locale("ja")`（部品の文言を日本語にする） → `file_watcher::init` → `file_tree::init` → `editor_tabs::init` → `terminal::init` → `terminal_tabs::init` → `git_log::init` → `RecentProjectsStore::init` → `TrustStore::init` → `WindowStateStore::init` → `windows::init` の順に呼び、最後に `windows::open_welcome` か `windows::open_project` でウィンドウを開く。アセットがないとアイコンが描かれない。
+- テストは `test-support` を足した `gpui-kit` の dev-dependency で書く。dev-dependency のバージョンとフィーチャーは、通常の依存と揃える。テストでは `RecentProjectsStore::init_with_file`・`TrustStore::init_with_file`・`WindowStateStore::init_with_file` を使い、利用者のデータディレクトリに書かない。プロジェクトのウィンドウを操作するテストは、開く前にそのディレクトリを信頼しておく（信頼の確認ダイアログがアクションを受けてしまう）。シェルを動かすテストは `/bin/sh` を起動し（利用者のシェルの設定を読まない）、PTY を読むスレッドから起こされるので、最初に `allow_parking` を呼ぶ。ファイルの見張りも別のスレッドから届くので、`file_watcher::init` を呼ばなければ動かない。見張りそのものを確かめるテストだけが、`allow_parking` とあわせて呼ぶ（ほかは `files_changed` に `FileChanges::of` を渡す）。ゴミ箱への移動は利用者のゴミ箱に入るので、テストで実行しない（作成・コピーの取り消しもゴミ箱に移す）。Git のテストは `git::test_repo` で一時ディレクトリにリポジトリを作る（利用者の Git の設定を読まない）。
 - 起動中のアプリを操作・撮影するときは、`driver` フィーチャーを付けて gpui-kit の driver を使う（`GPUI_KIT_DRIVER=stdin cargo run --features driver < 手順のファイル`）。driver の `drag` コマンドではペインの境界がつかめないので、境界は `move`・`down`・`move`・`up` に分けて動かす。
 - release のビルドは `strip`・fat LTO にしている（バイナリの大きさのため）。
 - アプリのアイコンは `macos/app-icon.svg` だけを正とし、`.icns` はリポジトリに置かない（`macos/bundle.sh` が macOS 標準の `sips`・`iconutil` で毎回作る）。アプリにアイコンが付くのはバンドルから起動したときだけで、`cargo run` では付かない。
@@ -69,6 +69,7 @@ cargo fmt                   # 整形
 - ペインの開閉とリサイズは自前の状態と単独の `resize_handle` で行う。`ResizablePanelGroup` の `visible(false)` は、最初の描画で隠れていたパネルの既定サイズを捨てるので使わない。
 - エディタは `src/editor_tabs.rs` の `EditorTabs`（中央のペイン）。gpui-component の `Editor`・`EditorState` を使い、ファイルツリーの `FileTreeEvent::Open` で開く。
   - ファイルの読み書きと言語の判定は `src/document.rs`。8 MB を超えるもの・バイナリ・UTF-8 でないものは開かない（保存すると壊れるため）。
+  - ディスクで変わったファイルは、未保存の変更がなければ読み直し、あれば書き換えずに知らせる（`files_changed`）。自分の保存とは中身の指紋で見分け、`disk_turn` で古い読み込みの結果を捨てる。
   - ハイライトする言語は `Cargo.toml` の `tree-sitter-*` フィーチャーで組み込む（1 つごとにバイナリが増える）。足したら `document::language_for` にも足す。
   - 未保存の変更があるまま、タブ・プロジェクトのウィンドウ・アプリを閉じるときは、`src/unsaved_dialog.rs` で保存するかを確かめる。アプリの終了は、`windows.rs` が持つ各ウィンドウの `Workbench` に尋ねる。
 - 言語サーバーは `src/lsp.rs` の `LanguageServers`（プロジェクトごとのエンティティ。信頼したときだけ `Workbench` が作る）。
@@ -86,21 +87,32 @@ cargo fmt                   # 整形
   - 打った文字は入力の受け口（`EntityInputHandler`）から受ける（IME で日本語を打てるように）。`key_down` で符号化するのは、特殊なキーと Ctrl の組み合わせだけ（`terminal/keys.rs`）。macOS の Option は Meta として扱わない（JIS の `¥`・`\` などを打つため）。
   - PTY は Unix の仕組みで開くので、Windows には対応していない（ビルドも通らない）。
 - ツールウィンドウは `workbench/tool_window.rs` の `ToolWindow` に列挙し、中身は `Workbench::render_tool_content` で振り分ける。機能を実装するときは、そのバリアントのサンプル（`render_sample`）を置き換える。
+- ファイルの変更は `src/file_watcher.rs` の `FileWatcher`（`notify`）が見張り、まとめて `FileChanges` で知らせる。`Workbench` が受けて、ファイルツリー・エディタ・`GitState` の `files_changed` に渡す。見張るだけなので制限モードでも動かす。
+  - 変更が大量でもメモリが増えないよう、覚えるパスに上限を置く。超えたら `needs_rescan` になるので、受ける側は必ず両方に対応する。
+  - `.git` がプロジェクトの外にある（サブディレクトリを開いた・`git worktree`）ときは、`.git` を別に見張る。
 - `src/file_tree.rs` の `FileTree` がファイルツリー。巨大なディレクトリ（`node_modules` など）でもリソースを食わないよう、次を崩さない。
   - ディレクトリは展開したときに直下の 1 階層だけを、バックグラウンドで読む（`file_tree/listing.rs`）。再帰的に走査しない。エントリの種類は readdir の結果で決め、stat するのはシンボリックリンクだけにする。
   - 1 つのディレクトリから持つエントリは `ENTRY_LIMIT` 件まで。超えた分は件数だけを数えて行に出す。
   - 行のモデル（`file_tree/rows.rs`）は見えている行だけを持つ。折りたたんだディレクトリの子は捨て、次に展開したときに読み直す。
   - 行は `uniform_list` で、画面に入っている分だけを描く。
+  - 変更を受けて読み直すのは、開いているディレクトリだけ。同じディレクトリを並べて読まない（`load`）。
+- ファイルツリーの操作は、キーと右クリックメニュー（`file_tree/menu.rs`）のどちらも、選んでいる行（複数を選べる）へのアクション（`file_tree/actions.rs`）にする。ディスクの操作は `src/file_ops.rs` が持ち、すでにあるものを上書きしない。開いているタブは `FileTreeEvent` の `Renamed`・`Removed` で追従する。
+  - 選択（`VisibleRows`）は、1 つを対象にする操作が効く中心の行と、複数を選んだときのパスの集まりで持つ。読み直しや折りたたみで、利用者の選んでいない行を選択に混ぜない（まとめて消す操作の対象になる）。
+  - 取り消しとやり直し（`file_tree/undo.rs`）は、`FileOperation::reverse` の逆向きのファイル操作として行う。作成とコピーの取り消しはゴミ箱への移動にし、中身を失わせない。操作を足したら `reverse` も決める。
+  - メニューの項目が約 20 を超えると、部品がスクロール表示に切り替えて途中で切れる。増やすときはサブメニューにまとめる。
+- ツリーの Git の状態（`git/tree_status.rs`）は、色（`file_tree/status_color.rs`）・記号・読み上げの説明で出し、色だけに頼らない。色は両方のテーマの行の背景（通常・ホバー・選択）に対して 4.5:1 以上を保つ（テストで確かめている）。テーマの `success` などは塗りの色なので、文字に使わない。
+  - `git` とディレクトリの一覧では日本語の名前の正規化（NFC・NFD）が違うことがあるので、パスは `compose` で揃えてから比べる。
 - Git は、ライブラリ（libgit2・gitoxide）を埋め込まずに利用者の `git` コマンドを呼ぶ（`src/git.rs`。バイナリを増やさず、SSH・認証ヘルパー・`~/.gitconfig` もそのまま効く）。
   - `git` を呼ぶのは `git` モジュールだけで、子プロセスを待つのでバックグラウンドで呼ぶ。出力の解析（`git/refs.rs`・`git/log.rs`）、操作の引数（`git/operation.rs`）、グラフのレーン割り当て（`git/graph.rs`）は純粋な関数として単体テストする。
   - 利用者が入れた名前・リビジョンは `--` の後か、オプションと取り違えない位置に置く。`GIT_TERMINAL_PROMPT=0`・`GIT_EDITOR=true` で、端末の入力やエディタを待って止まらないようにする。
-  - プロジェクトごとの状態は `src/git_state.rs` の `GitState`（エンティティ）が持つ。読み込み・操作はこれを通し、操作は同時に 1 つだけ。結果は `GitEvent` で知らせ、`Workbench` が通知に出す。ウィンドウが前面に戻るたびに読み直す。
+  - プロジェクトごとの状態は `src/git_state.rs` の `GitState`（エンティティ）が持つ。読み込み・操作はこれを通し、操作は同時に 1 つだけ。結果は `GitEvent` で知らせ、`Workbench` が通知に出す。ウィンドウが前面に戻るたびに読み直す。ファイルの変更では、影響する範囲（`Reload`）だけを読み直し、無視しているパスと `.git` の中のオブジェクト・ロックでは読み直さない。
   - ログは一度に `LOG_PAGE` 件だけ読み、続きは「さらに読み込む」で足す。
-  - コミットしていない変更（`git/status.rs`）はログと一緒に読む。ファイルを保存したときも読み直す。
+  - ファイル・ディレクトリの履歴は、`GitLog` がログの代わりに並べる（`show_history`）。並べるコミットは必ず `GitLog::commits` から取る。名前を変える前のコミットでは、当時のパス（`PathHistory::files`）で比べる。
+  - コミットしていない変更（`git/status.rs`）はログと一緒に読むほか、これだけを読み直せる（`Reload::Changes`）。
   - 新旧の比較は `src/diff_view.rs` の `DiffView`（gpui-component の `Diff` を使う。読むだけ）。`EditorTabs` のタブに、編集中のファイルと並べて出す。何と何を比べるかと `git` の引数は `git/comparison.rs` で決める。
     - パッチはファイル全体を含めて取り（畳んだ行を開けるように）、`MAX_PATCH_BYTES` を超えたら読むのをやめる。差分の書式に効く利用者の設定（外部の差分ツール・接頭辞など）は、引数で打ち消す。
     - コミットしていない変更の比較は、`GitState` を読み直すたびに追従する。信頼を取り消したら比較のタブを閉じる。
-  - タイトルバーのメニューと、Git のツールウィンドウ（`src/git_log.rs`）の右クリックメニューは `src/git_menus.rs` の項目を共有する。名前の入力と取り消しにくい操作の確認は `src/git_dialogs.rs` のダイアログで行う。
+  - タイトルバーのメニューと、Git のツールウィンドウ（`src/git_log.rs`）・ファイルツリーの右クリックメニューは `src/git_menus.rs` の項目を共有する。名前の入力と取り消しにくい操作の確認は `src/git_dialogs.rs` のダイアログで行う（名前の入力欄はファイルツリーと共通の `src/name_dialog.rs`）。
 - アイコンは `src/assets.rs` の `Assets` に入っているものだけを使う。gpui-kit の既定のアイコンに、`icon_assets!` で選んだ Lucide のアイコンを足している（既定にないアイコンの名前は `gpui_kit::assets::IconName` にある）。ほかのアイコンを使うときは、そのリストに足す（1 つごとにバイナリが増える）。全アイコンを埋め込む `AllAssets` は使わない。
 
 ## CLAUDE.md・ルールの運用

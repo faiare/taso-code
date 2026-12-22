@@ -7,7 +7,10 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::{App, ClipboardItem, Context, Entity, Window};
 
-use crate::git::{Operation, Ref, RefKind, ResetMode, Snapshot};
+use crate::file_ops::describe_paths;
+use crate::git::{
+    Comparison, Operation, Ref, RefKind, ResetMode, Revisions, Snapshot, Stage, WorkingChanges,
+};
 use crate::git_dialogs;
 use crate::git_state::GitState;
 
@@ -389,11 +392,152 @@ pub fn commit_menu(
     menu
 }
 
+/// ファイルツリーの右クリックメニューに足す、`paths`（リポジトリの最上位からの相対パスと、
+/// ディレクトリか）の操作。変更のないものと無視しているものは対象にしない。
+/// `compare` は、選んだ比較を開く。
+pub fn file_items(
+    menu: PopupMenu,
+    state: &Entity<GitState>,
+    paths: &[(String, bool)],
+    compare: impl Fn(Comparison, &mut App) + Clone + 'static,
+    cx: &App,
+) -> PopupMenu {
+    let target = Target::new(state, cx);
+    let loaded = state.read(cx).loaded().clone();
+    let changes = loaded.snapshot().changes();
+    let targets: Vec<(&(String, bool), Stage)> = paths
+        .iter()
+        .filter_map(|entry| Some((entry, loaded.tree_status().get(&entry.0)?.stage())))
+        .filter(|(_, stage)| *stage != Stage::Ignored)
+        .collect();
+    let paths_in = |stages: &[Stage]| -> Vec<String> {
+        targets
+            .iter()
+            .filter(|(_, stage)| stages.contains(stage))
+            .map(|((path, _), _)| path.clone())
+            .collect()
+    };
+    let mut menu = menu;
+    if let [(path, _)] = paths {
+        for (label, revisions, file) in [
+            (
+                "作業ツリーの変更を比較",
+                Revisions::Unstaged,
+                changes.unstaged_file(path),
+            ),
+            (
+                "ステージ済みの変更を比較",
+                Revisions::Staged,
+                changes.staged_file(path),
+            ),
+        ] {
+            if let Some(file) = file {
+                let comparison = Comparison::new(revisions, file.clone());
+                let compare = compare.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(label)
+                        .on_click(move |_, _, cx| compare(comparison.clone(), cx)),
+                );
+            }
+        }
+    }
+    let conflicted = paths_in(&[Stage::Conflicted]);
+    let stageable = paths_in(&[
+        Stage::Partial,
+        Stage::Unstaged,
+        Stage::Untracked,
+        Stage::Conflicted,
+    ]);
+    if !stageable.is_empty() {
+        let label = if conflicted.is_empty() {
+            "ステージ"
+        } else if conflicted.len() == stageable.len() {
+            "解決済みとしてステージ"
+        } else {
+            "ステージ（競合は解決済みにする）"
+        };
+        menu = menu.item(target.run(label, Operation::Stage { paths: stageable }));
+    }
+    let staged = paths_in(&[Stage::Staged, Stage::Partial]);
+    if !staged.is_empty() {
+        let paths = with_old_paths(staged, changes);
+        menu = menu.item(target.run("アンステージ", Operation::Unstage { paths }));
+    }
+    let discardable = paths_in(&[Stage::Unstaged, Stage::Partial]);
+    if !discardable.is_empty() {
+        menu = menu.item(discard_item(&target, discardable));
+    }
+    let untracked: Vec<(String, bool)> = targets
+        .iter()
+        .filter(|(_, stage)| *stage == Stage::Untracked)
+        .map(|(entry, _)| (*entry).clone())
+        .collect();
+    if !untracked.is_empty() {
+        menu = menu.item(target.open(".gitignore に追加", move |state, _, cx| {
+            state.update(cx, |state, cx| state.ignore(untracked.clone(), cx));
+        }));
+    }
+    menu
+}
+
+/// 名前の変更は、元のパスの削除も一緒に取り消す。ディレクトリなら、中のファイルの分も。
+fn with_old_paths(mut paths: Vec<String>, changes: &WorkingChanges) -> Vec<String> {
+    let old: Vec<String> = changes
+        .staged()
+        .iter()
+        .filter(|file| {
+            paths.iter().any(|path| {
+                file.path()
+                    .strip_prefix(path.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
+        })
+        .filter_map(|file| file.old_path().map(str::to_owned))
+        .collect();
+    paths.extend(old);
+    paths
+}
+
+fn discard_item(target: &Target, paths: Vec<String>) -> PopupMenuItem {
+    target
+        .open("変更を破棄…", move |state, window, cx| {
+            git_dialogs::confirm(
+                state,
+                match &paths[..] {
+                    // 元に戻せないので、同じ名前のファイルと取り違えないようにパスで出す。
+                    [path] => format!("「{path}」の変更を破棄しますか？"),
+                    _ => format!("{}の変更を破棄しますか？", describe_paths(&paths)),
+                },
+                "ステージしていない変更は失われ、元に戻せません。ステージ済みの変更と、\
+                 追跡していないファイルは残ります。",
+                "破棄",
+                Operation::Discard {
+                    paths: paths.clone(),
+                },
+                window,
+                cx,
+            );
+        })
+        .danger()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::push_operation;
-    use crate::git::test_repo::{git, init};
-    use crate::git::{Operation, Repository};
+    use std::path::Path;
+
+    use gpui_kit::component::WindowExt as _;
+    use gpui_kit::component::menu::ContextMenuExt as _;
+    use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
+    use gpui_kit::{
+        AnyWindowHandle, AppContext as _, Context, ElementId, Entity, InteractiveElement as _,
+        IntoElement, MouseButton, ParentElement as _, Render, Styled as _, TestAppContext, Window,
+        WindowOptions, div, point, px,
+    };
+
+    use super::{file_items, push_operation};
+    use crate::git::test_repo::{commit, git, init};
+    use crate::git::{Operation, Repository, Stage};
+    use crate::git_state::GitState;
 
     #[test]
     fn push_sets_the_upstream_only_when_there_is_none() {
@@ -437,5 +581,271 @@ mod tests {
         let snapshot = repo.snapshot(10).unwrap();
         let main = snapshot.local_branch("main").unwrap();
         assert_eq!(push_operation(main, &snapshot), None);
+    }
+
+    /// `paths` の `file_items` を右クリックで出すだけのビュー。
+    struct FileMenu {
+        state: Entity<GitState>,
+        paths: Vec<(String, bool)>,
+    }
+
+    impl Render for FileMenu {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let state = self.state.clone();
+            let paths = self.paths.clone();
+            div()
+                .id("target")
+                .size_full()
+                .child("target")
+                .context_menu(move |menu, _, cx| file_items(menu, &state, &paths, |_, _| {}, cx))
+        }
+    }
+
+    const ALL: [&str; 6] = [
+        "staged.txt",
+        "partial.txt",
+        "unstaged.txt",
+        "untracked.txt",
+        "ignored.log",
+        "clean.txt",
+    ];
+
+    /// `ALL` の名前どおりの状態のファイルがあるリポジトリ。
+    fn mixed_repo() -> tempfile::TempDir {
+        let dir = init();
+        let write = |file: &str, text: &str| std::fs::write(dir.path().join(file), text).unwrap();
+        write(".gitignore", "*.log\n");
+        git(dir.path(), &["add", ".gitignore"]);
+        for file in ["staged.txt", "partial.txt", "unstaged.txt", "clean.txt"] {
+            commit(dir.path(), file, file);
+        }
+        write("staged.txt", "staged\n");
+        write("partial.txt", "staged\n");
+        git(dir.path(), &["add", "staged.txt", "partial.txt"]);
+        write("partial.txt", "work\n");
+        write("unstaged.txt", "work\n");
+        write("untracked.txt", "new\n");
+        write("ignored.log", "log\n");
+        dir
+    }
+
+    /// `paths` のメニューを開いたウィンドウ。
+    async fn open_menu(
+        cx: &mut TestAppContext,
+        dir: &Path,
+        paths: &[&str],
+    ) -> (AnyWindowHandle, Entity<GitState>) {
+        cx.update(gpui_kit::init);
+        let repository = Repository::discover(dir).unwrap();
+        let state = cx.new(|cx| GitState::new(repository, cx));
+        cx.run_until_parked();
+        let paths = paths
+            .iter()
+            .map(|path| ((*path).to_owned(), false))
+            .collect();
+        let view_state = state.clone();
+        let (handle, _view) = cx
+            .update(|cx| {
+                gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+                    cx.new(|_| FileMenu {
+                        state: view_state,
+                        paths,
+                    })
+                })
+            })
+            .await
+            .expect("open test window");
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let position = point(px(10.), px(10.));
+            window.pointer_down(position, MouseButton::Right, cx);
+            window.pointer_up(position, MouseButton::Right, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        (handle, state)
+    }
+
+    fn labels(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Vec<String> {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            (0..20_usize)
+                .filter_map(|ix| {
+                    let item = window.try_find(ElementId::from(ix))?;
+                    item.label().map(str::to_owned)
+                })
+                .collect()
+        })
+        .unwrap()
+    }
+
+    fn click_label(cx: &mut TestAppContext, handle: AnyWindowHandle, label: &str) {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let item = window.find_by_label(label).bounds().center();
+            window.pointer_down(item, MouseButton::Left, cx);
+            window.pointer_up(item, MouseButton::Left, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    /// `ALL` のそれぞれの状態。
+    fn stages(cx: &mut TestAppContext, state: &Entity<GitState>) -> Vec<Option<Stage>> {
+        cx.read(|cx| {
+            let status = state.read(cx).loaded().tree_status();
+            ALL.iter()
+                .map(|path| status.get(path).map(crate::git::PathStatus::stage))
+                .collect()
+        })
+    }
+
+    #[gpui_kit::test]
+    async fn several_paths_offer_only_the_operations_that_some_of_them_allow(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = mixed_repo();
+        let (handle, _state) = open_menu(cx, dir.path(), &ALL).await;
+
+        // 比較は 1 つを選んだときだけ。
+        assert_eq!(
+            labels(cx, handle),
+            [
+                "ステージ",
+                "アンステージ",
+                "変更を破棄…",
+                ".gitignore に追加"
+            ]
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn unchanged_and_ignored_paths_offer_nothing(cx: &mut TestAppContext) {
+        let dir = mixed_repo();
+        let (handle, _state) = open_menu(cx, dir.path(), &["clean.txt", "ignored.log"]).await;
+
+        assert_eq!(labels(cx, handle), Vec::<String>::new());
+    }
+
+    #[gpui_kit::test]
+    async fn staging_several_paths_stages_every_unstaged_and_untracked_one(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = mixed_repo();
+        let (handle, state) = open_menu(cx, dir.path(), &ALL).await;
+
+        click_label(cx, handle, "ステージ");
+
+        let staged = Some(Stage::Staged);
+        assert_eq!(
+            stages(cx, &state),
+            [staged, staged, staged, staged, Some(Stage::Ignored), None]
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn unstaging_several_paths_unstages_only_the_staged_ones(cx: &mut TestAppContext) {
+        let dir = mixed_repo();
+        let (handle, state) = open_menu(cx, dir.path(), &ALL).await;
+
+        click_label(cx, handle, "アンステージ");
+
+        let unstaged = Some(Stage::Unstaged);
+        assert_eq!(
+            stages(cx, &state),
+            [
+                unstaged,
+                unstaged,
+                unstaged,
+                Some(Stage::Untracked),
+                Some(Stage::Ignored),
+                None
+            ]
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn discarding_several_paths_asks_first_and_keeps_staged_and_untracked(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = mixed_repo();
+        let (handle, state) = open_menu(cx, dir.path(), &ALL).await;
+        let before = stages(cx, &state);
+
+        click_label(cx, handle, "変更を破棄…");
+        assert!(
+            cx.update_window(handle, |_, window, cx| window.has_active_dialog(cx))
+                .unwrap()
+        );
+        assert_eq!(stages(cx, &state), before);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("ok", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(
+            stages(cx, &state),
+            [
+                Some(Stage::Staged),
+                Some(Stage::Staged),
+                None,
+                Some(Stage::Untracked),
+                Some(Stage::Ignored),
+                None
+            ]
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn ignoring_from_several_paths_adds_only_the_untracked_ones(cx: &mut TestAppContext) {
+        let dir = mixed_repo();
+        let (handle, _state) = open_menu(cx, dir.path(), &ALL).await;
+
+        click_label(cx, handle, ".gitignore に追加");
+
+        let ignore = std::fs::read_to_string(dir.path().join(".gitignore")).unwrap();
+        assert_eq!(ignore, "*.log\n/untracked.txt\n");
+    }
+
+    /// `README.md` が競合し、追跡していないファイルもあるリポジトリ。
+    fn conflicted_repo() -> tempfile::TempDir {
+        let dir = init();
+        git(dir.path(), &["switch", "-q", "-c", "other"]);
+        commit(dir.path(), "README.md", "theirs");
+        git(dir.path(), &["switch", "-q", "main"]);
+        commit(dir.path(), "README.md", "ours");
+        let repo = Repository::discover(dir.path()).unwrap();
+        assert!(
+            repo.run_operation(&Operation::Merge {
+                rev: "other".into()
+            })
+            .is_err()
+        );
+        std::fs::write(dir.path().join("new.txt"), "new\n").unwrap();
+        dir
+    }
+
+    #[gpui_kit::test]
+    async fn the_stage_label_tells_that_conflicts_will_be_marked_resolved(cx: &mut TestAppContext) {
+        let dir = conflicted_repo();
+
+        let (handle, _state) = open_menu(cx, dir.path(), &["README.md", "new.txt"]).await;
+        let mixed = labels(cx, handle);
+        assert_eq!(mixed[0], "ステージ（競合は解決済みにする）");
+        // 競合しているファイルの変更は、破棄できない。
+        assert!(
+            !mixed.iter().any(|label| label == "変更を破棄…"),
+            "{mixed:?}"
+        );
+
+        let (handle, _state) = open_menu(cx, dir.path(), &["README.md"]).await;
+        assert!(
+            labels(cx, handle)
+                .iter()
+                .any(|label| label == "解決済みとしてステージ")
+        );
     }
 }

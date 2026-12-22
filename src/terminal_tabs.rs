@@ -3,7 +3,7 @@
 //! タブの操作のキー（⌘T・⌘W・⌘⇧[・⌘⇧]）は、フォーカスがこの中にあるときだけ効く。
 //! エディタにフォーカスがあれば、同じキーはエディタのタブに効く。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::notification::Notification;
@@ -88,7 +88,7 @@ impl TerminalTabs {
     /// タブがなければ 1 つ開き、前面のターミナルにフォーカスを移す。
     pub fn focus_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.tabs.len() == 0 {
-            self.new_tab(window, cx);
+            self.new_tab(&self.cwd.clone(), window, cx);
         }
         if let Some(open) = self.tabs.active_item() {
             open.view.read(cx).focus_handle(cx).focus(window, cx);
@@ -100,8 +100,9 @@ impl TerminalTabs {
         self.focus_handle.contains_focused(window, cx)
     }
 
-    fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let view = match TerminalView::open(&self.program, &self.cwd, window, cx) {
+    /// `cwd` で起動したシェルを新しいタブに開き、フォーカスを移す。
+    pub fn new_tab(&mut self, cwd: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let view = match TerminalView::open(&self.program, cwd, window, cx) {
             Ok(view) => view,
             Err(error) => {
                 window.push_notification(
@@ -148,7 +149,7 @@ impl TerminalTabs {
     }
 
     fn new_tab_action(&mut self, _: &NewTab, window: &mut Window, cx: &mut Context<Self>) {
-        self.new_tab(window, cx);
+        self.new_tab(&self.cwd.clone(), window, cx);
     }
 
     fn close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
@@ -207,7 +208,9 @@ impl Render for TerminalTabs {
             .xsmall()
             .icon(IconName::Plus)
             .tooltip("新しいターミナル")
-            .on_click(cx.listener(|this, _, window, cx| this.new_tab(window, cx)));
+            .on_click(
+                cx.listener(|this, _, window, cx| this.new_tab(&this.cwd.clone(), window, cx)),
+            );
         let Some(active) = self.tabs.active_item() else {
             return content
                 .items_center()

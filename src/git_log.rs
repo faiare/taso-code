@@ -24,21 +24,22 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tree::{TreeEntry, TreeEvent, TreeState, tree};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, ElementId, Entity, EventEmitter, FocusHandle,
-    Focusable, InteractiveElement as _, IntoElement, KeyBinding, MouseButton, ParentElement as _,
-    Render, Role, ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, UniformListScrollHandle, Window, actions, div, prelude::FluentBuilder as _,
-    px, uniform_list,
+    AnyElement, App, AppContext as _, ClickEvent, Context, ElementId, Entity, EventEmitter,
+    FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyBinding, MouseButton,
+    ParentElement as _, Render, Role, ScrollStrategy, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, UniformListScrollHandle,
+    Window, actions, div, prelude::FluentBuilder as _, px, uniform_list,
 };
 
 use crate::git::{
-    ChangeKind, ChangedFile, CommitDetails, Comparison, Ref, RefKind, Revisions, relative_time,
+    ChangeKind, ChangedFile, Commit, CommitDetails, Comparison, HistoryTarget, PathHistory, Ref,
+    RefKind, Revisions, relative_time,
 };
 use crate::git_menus;
-use crate::git_state::{GitState, Loaded};
+use crate::git_state::{GitState, LOG_PAGE, Loaded};
 use branch_tree::Node;
 
-actions!(git_log, [SelectPrevious, SelectNext]);
+actions!(git_log, [SelectPrevious, SelectNext, CompareSelected]);
 
 const CONTEXT: &str = "GitLog";
 
@@ -49,6 +50,7 @@ pub fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("up", SelectPrevious, Some(CONTEXT)),
         KeyBinding::new("down", SelectNext, Some(CONTEXT)),
+        KeyBinding::new("enter", CompareSelected, Some(CONTEXT)),
     ]);
 }
 
@@ -63,6 +65,8 @@ impl EventEmitter<GitLogEvent> for GitLog {}
 enum Details {
     /// コミットしていない変更。
     WorkingChanges,
+    /// 出すものがない（履歴が空のとき）。
+    Nothing,
     Loading,
     Loaded(Box<CommitDetails>),
     Failed(SharedString),
@@ -78,6 +82,24 @@ enum ChangeRow {
     },
 }
 
+/// ログの代わりに出す、1 つのファイルかディレクトリの履歴。
+struct History {
+    target: HistoryTarget,
+    /// 読むコミットの数。
+    limit: usize,
+    /// 読んだときの HEAD。動いたら読み直す。
+    head: Option<String>,
+    /// 読み終えるまでは `None`。読み直している間は、前の結果を出しておく。
+    loaded: Option<Result<PathHistory, SharedString>>,
+    _task: Task<()>,
+}
+
+impl History {
+    fn commits(&self) -> Option<&PathHistory> {
+        self.loaded.as_ref()?.as_ref().ok()
+    }
+}
+
 pub struct GitLog {
     state: Entity<GitState>,
     /// 最後に行とツリーを作ったときの読み込み結果。変わったら作り直す。
@@ -89,7 +111,9 @@ pub struct GitLog {
     /// ツリーで最後に選んだ行。
     revealed: Option<SharedString>,
     text_filter: Entity<InputState>,
-    /// 出している行の、ログでの位置。絞り込んでいなければすべて。
+    /// `Some` なら、ログの代わりに出す。
+    history: Option<History>,
+    /// 出している行の、ログ（か履歴）での位置。絞り込んでいなければすべて。
     visible: Vec<usize>,
     selected: Option<String>,
     details: Details,
@@ -150,6 +174,7 @@ impl GitLog {
             toggled: HashSet::new(),
             revealed: None,
             text_filter,
+            history: None,
             visible: Vec::new(),
             selected: None,
             details: Details::WorkingChanges,
@@ -180,9 +205,17 @@ impl GitLog {
         self.branch_tree
             .update(cx, |tree, cx| tree.set_items(items, cx));
 
+        // コミットが増えたか、ブランチを切り替えた。
+        if let Some(history) = &self.history
+            && history.head.as_deref() != loaded.snapshot().head().oid()
+        {
+            let (target, limit) = (history.target.clone(), history.limit);
+            self.load_history(target, limit, cx);
+        }
+
+        self.shown = Some(loaded);
         let query = self.text_filter.read(cx).value().trim().to_lowercase();
-        self.visible = loaded
-            .snapshot()
+        self.visible = self
             .commits()
             .iter()
             .enumerate()
@@ -196,18 +229,121 @@ impl GitLog {
             .collect();
         // 選んでいたコミットが消えたら、詳細も消す。
         if let Some(selected) = &self.selected
-            && !loaded
-                .snapshot()
-                .commits()
-                .iter()
-                .any(|commit| commit.oid() == selected)
+            && !self.commits().iter().any(|commit| commit.oid() == selected)
         {
             self.selected = None;
-            self.details = Details::WorkingChanges;
+            self.details = if self.history.is_some() {
+                Details::Nothing
+            } else {
+                Details::WorkingChanges
+            };
         }
-        self.shown = Some(loaded);
         self.rebuild_change_rows();
         cx.notify();
+    }
+
+    /// 並べるコミット。履歴を出していれば履歴の、そうでなければログのもの。
+    fn commits(&self) -> &[Commit] {
+        match (&self.history, &self.shown) {
+            (Some(history), _) => history.commits().map_or(&[], PathHistory::commits),
+            (None, Some(loaded)) => loaded.snapshot().commits(),
+            (None, None) => &[],
+        }
+    }
+
+    /// ログの代わりに、`target` を変えたコミットだけを並べる。
+    pub fn show_history(&mut self, target: HistoryTarget, cx: &mut Context<Self>) {
+        self.history = None;
+        self.selected = None;
+        self.details = Details::Loading;
+        self.details_task = None;
+        self.load_history(target, LOG_PAGE, cx);
+        self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
+        self.sync(true, cx);
+    }
+
+    fn load_history(&mut self, target: HistoryTarget, limit: usize, cx: &mut Context<Self>) {
+        let state = self.state.read(cx);
+        let head = state.loaded().snapshot().head().oid().map(str::to_owned);
+        let read = self.state.update(cx, |state, cx| {
+            state.path_history(target.clone(), limit, cx)
+        });
+        // 読み直しを始めたら、前の読み込みは落として結果を捨てる。
+        let task = cx.spawn(async move |this, cx| {
+            let result = read.await.map_err(|error| error.to_string().into());
+            this.update(cx, |this, cx| {
+                let Some(history) = &mut this.history else {
+                    return;
+                };
+                let first = history.loaded.is_none();
+                history.loaded = Some(result);
+                this.sync(true, cx);
+                if this.selected.is_none() {
+                    this.details = Details::Nothing;
+                    this.rebuild_change_rows();
+                    if first {
+                        this.select_row(0, cx);
+                    }
+                }
+            })
+            .ok();
+        });
+        let loaded = self.history.take().and_then(|history| history.loaded);
+        self.history = Some(History {
+            target,
+            limit,
+            head,
+            loaded,
+            _task: task,
+        });
+    }
+
+    /// 履歴を閉じて、ログに戻る。選んでいたコミットがログにもあれば、選んだままにする。
+    fn close_history(&mut self, cx: &mut Context<Self>) {
+        self.history = None;
+        self.sync(true, cx);
+        if self.selected.is_none() {
+            self.select_working_changes(cx);
+        } else if let Some(row) = self.selected_row() {
+            self.scroll_handle
+                .scroll_to_item(row, ScrollStrategy::Center);
+        }
+    }
+
+    /// 履歴で選んでいるコミットの、対象のファイルの比較を開く。
+    fn compare_selected(
+        &mut self,
+        _: &CompareSelected,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // 絞り込みの入力欄などで打った Enter では開かない。
+        if self.focus_handle.is_focused(window) {
+            self.compare_history(cx);
+        } else {
+            cx.propagate();
+        }
+    }
+
+    /// 対象がディレクトリなら、どのファイルかを決められないので、右の一覧から選んでもらう。
+    fn compare_history(&mut self, cx: &mut Context<Self>) {
+        let Some(history) = self.history.as_ref().filter(|h| !h.target.is_dir()) else {
+            return;
+        };
+        let Some((commits, oid)) = history.commits().zip(self.selected.as_deref()) else {
+            return;
+        };
+        let commit = commits.commits().iter().find(|commit| commit.oid() == oid);
+        if let Some((commit, file)) = commit.zip(commits.files(oid).first()) {
+            let revisions = Revisions::Commit {
+                oid: oid.to_owned(),
+                parent: commit.parents().first().cloned(),
+            };
+            cx.emit(GitLogEvent::Compare(Comparison::new(
+                revisions,
+                file.clone(),
+            )));
+        }
     }
 
     fn is_filtering_commits(&self, cx: &App) -> bool {
@@ -256,14 +392,30 @@ impl GitLog {
                     oid: details.oid().to_owned(),
                     parent: details.parents().first().cloned(),
                 };
-                section(
-                    "commit",
-                    "変更されたファイル",
-                    &revisions,
-                    details.changes(),
-                );
+                let mut others = true;
+                if let Some(history) = &self.history
+                    && let Some(commits) = history.commits()
+                {
+                    let title = if history.target.is_dir() {
+                        "このディレクトリの変更"
+                    } else {
+                        "このファイルの変更"
+                    };
+                    let files = commits.files(details.oid());
+                    section("history", title, &revisions, files);
+                    // ほかに変わったファイルがなければ、同じ一覧を繰り返さない。
+                    others = details.changes().len() > files.len();
+                }
+                if others {
+                    section(
+                        "commit",
+                        "変更されたファイル",
+                        &revisions,
+                        details.changes(),
+                    );
+                }
             }
-            Details::Loading | Details::Failed(_) => {}
+            Details::Nothing | Details::Loading | Details::Failed(_) => {}
         }
         self.change_rows = Rc::new(rows);
     }
@@ -316,21 +468,17 @@ impl GitLog {
     /// 出している行のうち、選んでいるものの位置。
     fn selected_row(&self) -> Option<usize> {
         let selected = self.selected.as_deref()?;
-        let loaded = self.shown.as_ref()?;
-        let commits = loaded.snapshot().commits();
+        let commits = self.commits();
         self.visible
             .iter()
             .position(|ix| commits[*ix].oid() == selected)
     }
 
     fn select_row(&mut self, row: usize, cx: &mut Context<Self>) {
-        let Some(loaded) = self.shown.clone() else {
-            return;
-        };
         let Some(ix) = self.visible.get(row) else {
             return;
         };
-        self.select(loaded.snapshot().commits()[*ix].oid().to_owned(), cx);
+        self.select(self.commits()[*ix].oid().to_owned(), cx);
         self.scroll_handle
             .scroll_to_item(row, ScrollStrategy::Nearest);
     }
@@ -366,7 +514,7 @@ impl GitLog {
         if self.selected.as_deref() == Some(oid.as_str()) {
             return;
         }
-        let commits = snapshot.commits();
+        let commits = self.commits();
         if let Some(row) = self.visible.iter().position(|ix| commits[*ix].oid() == oid) {
             self.select_row(row, cx);
         }
@@ -408,10 +556,22 @@ impl GitLog {
         let state = self.state.read(cx);
         let busy = state.running().is_some();
         let loading = state.is_loading();
-        let load_error = state.load_error().map(str::to_owned);
+        let history_error = self.history.as_ref().and_then(|history| {
+            history
+                .loaded
+                .as_ref()?
+                .as_ref()
+                .err()
+                .map(ToString::to_string)
+        });
+        let load_error = state.load_error().map(str::to_owned).or(history_error);
         let muted = cx.theme().muted_foreground;
         let loaded = self.loaded();
-        let truncated = loaded.snapshot().truncated() && !self.is_filtering_commits(cx);
+        let more = self.history.as_ref().map_or_else(
+            || loaded.snapshot().truncated(),
+            |history| history.commits().is_some_and(PathHistory::truncated),
+        );
+        let truncated = more && !self.is_filtering_commits(cx);
         let row_count = self.visible.len() + usize::from(truncated);
 
         let toolbar = h_flex()
@@ -453,22 +613,7 @@ impl GitLog {
         let body: AnyElement = if let Some(error) = load_error {
             message(error, cx.theme().danger).into_any_element()
         } else if self.visible.is_empty() {
-            message(
-                if loading
-                    && self
-                        .shown
-                        .as_ref()
-                        .is_none_or(|l| l.snapshot().commits().is_empty())
-                {
-                    "読み込んでいます…"
-                } else if self.is_filtering_commits(cx) {
-                    "一致するコミットはありません"
-                } else {
-                    "コミットはまだありません"
-                },
-                muted,
-            )
-            .into_any_element()
+            message(self.empty_message(loading, cx), muted).into_any_element()
         } else {
             div()
                 .id("git-log")
@@ -492,8 +637,62 @@ impl GitLog {
         v_flex()
             .size_full()
             .child(toolbar)
-            .child(self.render_working_changes_row(cx))
+            .child(match &self.history {
+                Some(history) => Self::render_history_bar(&history.target, cx),
+                None => self.render_working_changes_row(cx).into_any_element(),
+            })
             .child(div().flex_1().min_h_0().child(body))
+    }
+
+    /// 並べるコミットがないときのお知らせ。
+    fn empty_message(&self, loading: bool, cx: &App) -> &'static str {
+        let loading = self
+            .history
+            .as_ref()
+            .map_or(loading, |history| history.loaded.is_none());
+        if self.commits().is_empty() && loading {
+            "読み込んでいます…"
+        } else if self.is_filtering_commits(cx) {
+            "一致するコミットはありません"
+        } else if self.history.is_some() {
+            "今のブランチに、これを変えたコミットはありません"
+        } else {
+            "コミットはまだありません"
+        }
+    }
+
+    /// 何の履歴を出しているかと、ログに戻るボタン。
+    fn render_history_bar(target: &HistoryTarget, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        h_flex()
+            .flex_none()
+            .h(px(ROW_HEIGHT))
+            .gap_1()
+            .pl_2()
+            .pr_1()
+            .bg(theme.muted)
+            .text_sm()
+            .child(
+                Icon::new(IconName::RotateCcwClock)
+                    .small()
+                    .text_color(theme.muted_foreground),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(format!("{} の履歴", target.path())),
+            )
+            .child(
+                Button::new("close-history")
+                    .ghost()
+                    .xsmall()
+                    .icon(gpui_kit::component::IconName::Close)
+                    .tooltip("すべてのコミットに戻る")
+                    .on_click(cx.listener(|this, _, _, cx| this.close_history(cx))),
+            )
+            .into_any_element()
     }
 
     /// ログの上に固定した、コミットしていない変更の行。
@@ -569,7 +768,8 @@ impl GitLog {
 
     fn render_rows(&self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let loaded = self.loaded();
-        let show_graph = !self.is_filtering_commits(cx);
+        // 間のコミットを抜くと、線がつながらない。
+        let show_graph = self.history.is_none() && !self.is_filtering_commits(cx);
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| {
@@ -591,7 +791,7 @@ impl GitLog {
         now: i64,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let commit = &loaded.snapshot().commits()[ix];
+        let commit = &self.commits()[ix];
         let oid = commit.oid().to_owned();
         let is_head = loaded.snapshot().head().oid() == Some(commit.oid());
         let selected = self.selected.as_deref() == Some(commit.oid());
@@ -672,9 +872,12 @@ impl GitLog {
                 MouseButton::Right,
                 cx.listener(move |this, _, _, cx| this.select(select_oid.clone(), cx)),
             )
-            .on_click(cx.listener(move |this, _, window, cx| {
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.focus_handle.focus(window, cx);
                 this.select(oid.clone(), cx);
+                if event.click_count() == 2 {
+                    this.compare_history(cx);
+                }
             }))
             .context_menu(move |menu, window, cx| {
                 git_menus::commit_menu(menu, &menu_state, &menu_oid, window, cx)
@@ -693,7 +896,12 @@ impl GitLog {
                     .xsmall()
                     .label("さらに読み込む")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.state.update(cx, GitState::load_more);
+                        if let Some(history) = &this.history {
+                            let (target, limit) = (history.target.clone(), history.limit);
+                            this.load_history(target, limit + LOG_PAGE, cx);
+                        } else {
+                            this.state.update(cx, GitState::load_more);
+                        }
                     })),
             )
             .into_any_element()
@@ -711,6 +919,7 @@ impl GitLog {
                     .child(self.render_change_list(cx))
                     .into_any_element();
             }
+            Details::Nothing => return div().into_any_element(),
             Details::Loading => return message("読み込んでいます…", muted).into_any_element(),
             Details::Failed(error) => {
                 return message(error.clone(), cx.theme().danger).into_any_element();
@@ -785,6 +994,7 @@ impl Render for GitLog {
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::select_previous))
             .on_action(cx.listener(Self::select_next))
+            .on_action(cx.listener(Self::compare_selected))
             .size_full()
             .child(
                 h_resizable("git-log-panes")
@@ -1033,7 +1243,7 @@ mod tests {
 
     use super::{GitLog, GitLogEvent};
     use crate::git::test_repo::{commit, git, init};
-    use crate::git::{ChangeKind, Comparison, Repository, Revisions};
+    use crate::git::{ChangeKind, Comparison, HistoryTarget, Repository, Revisions};
     use crate::git_state::GitState;
 
     /// `dir` のリポジトリを読み込んだ `GitLog` のウィンドウを開く。
@@ -1325,5 +1535,242 @@ mod tests {
                 "README.md"
             )]
         );
+    }
+
+    /// `old.txt` を作り、無関係な変更を挟んで `new.txt` に名前を変え、書き換えたリポジトリ。
+    fn history_repo() -> tempfile::TempDir {
+        let dir = init();
+        commit(dir.path(), "old.txt", "Add old");
+        commit(dir.path(), "other.txt", "Unrelated");
+        git(dir.path(), &["mv", "old.txt", "new.txt"]);
+        git(dir.path(), &["commit", "-q", "-m", "Rename to new"]);
+        commit(dir.path(), "new.txt", "Change new");
+        dir
+    }
+
+    fn show_history(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        log: &Entity<GitLog>,
+        path: &str,
+        is_dir: bool,
+    ) {
+        let target = HistoryTarget::new(path, is_dir);
+        cx.update(|cx| log.update(cx, |log, cx| log.show_history(target, cx)));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+    }
+
+    /// 並んでいるコミットの件名。
+    fn shown_subjects(cx: &mut TestAppContext, log: &Entity<GitLog>) -> Vec<String> {
+        cx.read(|cx| {
+            let log = log.read(cx);
+            log.visible
+                .iter()
+                .map(|ix| log.commits()[*ix].subject().to_owned())
+                .collect()
+        })
+    }
+
+    /// 右の一覧のファイルの行の ID。
+    fn change_ids(cx: &mut TestAppContext, log: &Entity<GitLog>) -> Vec<String> {
+        cx.read(|cx| {
+            log.read(cx)
+                .change_rows
+                .iter()
+                .filter_map(|row| match row {
+                    super::ChangeRow::File { id, .. } => Some(id.to_string()),
+                    super::ChangeRow::Heading(_) => None,
+                })
+                .collect()
+        })
+    }
+
+    /// フォーカスをログの一覧に置いて、`key` を押す。
+    fn press_in_log(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        log: &Entity<GitLog>,
+        key: &str,
+    ) {
+        cx.update_window(handle, |_, window, cx| {
+            let focus = log.read(cx).focus_handle.clone();
+            focus.focus(window, cx);
+            window.render_frame(cx);
+            window.press(key, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    async fn history_lists_only_the_commits_of_the_file_and_selects_the_newest(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = history_repo();
+        let (handle, log) = open(cx, dir.path()).await;
+        let newest = oid_of(cx, &log, "Change new");
+
+        show_history(cx, handle, &log, "new.txt", false);
+
+        assert_eq!(
+            shown_subjects(cx, &log),
+            ["Change new", "Rename to new", "Add old"]
+        );
+        assert_eq!(selected(cx, &log), Some(newest));
+        assert!(has(cx, handle, "close-history"));
+        assert!(!has(cx, handle, "working-changes"));
+        // ほかに変わったファイルがなければ、同じ一覧を繰り返さない。
+        assert_eq!(change_ids(cx, &log), ["change:history:new.txt"]);
+    }
+
+    #[gpui_kit::test]
+    async fn history_puts_the_target_first_and_keeps_the_other_changes(cx: &mut TestAppContext) {
+        let dir = init();
+        std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "b\n").unwrap();
+        git(dir.path(), &["add", "."]);
+        git(dir.path(), &["commit", "-q", "-m", "Both"]);
+        let (handle, log) = open(cx, dir.path()).await;
+
+        show_history(cx, handle, &log, "b.txt", false);
+
+        assert_eq!(
+            change_ids(cx, &log),
+            [
+                "change:history:b.txt",
+                "change:commit:a.txt",
+                "change:commit:b.txt"
+            ]
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn enter_in_the_history_compares_the_file_by_its_path_of_that_time(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = history_repo();
+        let (handle, log) = open(cx, dir.path()).await;
+        let events = comparisons(cx, &log);
+        show_history(cx, handle, &log, "new.txt", false);
+
+        press_in_log(cx, handle, &log, "down");
+        press_in_log(cx, handle, &log, "enter");
+        press_in_log(cx, handle, &log, "down");
+        press_in_log(cx, handle, &log, "enter");
+
+        let events = events.borrow();
+        let compared: Vec<_> = events
+            .iter()
+            .map(|comparison| (comparison.file().old_path(), comparison.file().path()))
+            .collect();
+        assert_eq!(compared, [(Some("old.txt"), "new.txt"), (None, "old.txt")]);
+        assert!(events.iter().all(|comparison| matches!(
+            comparison.revisions(),
+            Revisions::Commit {
+                parent: Some(_),
+                ..
+            }
+        )));
+    }
+
+    #[gpui_kit::test]
+    async fn enter_does_not_compare_in_the_history_of_a_directory(cx: &mut TestAppContext) {
+        let dir = init();
+        std::fs::create_dir(dir.path().join("d")).unwrap();
+        commit(dir.path(), "d/a.txt", "Add a");
+        let (handle, log) = open(cx, dir.path()).await;
+        let events = comparisons(cx, &log);
+        show_history(cx, handle, &log, "d", true);
+        assert_eq!(shown_subjects(cx, &log), ["Add a"]);
+
+        press_in_log(cx, handle, &log, "enter");
+
+        assert!(events.borrow().is_empty());
+        // 代わりに、右の一覧から選んで比べられる。
+        click(cx, handle, "change:history:d/a.txt");
+        assert_eq!(events.borrow()[0].file().path(), "d/a.txt");
+    }
+
+    #[gpui_kit::test]
+    async fn closing_the_history_returns_to_the_log_keeping_the_selected_commit(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = history_repo();
+        let (handle, log) = open(cx, dir.path()).await;
+        let renamed = oid_of(cx, &log, "Rename to new");
+        show_history(cx, handle, &log, "new.txt", false);
+        click(cx, handle, &renamed);
+
+        click(cx, handle, "close-history");
+
+        assert_eq!(shown_subjects(cx, &log).len(), 5);
+        assert_eq!(selected(cx, &log), Some(renamed));
+        assert!(has(cx, handle, "working-changes"));
+        assert!(!has(cx, handle, "close-history"));
+        assert_eq!(change_ids(cx, &log), ["change:commit:new.txt"]);
+    }
+
+    #[gpui_kit::test]
+    async fn showing_another_history_drops_the_result_of_the_previous_one(cx: &mut TestAppContext) {
+        let dir = history_repo();
+        let (handle, log) = open(cx, dir.path()).await;
+
+        // 前の読み込みが終わる前に、別のパスを開く。
+        cx.update(|cx| {
+            log.update(cx, |log, cx| {
+                log.show_history(HistoryTarget::new("new.txt", false), cx);
+                log.show_history(HistoryTarget::new("other.txt", false), cx);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(shown_subjects(cx, &log), ["Unrelated"]);
+
+        // 読み終えた後に開き直しても、前の行や選択は残らない。
+        show_history(cx, handle, &log, "README.md", false);
+        assert_eq!(shown_subjects(cx, &log), ["Initial commit"]);
+        let initial = cx.read(|cx| log.read(cx).commits()[0].oid().to_owned());
+        assert_eq!(selected(cx, &log), Some(initial));
+        assert_eq!(change_ids(cx, &log), ["change:history:README.md"]);
+    }
+
+    #[gpui_kit::test]
+    async fn refreshing_after_a_new_commit_updates_the_history(cx: &mut TestAppContext) {
+        let dir = history_repo();
+        let (handle, log) = open(cx, dir.path()).await;
+        show_history(cx, handle, &log, "new.txt", false);
+        let selected_before = selected(cx, &log);
+
+        commit(dir.path(), "new.txt", "Change again");
+        cx.update(|cx| {
+            let state = log.read(cx).state.clone();
+            state.update(cx, GitState::refresh);
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            shown_subjects(cx, &log),
+            ["Change again", "Change new", "Rename to new", "Add old"]
+        );
+        // 読み直しでは、選んでいたコミットを動かさない。
+        assert_eq!(selected(cx, &log), selected_before);
+    }
+
+    #[gpui_kit::test]
+    async fn the_text_filter_narrows_the_history_too(cx: &mut TestAppContext) {
+        let dir = history_repo();
+        let (handle, log) = open(cx, dir.path()).await;
+        show_history(cx, handle, &log, "new.txt", false);
+        let filter = cx.read(|cx| log.read(cx).text_filter.clone());
+
+        cx.update_window(handle, |_, window, cx| {
+            filter.update(cx, |filter, cx| filter.focus(window, cx));
+            window.input("rename", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(shown_subjects(cx, &log), ["Rename to new"]);
     }
 }

@@ -1,12 +1,14 @@
 //! コミットしていない変更。`git status` の出力から読む。
 
 use super::log::{ChangeKind, ChangedFile};
+use super::tree_status::compose;
 
 /// コミットしていない変更。同じファイルが両方に入ることもある。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WorkingChanges {
     staged: Vec<ChangedFile>,
     unstaged: Vec<ChangedFile>,
+    ignored: Vec<String>,
 }
 
 impl WorkingChanges {
@@ -20,6 +22,27 @@ impl WorkingChanges {
     pub fn unstaged(&self) -> &[ChangedFile] {
         &self.unstaged
     }
+
+    /// `path` のステージ済みの変更。
+    pub fn staged_file(&self, path: &str) -> Option<&ChangedFile> {
+        find(&self.staged, path)
+    }
+
+    /// `path` のステージしていない変更。
+    pub fn unstaged_file(&self, path: &str) -> Option<&ChangedFile> {
+        find(&self.unstaged, path)
+    }
+
+    /// 無視しているパス。リポジトリの最上位からの相対パスで、ディレクトリなら `/` で終わる。
+    /// 無視しているディレクトリの中身は出ない。
+    pub fn ignored(&self) -> &[String] {
+        &self.ignored
+    }
+}
+
+fn find<'a>(files: &'a [ChangedFile], path: &str) -> Option<&'a ChangedFile> {
+    let path = compose(path);
+    files.iter().find(|file| compose(file.path()) == path)
 }
 
 /// `status --porcelain=v1 -z` の出力を読む。
@@ -38,7 +61,7 @@ pub(super) fn parse_status(output: &str) -> WorkingChanges {
             .any(|code| matches!(code, b'R' | b'C'))
             .then(|| records.next().unwrap_or_default().to_owned());
         match codes {
-            "!!" => {}
+            "!!" => changes.ignored.push(path.to_owned()),
             "??" => changes
                 .unstaged
                 .push(ChangedFile::new(ChangeKind::Untracked, path, None)),
@@ -175,5 +198,29 @@ mod tests {
             assert_eq!(entries(changes.staged()), [], "{output:?}");
             assert_eq!(entries(changes.unstaged()), [], "{output:?}");
         }
+    }
+
+    #[test]
+    fn ignored_paths_are_listed_as_git_wrote_them() {
+        let changes = parse_status("!! target/\0!! a.log\0 M b.rs\0");
+
+        assert_eq!(changes.ignored(), ["target/", "a.log"]);
+    }
+
+    #[test]
+    fn a_path_finds_its_staged_and_unstaged_changes_in_either_unicode_form() {
+        // 「が」は合成した形で出力され、分解した形で尋ねられる（macOS のディレクトリの一覧）。
+        let changes = parse_status("MD \u{304c}.txt\0?? new\0");
+        let path = "\u{304b}\u{3099}.txt";
+        let kind = |file: Option<&ChangedFile>| file.map(ChangedFile::kind);
+
+        assert_eq!(kind(changes.staged_file(path)), Some(ChangeKind::Modified));
+        assert_eq!(kind(changes.unstaged_file(path)), Some(ChangeKind::Deleted));
+        assert_eq!(kind(changes.staged_file("new")), None);
+        assert_eq!(
+            kind(changes.unstaged_file("new")),
+            Some(ChangeKind::Untracked)
+        );
+        assert_eq!(kind(changes.unstaged_file("missing")), None);
     }
 }

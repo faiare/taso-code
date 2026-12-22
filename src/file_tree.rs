@@ -4,26 +4,47 @@
 //! 描くのは画面に入っている行だけなので、`node_modules` のような巨大なディレクトリを
 //! 開いても、読み込み・描画・メモリが開いた分にしか比例しない。
 
+mod actions;
 mod file_icon;
 mod listing;
+mod menu;
 mod rows;
+mod status_color;
+mod undo;
 
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
+use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::list::ListItem;
+use gpui_kit::component::menu::ContextMenuExt as _;
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex};
 use gpui_kit::{
-    App, AppContext as _, Context, ElementId, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render, Role,
-    ScrollStrategy, SharedString, StatefulInteractiveElement, Styled as _, UniformListScrollHandle,
-    Window, actions, div, px, uniform_list,
+    App, AppContext as _, ClickEvent, Context, ElementId, Entity, EventEmitter, ExternalPaths,
+    FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent,
+    Modifiers, MouseButton, MouseDownEvent, ParentElement as _, Render, Role, ScrollStrategy,
+    SharedString, StatefulInteractiveElement, Styled as _, Subscription, UniformListScrollHandle,
+    Window, actions, div, prelude::FluentBuilder as _, px, uniform_list,
 };
 
+use crate::file_ops::describe_paths;
+use crate::file_watcher::FileChanges;
+use crate::git::{Comparison, HistoryTarget, PathStatus};
+use crate::git_state::GitState;
+use actions::{
+    Copy, CopyPath, Cut, Duplicate, ExtendNext, ExtendPrevious, MoveToTrash, NewFile, Paste, Redo,
+    Rename, SelectAll, SelectOnlyCurrent, Undo,
+};
 use file_icon::{directory_icon, file_icon};
 use listing::read_listing;
 use rows::{DirState, Row, RowKind, VisibleRows};
+use status_color::status_color;
+use undo::UndoHistory;
 
 actions!(
     file_tree,
@@ -32,7 +53,9 @@ actions!(
         SelectNext,
         ExpandOrDescend,
         CollapseOrAscend,
-        ToggleSelected
+        ToggleSelected,
+        SelectFirst,
+        SelectLast
     ]
 );
 
@@ -41,8 +64,23 @@ const CONTEXT: &str = "FileTree";
 /// 1 つのディレクトリの直下から読むエントリの上限。超えた分は件数だけを出す。
 const ENTRY_LIMIT: usize = 5_000;
 
+/// 一度に開けるファイルの数。
+const MAX_OPEN: usize = 20;
+
+/// 名前を続けて打っているとみなす間隔。
+const TYPE_AHEAD: Duration = Duration::from_secs(1);
+
 /// 1 段深くなるごとの字下げ。
 const INDENT: f32 = 14.;
+
+/// macOS では `mac`、ほかの OS では `other` のキー。
+fn secondary(mac: &'static str, other: &'static str) -> &'static str {
+    if cfg!(target_os = "macos") {
+        mac
+    } else {
+        other
+    }
+}
 
 pub fn init(cx: &mut App) {
     cx.bind_keys([
@@ -51,38 +89,171 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("right", ExpandOrDescend, Some(CONTEXT)),
         KeyBinding::new("left", CollapseOrAscend, Some(CONTEXT)),
         KeyBinding::new("enter", ToggleSelected, Some(CONTEXT)),
+        KeyBinding::new("shift-up", ExtendPrevious, Some(CONTEXT)),
+        KeyBinding::new("shift-down", ExtendNext, Some(CONTEXT)),
+        KeyBinding::new("escape", SelectOnlyCurrent, Some(CONTEXT)),
+        KeyBinding::new("home", SelectFirst, Some(CONTEXT)),
+        KeyBinding::new("end", SelectLast, Some(CONTEXT)),
+        // JetBrains 系 IDE と同じキー。
+        KeyBinding::new("shift-f6", Rename, Some(CONTEXT)),
+        KeyBinding::new("f2", Rename, Some(CONTEXT)),
+        KeyBinding::new("delete", MoveToTrash, Some(CONTEXT)),
     ]);
+    cx.bind_keys([
+        KeyBinding::new(secondary("cmd-n", "ctrl-n"), NewFile, Some(CONTEXT)),
+        KeyBinding::new(secondary("cmd-x", "ctrl-x"), Cut, Some(CONTEXT)),
+        KeyBinding::new(secondary("cmd-c", "ctrl-c"), Copy, Some(CONTEXT)),
+        KeyBinding::new(secondary("cmd-v", "ctrl-v"), Paste, Some(CONTEXT)),
+        KeyBinding::new(secondary("cmd-d", "ctrl-d"), Duplicate, Some(CONTEXT)),
+        KeyBinding::new(secondary("cmd-a", "ctrl-a"), SelectAll, Some(CONTEXT)),
+        KeyBinding::new(secondary("cmd-z", "ctrl-z"), Undo, Some(CONTEXT)),
+        KeyBinding::new(
+            secondary("cmd-shift-z", "ctrl-shift-z"),
+            Redo,
+            Some(CONTEXT),
+        ),
+        KeyBinding::new(
+            secondary("cmd-shift-c", "ctrl-shift-c"),
+            CopyPath,
+            Some(CONTEXT),
+        ),
+    ]);
+    if cfg!(target_os = "macos") {
+        cx.bind_keys([KeyBinding::new("cmd-backspace", MoveToTrash, Some(CONTEXT))]);
+    }
 }
 
-/// ファイルの行をクリックするか、選んで Enter を押したときに出す。
 pub enum FileTreeEvent {
+    /// ファイルの行をクリックしたか、選んで Enter を押したか、ファイルを作った。
     Open(PathBuf),
+    /// 名前を変えたか、移した。ディレクトリなら、中のファイルのパスも変わっている。
+    Renamed { from: PathBuf, to: PathBuf },
+    /// ゴミ箱に移した。
+    Removed(PathBuf),
+    /// ディレクトリをターミナルで開く。
+    OpenTerminal(PathBuf),
+    /// ファイルの新旧の比較を開く。
+    Compare(Comparison),
+    /// ファイルかディレクトリの、コミットの履歴を出す。
+    ShowHistory(HistoryTarget),
 }
 
 impl EventEmitter<FileTreeEvent> for FileTree {}
 
 pub struct FileTree {
+    root: PathBuf,
     rows: VisibleRows,
+    /// 読んでいるディレクトリ。値は、読んでいる間にもう一度読むよう頼まれたか。
+    loading: HashMap<PathBuf, bool>,
+    /// 読み終わったら選んで見せるパス。途中のディレクトリは順に開く。
+    revealing: Option<PathBuf>,
+    /// 続けて打った文字と、最後に打った時刻。名前で行を選ぶ。
+    typed: (String, Instant),
+    /// 信頼した Git のリポジトリでだけ持つ。行に状態を出す。
+    git: Option<GitLink>,
+    undo: UndoHistory,
+    /// まだ終わっていないファイル操作の数。
+    operating: usize,
+    /// いま届いている右クリックを、行が受け取ったか。
+    right_clicked_row: bool,
     focus_handle: FocusHandle,
     scroll_handle: UniformListScrollHandle,
 }
 
+struct GitLink {
+    state: Entity<GitState>,
+    _redraw: Subscription,
+}
+
 impl FileTree {
-    /// `root` を展開した状態で始める。
-    pub fn new(root: PathBuf, cx: &mut Context<Self>) -> Self {
-        let mut rows = VisibleRows::new(root);
-        let root_dir = rows.expand(0);
-        Self::load(root_dir, cx);
-        Self {
-            rows,
-            focus_handle: cx.focus_handle(),
-            scroll_handle: UniformListScrollHandle::default(),
-        }
+    /// 行をドラッグできるようにし、ドロップされたものをその行のディレクトリに入れる。
+    fn draggable(
+        item: ListItem,
+        row: &Row,
+        name: SharedString,
+        cx: &mut Context<Self>,
+    ) -> ListItem {
+        let Some(path) = row.path().map(Path::to_path_buf) else {
+            return item;
+        };
+        let into = if row.dir_state().is_some() {
+            Some(path.clone())
+        } else {
+            path.parent().map(Path::to_path_buf)
+        };
+        // ルートは動かせない。
+        let item = item.when(row.depth() > 0, |item| {
+            let tree = cx.entity();
+            item.on_drag(DraggedEntry { path, name }, move |dragged, _, _, cx| {
+                let entries = tree.read(cx).dragged_entries(&dragged.path);
+                let mut dragged = dragged.clone();
+                if entries.len() > 1 {
+                    dragged.name = describe_paths(&entries).into();
+                }
+                cx.new(|_| dragged)
+            })
+        });
+        let Some(into) = into else { return item };
+        let external_into = into.clone();
+        item.drag_over::<DraggedEntry>(|style, _, _, cx| style.bg(cx.theme().drop_target))
+            .drag_over::<ExternalPaths>(|style, _, _, cx| style.bg(cx.theme().drop_target))
+            .on_drop(
+                cx.listener(move |this, dragged: &DraggedEntry, window, cx| {
+                    this.drop_entry(&dragged.path, &into, window, cx);
+                }),
+            )
+            .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
+                this.drop_external(paths, &external_into, window, cx);
+            }))
     }
 
-    /// `dir` の直下をバックグラウンドで読み、読めたら行に差し込む。
-    fn load(dir: Option<PathBuf>, cx: &mut Context<Self>) {
+    /// `root` を展開した状態で始める。
+    pub fn new(root: PathBuf, cx: &mut Context<Self>) -> Self {
+        let mut rows = VisibleRows::new(root.clone());
+        let root_dir = rows.expand(0);
+        let mut this = Self {
+            root,
+            rows,
+            loading: HashMap::new(),
+            revealing: None,
+            typed: (String::new(), Instant::now()),
+            git: None,
+            undo: UndoHistory::default(),
+            operating: 0,
+            right_clicked_row: false,
+            focus_handle: cx.focus_handle(),
+            scroll_handle: UniformListScrollHandle::default(),
+        };
+        this.load(root_dir, cx);
+        this
+    }
+
+    /// 行に出す Git の状態の元を決める。`None` なら Git を使わない。
+    pub fn set_git(&mut self, state: Option<Entity<GitState>>, cx: &mut Context<Self>) {
+        self.git = state.map(|state| GitLink {
+            _redraw: cx.observe(&state, |_, _, cx| cx.notify()),
+            state,
+        });
+        cx.notify();
+    }
+
+    fn git_status(&self, path: &Path, cx: &App) -> Option<PathStatus> {
+        let state = self.git.as_ref()?.state.read(cx);
+        let path = state.repository().repo_path(path)?;
+        state.loaded().tree_status().get(&path)
+    }
+
+    /// `dir` の直下をバックグラウンドで読み、読めたら行に反映する。
+    ///
+    /// 同じディレクトリを並べて読まない。読んでいる間に頼まれたら、終わってからもう一度読む
+    /// （先に始めた方が古い一覧で上書きしないように）。
+    fn load(&mut self, dir: Option<PathBuf>, cx: &mut Context<Self>) {
         let Some(dir) = dir else { return };
+        if let Some(again) = self.loading.get_mut(&dir) {
+            *again = true;
+            return;
+        }
+        self.loading.insert(dir.clone(), false);
         cx.spawn(async move |this, cx| {
             let listing = cx
                 .background_spawn({
@@ -92,18 +263,167 @@ impl FileTree {
                 .await;
             // ビューが閉じていれば結果は要らない。
             this.update(cx, |this, cx| {
-                this.rows.finish_loading(&dir, listing);
-                cx.notify();
+                let again = this.loading.remove(&dir).unwrap_or(false);
+                if this.rows.apply_listing(&dir, listing) {
+                    cx.notify();
+                }
+                if again {
+                    this.load(Some(dir), cx);
+                }
+                this.continue_revealing(cx);
             })
             .ok();
         })
         .detach();
     }
 
-    fn click_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+    /// 外で起きた変更を、開いているディレクトリに反映する。
+    pub fn files_changed(&mut self, changes: &FileChanges, cx: &mut Context<Self>) {
+        if changes.needs_rescan() {
+            self.reload(cx);
+            return;
+        }
+        // パスの追加・削除は親の一覧に現れる。ディレクトリ自身のパスで届くこともある。
+        let touched: BTreeSet<&Path> = changes
+            .paths()
+            .iter()
+            .flat_map(|path| [Some(path.as_path()), path.parent()])
+            .flatten()
+            .collect();
+        let dirs = self.open_dirs(|dir| touched.contains(dir));
+        for dir in dirs {
+            self.load(Some(dir), cx);
+        }
+    }
+
+    /// `path` を行に出し、選んで見せる。途中のディレクトリは開く。プロジェクトの外なら何もしない。
+    pub fn reveal(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.revealing = path.starts_with(&self.root).then_some(path);
+        self.continue_revealing(cx);
+    }
+
+    /// 読み込みを待たずに進める所まで進む。
+    fn continue_revealing(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.revealing.clone() else {
+            return;
+        };
+        if let Some(ix) = self.rows.position(&target) {
+            self.revealing = None;
+            self.rows.select(ix);
+            self.reveal_selected(cx);
+            return;
+        }
+        // 行に出ている、最も近い親から開いていく。
+        let Some((ix, dir)) = target
+            .ancestors()
+            .skip(1)
+            .find_map(|dir| Some((self.rows.position(dir)?, dir)))
+        else {
+            self.revealing = None;
+            return;
+        };
+        if self.rows.row(ix).and_then(Row::dir_state) == Some(DirState::Collapsed) {
+            let dir = self.rows.expand(ix);
+            self.load(dir, cx);
+            cx.notify();
+        } else if !self.loading.contains_key(dir) {
+            // 読み終えたのに見つからない（消えたか、上限を超えて出していない）。
+            self.revealing = None;
+        }
+    }
+
+    /// `path` が現れる（消える）ディレクトリを読み直す。
+    fn reload_around(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let open = self.open_dirs(|dir| path.starts_with(dir) && dir != path);
+        // 最も深いもの。その下のディレクトリが新しくできたのなら、これの一覧に現れる。
+        self.load(open.into_iter().next_back(), cx);
+    }
+
+    /// ルートの直下だけが見える状態にする。
+    pub fn collapse_all(&mut self, cx: &mut Context<Self>) {
+        self.revealing = None;
+        self.rows.collapse_all();
+        self.reveal_selected(cx);
+    }
+
+    /// 文字のキーで、打った名前で始まる行を選ぶ。
+    fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        let modifiers = keystroke.modifiers;
+        if modifiers.platform || modifiers.control || modifiers.alt || modifiers.function {
+            return;
+        }
+        let Some(text) = keystroke
+            .key_char
+            .as_ref()
+            .filter(|text| !text.is_empty() && !text.contains(char::is_control))
+        else {
+            return;
+        };
+        let now = Instant::now();
+        if now.duration_since(self.typed.1) > TYPE_AHEAD {
+            self.typed.0.clear();
+        }
+        // 続けて打っている間は、いまの行も候補に残す。打ち始めは次の行から探す。
+        let from = self
+            .rows
+            .selected()
+            .map_or(0, |ix| if self.typed.0.is_empty() { ix + 1 } else { ix });
+        self.typed.0.push_str(text);
+        self.typed.1 = now;
+        self.rows.select_by_prefix(&self.typed.0, from);
+        self.reveal_selected(cx);
+        cx.stop_propagation();
+    }
+
+    /// 右クリックした行を選び、フォーカスを受け取る。メニューは選んでいる行に効くので、
+    /// 選んでいる行の上なら、複数の選択もそのまま残す。
+    fn right_click(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_handle.focus(window, cx);
-        self.rows.select(ix);
-        self.toggle_or_open(ix, cx);
+        if self.rows.is_selected(ix) {
+            self.rows.focus_selected(ix);
+        } else {
+            self.rows.select(ix);
+        }
+        cx.notify();
+    }
+
+    /// 開いているディレクトリをすべて読み直す。
+    pub fn reload(&mut self, cx: &mut Context<Self>) {
+        for dir in self.open_dirs(|_| true) {
+            self.load(Some(dir), cx);
+        }
+    }
+
+    /// 開いているディレクトリ。読んでいる途中のものも、読んだ後に変わったかもしれないので含める。
+    fn open_dirs(&self, filter: impl Fn(&Path) -> bool) -> BTreeSet<PathBuf> {
+        self.rows
+            .expanded_dirs()
+            .chain(self.loading.keys().map(PathBuf::as_path))
+            .filter(|dir| filter(dir))
+            .map(Path::to_path_buf)
+            .collect()
+    }
+
+    /// 修飾キーがなければ、選んで開く。⇧ なら範囲で、⌘（Ctrl）なら 1 つずつ、選択に足すだけ。
+    fn click_row(
+        &mut self,
+        ix: usize,
+        modifiers: Modifiers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_handle.focus(window, cx);
+        if modifiers.shift {
+            self.rows.extend_to(ix);
+            cx.notify();
+        } else if modifiers.secondary(cx) {
+            self.rows.toggle_selected(ix);
+            cx.notify();
+        } else {
+            self.rows.select(ix);
+            self.toggle_or_open(ix, cx);
+        }
     }
 
     /// ディレクトリなら開閉し、ファイルなら開くよう知らせる。
@@ -112,7 +432,7 @@ impl FileTree {
             cx.emit(FileTreeEvent::Open(path.clone()));
         } else {
             let dir = self.rows.toggle(ix);
-            Self::load(dir, cx);
+            self.load(dir, cx);
         }
         cx.notify();
     }
@@ -127,9 +447,19 @@ impl FileTree {
         self.reveal_selected(cx);
     }
 
+    fn select_first(&mut self, _: &SelectFirst, _: &mut Window, cx: &mut Context<Self>) {
+        self.rows.select_first();
+        self.reveal_selected(cx);
+    }
+
+    fn select_last(&mut self, _: &SelectLast, _: &mut Window, cx: &mut Context<Self>) {
+        self.rows.select_last();
+        self.reveal_selected(cx);
+    }
+
     fn expand_or_descend(&mut self, _: &ExpandOrDescend, _: &mut Window, cx: &mut Context<Self>) {
         let dir = self.rows.expand_or_descend();
-        Self::load(dir, cx);
+        self.load(dir, cx);
         self.reveal_selected(cx);
     }
 
@@ -138,11 +468,34 @@ impl FileTree {
         self.reveal_selected(cx);
     }
 
-    fn toggle_selected(&mut self, _: &ToggleSelected, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(ix) = self.rows.selected() else {
+    fn toggle_selected(&mut self, _: &ToggleSelected, window: &mut Window, cx: &mut Context<Self>) {
+        if self.rows.has_multiple_selected() {
+            self.open_selected_files(window, cx);
+        } else if let Some(ix) = self.rows.selected() {
+            self.toggle_or_open(ix, cx);
+        }
+    }
+
+    /// 選んでいるファイルをすべて開く。多すぎるときは、選び間違いとみなして開かない。
+    fn open_selected_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let files: Vec<PathBuf> = self
+            .rows
+            .selected_rows()
+            .filter_map(|row| match row.kind() {
+                RowKind::File { path, .. } => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+        if files.len() > MAX_OPEN {
+            window.push_notification(
+                Notification::warning(format!("一度に開けるのは {MAX_OPEN} 個までです")),
+                cx,
+            );
             return;
-        };
-        self.toggle_or_open(ix, cx);
+        }
+        for file in files {
+            cx.emit(FileTreeEvent::Open(file));
+        }
     }
 
     fn reveal_selected(&mut self, cx: &mut Context<Self>) {
@@ -161,37 +514,28 @@ impl FileTree {
 
     fn render_row(&self, ix: usize, row: &Row, cx: &mut Context<Self>) -> ListItem {
         let muted = cx.theme().muted_foreground;
-        // `expanded` はディレクトリだけが持つ。
-        let (id, expanded, icon, label): (SharedString, _, _, SharedString) = match row.kind() {
-            RowKind::Directory { path, name, state } => {
-                let expanded = *state != DirState::Collapsed;
-                (
-                    path.to_string_lossy().into_owned().into(),
-                    Some(expanded),
-                    Some(directory_icon(expanded)),
-                    name.clone(),
-                )
-            }
-            RowKind::File { path, name } => (
-                path.to_string_lossy().into_owned().into(),
-                None,
-                Some(file_icon(name)),
-                name.clone(),
-            ),
-            RowKind::Omitted { dir, count } => (
-                format!("{}#omitted", dir.to_string_lossy()).into(),
-                None,
-                None,
-                format!("ほか {count} 件は表示していません").into(),
-            ),
-            RowKind::Unreadable { dir, message } => (
-                format!("{}#unreadable", dir.to_string_lossy()).into(),
-                None,
-                None,
-                format!("読み込めません: {message}").into(),
-            ),
-        };
-        let selected = self.rows.selected() == Some(ix);
+        let (id, expanded, icon, label) = describe(row);
+        let selected = self.rows.is_selected(ix);
+        // プロジェクト全体の状態は、ルートの行に付けても情報にならない。
+        let status = row
+            .path()
+            .filter(|_| row.depth() > 0)
+            .and_then(|path| self.git_status(path, cx));
+        let color = status.map(|status| status_color(status.stage(), cx.theme().is_dark()));
+        let accessible_label = status.map_or_else(
+            || label.clone(),
+            |status| format!("{label}、{}", status.description()).into(),
+        );
+        let badge = status
+            .filter(|status| !status.badge().is_empty())
+            .map(|status| {
+                div()
+                    .id("git-status")
+                    .flex_none()
+                    .text_xs()
+                    .child(status.badge())
+                    .tooltip(move |window, cx| Tooltip::new(status.description()).build(window, cx))
+            });
         let chevron = expanded.map(|expanded| {
             if expanded {
                 IconName::ChevronDown
@@ -215,12 +559,14 @@ impl FileTree {
             .disabled(!row.is_selectable())
             .selected(selected)
             .role(Role::TreeItem)
-            .accessibility_label(label.clone())
+            .accessibility_label(accessible_label)
             .aria_selected(selected)
             .child(
                 h_flex()
+                    .w_full()
                     .gap_1()
                     .min_w_0()
+                    .when_some(color, gpui_kit::Styled::text_color)
                     .child(
                         div()
                             .flex_none()
@@ -237,16 +583,83 @@ impl FileTree {
                     )
                     .child(
                         div()
+                            .flex_1()
                             .min_w_0()
                             .truncate()
-                            .child(label),
-                    ),
+                            .child(label.clone()),
+                    )
+                    .children(badge),
             )
-            .on_click(cx.listener(move |this, _, window, cx| this.click_row(ix, window, cx)));
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                this.click_row(ix, event.modifiers(), window, cx);
+            }))
+            // メニューは押したときに開くので、それより先に（キャプチャで）選んでおく。
+            .capture_any_mouse_down(cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                if event.button == MouseButton::Right {
+                    this.right_clicked_row = true;
+                    this.right_click(ix, window, cx);
+                }
+            }));
+        let item = Self::draggable(item, row, label, cx);
         match expanded {
             Some(expanded) => item.aria_expanded(expanded),
             None => item,
         }
+    }
+}
+
+/// 行の ID・開閉の状態（ディレクトリだけが持つ）・アイコン・表示する文。
+fn describe(row: &Row) -> (SharedString, Option<bool>, Option<AssetIcon>, SharedString) {
+    match row.kind() {
+        RowKind::Directory { path, name, state } => {
+            let expanded = *state != DirState::Collapsed;
+            (
+                path.to_string_lossy().into_owned().into(),
+                Some(expanded),
+                Some(directory_icon(expanded)),
+                name.clone(),
+            )
+        }
+        RowKind::File { path, name } => (
+            path.to_string_lossy().into_owned().into(),
+            None,
+            Some(file_icon(name)),
+            name.clone(),
+        ),
+        RowKind::Omitted { dir, count } => (
+            format!("{}#omitted", dir.to_string_lossy()).into(),
+            None,
+            None,
+            format!("ほか {count} 件は表示していません").into(),
+        ),
+        RowKind::Unreadable { dir, message } => (
+            format!("{}#unreadable", dir.to_string_lossy()).into(),
+            None,
+            None,
+            format!("読み込めません: {message}").into(),
+        ),
+    }
+}
+
+/// ドラッグしている行。ドラッグ中はポインタに付いて名前を描く。
+#[derive(Clone)]
+struct DraggedEntry {
+    path: PathBuf,
+    name: SharedString,
+}
+
+impl Render for DraggedEntry {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().border)
+            .text_sm()
+            .text_color(cx.theme().popover_foreground)
+            .child(self.name.clone())
     }
 }
 
@@ -269,6 +682,39 @@ impl Render for FileTree {
             .on_action(cx.listener(Self::expand_or_descend))
             .on_action(cx.listener(Self::collapse_or_ascend))
             .on_action(cx.listener(Self::toggle_selected))
+            .on_action(cx.listener(Self::select_first))
+            .on_action(cx.listener(Self::select_last))
+            .on_action(cx.listener(Self::new_file))
+            .on_action(cx.listener(Self::new_directory))
+            .on_action(cx.listener(Self::rename))
+            .on_action(cx.listener(Self::duplicate))
+            .on_action(cx.listener(Self::cut))
+            .on_action(cx.listener(Self::copy))
+            .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(Self::move_to_trash))
+            .on_action(cx.listener(Self::undo))
+            .on_action(cx.listener(Self::redo))
+            .on_action(cx.listener(Self::select_all))
+            .on_action(cx.listener(Self::extend_previous))
+            .on_action(cx.listener(Self::extend_next))
+            .on_action(cx.listener(Self::select_only_current))
+            .on_action(cx.listener(Self::copy_path))
+            .on_action(cx.listener(Self::copy_relative_path))
+            .on_action(cx.listener(Self::reveal_in_file_manager))
+            .on_action(cx.listener(Self::open_with_system))
+            .on_action(cx.listener(Self::open_in_terminal))
+            .on_action(cx.listener(Self::reload_action))
+            .on_action(cx.listener(Self::collapse_all_action))
+            .on_key_down(cx.listener(Self::key_down))
+            // 行のない所を右クリックしたら、ルートのメニューを出す。
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, window, cx| {
+                    if !std::mem::take(&mut this.right_clicked_row) {
+                        this.right_click(0, window, cx);
+                    }
+                }),
+            )
             .child(
                 uniform_list(
                     "file-tree-rows",
@@ -280,6 +726,10 @@ impl Render for FileTree {
                 .track_scroll(&self.scroll_handle),
             )
             .vertical_scrollbar(&self.scroll_handle)
+            .context_menu({
+                let tree = cx.entity();
+                move |menu, window, cx| menu::build(menu, &tree, window, cx)
+            })
     }
 }
 
@@ -292,12 +742,13 @@ mod tests {
 
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
-        AnyWindowHandle, AppContext as _, Bounds, ElementId, Entity, TestAppContext, WindowBounds,
-        WindowOptions, point, px, size,
+        AnyWindowHandle, AppContext as _, Bounds, ElementId, Entity, InputEvent as _, Modifiers,
+        MouseButton, MouseDownEvent, TestAppContext, WindowBounds, WindowOptions, point, px, size,
     };
 
     use super::rows::{DirState, RowKind};
-    use super::{FileTree, FileTreeEvent, init};
+    use super::{FileTree, FileTreeEvent, MAX_OPEN, init};
+    use crate::file_watcher::FileChanges;
 
     /// ```text
     /// root
@@ -536,8 +987,9 @@ mod tests {
         let sink = opened.clone();
         let subscription = cx.update(|cx| {
             cx.subscribe(tree, move |_, event: &FileTreeEvent, _| {
-                let FileTreeEvent::Open(path) = event;
-                sink.borrow_mut().push(path.clone());
+                if let FileTreeEvent::Open(path) = event {
+                    sink.borrow_mut().push(path.clone());
+                }
             })
         });
         // テストの間、購読を保つ。
@@ -602,5 +1054,817 @@ mod tests {
             assert!(window.try_find(ElementId::Name(id.into())).is_some());
         })
         .unwrap();
+    }
+
+    // ---- 外で起きた変更の反映 ----
+
+    /// ルートと `alpha` を開いたツリー。
+    async fn open_with_alpha(
+        cx: &mut TestAppContext,
+        root: &Path,
+    ) -> (AnyWindowHandle, Entity<FileTree>) {
+        let (handle, tree) = open(cx, root).await;
+        cx.run_until_parked();
+        render(cx, handle);
+        click(cx, handle, row_id(&root.join("alpha")));
+        (handle, tree)
+    }
+
+    fn files_changed(cx: &mut TestAppContext, tree: &Entity<FileTree>, paths: &[PathBuf]) {
+        let changes = FileChanges::of(paths.iter().cloned());
+        cx.update(|cx| tree.update(cx, |tree, cx| tree.files_changed(&changes, cx)));
+        cx.run_until_parked();
+    }
+
+    /// ルートの行を除いた、行の名前。
+    fn entries(cx: &TestAppContext, tree: &Entity<FileTree>) -> Vec<String> {
+        names(cx, tree).split_off(1)
+    }
+
+    #[gpui_kit::test]
+    async fn a_change_in_an_open_directory_updates_its_rows(cx: &mut TestAppContext) {
+        let dir = project();
+        let (_handle, tree) = open_with_alpha(cx, dir.path()).await;
+        let added = dir.path().join("alpha/added.txt");
+        let removed = dir.path().join("alpha/inner.txt");
+        fs::write(&added, "").unwrap();
+        fs::remove_file(&removed).unwrap();
+
+        files_changed(cx, &tree, &[added, removed]);
+
+        assert_eq!(entries(cx, &tree), ["alpha", "added.txt", "beta.txt"]);
+    }
+
+    #[gpui_kit::test]
+    async fn a_change_reported_as_the_directory_itself_rereads_it(cx: &mut TestAppContext) {
+        let dir = project();
+        let (_handle, tree) = open_with_alpha(cx, dir.path()).await;
+        let alpha = dir.path().join("alpha");
+        fs::write(alpha.join("added.txt"), "").unwrap();
+
+        files_changed(cx, &tree, &[alpha]);
+
+        assert_eq!(
+            entries(cx, &tree),
+            ["alpha", "added.txt", "inner.txt", "beta.txt"]
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn a_change_in_a_closed_directory_reads_nothing(cx: &mut TestAppContext) {
+        let dir = project();
+        let (handle, tree) = open(cx, dir.path()).await;
+        cx.run_until_parked();
+        render(cx, handle);
+        let added = dir.path().join("alpha/added.txt");
+        fs::write(&added, "").unwrap();
+        let changes = FileChanges::of([added]);
+
+        let reading = cx.update(|cx| {
+            tree.update(cx, |tree, cx| {
+                tree.files_changed(&changes, cx);
+                tree.loading.len()
+            })
+        });
+        cx.run_until_parked();
+
+        assert_eq!(reading, 0);
+        assert_eq!(entries(cx, &tree), ["alpha", "beta.txt"]);
+    }
+
+    #[gpui_kit::test]
+    async fn changes_that_need_a_rescan_reread_every_open_directory(cx: &mut TestAppContext) {
+        let dir = project();
+        let (_handle, tree) = open_with_alpha(cx, dir.path()).await;
+        fs::write(dir.path().join("alpha/added.txt"), "").unwrap();
+        fs::write(dir.path().join("gamma.txt"), "").unwrap();
+        // 上限を超える数のパスは、どこが変わったかを捨てて「読み直す」になる。
+        let many: Vec<PathBuf> = (0..5_000)
+            .map(|n| PathBuf::from(format!("/elsewhere/{n}")))
+            .collect();
+
+        files_changed(cx, &tree, &many);
+
+        assert_eq!(
+            entries(cx, &tree),
+            ["alpha", "added.txt", "inner.txt", "beta.txt", "gamma.txt"]
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn reload_rereads_every_open_directory(cx: &mut TestAppContext) {
+        let dir = project();
+        let (_handle, tree) = open_with_alpha(cx, dir.path()).await;
+        fs::remove_file(dir.path().join("alpha/inner.txt")).unwrap();
+        fs::remove_file(dir.path().join("beta.txt")).unwrap();
+
+        cx.update(|cx| tree.update(cx, FileTree::reload));
+        cx.run_until_parked();
+
+        assert_eq!(entries(cx, &tree), ["alpha"]);
+    }
+
+    // ---- 見せる・名前で選ぶ・右クリックとファイルの操作 ----
+
+    /// 条件が満たされるまで、短い間隔で確かめる（ディスクの操作はバックグラウンドで行う）。
+    fn wait_for(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        mut done: impl FnMut(&mut TestAppContext) -> bool,
+    ) {
+        cx.executor().allow_parking();
+        for _ in 0..200 {
+            cx.run_until_parked();
+            render(cx, handle);
+            if done(cx) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("condition was not met");
+    }
+
+    fn selected_path(cx: &TestAppContext, tree: &Entity<FileTree>) -> Option<PathBuf> {
+        cx.read(|cx| tree.read(cx).selected_path().map(Path::to_path_buf))
+    }
+
+    /// 開いた直後の、描き終えたツリー。
+    async fn open_loaded(
+        cx: &mut TestAppContext,
+        root: &Path,
+    ) -> (AnyWindowHandle, Entity<FileTree>) {
+        let (handle, tree) = open(cx, root).await;
+        cx.run_until_parked();
+        render(cx, handle);
+        (handle, tree)
+    }
+
+    fn right_click(cx: &mut TestAppContext, handle: AnyWindowHandle, path: &Path) {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.right_click(row_id(path), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        render(cx, handle);
+    }
+
+    /// 開いているメニューの、`label` の項目の ID。
+    fn menu_item(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        label: &str,
+    ) -> Option<ElementId> {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            (0..40_usize).map(ElementId::from).find(|id| {
+                window
+                    .try_find(id.clone())
+                    .is_some_and(|item| item.label() == Some(label))
+            })
+        })
+        .unwrap()
+    }
+
+    /// `path` の行を右クリックして、メニューの `label` を選ぶ。
+    fn choose(cx: &mut TestAppContext, handle: AnyWindowHandle, path: &Path, label: &str) {
+        right_click(cx, handle, path);
+        let item = menu_item(cx, handle, label).unwrap_or_else(|| panic!("no item {label}"));
+        click(cx, handle, item);
+    }
+
+    fn enter_name(cx: &mut TestAppContext, handle: AnyWindowHandle, name: &str) {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.input(name, cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        render(cx, handle);
+    }
+
+    fn has_dialog(cx: &mut TestAppContext, handle: AnyWindowHandle) -> bool {
+        use gpui_kit::component::WindowExt as _;
+        cx.update_window(handle, |_, window, cx| window.has_active_dialog(cx))
+            .unwrap()
+    }
+
+    /// ツリーが出したイベントを、文字にして集める。
+    fn record_events(
+        cx: &mut TestAppContext,
+        tree: &Entity<FileTree>,
+    ) -> Rc<RefCell<Vec<(&'static str, PathBuf)>>> {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let sink = events.clone();
+        cx.update(|cx| {
+            cx.subscribe(tree, move |_, event: &FileTreeEvent, _| {
+                sink.borrow_mut().push(match event {
+                    FileTreeEvent::Open(path) => ("open", path.clone()),
+                    FileTreeEvent::Renamed { from, to } => {
+                        assert_eq!(from.parent(), to.parent());
+                        ("renamed", to.clone())
+                    }
+                    FileTreeEvent::Removed(path) => ("removed", path.clone()),
+                    FileTreeEvent::OpenTerminal(path) => ("terminal", path.clone()),
+                    FileTreeEvent::Compare(_) => ("compare", PathBuf::new()),
+                    FileTreeEvent::ShowHistory(target) => ("history", target.path().into()),
+                });
+            })
+            .detach();
+        });
+        events
+    }
+
+    #[gpui_kit::test]
+    async fn reveal_opens_closed_directories_and_selects_the_path(cx: &mut TestAppContext) {
+        let dir = project();
+        fs::create_dir(dir.path().join("alpha/nested")).unwrap();
+        let target = dir.path().join("alpha/nested/leaf.txt");
+        fs::write(&target, "").unwrap();
+        let (handle, tree) = open_loaded(cx, dir.path()).await;
+
+        cx.update(|cx| tree.update(cx, |tree, cx| tree.reveal(target.clone(), cx)));
+        cx.run_until_parked();
+        render(cx, handle);
+
+        assert_eq!(selected_path(cx, &tree), Some(target));
+        assert_eq!(
+            entries(cx, &tree),
+            ["alpha", "nested", "leaf.txt", "inner.txt", "beta.txt"]
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn reveal_does_nothing_for_a_missing_path_or_one_outside_the_root(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = project();
+        let (_handle, tree) = open_loaded(cx, dir.path()).await;
+
+        for path in [
+            PathBuf::from("/elsewhere/a.txt"),
+            dir.path().join("missing"),
+        ] {
+            cx.update(|cx| tree.update(cx, |tree, cx| tree.reveal(path.clone(), cx)));
+            cx.run_until_parked();
+
+            assert_eq!(selected(cx, &tree), None, "{path:?}");
+            assert_eq!(entries(cx, &tree), ["alpha", "beta.txt"], "{path:?}");
+            cx.read(|cx| assert!(tree.read(cx).revealing.is_none(), "{path:?}"));
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn typing_selects_the_row_whose_name_starts_with_the_text(cx: &mut TestAppContext) {
+        let dir = project();
+        fs::write(dir.path().join("bingo.txt"), "").unwrap();
+        let (handle, tree) = open_loaded(cx, dir.path()).await;
+        click(cx, handle, row_id(&dir.path().join("alpha")));
+
+        press(cx, handle, "b");
+        assert_eq!(selected_path(cx, &tree), Some(dir.path().join("beta.txt")));
+        // 続けて打つと、いまの行も含めて絞り込む。
+        press(cx, handle, "i");
+        assert_eq!(selected_path(cx, &tree), Some(dir.path().join("bingo.txt")));
+    }
+
+    #[gpui_kit::test]
+    async fn right_clicking_a_row_selects_it_and_shows_its_menu(cx: &mut TestAppContext) {
+        let dir = project();
+        let (handle, tree) = open_loaded(cx, dir.path()).await;
+
+        right_click(cx, handle, &dir.path().join("beta.txt"));
+
+        assert_eq!(selected_path(cx, &tree), Some(dir.path().join("beta.txt")));
+        for label in ["開く", "新しいファイル…", "名前を変更…", "ゴミ箱に移す…"]
+        {
+            assert!(menu_item(cx, handle, label).is_some(), "{label}");
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn the_menu_of_the_root_offers_nothing_that_would_move_it(cx: &mut TestAppContext) {
+        let dir = project();
+        let (handle, _tree) = open_loaded(cx, dir.path()).await;
+
+        right_click(cx, handle, dir.path());
+
+        assert!(menu_item(cx, handle, "新しいファイル…").is_some());
+        for label in ["開く", "切り取り", "複製", "名前を変更…", "ゴミ箱に移す…"]
+        {
+            assert!(menu_item(cx, handle, label).is_none(), "{label}");
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn a_new_file_from_the_menu_is_created_selected_and_opened(cx: &mut TestAppContext) {
+        let dir = project();
+        let (handle, tree) = open_loaded(cx, dir.path()).await;
+        let events = record_events(cx, &tree);
+        let created = dir.path().join("alpha/sub/new.txt");
+
+        choose(cx, handle, &dir.path().join("alpha"), "新しいファイル…");
+        enter_name(cx, handle, "sub/new.txt");
+        wait_for(cx, handle, |cx| {
+            selected_path(cx, &tree).as_ref() == Some(&created)
+        });
+
+        assert!(created.is_file());
+        assert!(!has_dialog(cx, handle));
+        assert!(entries(cx, &tree).contains(&"new.txt".to_owned()));
+        assert_eq!(*events.borrow(), [("open", created)]);
+    }
+
+    #[gpui_kit::test]
+    async fn renaming_from_the_menu_keeps_the_extension_and_reports_it(cx: &mut TestAppContext) {
+        let dir = project();
+        let (handle, tree) = open_loaded(cx, dir.path()).await;
+        let events = record_events(cx, &tree);
+        let from = dir.path().join("beta.txt");
+        let to = dir.path().join("gamma.txt");
+
+        choose(cx, handle, &from, "名前を変更…");
+        // 拡張子の前までが選ばれているので、打つと名前だけが入れ替わる。
+        enter_name(cx, handle, "gamma");
+        wait_for(cx, handle, |cx| {
+            selected_path(cx, &tree).as_ref() == Some(&to)
+        });
+
+        assert!(to.is_file());
+        assert!(!from.exists());
+        assert_eq!(entries(cx, &tree), ["alpha", "gamma.txt"]);
+        assert_eq!(*events.borrow(), [("renamed", to)]);
+    }
+
+    #[gpui_kit::test]
+    async fn an_existing_name_keeps_the_dialog_open_and_changes_nothing(cx: &mut TestAppContext) {
+        let dir = project();
+        fs::write(dir.path().join("beta.txt"), "beta").unwrap();
+        let (handle, tree) = open_loaded(cx, dir.path()).await;
+        let events = record_events(cx, &tree);
+
+        choose(cx, handle, &dir.path().join("beta.txt"), "新しいファイル…");
+        enter_name(cx, handle, "beta.txt");
+
+        assert!(has_dialog(cx, handle));
+        assert_eq!(
+            fs::read_to_string(dir.path().join("beta.txt")).unwrap(),
+            "beta"
+        );
+        assert!(events.borrow().is_empty());
+    }
+
+    #[gpui_kit::test]
+    async fn copy_and_paste_puts_a_copy_in_the_selected_directory(cx: &mut TestAppContext) {
+        let dir = project();
+        let (handle, tree) = open_loaded(cx, dir.path()).await;
+        let copy = dir.path().join("alpha/beta.txt");
+
+        choose(cx, handle, &dir.path().join("beta.txt"), "コピー");
+        choose(cx, handle, &dir.path().join("alpha"), "貼り付け");
+        wait_for(cx, handle, |cx| {
+            selected_path(cx, &tree).as_ref() == Some(&copy)
+        });
+
+        assert!(copy.is_file());
+        assert!(dir.path().join("beta.txt").is_file());
+    }
+
+    #[gpui_kit::test]
+    async fn cut_and_paste_moves_the_file(cx: &mut TestAppContext) {
+        let dir = project();
+        let (handle, tree) = open_loaded(cx, dir.path()).await;
+        let from = dir.path().join("beta.txt");
+        let to = dir.path().join("alpha/beta.txt");
+
+        choose(cx, handle, &from, "切り取り");
+        choose(cx, handle, &dir.path().join("alpha"), "貼り付け");
+        wait_for(cx, handle, |cx| {
+            selected_path(cx, &tree).as_ref() == Some(&to)
+        });
+
+        assert!(to.is_file());
+        assert!(!from.exists());
+    }
+
+    const PASTE_KEY: &str = if cfg!(target_os = "macos") {
+        "cmd-v"
+    } else {
+        "ctrl-v"
+    };
+
+    #[gpui_kit::test]
+    async fn a_failed_move_leaves_the_clipboard_on_the_cut_file(cx: &mut TestAppContext) {
+        let dir = project();
+        fs::write(dir.path().join("beta.txt"), "cut me").unwrap();
+        fs::write(dir.path().join("alpha/beta.txt"), "other").unwrap();
+        fs::create_dir(dir.path().join("gamma")).unwrap();
+        let (handle, tree) = open_loaded(cx, dir.path()).await;
+
+        choose(cx, handle, &dir.path().join("beta.txt"), "切り取り");
+        // 同じ名前があるので、移せない。
+        choose(cx, handle, &dir.path().join("alpha"), "貼り付け");
+        // 失敗の通知が行に重なるので、ここからはメニューを使わない。
+        let gamma = dir.path().join("gamma");
+        cx.update(|cx| tree.update(cx, |tree, cx| tree.reveal(gamma.clone(), cx)));
+        press(cx, handle, PASTE_KEY);
+        let pasted = gamma.join("beta.txt");
+        wait_for(cx, handle, |_| pasted.exists());
+
+        assert_eq!(fs::read_to_string(pasted).unwrap(), "cut me");
+    }
+
+    // ---- 複数の選択 ----
+
+    const COPY_KEY: &str = if cfg!(target_os = "macos") {
+        "cmd-c"
+    } else {
+        "ctrl-c"
+    };
+    const CUT_KEY: &str = if cfg!(target_os = "macos") {
+        "cmd-x"
+    } else {
+        "ctrl-x"
+    };
+    const SELECT_ALL_KEY: &str = if cfg!(target_os = "macos") {
+        "cmd-a"
+    } else {
+        "ctrl-a"
+    };
+    // このキーで取り消してよいのは、名前の変更と移動だけ（作成とコピーの取り消しは、
+    // 利用者のゴミ箱に移してしまう）。
+    const UNDO_KEY: &str = if cfg!(target_os = "macos") {
+        "cmd-z"
+    } else {
+        "ctrl-z"
+    };
+    const REDO_KEY: &str = if cfg!(target_os = "macos") {
+        "cmd-shift-z"
+    } else {
+        "ctrl-shift-z"
+    };
+
+    /// ```text
+    /// root
+    ///   alpha/
+    ///     inner.txt
+    ///   other/
+    ///   beta.txt
+    ///   delta.txt
+    ///   gamma.txt
+    /// ```
+    fn files() -> tempfile::TempDir {
+        let dir = project();
+        fs::create_dir(dir.path().join("other")).unwrap();
+        fs::write(dir.path().join("delta.txt"), "").unwrap();
+        fs::write(dir.path().join("gamma.txt"), "").unwrap();
+        dir
+    }
+
+    fn click_with(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        path: &Path,
+        modifiers: Modifiers,
+    ) {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click_with_modifiers(row_id(path), modifiers, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        render(cx, handle);
+    }
+
+    fn shift_click(cx: &mut TestAppContext, handle: AnyWindowHandle, path: &Path) {
+        click_with(cx, handle, path, Modifiers::shift());
+    }
+
+    fn toggle_click(cx: &mut TestAppContext, handle: AnyWindowHandle, path: &Path) {
+        let modifiers = cx.read(Modifiers::secondary_key);
+        click_with(cx, handle, path, modifiers);
+    }
+
+    /// 選んでいる行の名前を、上から並べたもの。
+    fn chosen(cx: &TestAppContext, tree: &Entity<FileTree>) -> Vec<String> {
+        cx.read(|cx| {
+            tree.read(cx)
+                .rows
+                .selected_rows()
+                .map(|row| {
+                    let name = row.path().unwrap().file_name().unwrap();
+                    name.to_string_lossy().into_owned()
+                })
+                .collect()
+        })
+    }
+
+    fn reveal(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        tree: &Entity<FileTree>,
+        path: &Path,
+    ) {
+        cx.update(|cx| tree.update(cx, |tree, cx| tree.reveal(path.to_path_buf(), cx)));
+        cx.run_until_parked();
+        render(cx, handle);
+    }
+
+    /// ファイルの操作が、取り消しの記録まで終わって `done` になるのを待つ。
+    fn wait_for_operation(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        tree: &Entity<FileTree>,
+        done: impl Fn() -> bool,
+    ) {
+        wait_for(cx, handle, |cx| {
+            done() && cx.read(|cx| tree.read(cx).operating == 0)
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn shift_and_secondary_clicks_select_without_opening(cx: &mut TestAppContext) {
+        let dir = files();
+        let (handle, tree) = open_loaded(cx, dir.path()).await;
+        let at = |name: &str| dir.path().join(name);
+        click(cx, handle, row_id(&at("beta.txt")));
+        let opened = record_opens(cx, &tree);
+
+        shift_click(cx, handle, &at("gamma.txt"));
+        assert_eq!(chosen(cx, &tree), ["beta.txt", "delta.txt", "gamma.txt"]);
+        toggle_click(cx, handle, &at("delta.txt"));
+        assert_eq!(chosen(cx, &tree), ["beta.txt", "gamma.txt"]);
+        // ディレクトリも、開閉せずに選ぶだけ。
+        toggle_click(cx, handle, &at("alpha"));
+
+        assert_eq!(chosen(cx, &tree), ["alpha", "beta.txt", "gamma.txt"]);
+        assert_eq!(entries(cx, &tree).len(), 5);
+        assert!(opened.borrow().is_empty());
+    }
+
+    #[gpui_kit::test]
+    async fn right_clicking_a_selected_row_keeps_the_selection(cx: &mut TestAppContext) {
+        let dir = files();
+        let (handle, tree) = open_loaded(cx, dir.path()).await;
+        click(cx, handle, row_id(&dir.path().join("beta.txt")));
+        shift_click(cx, handle, &dir.path().join("gamma.txt"));
+
+        right_click(cx, handle, &dir.path().join("delta.txt"));
+
+        assert_eq!(chosen(cx, &tree), ["beta.txt", "delta.txt", "gamma.txt"]);
+        assert_eq!(selected_path(cx, &tree), Some(dir.path().join("delta.txt")));
+        assert!(menu_item(cx, handle, "切り取り").is_some());
+        // 1 つを対象にする操作は出さない。
+        assert!(menu_item(cx, handle, "名前を変更…").is_none());
+    }
+
+    #[gpui_kit::test]
+    async fn right_clicking_an_unselected_row_selects_only_it(cx: &mut TestAppContext) {
+        let dir = files();
+        let (handle, tree) = open_loaded(cx, dir.path()).await;
+        click(cx, handle, row_id(&dir.path().join("beta.txt")));
+        shift_click(cx, handle, &dir.path().join("delta.txt"));
+
+        right_click(cx, handle, &dir.path().join("gamma.txt"));
+
+        assert_eq!(chosen(cx, &tree), ["gamma.txt"]);
+    }
+
+    #[gpui_kit::test]
+    async fn right_clicking_below_the_rows_selects_the_root(cx: &mut TestAppContext) {
+        let dir = files();
+        let (handle, tree) = open_loaded(cx, dir.path()).await;
+        click(cx, handle, row_id(&dir.path().join("beta.txt")));
+        shift_click(cx, handle, &dir.path().join("gamma.txt"));
+
+        // 行のない所には ID がないので、位置を指してイベントを送る。
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let below = MouseDownEvent {
+                button: MouseButton::Right,
+                position: point(px(100.), px(500.)),
+                modifiers: Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            };
+            window.dispatch_event(below.to_platform_input(), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        render(cx, handle);
+
+        assert_eq!(selected(cx, &tree), Some(0));
+        assert_eq!(chosen(cx, &tree).len(), 1);
+    }
+
+    #[gpui_kit::test]
+    async fn escape_returns_to_the_center_row(cx: &mut TestAppContext) {
+        let dir = files();
+        let (handle, tree) = open_loaded(cx, dir.path()).await;
+        click(cx, handle, row_id(&dir.path().join("beta.txt")));
+        press(cx, handle, "shift-down");
+        press(cx, handle, "shift-down");
+        assert_eq!(chosen(cx, &tree), ["beta.txt", "delta.txt", "gamma.txt"]);
+
+        press(cx, handle, "escape");
+
+        assert_eq!(chosen(cx, &tree), ["gamma.txt"]);
+    }
+
+    #[gpui_kit::test]
+    async fn enter_opens_every_selected_file(cx: &mut TestAppContext) {
+        let dir = files();
+        let (handle, tree) = open_loaded(cx, dir.path()).await;
+        let at = |name: &str| dir.path().join(name);
+        click(cx, handle, row_id(&at("beta.txt")));
+        toggle_click(cx, handle, &at("gamma.txt"));
+        toggle_click(cx, handle, &at("alpha"));
+        let opened = record_opens(cx, &tree);
+
+        press(cx, handle, "enter");
+
+        assert_eq!(*opened.borrow(), [at("beta.txt"), at("gamma.txt")]);
+        // 選んでいるディレクトリは開閉しない。
+        assert_eq!(entries(cx, &tree).len(), 5);
+    }
+
+    #[gpui_kit::test]
+    async fn enter_opens_nothing_when_too_many_files_are_selected(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        for number in 0..=MAX_OPEN {
+            fs::write(dir.path().join(format!("{number:02}.txt")), "").unwrap();
+        }
+        let (handle, tree) = open_loaded(cx, dir.path()).await;
+        click(cx, handle, row_id(&dir.path().join("00.txt")));
+        press(cx, handle, SELECT_ALL_KEY);
+        let opened = record_opens(cx, &tree);
+
+        press(cx, handle, "enter");
+
+        assert!(opened.borrow().is_empty());
+        let notifications = cx
+            .update_window(handle, |_, window, cx| window.notifications(cx).len())
+            .unwrap();
+        assert_eq!(notifications, 1);
+
+        // 上限ちょうどなら開ける。
+        toggle_click(cx, handle, &dir.path().join("00.txt"));
+        press(cx, handle, "enter");
+        assert_eq!(opened.borrow().len(), MAX_OPEN);
+    }
+
+    #[gpui_kit::test]
+    async fn several_files_are_copied_and_pasted_together(cx: &mut TestAppContext) {
+        let dir = files();
+        let (handle, tree) = open_loaded(cx, dir.path()).await;
+        click(cx, handle, row_id(&dir.path().join("beta.txt")));
+        toggle_click(cx, handle, &dir.path().join("gamma.txt"));
+        press(cx, handle, COPY_KEY);
+        let other = dir.path().join("other");
+        reveal(cx, handle, &tree, &other);
+
+        press(cx, handle, PASTE_KEY);
+        wait_for_operation(cx, handle, &tree, || {
+            other.join("beta.txt").exists() && other.join("gamma.txt").exists()
+        });
+
+        assert_eq!(fs::read_dir(&other).unwrap().count(), 2);
+        assert!(dir.path().join("beta.txt").exists());
+        assert!(dir.path().join("gamma.txt").exists());
+    }
+
+    #[gpui_kit::test]
+    async fn a_child_selected_with_its_directory_is_not_copied_twice(cx: &mut TestAppContext) {
+        let dir = files();
+        let (handle, tree) = open_loaded(cx, dir.path()).await;
+        let alpha = dir.path().join("alpha");
+        click(cx, handle, row_id(&alpha));
+        shift_click(cx, handle, &alpha.join("inner.txt"));
+        assert_eq!(chosen(cx, &tree), ["alpha", "inner.txt"]);
+        press(cx, handle, COPY_KEY);
+        let other = dir.path().join("other");
+        reveal(cx, handle, &tree, &other);
+
+        press(cx, handle, PASTE_KEY);
+        wait_for_operation(cx, handle, &tree, || other.join("alpha/inner.txt").exists());
+
+        assert_eq!(fs::read_dir(&other).unwrap().count(), 1);
+    }
+
+    #[gpui_kit::test]
+    async fn only_the_files_that_failed_to_move_stay_cut(cx: &mut TestAppContext) {
+        let dir = files();
+        let alpha = dir.path().join("alpha");
+        let other = dir.path().join("other");
+        fs::write(dir.path().join("delta.txt"), "cut me").unwrap();
+        fs::write(alpha.join("delta.txt"), "keep").unwrap();
+        let (handle, tree) = open_loaded(cx, dir.path()).await;
+        click(cx, handle, row_id(&dir.path().join("beta.txt")));
+        toggle_click(cx, handle, &dir.path().join("delta.txt"));
+        press(cx, handle, CUT_KEY);
+
+        reveal(cx, handle, &tree, &alpha);
+        press(cx, handle, PASTE_KEY);
+        wait_for_operation(cx, handle, &tree, || alpha.join("beta.txt").exists());
+        assert!(dir.path().join("delta.txt").exists());
+        assert_eq!(fs::read_to_string(alpha.join("delta.txt")).unwrap(), "keep");
+
+        reveal(cx, handle, &tree, &other);
+        press(cx, handle, PASTE_KEY);
+        wait_for_operation(cx, handle, &tree, || other.join("delta.txt").exists());
+
+        // 残りはコピーではなく移動し、移し終えた beta.txt は持ってこない。
+        assert!(!dir.path().join("delta.txt").exists());
+        assert_eq!(fs::read_dir(&other).unwrap().count(), 1);
+        assert!(alpha.join("beta.txt").exists());
+    }
+
+    #[gpui_kit::test]
+    async fn a_rename_is_undone_and_redone_by_keys(cx: &mut TestAppContext) {
+        let dir = project();
+        let (handle, tree) = open_loaded(cx, dir.path()).await;
+        let from = dir.path().join("beta.txt");
+        let to = dir.path().join("gamma.txt");
+        choose(cx, handle, &from, "名前を変更…");
+        enter_name(cx, handle, "gamma");
+        wait_for_operation(cx, handle, &tree, || to.exists() && !from.exists());
+
+        // 閉じたダイアログがツリーにフォーカスを戻すのは、少し後になる。
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        wait_for(cx, handle, |cx| {
+            cx.update_window(handle, |_, window, cx| {
+                tree.read(cx).focus_handle.is_focused(window)
+            })
+            .unwrap()
+        });
+
+        press(cx, handle, UNDO_KEY);
+        wait_for_operation(cx, handle, &tree, || from.exists() && !to.exists());
+        wait_for(cx, handle, |cx| entries(cx, &tree) == ["alpha", "beta.txt"]);
+
+        press(cx, handle, REDO_KEY);
+        wait_for_operation(cx, handle, &tree, || to.exists() && !from.exists());
+        wait_for(cx, handle, |cx| {
+            entries(cx, &tree) == ["alpha", "gamma.txt"]
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn moving_several_files_is_undone_and_redone_in_one_step(cx: &mut TestAppContext) {
+        let dir = files();
+        let (handle, tree) = open_loaded(cx, dir.path()).await;
+        let other = dir.path().join("other");
+        let names = ["beta.txt", "gamma.txt"];
+        let at_root = || names.iter().all(|name| dir.path().join(name).exists());
+        let moved = || names.iter().all(|name| other.join(name).exists());
+        click(cx, handle, row_id(&dir.path().join("beta.txt")));
+        toggle_click(cx, handle, &dir.path().join("gamma.txt"));
+        press(cx, handle, CUT_KEY);
+        reveal(cx, handle, &tree, &other);
+        press(cx, handle, PASTE_KEY);
+        wait_for_operation(cx, handle, &tree, moved);
+        // コピーになっていたら、取り消すとゴミ箱に入るので、ここで止める。
+        assert!(!dir.path().join("beta.txt").exists());
+        assert!(!dir.path().join("gamma.txt").exists());
+
+        press(cx, handle, UNDO_KEY);
+        wait_for_operation(cx, handle, &tree, at_root);
+        assert_eq!(fs::read_dir(&other).unwrap().count(), 0);
+
+        press(cx, handle, REDO_KEY);
+        wait_for_operation(cx, handle, &tree, moved);
+        assert!(!dir.path().join("beta.txt").exists());
+        assert!(!dir.path().join("gamma.txt").exists());
+    }
+
+    #[gpui_kit::test]
+    async fn the_rename_key_does_nothing_while_several_rows_are_selected(cx: &mut TestAppContext) {
+        let dir = files();
+        let (handle, _tree) = open_loaded(cx, dir.path()).await;
+        click(cx, handle, row_id(&dir.path().join("beta.txt")));
+        shift_click(cx, handle, &dir.path().join("delta.txt"));
+
+        for key in ["f2", "shift-f6"] {
+            press(cx, handle, key);
+            assert!(!has_dialog(cx, handle), "{key}");
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn the_rename_key_does_nothing_for_a_directory_selected_with_its_child(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = project();
+        let (handle, _tree) = open_loaded(cx, dir.path()).await;
+        let alpha = dir.path().join("alpha");
+        click(cx, handle, row_id(&alpha));
+        shift_click(cx, handle, &alpha.join("inner.txt"));
+
+        press(cx, handle, "f2");
+
+        assert!(!has_dialog(cx, handle));
     }
 }

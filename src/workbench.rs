@@ -17,13 +17,13 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::resizable::{HandleEdge, resize_handle};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Placement, Selectable as _, Sizable as _, StyledExt as _, TitleBar,
-    WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, Placement, Selectable as _, Sizable as _,
+    StyledExt as _, TitleBar, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
     AnyElement, App, AppContext as _, Axis, Context, DragMoveEvent, Empty, Entity, FocusHandle,
-    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
+    Focusable as _, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
     prelude::FluentBuilder as _, px,
 };
 
@@ -31,6 +31,7 @@ use std::path::PathBuf;
 
 use crate::editor_tabs::{CloseTab, EditorTabs, EditorTabsEvent};
 use crate::file_tree::{FileTree, FileTreeEvent};
+use crate::file_watcher::{FileChanges, FileWatcher};
 use crate::git::{Head, Repository};
 use crate::git_log::{GitLog, GitLogEvent};
 use crate::git_menus;
@@ -40,7 +41,7 @@ use crate::terminal::Program;
 use crate::terminal_tabs::{TerminalTabs, TerminalTabsEvent};
 use crate::trust::TrustStore;
 use crate::unsaved_dialog;
-use crate::windows::{CloseProject, CloseWindow, RevokeTrust, ToggleTerminal};
+use crate::windows::{CloseProject, CloseWindow, RevokeTrust, SelectOpenFile, ToggleTerminal};
 use dock_sizes::DockSizes;
 use layout::{DockSide, ToolWindowLayout};
 use tool_window::ToolWindow;
@@ -62,7 +63,9 @@ pub struct Workbench {
     git: GitIntegration,
     /// 信頼したプロジェクトでだけ持つ。
     language_servers: Option<LanguageIntegration>,
-    _subscriptions: [Subscription; 4],
+    /// プロジェクトのディレクトリの見張り。
+    _watcher: Entity<FileWatcher>,
+    _subscriptions: [Subscription; 5],
 }
 
 struct LanguageIntegration {
@@ -81,6 +84,8 @@ enum GitIntegration {
     Repository {
         state: Entity<GitState>,
         log: Entity<GitLog>,
+        /// `.git` がプロジェクトの外にあるときの見張り。
+        _outside_watcher: Option<(Entity<FileWatcher>, Subscription)>,
         _subscriptions: [Subscription; 3],
     },
 }
@@ -116,15 +121,7 @@ impl Workbench {
         });
         let file_tree = cx.new(|cx| FileTree::new(root.clone(), cx));
         let editor = cx.new(EditorTabs::new);
-        let open_file = cx.subscribe_in(
-            &file_tree,
-            window,
-            |this, _, event: &FileTreeEvent, window, cx| match event {
-                FileTreeEvent::Open(path) => this
-                    .editor
-                    .update(cx, |editor, cx| editor.open(path.clone(), window, cx)),
-            },
-        );
+        let open_file = cx.subscribe_in(&file_tree, window, Self::file_tree_event);
         let editor_events = cx.subscribe(&editor, |this, _, event: &EditorTabsEvent, cx| {
             // 保存すると、コミットしていない変更が変わる。
             if let (EditorTabsEvent::Saved(_), GitIntegration::Repository { state, .. }) =
@@ -141,8 +138,14 @@ impl Workbench {
                 }
                 EditorTabsEvent::Saved(editor) => servers.saved(editor),
                 EditorTabsEvent::Closed(editor) => servers.close_document(editor),
+                EditorTabsEvent::Renamed { path, editor } => {
+                    servers.rename_document(path.clone(), editor, cx);
+                }
             });
         });
+        // 見張るだけならプロジェクトの中身を実行しないので、制限モードでも使う。
+        let watcher = cx.new(|cx| FileWatcher::new(root.clone(), cx));
+        let file_changes = cx.subscribe_in(&watcher, window, Self::files_changed);
         // ターミナルは、制限モードでも使える（利用者自身のシェルを動かすだけなので）。
         let terminal = cx.new(|cx| TerminalTabs::new(Program::login_shell(), root.clone(), cx));
         let terminal_events = cx.subscribe_in(
@@ -178,7 +181,127 @@ impl Workbench {
                 GitIntegration::Restricted
             },
             language_servers: None,
-            _subscriptions: [activation, open_file, editor_events, terminal_events],
+            _watcher: watcher,
+            _subscriptions: [
+                activation,
+                open_file,
+                editor_events,
+                terminal_events,
+                file_changes,
+            ],
+        }
+    }
+
+    fn file_tree_event(
+        &mut self,
+        _: &Entity<FileTree>,
+        event: &FileTreeEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            FileTreeEvent::Open(path) => self
+                .editor
+                .update(cx, |editor, cx| editor.open(path.clone(), window, cx)),
+            FileTreeEvent::Renamed { from, to } => self
+                .editor
+                .update(cx, |editor, cx| editor.path_renamed(from, to, cx)),
+            FileTreeEvent::Removed(path) => self
+                .editor
+                .update(cx, |editor, cx| editor.path_removed(path, window, cx)),
+            FileTreeEvent::OpenTerminal(dir) => {
+                if !self.layout.is_open(ToolWindow::Terminal) {
+                    self.layout.toggle(ToolWindow::Terminal);
+                }
+                self.terminal
+                    .update(cx, |terminal, cx| terminal.new_tab(dir, window, cx));
+                cx.notify();
+            }
+            FileTreeEvent::ShowHistory(target) => {
+                if let GitIntegration::Repository { log, .. } = &self.git {
+                    log.update(cx, |log, cx| log.show_history(target.clone(), cx));
+                    log.focus_handle(cx).focus(window, cx);
+                    if !self.layout.is_open(ToolWindow::Git) {
+                        self.layout.toggle(ToolWindow::Git);
+                    }
+                    cx.notify();
+                }
+            }
+            FileTreeEvent::Compare(comparison) => {
+                if let GitIntegration::Repository { state, .. } = &self.git {
+                    self.editor.update(cx, |editor, cx| {
+                        editor.open_diff(comparison.clone(), state, window, cx);
+                    });
+                }
+            }
+        }
+    }
+
+    /// 前面のタブのファイルを、ファイルツリーで選んで見せる。
+    fn select_open_file(
+        &mut self,
+        _: &SelectOpenFile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self.editor.read(cx).active_path().map(PathBuf::from) else {
+            return;
+        };
+        if !self.layout.is_open(ToolWindow::Project) {
+            self.layout.toggle(ToolWindow::Project);
+        }
+        self.file_tree.update(cx, |tree, cx| tree.reveal(path, cx));
+        self.file_tree.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    /// ツールウィンドウの見出しの右に並べるボタン。
+    fn render_tool_actions(&self, tool: ToolWindow, cx: &Context<Self>) -> Option<AnyElement> {
+        if tool != ToolWindow::Project {
+            return None;
+        }
+        let no_file = self.editor.read(cx).active_path().is_none();
+        Some(
+            h_flex()
+                .gap_1()
+                .child(
+                    Button::new("select-open-file")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::LocateFixed)
+                        .tooltip("開いているファイルをツリーで表示")
+                        .disabled(no_file)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.select_open_file(&SelectOpenFile, window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("collapse-all")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::ChevronsDownUp)
+                        .tooltip("すべて折りたたむ")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.file_tree.update(cx, FileTree::collapse_all);
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn files_changed(
+        &mut self,
+        _: &Entity<FileWatcher>,
+        changes: &FileChanges,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.file_tree
+            .update(cx, |tree, cx| tree.files_changed(changes, cx));
+        self.editor
+            .update(cx, |editor, cx| editor.files_changed(changes, window, cx));
+        if let GitIntegration::Repository { state, .. } = &self.git {
+            state.update(cx, |state, cx| state.files_changed(changes, cx));
         }
     }
 
@@ -317,6 +440,7 @@ impl Workbench {
         TrustStore::revoke(&self.root, cx);
         self.trusted = false;
         self.git = GitIntegration::Restricted;
+        self.file_tree.update(cx, |tree, cx| tree.set_git(None, cx));
         self.editor
             .update(cx, |editor, cx| editor.close_diffs(window, cx));
         // 落とすと、言語サーバーのプロセスを止める。
@@ -418,10 +542,20 @@ impl Workbench {
                 .background_spawn(async move { Repository::discover(&root) })
                 .await;
             this.update_in(cx, |this, window, cx| {
+                // 確かめている間に信頼を取り消していたら、Git を使わない。
+                if !this.trusted {
+                    return;
+                }
                 this.git = match repository {
                     Some(repository) => Self::attach_git(repository, window, cx),
                     None => GitIntegration::None,
                 };
+                let state = match &this.git {
+                    GitIntegration::Repository { state, .. } => Some(state.clone()),
+                    _ => None,
+                };
+                this.file_tree
+                    .update(cx, |tree, cx| tree.set_git(state, cx));
                 cx.notify();
             })
             .ok();
@@ -434,6 +568,11 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> GitIntegration {
+        let outside_watcher = repository.outside_git_dir().map(|dir| {
+            let watcher = cx.new(|cx| FileWatcher::new(dir.to_path_buf(), cx));
+            let changes = cx.subscribe_in(&watcher, window, Self::files_changed);
+            (watcher, changes)
+        });
         let state = cx.new(|cx| GitState::new(repository, cx));
         let log = cx.new(|cx| GitLog::new(state.clone(), window, cx));
         // タイトルバーのブランチを描き直す。
@@ -458,6 +597,7 @@ impl Workbench {
         GitIntegration::Repository {
             state,
             log,
+            _outside_watcher: outside_watcher,
             _subscriptions: [redraw, notify, compare],
         }
     }
@@ -618,7 +758,9 @@ impl Workbench {
                         .px_3()
                         .text_sm()
                         .font_semibold()
-                        .child(tool.title()),
+                        .justify_between()
+                        .child(tool.title())
+                        .children(self.render_tool_actions(tool, cx)),
                 )
                 .child(
                     div()
@@ -796,6 +938,7 @@ impl Render for Workbench {
             .text_color(cx.theme().foreground)
             .on_action(cx.listener(Self::revoke_trust))
             .on_action(cx.listener(Self::toggle_terminal))
+            .on_action(cx.listener(Self::select_open_file))
             .child(self.render_title_bar(cx))
             .children(self.render_restricted_banner(cx))
             .child(body)
@@ -1571,5 +1714,143 @@ mod tests {
             window.try_find("open-project").is_some()
         });
         assert!(welcome_open.unwrap());
+    }
+
+    // ---- ファイルツリーの Git の状態と、開いているファイルの表示 ----
+
+    fn tree_row_id(path: &std::path::Path) -> gpui_kit::ElementId {
+        gpui_kit::ElementId::Name(path.to_string_lossy().into_owned().into())
+    }
+
+    /// `path` の行の、読み上げ用の名前と選択の有無が `done` を満たすまで待つ。
+    fn wait_for_row(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        path: &std::path::Path,
+        done: impl Fn(&str, Option<bool>) -> bool,
+    ) {
+        cx.executor().allow_parking();
+        for _ in 0..200 {
+            cx.run_until_parked();
+            let found = cx
+                .update_window(handle, |_, window, cx| {
+                    window.render_frame(cx);
+                    window
+                        .try_find(tree_row_id(path))
+                        .is_some_and(|row| done(row.label().unwrap_or_default(), row.selected()))
+                })
+                .unwrap();
+            if found {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("row {path:?} did not reach the expected state");
+    }
+
+    #[gpui_kit::test]
+    async fn the_tree_shows_git_status_until_trust_is_revoked(cx: &mut TestAppContext) {
+        let repo = crate::git::test_repo::init();
+        let readme = repo.path().join("README.md");
+        std::fs::write(&readme, "changed\n").unwrap();
+        let (handle, _workbench) = open_at(cx, repo.path().to_path_buf()).await;
+
+        wait_for_row(cx, handle, &readme, |label, _| {
+            label == "README.md、変更・未ステージ"
+        });
+
+        cx.update_window(handle, |_, window, cx| {
+            window.dispatch_action(Box::new(crate::windows::RevokeTrust), cx);
+        })
+        .unwrap();
+
+        wait_for_row(cx, handle, &readme, |label, _| label == "README.md");
+    }
+
+    #[gpui_kit::test]
+    async fn select_open_file_reveals_the_front_file_in_the_tree(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let path = dir.path().join("sub/deep.txt");
+        std::fs::write(&path, "x").unwrap();
+        let (handle, workbench) = open_at(cx, dir.path().to_path_buf()).await;
+        cx.update_window(handle, |_, window, cx| {
+            let editor = workbench.read(cx).editor.clone();
+            editor.update(cx, |editor, cx| editor.open(path.clone(), window, cx));
+        })
+        .unwrap();
+        cx.executor().allow_parking();
+        for _ in 0..200 {
+            cx.run_until_parked();
+            if cx.read(|cx| workbench.read(cx).editor.read(cx).active_path().is_some()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // ツリーを閉じていても、開いて見せる。
+        cx.update(|cx| {
+            workbench.update(cx, |workbench, _| {
+                workbench.layout.toggle(ToolWindow::Project);
+            });
+        });
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.dispatch_action(Box::new(crate::windows::SelectOpenFile), cx);
+        })
+        .unwrap();
+
+        wait_for_row(cx, handle, &path, |_, selected| selected == Some(true));
+    }
+
+    #[gpui_kit::test]
+    async fn showing_a_history_from_the_tree_opens_the_git_tool_window(cx: &mut TestAppContext) {
+        let repo = crate::git::test_repo::init();
+        let (handle, workbench) = open_at(cx, repo.path().to_path_buf()).await;
+        wait_until(cx, handle, |cx, _| {
+            cx.read(|cx| {
+                matches!(
+                    workbench.read(cx).git,
+                    super::GitIntegration::Repository { .. }
+                )
+            })
+        });
+        // 閉じた状態から始める。
+        cx.update(|cx| {
+            workbench.update(cx, |workbench, _| {
+                if workbench.layout.is_open(ToolWindow::Git) {
+                    workbench.layout.toggle(ToolWindow::Git);
+                }
+            });
+        });
+        let show = |cx: &mut TestAppContext| {
+            cx.update_window(handle, |_, _, cx| {
+                let tree = workbench.read(cx).file_tree.clone();
+                tree.update(cx, |_, cx| {
+                    let target = crate::git::HistoryTarget::new("README.md", false);
+                    cx.emit(crate::file_tree::FileTreeEvent::ShowHistory(target));
+                });
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        let history_is_shown = |cx: &mut TestAppContext| {
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.try_find("close-history").is_some()
+                    && window.try_find_by_label("Initial commit").is_some()
+            })
+            .unwrap()
+        };
+
+        show(cx);
+        wait_until(cx, handle, |cx, _| history_is_shown(cx));
+
+        cx.read(|cx| assert!(workbench.read(cx).layout.is_open(ToolWindow::Git)));
+        assert!(history_is_shown(cx));
+
+        // 開いているときにもう一度頼んでも、閉じない。
+        show(cx);
+        cx.read(|cx| assert!(workbench.read(cx).layout.is_open(ToolWindow::Git)));
     }
 }

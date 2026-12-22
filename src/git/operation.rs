@@ -77,6 +77,18 @@ pub enum Operation {
         rev: String,
         mode: ResetMode,
     },
+    /// ファイルか、ディレクトリの中の変更をステージする。競合は解決済みになる。
+    Stage {
+        paths: Vec<String>,
+    },
+    /// ステージを取り消す。変更は作業ツリーに残る。名前の変更なら、元のパスも渡す。
+    Unstage {
+        paths: Vec<String>,
+    },
+    /// 作業ツリーの変更を捨てて、インデックスの中身に戻す。
+    Discard {
+        paths: Vec<String>,
+    },
 }
 
 impl Operation {
@@ -140,6 +152,9 @@ impl Operation {
                 rev,
                 "--",
             ],
+            Self::Stage { paths } => with_paths(&["add"], paths),
+            Self::Unstage { paths } => with_paths(&["reset", "--quiet"], paths),
+            Self::Discard { paths } => with_paths(&["restore", "--worktree"], paths),
         };
         args.into_iter().map(str::to_owned).collect()
     }
@@ -169,12 +184,17 @@ impl Operation {
             Self::CherryPick { rev } => format!("{} をチェリーピックしています…", short_rev(rev)),
             Self::Revert { rev } => format!("{} を元に戻しています…", short_rev(rev)),
             Self::Reset { rev, .. } => format!("{} にリセットしています…", short_rev(rev)),
+            Self::Stage { paths } => format!("{}をステージしています…", summarize(paths)),
+            Self::Unstage { paths } => {
+                format!("{}をアンステージしています…", summarize(paths))
+            }
+            Self::Discard { paths } => format!("{}の変更を破棄しています…", summarize(paths)),
         }
     }
 
-    /// 成功したときに出す説明。
-    pub fn success_label(&self) -> String {
-        match self {
+    /// 成功したときに出す説明。結果がファイルツリーなどにすぐ現れる操作なら `None`。
+    pub fn success_label(&self) -> Option<String> {
+        let label = match self {
             Self::Checkout { branch } => format!("{branch} をチェックアウトしました"),
             Self::CheckoutRemote { local, .. } => format!("{local} をチェックアウトしました"),
             Self::CheckoutRevision { rev } => {
@@ -193,7 +213,28 @@ impl Operation {
             Self::CherryPick { rev } => format!("{} をチェリーピックしました", short_rev(rev)),
             Self::Revert { rev } => format!("{} を元に戻すコミットを作りました", short_rev(rev)),
             Self::Reset { rev, .. } => format!("{} にリセットしました", short_rev(rev)),
-        }
+            Self::Discard { paths } => format!("{}の変更を破棄しました", summarize(paths)),
+            Self::Stage { .. } | Self::Unstage { .. } => return None,
+        };
+        Some(label)
+    }
+}
+
+/// パスを受ける `command` の引数。パスに含まれる `*` などを、パターンとして読ませない。
+fn with_paths<'a>(command: &[&'a str], paths: &'a [String]) -> Vec<&'a str> {
+    let mut args = vec!["--literal-pathspecs"];
+    args.extend(command);
+    args.push("--");
+    args.extend(paths.iter().map(String::as_str));
+    args
+}
+
+/// 説明に出す、パスの並びの短い書き方。すぐ後に助詞を続ける。
+fn summarize(paths: &[String]) -> String {
+    match paths {
+        [] => String::new(),
+        [path] => format!("{path} "),
+        [first, ..] => format!("{first} など"),
     }
 }
 
@@ -259,6 +300,82 @@ mod tests {
         let op = Operation::Merge {
             rev: "feature/x".into(),
         };
-        assert_eq!(op.success_label(), "feature/x をマージしました");
+        assert_eq!(
+            op.success_label().as_deref(),
+            Some("feature/x をマージしました")
+        );
+    }
+
+    #[test]
+    fn file_operations_read_the_path_literally_and_after_the_separator() {
+        // オプションにも、パターンにも見える名前。
+        let path = "-*[a]?".to_owned();
+        for (operation, command) in [
+            (
+                Operation::Stage {
+                    paths: vec![path.clone()],
+                },
+                &["add"][..],
+            ),
+            (
+                Operation::Unstage {
+                    paths: vec![path.clone(), ":(top)".into()],
+                },
+                &["reset", "--quiet"][..],
+            ),
+            (
+                Operation::Discard {
+                    paths: vec![path.clone()],
+                },
+                &["restore", "--worktree"][..],
+            ),
+        ] {
+            let args = operation.args();
+            let separator = args.iter().position(|arg| arg == "--").unwrap();
+
+            assert_eq!(args[0], "--literal-pathspecs", "{args:?}");
+            assert_eq!(args[1..separator], *command, "{args:?}");
+            assert_eq!(args[separator + 1], path, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn operations_on_several_paths_pass_all_of_them_and_name_the_first() {
+        let paths = vec!["a.txt".to_owned(), "b.txt".to_owned()];
+        for (operation, progress, success) in [
+            (
+                Operation::Stage {
+                    paths: paths.clone(),
+                },
+                "a.txt などをステージしています…",
+                None,
+            ),
+            (
+                Operation::Unstage {
+                    paths: paths.clone(),
+                },
+                "a.txt などをアンステージしています…",
+                None,
+            ),
+            (
+                Operation::Discard {
+                    paths: paths.clone(),
+                },
+                "a.txt などの変更を破棄しています…",
+                Some("a.txt などの変更を破棄しました"),
+            ),
+        ] {
+            assert!(operation.args().ends_with(&paths), "{operation:?}");
+            assert_eq!(operation.progress_label(), progress);
+            assert_eq!(operation.success_label().as_deref(), success);
+        }
+        let one = Operation::Discard {
+            paths: vec!["a.txt".into()],
+        };
+        assert_eq!(one.progress_label(), "a.txt の変更を破棄しています…");
+        assert_eq!(
+            one.success_label().as_deref(),
+            Some("a.txt の変更を破棄しました")
+        );
     }
 }

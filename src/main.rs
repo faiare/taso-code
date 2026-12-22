@@ -4,13 +4,16 @@ mod assets;
 mod diff_view;
 mod document;
 mod editor_tabs;
+mod file_ops;
 mod file_tree;
+mod file_watcher;
 mod git;
 mod git_dialogs;
 mod git_log;
 mod git_menus;
 mod git_state;
 mod lsp;
+mod name_dialog;
 mod recent_projects;
 mod tabs;
 mod terminal;
@@ -43,6 +46,7 @@ fn main() -> ExitCode {
             gpui_kit::init(cx);
             // 部品の文言も、アプリの画面に合わせて日本語で出す。
             gpui_kit::component::set_locale("ja");
+            file_watcher::init(cx);
             file_tree::init(cx);
             editor_tabs::init(cx);
             terminal::init(cx);

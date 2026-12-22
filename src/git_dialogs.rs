@@ -1,72 +1,15 @@
 //! Git の操作の前に出すダイアログ（名前の入力と、取り消せない操作の確認）。
 
-use std::rc::Rc;
-
-use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
-use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
-use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::{ActiveTheme as _, WindowExt as _, v_flex};
-use gpui_kit::{
-    App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, SharedString,
-    Styled as _, Window, div, prelude::FluentBuilder as _,
-};
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::button::ButtonVariant;
+use gpui_kit::{App, Entity, SharedString, Window};
 
 use crate::git::{Operation, ResetMode, short_rev};
 use crate::git_state::GitState;
+use crate::name_dialog::{self, NamePrompt};
 
-/// 入れた名前と「チェックアウトする」の選択を受け取る。
-type Submit = Rc<dyn Fn(String, bool, &mut App)>;
-
-/// 名前を入れるダイアログの中身。
-struct NameForm {
-    input: Entity<InputState>,
-    /// 作った後に切り替えるか。`None` なら選ばせない。
-    checkout: Option<bool>,
-    error: Option<SharedString>,
-    submit: Submit,
-}
-
-impl NameForm {
-    /// 入力を確かめて渡す。渡せたら `true`（ダイアログを閉じる）。
-    fn submit(&mut self, cx: &mut Context<Self>) -> bool {
-        let name = self.input.read(cx).value().trim().to_owned();
-        if name.is_empty() {
-            self.error = Some("名前を入れてください".into());
-        } else if name.contains(char::is_whitespace) {
-            self.error = Some("名前に空白は使えません".into());
-        } else {
-            (self.submit)(name, self.checkout.unwrap_or(false), cx);
-            return true;
-        }
-        cx.notify();
-        false
-    }
-}
-
-impl Render for NameForm {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex()
-            .gap_3()
-            .child(Input::new(&self.input))
-            .when_some(self.error.clone(), |this, error| {
-                this.child(div().text_sm().text_color(cx.theme().danger).child(error))
-            })
-            .when_some(self.checkout, |this, checkout| {
-                this.child(
-                    Checkbox::new("checkout")
-                        .label("作ったブランチをチェックアウトする")
-                        .checked(checkout)
-                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                            this.checkout = Some(*checked);
-                            cx.notify();
-                        })),
-                )
-            })
-    }
-}
-
-/// 名前を入れるダイアログを開く。
+/// ブランチ・タグの名前を入れるダイアログを開く。`checkout` は、作った後に切り替えるかの
+/// 最初の値。`None` なら選ばせない。
 fn prompt_name(
     title: impl Into<SharedString>,
     initial: &str,
@@ -76,32 +19,24 @@ fn prompt_name(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let title = title.into();
-    let input = cx.new(|cx| {
-        InputState::new(window, cx)
-            .placeholder("名前")
-            .default_value(initial.to_owned())
-    });
-    input.update(cx, |input, cx| input.focus(window, cx));
-    let form = cx.new(|_| NameForm {
-        input,
-        checkout,
-        error: None,
-        submit: Rc::new(submit),
-    });
-    window.open_dialog(cx, move |dialog, _, _| {
-        let form = form.clone();
-        dialog
-            .title(title.clone())
-            .w(gpui_kit::px(420.))
-            .child(form.clone())
-            .footer(
-                DialogFooter::new()
-                    .child(DialogClose::new().child(Button::new("cancel").label("キャンセル")))
-                    .child(DialogAction::new().child(Button::new("ok").primary().label(ok_label))),
-            )
-            .on_ok(move |_, _, cx| form.update(cx, NameForm::submit))
-    });
+    name_dialog::open(
+        NamePrompt {
+            title: title.into(),
+            initial: initial.to_owned(),
+            selected: None,
+            ok_label,
+            checkbox: checkout.map(|checkout| ("作ったブランチをチェックアウトする", checkout)),
+        },
+        move |name, checkout, _, cx| {
+            if name.contains(char::is_whitespace) {
+                return Err("名前に空白は使えません".into());
+            }
+            submit(name.to_owned(), checkout, cx);
+            Ok(())
+        },
+        window,
+        cx,
+    );
 }
 
 /// `start` から新しいブランチを作るダイアログ。
