@@ -15,7 +15,6 @@ mod tool_window;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::DropdownMenu as _;
-use gpui_kit::component::notification::Notification;
 use gpui_kit::component::resizable::{HandleEdge, resize_handle};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{
@@ -23,10 +22,10 @@ use gpui_kit::component::{
     StyledExt as _, TitleBar, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Axis, Context, DragMoveEvent, Empty, Entity, FocusHandle,
-    Focusable as _, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
-    prelude::FluentBuilder as _, px,
+    AnyElement, App, AppContext as _, Axis, Context, DragMoveEvent, Empty, Entity, EventEmitter,
+    FocusHandle, Focusable as _, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
+    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
+    div, prelude::FluentBuilder as _, px,
 };
 
 use std::path::{Path, PathBuf};
@@ -37,8 +36,9 @@ use crate::file_watcher::{FileChanges, FileWatcher};
 use crate::git::{Head, Repository};
 use crate::git_log::{GitLog, GitLogEvent, LogPaneSizes};
 use crate::git_menus;
-use crate::git_state::{GitEvent, GitState};
+use crate::git_state::GitState;
 use crate::lsp::{self, DownloadOffer, LanguageServers, LanguageServersEvent};
+use crate::notifications::{Notice, Notifications};
 use crate::status_bar::StatusBar;
 use crate::terminal::Program;
 use crate::terminal_tabs::{TerminalTabs, TerminalTabsEvent};
@@ -70,17 +70,18 @@ pub struct Workbench {
     editor: Entity<EditorTabs>,
     terminal: Entity<TerminalTabs>,
     status_bar: Entity<StatusBar>,
+    notifications: Entity<Notifications>,
     git: GitIntegration,
     /// 信頼したプロジェクトでだけ持つ。
     language_servers: Option<LanguageIntegration>,
     /// プロジェクトのディレクトリの見張り。
     _watcher: Entity<FileWatcher>,
-    _subscriptions: [Subscription; 6],
+    _subscriptions: [Subscription; 10],
 }
 
 struct LanguageIntegration {
     servers: Entity<LanguageServers>,
-    _events: Subscription,
+    _subscriptions: [Subscription; 2],
 }
 
 /// ダウンロードを尋ねるダイアログの説明。
@@ -181,6 +182,14 @@ impl Workbench {
             },
         );
         let status_bar = cx.new(|cx| StatusBar::new(&editor, window, cx));
+        let notifications = cx.new(|_| Notifications::default());
+        // 見出しの「すべて消去」を描き直す。
+        let notifications_changed = cx.observe(&notifications, |_, _, cx| cx.notify());
+        let notices = (
+            Self::show_notices(&file_tree, window, cx),
+            Self::show_notices(&editor, window, cx),
+            Self::show_notices(&terminal, window, cx),
+        );
         // ウィンドウの閉じるボタン。未保存の変更があれば、保存してから閉じる。
         let this = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
@@ -200,6 +209,7 @@ impl Workbench {
             editor,
             terminal,
             status_bar,
+            notifications,
             git: if trusted {
                 GitIntegration::Discovering
             } else {
@@ -214,8 +224,25 @@ impl Workbench {
                 terminal_events,
                 file_changes,
                 remember_panes,
+                notifications_changed,
+                notices.0,
+                notices.1,
+                notices.2,
             ],
         }
+    }
+
+    /// `source` が発行した知らせを、トーストと通知のツールウィンドウに出す。
+    fn show_notices<T: EventEmitter<Notice>>(
+        source: &Entity<T>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        cx.subscribe_in(source, window, |this, _, notice: &Notice, window, cx| {
+            this.notifications.update(cx, |notifications, cx| {
+                notifications.push(notice.clone(), window, cx);
+            });
+        })
     }
 
     /// 開いたときのペインの状態。覚えていなければ既定。
@@ -349,6 +376,20 @@ impl Workbench {
         if let (ToolWindow::Git, GitIntegration::Repository { state, .. }) = (tool, &self.git) {
             return Some(git_menus::sync_buttons(state, cx).into_any_element());
         }
+        if tool == ToolWindow::Notifications {
+            return Some(
+                Button::new("clear-notifications")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Trash)
+                    .tooltip("すべて消去")
+                    .disabled(self.notifications.read(cx).is_empty())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.notifications.update(cx, Notifications::clear);
+                    }))
+                    .into_any_element(),
+            );
+        }
         if tool != ToolWindow::Project {
             return None;
         }
@@ -450,13 +491,10 @@ impl Workbench {
                 .confirm()
                 .ok_text("ダウンロード")
                 .cancel_text("使わない")
-                .on_ok(move |_, window, cx| {
-                    window.push_notification(
-                        Notification::info(format!("{names} をダウンロードしています…")),
-                        cx,
-                    );
+                .on_ok(move |_, _, cx| {
                     servers
                         .update(cx, |servers, cx| {
+                            cx.emit(Notice::info(format!("{names} をダウンロードしています…")));
                             for package in &packages {
                                 servers.download(*package, cx);
                             }
@@ -494,17 +532,6 @@ impl Workbench {
                 LanguageServersEvent::OfferDownload(offer) => {
                     Self::offer_download(servers.downgrade(), offer, window, cx);
                 }
-                LanguageServersEvent::Notice { title, message } => window.push_notification(
-                    Notification::warning(message.clone()).title(title.clone()),
-                    cx,
-                ),
-                LanguageServersEvent::LaravelEnabled => window.push_notification(
-                    Notification::info(
-                        "ルート・設定・ビューなどの補完・診断・定義へ移動を使えます。",
-                    )
-                    .title("Laravel LSP を有効にしました"),
-                    cx,
-                ),
                 LanguageServersEvent::OpenLocation {
                     path,
                     position,
@@ -524,6 +551,7 @@ impl Workbench {
                 }
             },
         );
+        let notices = Self::show_notices(&servers, window, cx);
         let open: Vec<_> = self
             .editor
             .read(cx)
@@ -537,7 +565,7 @@ impl Workbench {
         });
         self.language_servers = Some(LanguageIntegration {
             servers,
-            _events: events,
+            _subscriptions: [events, notices],
         });
     }
 
@@ -703,15 +731,7 @@ impl Workbench {
         let log = cx.new(|cx| GitLog::new(state.clone(), log_panes, window, cx));
         // タイトルバーのブランチを描き直す。
         let redraw = cx.observe(&state, |_, _, cx| cx.notify());
-        let notify = cx.subscribe_in(&state, window, |_, _, event: &GitEvent, window, cx| {
-            let notification = match event {
-                GitEvent::Succeeded(message) => Notification::success(message.clone()),
-                GitEvent::Failed { title, message } => {
-                    Notification::error(message.clone()).title(title.clone())
-                }
-            };
-            window.push_notification(notification, cx);
-        });
+        let notices = Self::show_notices(&state, window, cx);
         let log_events = cx.subscribe_in(&log, window, {
             let state = state.clone();
             move |this, _, event: &GitLogEvent, window, cx| match event {
@@ -733,7 +753,7 @@ impl Workbench {
             state,
             log,
             _outside_watcher: outside_watcher,
-            _subscriptions: [redraw, notify, log_events],
+            _subscriptions: [redraw, notices, log_events],
         }
     }
 
@@ -943,9 +963,8 @@ impl Workbench {
                     .into_any_element(),
             },
             ToolWindow::Terminal => self.terminal.clone().into_any_element(),
-            ToolWindow::Notifications | ToolWindow::Problems => {
-                tool.render_sample(cx).into_any_element()
-            }
+            ToolWindow::Notifications => self.notifications.clone().into_any_element(),
+            ToolWindow::Problems => tool.render_sample(cx).into_any_element(),
         }
     }
 

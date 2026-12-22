@@ -1,8 +1,9 @@
-//! ターミナルと言語サーバーを、プロジェクトのウィンドウから使う流れ。
+//! ターミナル・言語サーバー・通知を、プロジェクトのウィンドウから使う流れ。
 
-use gpui_kit::TestAppContext;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::input::AnyInputState;
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{ElementId, TestAppContext};
 
 use super::{Dir, open_trusted, start, wait_for, wait_for_watcher};
 use crate::lsp::tests::{logged, project as typescript_project};
@@ -60,4 +61,38 @@ fn opening_a_typescript_file_in_a_project_shows_the_server_diagnostics(cx: &mut 
         opened[0]["params"]["textDocument"]["languageId"],
         "typescript"
     );
+}
+
+#[gpui_kit::test]
+fn a_file_that_cannot_be_opened_stays_in_the_notifications_until_cleared(cx: &mut TestAppContext) {
+    let project = Dir::with_files(&[("blob.bin", "\0\u{1}")]);
+    let data = Dir::empty();
+    start(cx, &data.path);
+    let window = open_trusted(cx, &project.path);
+
+    window.click(cx, &project.row("blob.bin"));
+
+    wait_for(cx, "失敗のトースト", |cx| {
+        window.frame(cx, |window, cx| window.notifications(cx).len() == 1)
+    });
+    // トーストが出ている間も、通知のアイコンと見出しのボタンは覆われない。
+    window.toggle_tool(cx, "notifications");
+    let row = || ElementId::from(("notification", 0u64));
+    wait_for(cx, "通知の行", |cx| {
+        window.frame(cx, |window, _| window.try_find(row()).is_some())
+    });
+    let label = window.frame(cx, |window, _| {
+        window.find(row()).label().map(str::to_owned)
+    });
+    let label = label.expect("row label");
+    assert!(
+        label.starts_with("エラー blob.bin を開けません バイナリファイルは開けません "),
+        "{label}"
+    );
+
+    window.click(cx, "clear-notifications");
+
+    wait_for(cx, "通知の行が消えるの", |cx| {
+        window.frame(cx, |window, _| window.try_find(row()).is_none())
+    });
 }

@@ -14,11 +14,8 @@ use gpui_kit::component::input::{
     Editor, EditorState, GoToDefinition, InputEvent, InputHitArea, Position, Rope, RopeExt as _,
     TabSize,
 };
-use gpui_kit::component::notification::Notification;
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{
-    ActiveTheme as _, IconName, Sizable as _, WindowExt as _, h_flex, v_flex,
-};
+use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext as _, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, KeyBinding, MouseButton, MouseDownEvent,
@@ -32,6 +29,7 @@ use crate::file_ops::display_name;
 use crate::file_watcher::FileChanges;
 use crate::git::Comparison;
 use crate::git_state::GitState;
+use crate::notifications::Notice;
 use crate::tabs::Tabs;
 use crate::unsaved_dialog;
 use crate::{document, languages};
@@ -89,6 +87,7 @@ pub enum EditorTabsEvent {
 }
 
 impl EventEmitter<EditorTabsEvent> for EditorTabs {}
+impl EventEmitter<Notice> for EditorTabs {}
 
 /// 開いたファイルのどこにカーソルを置くか。テキストから位置を決める。
 pub type Placement = Box<dyn FnOnce(&Rope) -> Position>;
@@ -198,10 +197,9 @@ impl EditorTabs {
                         let ix = this.insert(path, text, window, cx);
                         this.place_cursor(ix, placement, window, cx);
                     }
-                    Err(error) => window.push_notification(
-                        Notification::error(error.to_string())
+                    Err(error) => cx.emit(
+                        Notice::error(error.to_string())
                             .title(format!("{} を開けません", display_name(&path))),
-                        cx,
                     ),
                 }
             })
@@ -443,12 +441,12 @@ impl EditorTabs {
                     if let Some(file) = this.file_of(&state) {
                         // 編集のたびに同じ失敗を知らせない。
                         file.auto_save_paused = true;
-                        window.push_notification(
-                            Notification::error(format!(
+                        let name = file.name.clone();
+                        cx.emit(
+                            Notice::error(format!(
                                 "{error}。手動で保存できるまで、自動保存を止めます。"
                             ))
-                            .title(format!("{} を保存できません", file.name)),
-                            cx,
+                            .title(format!("{name} を保存できません")),
                         );
                     }
                     false
@@ -573,12 +571,12 @@ impl EditorTabs {
         }
         if file.revision.is_dirty() {
             file.auto_save_paused = true;
-            window.push_notification(
-                Notification::warning(
+            let name = file.name.clone();
+            cx.emit(
+                Notice::warning(
                     "未保存の変更があるため、読み直さず、自動保存も止めています。保存すると、外での変更を上書きします。",
                 )
-                .title(format!("{} がほかのアプリで変更されました", file.name)),
-                cx,
+                .title(format!("{name} がほかのアプリで変更されました")),
             );
             return;
         }
@@ -903,7 +901,6 @@ mod tests {
     use std::rc::Rc;
     use std::time::Duration;
 
-    use gpui_kit::component::WindowExt as _;
     use gpui_kit::component::input::{DefinitionProvider, EditorState, Position, Rope};
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
@@ -918,6 +915,7 @@ mod tests {
     use crate::git::test_repo::{git, init};
     use crate::git::{Comparison, Repository, Revisions};
     use crate::git_state::GitState;
+    use crate::notifications::record_notices;
     use crate::test_wait::wait_until;
 
     const SAVE_KEY: &str = if cfg!(target_os = "macos") {
@@ -1259,11 +1257,12 @@ mod tests {
     #[gpui_kit::test]
     async fn auto_save_stops_on_an_outside_change_until_saved_explicitly(cx: &mut TestAppContext) {
         let (_dir, path, handle, tabs) = dirty_file(cx).await;
+        let notices = record_notices(&tabs, cx);
         // 見張りが知らせる前に、自動保存の時間が来る。
         fs::write(&path, "outside").unwrap();
 
         advance(cx, AUTO_SAVE_DELAY);
-        wait_until(cx, |cx| notification_count(cx, handle) == 1);
+        wait_until(cx, |_| notices.borrow().len() == 1);
         assert_eq!(fs::read_to_string(&path).unwrap(), "outside");
         assert_eq!(unsaved(cx, &tabs), 1);
 
@@ -1273,7 +1272,7 @@ mod tests {
         advance(cx, AUTO_SAVE_DELAY);
         assert_eq!(fs::read_to_string(&path).unwrap(), "outside");
         assert_eq!(unsaved(cx, &tabs), 1);
-        assert_eq!(notification_count(cx, handle), 1);
+        assert_eq!(notices.borrow().len(), 1);
 
         press(cx, handle, SAVE_KEY);
         wait_until(cx, |cx| unsaved(cx, &tabs) == 0);
@@ -1296,15 +1295,16 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let (_dir, path, handle, tabs) = dirty_file(cx).await;
+        let notices = record_notices(&tabs, cx);
         fs::remove_file(&path).unwrap();
 
         advance(cx, AUTO_SAVE_DELAY);
-        wait_until(cx, |cx| notification_count(cx, handle) == 1);
+        wait_until(cx, |_| notices.borrow().len() == 1);
         type_text(cx, handle, "Y");
         advance(cx, AUTO_SAVE_DELAY);
         assert!(!path.exists());
         assert_eq!(unsaved(cx, &tabs), 1);
-        assert_eq!(notification_count(cx, handle), 1);
+        assert_eq!(notices.borrow().len(), 1);
 
         press(cx, handle, SAVE_KEY);
         wait_until(cx, |cx| unsaved(cx, &tabs) == 0);
@@ -1489,11 +1489,6 @@ mod tests {
         render(cx, handle);
     }
 
-    fn notification_count(cx: &mut TestAppContext, handle: AnyWindowHandle) -> usize {
-        cx.update_window(handle, |_, window, cx| window.notifications(cx).len())
-            .unwrap()
-    }
-
     /// 前面のファイルのエディタ。
     fn active_editor(cx: &TestAppContext, tabs: &Entity<EditorTabs>) -> Entity<EditorState> {
         cx.read(|cx| {
@@ -1514,6 +1509,7 @@ mod tests {
         let path = dir.path().join("note.txt");
         fs::write(&path, "one\ntwo\nthree").unwrap();
         let (handle, tabs) = setup(cx).await;
+        let notices = record_notices(&tabs, cx);
         open_file(cx, handle, &tabs, &path);
         let editor = active_editor(cx, &tabs);
         cx.update_window(handle, |_, window, cx| {
@@ -1532,7 +1528,7 @@ mod tests {
             cx.read(|cx| editor.read(cx).cursor_position()),
             Position::new(1, 2)
         );
-        assert_eq!(notification_count(cx, handle), 0);
+        assert_eq!(notices.borrow().len(), 0);
     }
 
     #[gpui_kit::test]
@@ -1540,6 +1536,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let (_dir, path, handle, tabs) = dirty_file(cx).await;
+        let notices = record_notices(&tabs, cx);
         let edited = active(cx, &tabs).unwrap().1;
         fs::write(&path, "outside").unwrap();
 
@@ -1550,7 +1547,7 @@ mod tests {
         assert_eq!(active(cx, &tabs).unwrap().1, edited);
         assert_eq!(unsaved(cx, &tabs), 1);
         assert_eq!(fs::read_to_string(&path).unwrap(), "outside");
-        assert_eq!(notification_count(cx, handle), 1);
+        assert_eq!(notices.borrow().len(), 1);
     }
 
     #[gpui_kit::test]
@@ -1558,6 +1555,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let (_dir, path, handle, tabs) = dirty_file(cx).await;
+        let notices = record_notices(&tabs, cx);
         press(cx, handle, SAVE_KEY);
         assert_eq!(unsaved(cx, &tabs), 0);
         // 保存の通知が届く前に、続きを打っている。
@@ -1568,7 +1566,7 @@ mod tests {
 
         assert_eq!(active(cx, &tabs).unwrap().1, edited);
         assert_eq!(unsaved(cx, &tabs), 1);
-        assert_eq!(notification_count(cx, handle), 0);
+        assert_eq!(notices.borrow().len(), 0);
     }
 
     #[gpui_kit::test]

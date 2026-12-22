@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::ButtonVariant;
-use gpui_kit::component::notification::Notification;
 use gpui_kit::{
     AppContext as _, ClipboardEntry, ClipboardItem, ClipboardString, Context, ExternalPaths,
     SharedString, Window, actions,
@@ -18,6 +17,7 @@ use super::undo::{Origin, Step};
 use super::{FileTree, FileTreeEvent};
 use crate::file_ops::{self, FileOperation, describe_paths, display_name};
 use crate::name_dialog::{self, NamePrompt};
+use crate::notifications::Notice;
 
 actions!(
     file_tree,
@@ -161,7 +161,7 @@ impl FileTree {
             let (done, failed) = cx
                 .background_spawn(async move { run_all(operations) })
                 .await;
-            this.update_in(cx, |this, window, cx| {
+            this.update(cx, |this, cx| {
                 this.operating -= 1;
                 if let Some((operation, error)) = failed.first() {
                     let message = if failed.len() == 1 {
@@ -169,16 +169,13 @@ impl FileTree {
                     } else {
                         summarize_failures(&failed)
                     };
-                    window.push_notification(
-                        Notification::error(message).title(operation.failure_title()),
-                        cx,
-                    );
+                    cx.emit(Notice::error(message).title(operation.failure_title()));
                 } else if let Some(what) = match origin {
                     Origin::User => None,
                     Origin::Undo => Some("取り消しました"),
                     Origin::Redo => Some("やり直しました"),
                 } {
-                    window.push_notification(Notification::success(format!("{label}を{what}")), cx);
+                    cx.emit(Notice::success(format!("{label}を{what}")));
                 }
                 this.finish(origin, label, &done, cx);
             })

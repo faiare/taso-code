@@ -18,6 +18,7 @@ mod git_state;
 mod languages;
 mod lsp;
 mod name_dialog;
+mod notifications;
 mod project_states;
 mod recent_projects;
 mod resource_usage;

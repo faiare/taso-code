@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use super::tests::{logged, new_editor, open_window, wait_until};
 use super::{Encoding, LanguageServers, LanguageServersEvent, Package, ServerKind, download, uri};
 use crate::file_watcher::FileChanges;
+use crate::notifications::Notice;
 
 const OPEN: &str = "textDocument/didOpen";
 
@@ -126,6 +127,12 @@ impl Fixture {
             })
         });
         let events = Rc::new(RefCell::new(Vec::new()));
+        let notices = cx.update(|cx| {
+            let events = events.clone();
+            cx.subscribe(&servers, move |_, notice: &Notice, _| {
+                events.borrow_mut().push(Seen::Notice(notice.text()));
+            })
+        });
         let subscription = cx.update(|cx| {
             let events = events.clone();
             cx.subscribe(&servers, move |_, event: &LanguageServersEvent, _| {
@@ -133,10 +140,6 @@ impl Fixture {
                     LanguageServersEvent::OfferDownload(offer) => {
                         Seen::Offer(offer.items.iter().map(|item| item.package).collect())
                     }
-                    LanguageServersEvent::Notice { title, message } => {
-                        Seen::Notice(title.to_string(), message.to_string())
-                    }
-                    LanguageServersEvent::LaravelEnabled => Seen::LaravelEnabled,
                     LanguageServersEvent::OpenLocation { path, encoding, .. } => {
                         Seen::Open(path.clone(), *encoding)
                     }
@@ -146,7 +149,7 @@ impl Fixture {
         Session {
             servers,
             events,
-            _subscription: subscription,
+            _subscriptions: [notices, subscription],
         }
     }
 }
@@ -154,15 +157,15 @@ impl Fixture {
 #[derive(Clone, Debug, PartialEq)]
 enum Seen {
     Offer(Vec<Package>),
-    Notice(String, String),
-    LaravelEnabled,
+    /// 「題: 本文」
+    Notice(String),
     Open(PathBuf, Encoding),
 }
 
 struct Session {
     servers: Entity<LanguageServers>,
     events: Rc<RefCell<Vec<Seen>>>,
-    _subscription: Subscription,
+    _subscriptions: [Subscription; 2],
 }
 
 impl Session {
@@ -206,8 +209,13 @@ impl Session {
     }
 
     fn laravel_enabled(&self) -> usize {
-        self.count(|seen| *seen == Seen::LaravelEnabled)
+        self.count(is_laravel_enabled)
     }
+}
+
+/// Laravel LSP を使い始めた知らせか。
+fn is_laravel_enabled(seen: &Seen) -> bool {
+    matches!(seen, Seen::Notice(text) if text.starts_with("Laravel LSP を有効にしました: "))
 }
 
 /// `log` のサーバーに開いたと知らせたファイルの名前。
@@ -455,15 +463,15 @@ async fn when_one_server_exits_the_other_keeps_serving_the_file(cx: &mut TestApp
         .borrow()
         .iter()
         .filter_map(|seen| match seen {
-            Seen::Notice(title, message) => Some((title.clone(), message.clone())),
+            Seen::Notice(text) if !is_laravel_enabled(seen) => Some(text.clone()),
             _ => None,
         })
         .collect();
-    let [(title, message)] = notices.as_slice() else {
+    let [notice] = notices.as_slice() else {
         panic!("{notices:?}");
     };
-    assert_eq!(title, "Laravel LSP を使えません");
-    assert!(message.contains("fake server crashed"), "{message}");
+    assert!(notice.starts_with("Laravel LSP を使えません: "), "{notice}");
+    assert!(notice.contains("fake server crashed"), "{notice}");
 
     // 残ったサーバーには、編集も届き続ける。
     cx.update_window(window, |_, window, cx| {
@@ -660,7 +668,7 @@ async fn without_php_it_is_reported_only_once(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     let events = session.events.borrow();
-    let [Seen::Notice(_, message)] = events.as_slice() else {
+    let [Seen::Notice(message)] = events.as_slice() else {
         panic!("{events:?}");
     };
     assert!(message.contains("PHP"), "{message}");
@@ -764,7 +772,11 @@ async fn too_many_changes_restart_laravel_lsp_without_announcing_it_again(cx: &m
     assert_eq!(logged(&fixture.phpactor_log, "initialize").len(), 1);
     assert_eq!(opened(&fixture.phpactor_log), ["web.php"]);
     // 知らせは最初の 1 回だけで、古いサーバーを止めたことも知らせない。
-    assert_eq!(*session.events.borrow(), [Seen::LaravelEnabled]);
+    let events = session.events.borrow();
+    assert!(
+        matches!(events.as_slice(), [seen] if is_laravel_enabled(seen)),
+        "{events:?}"
+    );
 }
 
 #[gpui_kit::test]

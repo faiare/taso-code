@@ -6,15 +6,15 @@
 use std::path::{Path, PathBuf};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::notification::Notification;
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, WindowExt as _, v_flex};
+use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, v_flex};
 use gpui_kit::{
     App, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement as _,
     IntoElement, KeyBinding, ParentElement as _, Render, Styled as _, Subscription, Window,
     actions, div,
 };
 
+use crate::notifications::Notice;
 use crate::tabs::Tabs;
 use crate::terminal::{Program, TerminalEvent, TerminalView};
 
@@ -60,6 +60,7 @@ pub enum TerminalTabsEvent {
 }
 
 impl EventEmitter<TerminalTabsEvent> for TerminalTabs {}
+impl EventEmitter<Notice> for TerminalTabs {}
 
 pub struct TerminalTabs {
     /// タブごとに起動するシェル。
@@ -105,10 +106,7 @@ impl TerminalTabs {
         let view = match TerminalView::open(&self.program, cwd, window, cx) {
             Ok(view) => view,
             Err(error) => {
-                window.push_notification(
-                    Notification::error(format!("シェルを起動できません: {error}")),
-                    cx,
-                );
+                cx.emit(Notice::error(format!("シェルを起動できません: {error}")));
                 return;
             }
         };
@@ -323,7 +321,7 @@ mod tests {
         let emptied = Rc::new(Cell::new(false));
         let subscription = cx.update(|cx| {
             let emptied = emptied.clone();
-            cx.subscribe(&tabs, move |_, event, _| match event {
+            cx.subscribe(&tabs, move |_, event: &TerminalTabsEvent, _| match event {
                 TerminalTabsEvent::Emptied => emptied.set(true),
             })
         });

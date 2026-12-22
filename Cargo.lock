@@ -7095,6 +7095,7 @@ dependencies = [
  "futures",
  "gpui-kit",
  "icu_normalizer",
+ "jiff 1.1.1",
  "libc",
  "libghostty-vt",
  "lsp-types",
