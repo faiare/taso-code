@@ -39,7 +39,10 @@ cargo fmt                   # 整形
 - release のビルドは `strip`・fat LTO にしている（バイナリの大きさのため）。
 - アプリのアイコンは `macos/app-icon.svg` だけを正とし、`.icns` はリポジトリに置かない（`macos/bundle.sh` が macOS 標準の `sips`・`iconutil` で毎回作る）。アプリにアイコンが付くのはバンドルから起動したときだけで、`cargo run` では付かない。
 - lint の設定は `Cargo.toml` の `[lints]`（clippy は `pedantic` まで有効）、整形の設定は `rustfmt.toml` に置く。
-- CI（`.github/workflows/ci.yml`）は、main へのプッシュと PR で fmt・clippy・`cargo test` を macOS のランナーで実行する。`cargo perf` は、上限が手元の実測値でウィンドウも要るので、CI では動かさない。Zig の版を上げるときは、workflow の版とハッシュも揃える。Action はコミットの SHA で固定する。
+- CI は、共通の手順（`.github/workflows/check.yml`。fmt・clippy・`cargo test`）を 2 つの workflow から呼ぶ。
+  - `ci.yml`（Linux）は、PR と main へのプッシュで動く。`macos.yml`（macOS）は、main へのプッシュ、`macos` ラベルの付いた PR、手動の実行（`gh workflow run macos.yml --ref <ブランチ>`）で動く。macOS だけのコード（`cfg(target_os = "macos")`・ファイルの見張り・ゴミ箱など）を変える PR には、`macos` ラベルを付ける。
+  - アプリは macOS だけに対応しているが、テストは Linux でも通るようにする。キーや表示が OS で違うところは、期待値を `cfg!` で分ける。
+  - `cargo perf` は、上限が手元の実測値でウィンドウも要るので、CI では動かさない。Zig の版を上げるときは、workflow の版と OS ごとのハッシュも揃える。Action はコミットの SHA で固定する。
 - `.claude/settings.json` の hook が、`.rs` を編集するたびに rustfmt を実行し、Rust の未コミットの変更があれば応答の終了時に `cargo fmt --check` を実行する（失敗すると Claude は止まらずに修正を続ける）。clippy はコミット前のフック `.githooks/pre-commit` が fmt とあわせて実行する。クローンした後に一度 `git config core.hooksPath .githooks` で有効にする。
 
 ## コーディングスタイル

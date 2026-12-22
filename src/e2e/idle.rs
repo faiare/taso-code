@@ -64,10 +64,15 @@ fn nothing_keeps_running_while_the_project_is_left_alone(cx: &mut TestAppContext
     window.wait_label(cx, "branch", "main");
     window.wait_for_label(cx, "Add files");
     assert!(only_sampling_remains(cx), "開いただけのプロジェクト");
-    // 計測した値が表示に届いている。
+    // 計測した値が表示に届いている。メモリを読めるのは macOS だけ。
+    let memory = if cfg!(target_os = "macos") {
+        " MB"
+    } else {
+        "–"
+    };
     let usage = window.label(cx, "resource-usage").expect("使用量の表示");
     assert!(
-        usage.starts_with("CPU ") && usage.contains('%') && usage.ends_with(" MB"),
+        usage.starts_with("CPU ") && usage.contains('%') && usage.ends_with(memory),
         "{usage}"
     );
 

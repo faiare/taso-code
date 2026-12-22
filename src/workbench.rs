@@ -1854,6 +1854,13 @@ mod tests {
         "ctrl-w"
     };
 
+    /// ターミナルの中で閉じるキー。Ctrl だけの組み合わせはシェルが使う。
+    const TERMINAL_CLOSE_KEY: &str = if cfg!(target_os = "macos") {
+        "cmd-w"
+    } else {
+        "ctrl-shift-w"
+    };
+
     /// `main` と同じ順でキー割り当てを入れ、信頼した一時ディレクトリをプロジェクトとして開く。
     /// ファイル `a.txt`・`b.txt` を作り、プロジェクトのウィンドウとその `Workbench` を返す。
     fn open_project_window(
@@ -1972,7 +1979,7 @@ mod tests {
 
         // ターミナルの中では、閉じるキーはターミナルのタブに効く。最後のタブが閉じたら
         // パネルも閉じる。エディタのタブは残る。
-        cx.simulate_keystrokes(handle, CLOSE_KEY);
+        cx.simulate_keystrokes(handle, TERMINAL_CLOSE_KEY);
         assert_eq!(terminal_state(cx, handle, &workbench), (false, false));
         assert_eq!(tab_names(cx, &workbench), ["a.txt", "b.txt"]);
 
