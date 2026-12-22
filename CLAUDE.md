@@ -81,9 +81,11 @@ cargo fmt                   # 整形
 - プロジェクトのウィンドウは gpui-kit の `TitleBar` を使い、タイトルバーは `Workbench` が描く（`windows::open_project` で `TitleBar::title_bar_options()` を渡す）。
 - ペインの開閉とリサイズは自前の状態と単独の `resize_handle` で行う。`ResizablePanelGroup` の `visible(false)` は、最初の描画で隠れていたパネルの既定サイズを捨てるので使わない。
 - エディタは `src/editor_tabs.rs` の `EditorTabs`（中央のペイン）。gpui-component の `Editor`・`EditorState` を使い、ファイルツリーの `FileTreeEvent::Open` で開く。
-  - ファイルの読み書きと言語の判定は `src/document.rs`。8 MB を超えるもの・バイナリ・UTF-8 でないものは開かない（保存すると壊れるため）。
+  - ファイルの読み書きは `src/document.rs`。8 MB を超えるもの・バイナリ・UTF-8 でないものは開かない（保存すると壊れるため）。
   - ディスクで変わったファイルは、未保存の変更がなければ読み直し、あれば書き換えずに知らせる（`files_changed`）。自分の保存とは中身の指紋で見分け、`disk_turn` で古い読み込みの結果を捨てる。
-  - ハイライトする言語は `Cargo.toml` の `tree-sitter-*` フィーチャーで組み込む（1 つごとにバイナリが増える）。足したら `document::language_for` にも足す。
+  - 言語の判定は `src/languages.rs`（拡張子より先に、`.env.local`・`Dockerfile` などの名前で決める）。言語サーバーもこの名前で選ぶので、書式の違うファイルを `json` などに含めない（誤った診断が出る）。
+  - ハイライトする文法は、gpui-component にあるものは `Cargo.toml` の `tree-sitter-*` フィーチャーで、ないものは文法のクレートを足して `src/languages/grammars.rs` で組み込む。クエリ（`languages/queries/*.scm`）のキャプチャには、テーマに色のある名前だけを使う（部品やクレートに付属のクエリは、空だったり色のない名前を使っていたりする）。
+    - 1 つごとにバイナリが増えるので、足す前に大きさを測る。SQL（約 26 MB）・Kotlin・C#・Swift・C++・Ruby（4〜11 MB）は、大きいので入れていない。`.env`・`.gitignore` などの単純な書式は、properties の文法を共有する。
   - 未保存の変更があるまま、タブ・プロジェクトのウィンドウ・アプリを閉じるときは、`src/unsaved_dialog.rs` で保存するかを確かめる。アプリの終了は、`windows.rs` が持つ各ウィンドウの `Workbench` に尋ねる。
 - 言語サーバーは `src/lsp.rs` の `LanguageServers`（プロジェクトごとのエンティティ。信頼したときだけ `Workbench` が作る）。
   - サーバーは、その言語のファイルを最初に開いたときに、言語の枠（`ServerKind`）ごとに 1 つ起動する。探す順は、プロジェクト・`PATH`（GUI から起動すると入らない `~/.cargo/bin`・`~/.volta/bin`・Homebrew も足す）→ ダウンロード済み → 利用者に確かめてからダウンロード（`lsp/servers.rs`・`lsp/download.rs`）。断られたら、そのウィンドウでは尋ね直さない。
