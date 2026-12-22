@@ -4,7 +4,7 @@
 //! バイナリや別の文字コードを開いて保存すると中身が壊れるので、読む時点で断る。
 
 use std::fs;
-use std::io::{self, Read as _};
+use std::io::{self, Read, Seek as _, Write as _};
 use std::path::Path;
 
 /// 開けるファイルの大きさの上限。エディタは数万行までを想定している。
@@ -39,7 +39,10 @@ impl std::fmt::Display for LoadError {
 
 /// `path` をテキストとして読む。
 pub fn load(path: &Path) -> Result<String, LoadError> {
-    let file = fs::File::open(path).map_err(LoadError::Io)?;
+    read(&fs::File::open(path).map_err(LoadError::Io)?)
+}
+
+fn read(file: &fs::File) -> Result<String, LoadError> {
     let bytes = file.metadata().map_err(LoadError::Io)?.len();
     if bytes > MAX_BYTES {
         return Err(LoadError::TooLarge { bytes });
@@ -68,6 +71,37 @@ pub fn save(path: &Path, text: &str) -> io::Result<()> {
     fs::write(path, text)
 }
 
+/// [`save_over`] が書かなかった理由。
+#[derive(Debug)]
+pub enum SaveOverError {
+    /// 中身が変わっていた。今の中身を持つ。
+    Changed(String),
+    /// ファイルがない、テキストでなくなっているなどで、読み書きできない。
+    Failed(LoadError),
+}
+
+/// `path` の今の中身が `is_expected` を満たすときだけ、`text` で置き換える。
+/// 外での変更を上書きせず、なくなったファイルを作り直さない。
+pub fn save_over(
+    path: &Path,
+    text: &str,
+    is_expected: impl FnOnce(&str) -> bool,
+) -> Result<(), SaveOverError> {
+    let failed = |error| SaveOverError::Failed(LoadError::Io(error));
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(failed)?;
+    let current = read(&file).map_err(SaveOverError::Failed)?;
+    if !is_expected(&current) {
+        return Err(SaveOverError::Changed(current));
+    }
+    file.rewind().map_err(failed)?;
+    file.set_len(0).map_err(failed)?;
+    file.write_all(text.as_bytes()).map_err(failed)
+}
+
 /// 字下げにタブを使っているファイルか。字下げした行の多数決で決める（先頭の 1,000 行まで）。
 pub fn uses_hard_tabs(text: &str) -> bool {
     let (mut tabs, mut spaces) = (0usize, 0usize);
@@ -85,7 +119,9 @@ pub fn uses_hard_tabs(text: &str) -> bool {
 mod tests {
     use std::fs;
 
-    use super::{LoadError, MAX_BYTES, decode, load, save, uses_hard_tabs};
+    use super::{
+        LoadError, MAX_BYTES, SaveOverError, decode, load, save, save_over, uses_hard_tabs,
+    };
 
     #[test]
     fn loads_utf8_text() {
@@ -134,6 +170,41 @@ mod tests {
         fs::write(&path, "old content").unwrap();
         save(&path, "new").unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+    }
+
+    #[test]
+    fn saving_over_the_expected_content_replaces_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        fs::write(&path, "old content").unwrap();
+        // 前より短い中身でも、古い中身の続きを残さない。
+        save_over(&path, "new", |current| current == "old content").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+    }
+
+    #[test]
+    fn saving_over_changed_content_writes_nothing_and_returns_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        fs::write(&path, "outside").unwrap();
+        let result = save_over(&path, "new", |current| current == "old");
+        assert!(
+            matches!(&result, Err(SaveOverError::Changed(current)) if current == "outside"),
+            "{result:?}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "outside");
+    }
+
+    #[test]
+    fn saving_over_a_missing_file_does_not_create_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("none");
+        let result = save_over(&path, "new", |_| true);
+        assert!(
+            matches!(result, Err(SaveOverError::Failed(LoadError::Io(_)))),
+            "{result:?}"
+        );
+        assert!(!path.exists());
     }
 
     #[test]
