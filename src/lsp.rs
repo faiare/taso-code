@@ -40,7 +40,7 @@ use lsp_types::{
     WorkspaceFolder,
 };
 
-use crate::document;
+use crate::languages;
 use client::{LanguageServer, ServerMessage};
 use download::Package;
 pub use position::{Encoding, to_editor as to_editor_position};
@@ -149,7 +149,7 @@ impl LanguageServers {
         editor: Entity<EditorState>,
         cx: &mut Context<Self>,
     ) {
-        let Some(kind) = ServerKind::for_language(document::language_for(&path)) else {
+        let Some(kind) = ServerKind::for_language(languages::language_for(&path)) else {
             return;
         };
         let Some(uri) = uri::from_path(&path) else {

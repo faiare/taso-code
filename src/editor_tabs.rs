@@ -22,13 +22,13 @@ use gpui_kit::{
 };
 
 use crate::diff_view::DiffView;
-use crate::document;
 use crate::file_ops::display_name;
 use crate::file_watcher::FileChanges;
 use crate::git::Comparison;
 use crate::git_state::GitState;
 use crate::tabs::Tabs;
 use crate::unsaved_dialog;
+use crate::{document, languages};
 use revision::Revision;
 
 actions!(
@@ -257,9 +257,9 @@ impl EditorTabs {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> usize {
-        let language = document::language_for(&path);
+        let language = languages::language_for(&path);
         let tab_size = TabSize {
-            tab_size: document::indent_width(language),
+            tab_size: languages::indent_width(language),
             hard_tabs: document::uses_hard_tabs(&text),
         };
         let on_disk = fingerprint(&text);
@@ -393,7 +393,7 @@ impl EditorTabs {
                 to.join(relative)
             };
             file.name = display_name(&file.path).into();
-            let language = document::language_for(&file.path);
+            let language = languages::language_for(&file.path);
             file.state
                 .update(cx, |state, cx| state.set_highlighter(language, cx));
             cx.emit(EditorTabsEvent::Renamed {

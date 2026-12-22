@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use super::download::{self, Package};
+use crate::languages;
 
 /// 言語ごとのサーバーの枠。1 つのプロジェクトで、枠ごとに 1 つのサーバーを起動する。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -43,7 +44,7 @@ pub enum Located {
 }
 
 impl ServerKind {
-    /// ハイライトの言語の名前（`document::language_for`）から決める。
+    /// ハイライトの言語の名前（`languages::language_for`）から決める。
     pub fn for_language(language: &str) -> Option<Self> {
         match language {
             "rust" => Some(Self::RustAnalyzer),
@@ -75,17 +76,15 @@ pub fn language_id(path: &Path) -> &'static str {
         .and_then(OsStr::to_str)
         .map(str::to_ascii_lowercase);
     match extension.as_deref() {
-        Some("rs") => "rust",
         Some("tsx") => "typescriptreact",
         Some("jsx") => "javascriptreact",
-        Some("js" | "mjs" | "cjs") => "javascript",
-        Some("html" | "htm") => "html",
-        Some("css") => "css",
         Some("scss") => "scss",
-        Some("json") => "json",
-        Some("jsonc") => "jsonc",
-        Some("php" | "phtml") => "php",
-        _ => "typescript",
+        Some("less") => "less",
+        // コメントを書ける JSON。
+        Some("jsonc" | "code-workspace") => "jsonc",
+        _ if path.file_name() == Some(OsStr::new(".babelrc")) => "jsonc",
+        // ほかは、ハイライトの言語の名前と同じ（`composer.lock` など、名前で決まるものも含む）。
+        _ => languages::language_for(path),
     }
 }
 
@@ -401,6 +400,11 @@ mod tests {
         assert_eq!(language_id(Path::new("a.phtml")), "php");
         assert_eq!(language_id(Path::new("a.tsx")), "typescriptreact");
         assert_eq!(language_id(Path::new("a.mjs")), "javascript");
+        assert_eq!(language_id(Path::new("a.mts")), "typescript");
+        assert_eq!(language_id(Path::new("a.less")), "less");
+        assert_eq!(language_id(Path::new("composer.lock")), "json");
+        assert_eq!(language_id(Path::new(".babelrc")), "jsonc");
+        assert_eq!(language_id(Path::new("artisan")), "php");
     }
 
     #[test]
