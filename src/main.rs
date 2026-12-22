@@ -1,3 +1,4 @@
+mod app;
 mod app_data;
 mod appearance;
 mod assets;
@@ -31,10 +32,7 @@ use std::process::ExitCode;
 
 use gpui_kit::{App, QuitMode};
 
-use recent_projects::RecentProjectsStore;
-use trust::TrustStore;
-use window_state::WindowStateStore;
-use workbench::PaneStateStore;
+use terminal::Program;
 
 fn main() -> ExitCode {
     // 引数でディレクトリを渡されたら、ウェルカム画面を出さずにそれを開く。
@@ -45,20 +43,7 @@ fn main() -> ExitCode {
         // 終えるのはウェルカム画面を閉じたときと、終了を選んだときだけ（`windows` が決める）。
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx: &mut App| {
-            gpui_kit::init(cx);
-            // 部品の文言も、アプリの画面に合わせて日本語で出す。
-            gpui_kit::component::set_locale("ja");
-            file_watcher::init(cx);
-            file_tree::init(cx);
-            editor_tabs::init(cx);
-            terminal::init(cx);
-            terminal_tabs::init(cx);
-            git_log::init(cx);
-            RecentProjectsStore::init(cx);
-            TrustStore::init(cx);
-            WindowStateStore::init(cx);
-            PaneStateStore::init(cx);
-            windows::init(cx);
+            app::init(app_data::default_dir(), Program::login_shell(), cx);
             match root {
                 Some(root) => {
                     if let Err(error) = windows::open_project(&root, cx) {

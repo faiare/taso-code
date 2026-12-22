@@ -98,18 +98,8 @@ enum GitIntegration {
 }
 
 impl Workbench {
-    /// `root` をプロジェクトのディレクトリとして開く。
-    pub fn new(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::with_shell(root, Program::login_shell(), window, cx)
-    }
-
-    /// [`new`](Self::new) の、ターミナルで動かすシェルを `shell` にしたもの。
-    fn with_shell(
-        root: PathBuf,
-        shell: Program,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    /// `root` をプロジェクトのディレクトリとして開く。ターミナルでは `shell` を動かす。
+    pub fn new(root: PathBuf, shell: Program, window: &mut Window, cx: &mut Context<Self>) -> Self {
         // ウィンドウのアクション（閉じるなど）は、フォーカスがこのビューの中にあるときに届く。
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
@@ -454,7 +444,7 @@ impl Workbench {
         if !self.trusted || self.language_servers.is_some() {
             return;
         }
-        let servers_dir = crate::app_data::default_file("servers");
+        let servers_dir = crate::app_data::file("servers", cx);
         let servers = cx.new(|_| LanguageServers::new(self.root.clone(), servers_dir));
         let events = cx.subscribe_in(
             &servers,
@@ -1119,7 +1109,7 @@ mod tests {
                         ..Default::default()
                     },
                     cx,
-                    |window, cx| cx.new(|cx| Workbench::with_shell(root, shell, window, cx)),
+                    |window, cx| cx.new(|cx| Workbench::new(root, shell, window, cx)),
                 )
             })
             .await
@@ -1765,7 +1755,7 @@ mod tests {
         cx.update(|cx| TrustStore::init_with_file(None, cx));
         cx.update(|cx| crate::window_state::WindowStateStore::init_with_file(None, cx));
         cx.update(|cx| PaneStateStore::init_with_file(None, cx));
-        cx.update(crate::windows::init);
+        cx.update(|cx| crate::windows::init(Program::login_shell(), cx));
         // 信頼の確認ダイアログが開いていると、キーはダイアログが受ける。
         cx.update(|cx| TrustStore::trust(root.clone(), cx));
         cx.update(|cx| crate::windows::open_project(&root, cx))

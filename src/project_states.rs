@@ -108,7 +108,7 @@ impl<T: 'static> Global for ProjectStateStore<T> {}
 impl<T: ProjectState> ProjectStateStore<T> {
     /// 既定の保存先から読み、グローバルに置く。終了時には待っている保存を済ませる。
     pub fn init(cx: &mut App) {
-        Self::init_with_file(app_data::default_file(T::FILE_NAME), cx);
+        Self::init_with_file(app_data::file(T::FILE_NAME, cx), cx);
     }
 
     /// [`init`](Self::init) の保存先を `file` にしたもの。`None` なら保存しない。

@@ -5,11 +5,27 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use gpui_kit::{App, AppContext as _, Task};
+use gpui_kit::{App, AppContext as _, Global, Task};
 
-/// `name` のファイルの既定の置き場所。OS ごとのアプリのデータを置くディレクトリの下。
+/// アプリ全体で使うデータディレクトリ。`None` なら保存しない。
+struct DataDir(Option<PathBuf>);
+
+impl Global for DataDir {}
+
+/// データディレクトリを決める。`file` を使うものより先に呼ぶ。
+pub fn init(dir: Option<PathBuf>, cx: &mut App) {
+    cx.set_global(DataDir(dir));
+}
+
+/// データディレクトリの中の、`name` の置き場所。データディレクトリがなければ `None`。
+pub fn file(name: &str, cx: &App) -> Option<PathBuf> {
+    let dir = cx.try_global::<DataDir>()?.0.as_ref()?;
+    Some(dir.join(name))
+}
+
+/// 既定のデータディレクトリ。OS ごとのアプリのデータを置くディレクトリの下。
 /// ホームディレクトリが分からないなど、決められなければ `None`。
-pub fn default_file(name: &str) -> Option<PathBuf> {
+pub fn default_dir() -> Option<PathBuf> {
     let base = if cfg!(target_os = "macos") {
         home_dir()?.join("Library/Application Support")
     } else if cfg!(target_os = "windows") {
@@ -20,7 +36,7 @@ pub fn default_file(name: &str) -> Option<PathBuf> {
             _ => home_dir()?.join(".local/share"),
         }
     };
-    Some(base.join("taso-code").join(name))
+    Some(base.join("taso-code"))
 }
 
 /// ホームディレクトリ。分からなければ `None`。

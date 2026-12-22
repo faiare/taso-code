@@ -22,6 +22,7 @@ use gpui_kit::component::TitleBar;
 use crate::appearance;
 use crate::editor_tabs::CloseTab;
 use crate::recent_projects::RecentProjectsStore;
+use crate::terminal::Program;
 use crate::unsaved_dialog;
 use crate::welcome::{self, Welcome};
 use crate::window_state::{SavedWindow, WindowStateStore};
@@ -66,6 +67,8 @@ struct Windows {
     registry: WindowRegistry,
     /// プロジェクトのウィンドウのビュー。終了の前に未保存の変更を確かめるのに使う。
     workbenches: HashMap<WindowId, WeakEntity<Workbench>>,
+    /// プロジェクトのターミナルで動かすシェル。
+    shell: Program,
 }
 
 impl Global for Windows {}
@@ -74,10 +77,12 @@ fn registry(cx: &mut App) -> &mut WindowRegistry {
     &mut cx.global_mut::<Windows>().registry
 }
 
-pub fn init(cx: &mut App) {
+/// プロジェクトのターミナルでは `shell` を動かす。
+pub fn init(shell: Program, cx: &mut App) {
     cx.set_global(Windows {
         registry: WindowRegistry::default(),
         workbenches: HashMap::new(),
+        shell,
     });
 
     // macOS は Command、ほかは Control を修飾キーにする。
@@ -296,11 +301,12 @@ fn open_project_window(root: PathBuf, cx: &mut App) -> Task<anyhow::Result<()>> 
         ..TitleBar::title_bar_options()
     });
     options.app_owns_titlebar_drag = TitleBar::window_options().app_owns_titlebar_drag;
+    let shell = cx.global::<Windows>().shell.clone();
     let opening = gpui_kit::open_window(options, cx, move |window, cx| {
         let id = window.window_handle().window_id();
         registry(cx).add_project(id, root.clone());
         appearance::follow_system_appearance(window, cx);
-        let workbench = cx.new(|cx| Workbench::new(root.clone(), window, cx));
+        let workbench = cx.new(|cx| Workbench::new(root.clone(), shell, window, cx));
         cx.global_mut::<Windows>()
             .workbenches
             .insert(id, workbench.downgrade());
@@ -460,6 +466,7 @@ mod tests {
 
     use super::{CloseProject, CloseWindow, open_project, open_welcome};
     use crate::recent_projects::RecentProjectsStore;
+    use crate::terminal::Program;
     use crate::window_state::{SavedWindow, WindowMode, WindowStateStore};
 
     fn setup(cx: &mut TestAppContext) {
@@ -470,7 +477,7 @@ mod tests {
         cx.update(|cx| crate::trust::TrustStore::init_with_file(None, cx));
         cx.update(|cx| WindowStateStore::init_with_file(None, cx));
         cx.update(|cx| crate::workbench::PaneStateStore::init_with_file(None, cx));
-        cx.update(super::init);
+        cx.update(|cx| super::init(Program::login_shell(), cx));
     }
 
     /// ディレクトリを作り、正規化したパスを返す（macOS の一時ディレクトリはシンボリックリンクの先にある）。
