@@ -22,10 +22,11 @@ use std::process::{Command, Output, Stdio};
 
 pub use comparison::{Comparison, Revisions};
 pub use log::{
-    ChangeKind, ChangedFile, Commit, CommitDetails, HistoryTarget, PathHistory, relative_time,
+    ChangeKind, ChangedFile, Commit, CommitDetails, HistoryTarget, PathHistory, compact_age,
+    relative_time,
 };
 pub use operation::{Operation, ResetMode, short_rev};
-pub use refs::{Head, Ref, RefKind};
+pub use refs::{Head, LogScope, Ref, RefKind};
 pub use status::WorkingChanges;
 pub use tree_status::{PathStatus, Stage, TreeStatus};
 
@@ -61,6 +62,8 @@ pub struct Snapshot {
     head: Head,
     refs: Vec<Ref>,
     remotes: Vec<String>,
+    /// `commits` に並べた範囲。
+    scope: LogScope,
     commits: Vec<Commit>,
     /// `commits` が読む上限に達して、まだ古いコミットがありうるか。
     truncated: bool,
@@ -78,6 +81,10 @@ impl Snapshot {
 
     pub fn remotes(&self) -> &[String] {
         &self.remotes
+    }
+
+    pub fn scope(&self) -> &LogScope {
+        &self.scope
     }
 
     pub fn commits(&self) -> &[Commit] {
@@ -225,8 +232,15 @@ impl Repository {
         ])?))
     }
 
-    /// HEAD・ブランチ・タグ・リモートと、新しい方から `log_limit` 件のコミットを読む。
+    /// すべてのブランチとタグのログを読む [`snapshot_of`](Self::snapshot_of)。
+    #[cfg(test)]
     pub fn snapshot(&self, log_limit: usize) -> Result<Snapshot> {
+        self.snapshot_of(&LogScope::All, log_limit)
+    }
+
+    /// HEAD・ブランチ・タグ・リモートと、`scope` のうち新しい方から `log_limit` 件のコミットを
+    /// 読む。`scope` のブランチかタグがなくなっていれば、すべてを読む。
+    pub fn snapshot_of(&self, scope: &LogScope, log_limit: usize) -> Result<Snapshot> {
         let head = self.head()?;
         let refs = refs::parse_refs(&self.run([
             "for-each-ref",
@@ -236,24 +250,25 @@ impl Repository {
             "refs/tags",
         ])?);
         let remotes = self.run(["remote"])?.lines().map(str::to_owned).collect();
+        let scope = if scope.exists_in(&refs) {
+            scope.clone()
+        } else {
+            LogScope::All
+        };
         // コミットがまだなければ、読むログもない。
-        let mut commits = if refs.is_empty() && head.oid().is_none() {
+        let mut commits = if head.oid().is_none() && (refs.is_empty() || scope == LogScope::Head) {
             Vec::new()
         } else {
             // 1 件多く読んで、上限の先にまだあるかを知る。
             let count = format!("--max-count={}", log_limit + 1);
-            log::parse_log(&self.run([
-                "log",
-                "--branches",
-                "--remotes",
-                "--tags",
-                "HEAD",
-                "--date-order",
-                "-z",
-                &count,
-                log::FORMAT,
-                DATE_FORMAT,
-            ])?)
+            let mut args = vec!["log".to_owned()];
+            args.extend(scope.revisions());
+            args.extend(
+                ["--date-order", "-z", &count, log::FORMAT, DATE_FORMAT].map(str::to_owned),
+            );
+            // リビジョンを、同じ名前のファイルと取り違えない。
+            args.push("--".to_owned());
+            log::parse_log(&self.run(args)?)
         };
         let truncated = commits.len() > log_limit;
         commits.truncate(log_limit);
@@ -262,6 +277,7 @@ impl Repository {
             head,
             refs,
             remotes,
+            scope,
             commits,
             truncated,
             changes,

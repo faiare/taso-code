@@ -11,8 +11,8 @@ use gpui_kit::{AppContext as _, Context, EventEmitter, Task};
 use crate::file_watcher::FileChanges;
 use crate::git::graph::{self, GraphRow};
 use crate::git::{
-    CommitDetails, Comparison, HistoryTarget, Operation, PathHistory, Ref, Reload, Repository,
-    Snapshot, TreeStatus, WorkingChanges,
+    CommitDetails, Comparison, HistoryTarget, LogScope, Operation, PathHistory, Ref, Reload,
+    Repository, Snapshot, TreeStatus, WorkingChanges,
 };
 
 /// 一度に読むコミットの数。続きは「さらに読み込む」で同じ数ずつ足す。
@@ -89,6 +89,7 @@ impl Loaded {
 pub struct GitState {
     repository: Repository,
     loaded: Arc<Loaded>,
+    log_scope: LogScope,
     log_limit: usize,
     /// 読み込みに失敗したときの知らせ。
     load_error: Option<String>,
@@ -106,6 +107,7 @@ impl GitState {
         let mut state = Self {
             repository,
             loaded: Arc::default(),
+            log_scope: LogScope::All,
             log_limit: LOG_PAGE,
             load_error: None,
             loading: None,
@@ -164,13 +166,14 @@ impl GitState {
             return;
         }
         let repository = self.repository.clone();
+        let scope = self.log_scope.clone();
         let limit = self.log_limit;
         let current = self.loaded.clone();
         self.loading = Some(cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
                     match reload {
-                        Reload::All => repository.snapshot(limit).map(Loaded::new),
+                        Reload::All => repository.snapshot_of(&scope, limit).map(Loaded::new),
                         Reload::Changes => repository
                             .changes()
                             .map(|changes| current.with_changes(changes)),
@@ -181,6 +184,11 @@ impl GitState {
                 this.loading = None;
                 match result {
                     Ok(loaded) => {
+                        // 絞っていたブランチがなくなっていた。読み込み中に範囲を変えていれば、
+                        // この後に読み直すので触らない。
+                        if this.reload_pending != Some(Reload::All) {
+                            this.log_scope = loaded.snapshot.scope().clone();
+                        }
                         this.loaded = Arc::new(loaded);
                         this.load_error = None;
                     }
@@ -196,9 +204,24 @@ impl GitState {
         cx.notify();
     }
 
-    /// ログの続きを読む。
-    pub fn load_more(&mut self, cx: &mut Context<Self>) {
-        self.log_limit += LOG_PAGE;
+    /// ログに並べる範囲。読み込み中は、読み終えた後の範囲。
+    pub fn log_scope(&self) -> &LogScope {
+        &self.log_scope
+    }
+
+    /// ログに並べる範囲を変えて、先頭から読み直す。
+    pub fn set_log_scope(&mut self, scope: LogScope, cx: &mut Context<Self>) {
+        if self.log_scope == scope {
+            return;
+        }
+        self.log_scope = scope;
+        self.log_limit = LOG_PAGE;
+        self.refresh(cx);
+    }
+
+    /// ログの続きを、さらに `count` 件読む。
+    pub fn load_more(&mut self, count: usize, cx: &mut Context<Self>) {
+        self.log_limit += count;
         self.refresh(cx);
     }
 

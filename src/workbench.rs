@@ -322,6 +322,9 @@ impl Workbench {
 
     /// ツールウィンドウの見出しの右に並べるボタン。
     fn render_tool_actions(&self, tool: ToolWindow, cx: &Context<Self>) -> Option<AnyElement> {
+        if let (ToolWindow::Git, GitIntegration::Repository { state, .. }) = (tool, &self.git) {
+            return Some(git_menus::sync_buttons(state, cx).into_any_element());
+        }
         if tool != ToolWindow::Project {
             return None;
         }

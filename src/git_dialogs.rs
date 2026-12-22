@@ -138,6 +138,33 @@ pub fn confirm(
     });
 }
 
+/// ダブルクリックなどで選んだものをチェックアウトする。ブランチを離れるときは、
+/// 気づかないまま進めないように確かめてから行う。
+pub fn check_out(state: Entity<GitState>, operation: Operation, window: &mut Window, cx: &mut App) {
+    let Operation::CheckoutRevision { rev } = &operation else {
+        state.update(cx, |state, cx| state.run(operation, cx));
+        return;
+    };
+    let title = format!("{} をチェックアウトしますか？", short_rev(rev));
+    window.open_alert_dialog(cx, move |alert, _, _| {
+        let state = state.clone();
+        let operation = operation.clone();
+        alert
+            .title(title.clone())
+            .description(
+                "ブランチを離れた状態になります。コミットを続けるときは、ブランチを作ってください。",
+            )
+            .confirm()
+            .ok_text("チェックアウト")
+            .cancel_text("キャンセル")
+            .on_ok(move |_, _, cx| {
+                let operation = operation.clone();
+                state.update(cx, |state, cx| state.run(operation, cx));
+                true
+            })
+    });
+}
+
 /// ハード リセットは作業ツリーの変更を捨てるので、確かめてから行う。
 pub fn reset(
     state: Entity<GitState>,

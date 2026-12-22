@@ -371,6 +371,30 @@ pub fn relative_time(now: i64, timestamp: i64, date: &str) -> String {
     }
 }
 
+/// 幅の狭い一覧に出す、`timestamp` から今までの隔たり。
+pub fn compact_age(now: i64, timestamp: i64) -> String {
+    const MINUTE: i64 = 60;
+    const HOUR: i64 = 60 * MINUTE;
+    const DAY: i64 = 24 * HOUR;
+    let elapsed = now - timestamp;
+    let days = elapsed / DAY;
+    let (count, unit) = if elapsed < MINUTE {
+        // 時計のずれで未来の日時になっていても「今」とする。
+        return "今".to_owned();
+    } else if elapsed < HOUR {
+        (elapsed / MINUTE, "分")
+    } else if elapsed < DAY {
+        (elapsed / HOUR, "時間")
+    } else if days < 30 {
+        (days, "日")
+    } else if days < 365 {
+        (days / 30, "か月")
+    } else {
+        (days / 365, "年")
+    };
+    format!("{count}{unit}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

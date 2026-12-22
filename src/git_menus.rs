@@ -4,15 +4,19 @@
 use std::fmt::Write as _;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
-use gpui_kit::{App, ClipboardItem, Context, Entity, Window};
+use gpui_kit::component::{Disableable as _, Sizable as _, h_flex};
+use gpui_kit::{
+    App, ClipboardItem, Context, Entity, IntoElement, ParentElement as _, Styled as _, Window,
+};
 
 use crate::file_ops::describe_paths;
 use crate::git::{
     Comparison, Operation, Ref, RefKind, ResetMode, Revisions, Snapshot, Stage, WorkingChanges,
 };
 use crate::git_dialogs;
-use crate::git_state::GitState;
+use crate::git_state::{GitState, Loaded};
 
 /// メニューの項目が操作を始めるのに要るもの。
 #[derive(Clone)]
@@ -140,13 +144,69 @@ fn branch_label(branch: &Ref) -> String {
     label
 }
 
-/// 今のブランチをプッシュする項目。
-fn push_current(target: &Target, snapshot: &Snapshot) -> PopupMenuItem {
-    let branch = snapshot
+/// 今のブランチ。離れているか、まだコミットがなければ `None`。
+fn current_branch(snapshot: &Snapshot) -> Option<&Ref> {
+    snapshot
         .head()
         .branch()
-        .and_then(|name| snapshot.local_branch(name));
-    match branch.and_then(|branch| push_operation(branch, snapshot)) {
+        .and_then(|name| snapshot.local_branch(name))
+}
+
+/// Git のツールウィンドウの見出しに並べる、リモートとやり取りするボタン。
+/// 取り込む・送るコミットがあれば、その数を添える。
+pub fn sync_buttons(state: &Entity<GitState>, cx: &App) -> impl IntoElement {
+    let git = state.read(cx);
+    let busy = git.running().is_some();
+    let snapshot = git.loaded().snapshot();
+    let branch = current_branch(snapshot);
+    let counted = |label: &str, count: usize| {
+        if count == 0 {
+            label.to_owned()
+        } else {
+            format!("{label} {count}")
+        }
+    };
+    let button = |id: &'static str, icon: IconName, label: String, operation: Option<Operation>| {
+        let state = state.clone();
+        Button::new(id)
+            .ghost()
+            .xsmall()
+            .icon(icon)
+            .label(label)
+            .disabled(busy || operation.is_none())
+            .on_click(move |_, _, cx| {
+                if let Some(operation) = operation.clone() {
+                    state.update(cx, |state, cx| state.run(operation, cx));
+                }
+            })
+    };
+    h_flex()
+        .gap_1()
+        .child(button(
+            "fetch",
+            IconName::CloudDownload,
+            "フェッチ".to_owned(),
+            (!snapshot.remotes().is_empty()).then_some(Operation::Fetch),
+        ))
+        .child(button(
+            "pull",
+            IconName::ArrowDown,
+            counted("プル", branch.map_or(0, Ref::behind)),
+            branch
+                .filter(|branch| branch.upstream().is_some())
+                .map(|_| Operation::Pull),
+        ))
+        .child(button(
+            "push",
+            IconName::ArrowUp,
+            counted("プッシュ", branch.map_or(0, Ref::ahead)),
+            branch.and_then(|branch| push_operation(branch, snapshot)),
+        ))
+}
+
+/// 今のブランチをプッシュする項目。
+fn push_current(target: &Target, snapshot: &Snapshot) -> PopupMenuItem {
+    match current_branch(snapshot).and_then(|branch| push_operation(branch, snapshot)) {
         Some(operation) => target.run("プッシュ", operation),
         None => PopupMenuItem::new("プッシュ").disabled(true),
     }
@@ -170,6 +230,78 @@ fn push_operation(branch: &Ref, snapshot: &Snapshot) -> Option<Operation> {
     })
 }
 
+/// ブランチかタグをチェックアウトする操作。今いるブランチなら `None`。リモートブランチは、
+/// 同じ名前のローカルブランチがあればそれに切り替え、なければ作って追う。
+fn checkout_operation(r: &Ref, snapshot: &Snapshot) -> Option<Operation> {
+    let name = r.name().to_owned();
+    match r.kind() {
+        RefKind::LocalBranch if snapshot.head().branch() == Some(r.name()) => None,
+        RefKind::LocalBranch => Some(Operation::Checkout { branch: name }),
+        RefKind::RemoteBranch => {
+            let local = r.split_remote().map_or(r.name(), |(_, branch)| branch);
+            Some(if snapshot.local_branch(local).is_some() {
+                Operation::Checkout {
+                    branch: local.to_owned(),
+                }
+            } else {
+                Operation::CheckoutRemote {
+                    remote_branch: name,
+                    local: local.to_owned(),
+                }
+            })
+        }
+        RefKind::Tag => Some(Operation::CheckoutRevision { rev: name }),
+    }
+}
+
+/// コミット `oid` をチェックアウトする操作。すでにそこにいれば `None`。
+///
+/// ブランチを離れずに済むよう、そのコミットを指すブランチが 1 つに決まればそれに切り替える。
+fn commit_checkout_operation(loaded: &Loaded, oid: &str) -> Option<Operation> {
+    let snapshot = loaded.snapshot();
+    let head = snapshot.head();
+    let is_head = head.oid() == Some(oid);
+    if is_head && head.branch().is_some() {
+        return None;
+    }
+    let of_kind = |kind| loaded.refs_at(oid).filter(move |r| r.kind() == kind);
+    let locals: Vec<&Ref> = of_kind(RefKind::LocalBranch).collect();
+    let mut branches: Vec<Operation> = if locals.is_empty() {
+        of_kind(RefKind::RemoteBranch)
+            .filter_map(|r| checkout_operation(r, snapshot))
+            // 同じ名前のローカルブランチは、別のコミットを指している。
+            .filter(|operation| matches!(operation, Operation::CheckoutRemote { .. }))
+            .collect()
+    } else {
+        locals
+            .into_iter()
+            .filter_map(|r| checkout_operation(r, snapshot))
+            .collect()
+    };
+    if branches.len() == 1 {
+        return branches.pop();
+    }
+    (!is_head).then(|| Operation::CheckoutRevision {
+        rev: oid.to_owned(),
+    })
+}
+
+/// ダブルクリックなどで選んだブランチかタグをチェックアウトする。
+pub fn check_out_ref(state: &Entity<GitState>, r: &Ref, window: &mut Window, cx: &mut App) {
+    let loaded = state.read(cx).loaded().clone();
+    if let Some(operation) = checkout_operation(r, loaded.snapshot()) {
+        git_dialogs::check_out(state.clone(), operation, window, cx);
+    }
+}
+
+/// ダブルクリックなどで選んだコミットをチェックアウトする。
+pub fn check_out_commit(state: &Entity<GitState>, oid: &str, window: &mut Window, cx: &mut App) {
+    let loaded = state.read(cx).loaded().clone();
+    if let Some(operation) = commit_checkout_operation(&loaded, oid) {
+        git_dialogs::check_out(state.clone(), operation, window, cx);
+    }
+}
+
 /// ブランチかタグの操作を `menu` に足す。
 fn ref_actions(menu: PopupMenu, target: &Target, r: &Ref, snapshot: &Snapshot) -> PopupMenu {
     let current = snapshot.head().branch();
@@ -177,27 +309,7 @@ fn ref_actions(menu: PopupMenu, target: &Target, r: &Ref, snapshot: &Snapshot) -
     let is_current = current == Some(r.name()) && r.kind() == RefKind::LocalBranch;
     let mut menu = menu;
 
-    // チェックアウト
-    if !is_current {
-        let operation = match r.kind() {
-            RefKind::LocalBranch => Operation::Checkout {
-                branch: name.clone(),
-            },
-            RefKind::RemoteBranch => {
-                let local = r.split_remote().map_or(r.name(), |(_, branch)| branch);
-                if snapshot.local_branch(local).is_some() {
-                    Operation::Checkout {
-                        branch: local.to_owned(),
-                    }
-                } else {
-                    Operation::CheckoutRemote {
-                        remote_branch: name.clone(),
-                        local: local.to_owned(),
-                    }
-                }
-            }
-            RefKind::Tag => Operation::CheckoutRevision { rev: name.clone() },
-        };
+    if let Some(operation) = checkout_operation(r, snapshot) {
         menu = menu.item(target.run("チェックアウト", operation));
     }
     menu = menu.item({

@@ -11,9 +11,11 @@ gpui_kit::assets::icon_assets!(
     AppIcons,
     [
         // Git のツールウィンドウとタイトルバー。
+        Cloud,
         CloudDownload,
         GitBranch,
         GitGraph,
+        ListFilter,
         RotateCcwClock,
         Tag,
         // ファイルの種類。
