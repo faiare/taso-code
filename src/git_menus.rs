@@ -13,7 +13,8 @@ use gpui_kit::{
 
 use crate::file_ops::describe_paths;
 use crate::git::{
-    Comparison, Operation, Ref, RefKind, ResetMode, Revisions, Snapshot, Stage, WorkingChanges,
+    ChangeKind, Comparison, Operation, Ref, RefKind, ResetMode, Revisions, Snapshot, Stage,
+    WorkingChanges,
 };
 use crate::git_dialogs;
 use crate::git_state::{GitState, Loaded};
@@ -590,6 +591,71 @@ pub fn file_items(
         }));
     }
     menu
+}
+
+/// 同じ見出しの下の `comparisons` を、ステージするかステージを取り消す。コミットの変更には何もしない。
+pub fn toggle_staged(state: &Entity<GitState>, comparisons: &[Comparison], cx: &mut App) {
+    if let Some(operation) = toggle_staged_operation(comparisons) {
+        state.update(cx, |state, cx| state.run(operation, cx));
+    }
+}
+
+/// 競合しているファイルをステージすると解決済みになるので、ほかのファイルとまとめて選んだときは
+/// 残す。
+fn toggle_staged_operation(comparisons: &[Comparison]) -> Option<Operation> {
+    let files = || comparisons.iter().map(Comparison::file);
+    match comparisons.first()?.revisions() {
+        Revisions::Unstaged => {
+            let paths: Vec<String> = files()
+                .filter(|file| comparisons.len() == 1 || file.kind() != ChangeKind::Unmerged)
+                .map(|file| file.path().to_owned())
+                .collect();
+            (!paths.is_empty()).then_some(Operation::Stage { paths })
+        }
+        Revisions::Staged => Some(Operation::Unstage {
+            // 名前の変更は、元のパスの削除も一緒に取り消す。
+            paths: files()
+                .flat_map(|file| [Some(file.path()), file.old_path()])
+                .flatten()
+                .map(str::to_owned)
+                .collect(),
+        }),
+        Revisions::Commit { .. } => None,
+    }
+}
+
+/// 変更の一覧の右クリックメニューに足す、コミットしていない変更 `comparison` の操作。
+pub fn change_items(
+    menu: PopupMenu,
+    state: &Entity<GitState>,
+    comparison: &Comparison,
+    cx: &App,
+) -> PopupMenu {
+    let Some(operation) = toggle_staged_operation(std::slice::from_ref(comparison)) else {
+        return menu;
+    };
+    let target = Target::new(state, cx);
+    let file = comparison.file();
+    let path = file.path().to_owned();
+    let menu = menu.separator();
+    if *comparison.revisions() == Revisions::Staged {
+        return menu.item(target.run("アンステージ", operation));
+    }
+    match file.kind() {
+        ChangeKind::Unmerged => menu.item(target.run("解決済みとしてステージ", operation)),
+        ChangeKind::Untracked => {
+            menu.item(target.run("ステージ", operation))
+                .item(target.open(".gitignore に追加", move |state, _, cx| {
+                    // 入れ子のリポジトリは `/` で終わる。
+                    let is_dir = path.ends_with('/');
+                    let path = path.trim_end_matches('/').to_owned();
+                    state.update(cx, |state, cx| state.ignore(vec![(path, is_dir)], cx));
+                }))
+        }
+        _ => menu
+            .item(target.run("ステージ", operation))
+            .item(discard_item(&target, vec![path])),
+    }
 }
 
 /// 名前の変更は、元のパスの削除も一緒に取り消す。ディレクトリなら、中のファイルの分も。

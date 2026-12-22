@@ -204,6 +204,13 @@ impl Repository {
         Some(path.trim_end_matches('/').to_owned())
     }
 
+    /// リポジトリの最上位からの相対パス `path` の、ファイルシステムでのパス。開いたディレクトリの
+    /// 中なら、[`repo_path`](Self::repo_path) に渡した形に戻す。
+    pub fn full_path(&self, path: &str) -> PathBuf {
+        path.strip_prefix(&self.prefix)
+            .map_or_else(|| self.workdir.join(path), |inside| self.root.join(inside))
+    }
+
     /// `path` が変わったときに読み直すべき範囲。何にも影響しなければ `None`。
     pub fn reload_for(&self, path: &Path, status: &TreeStatus) -> Option<Reload> {
         if let Some(inside) = self

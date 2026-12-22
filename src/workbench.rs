@@ -661,6 +661,11 @@ impl Workbench {
                 GitLogEvent::Compare(comparison) => this.editor.update(cx, |editor, cx| {
                     editor.open_diff(comparison.clone(), &state, window, cx);
                 }),
+                GitLogEvent::Open(path) => {
+                    let path = state.read(cx).repository().full_path(path);
+                    this.editor
+                        .update(cx, |editor, cx| editor.open(path, window, cx));
+                }
                 GitLogEvent::PanesResized(sizes) => {
                     this.log_panes = *sizes;
                     cx.notify();
