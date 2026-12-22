@@ -15,13 +15,17 @@ pub enum DockSide {
 impl DockSide {
     const ALL: [Self; 3] = [Self::Left, Self::Right, Self::Bottom];
 
-    /// `ElementId` に使う、辺ごとに一意な名前。
+    /// `ElementId` と保存に使う、辺ごとに一意な名前。
     pub fn key(self) -> &'static str {
         match self {
             Self::Left => "left",
             Self::Right => "right",
             Self::Bottom => "bottom",
         }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|side| side.key() == key)
     }
 
     fn index(self) -> usize {
@@ -33,7 +37,7 @@ impl DockSide {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ToolWindowLayout {
     /// アイコンを並べる順。辺ごとの並びはこの順を辺で絞り込んだもの。
     entries: Vec<(ToolWindow, DockSide)>,
@@ -48,6 +52,34 @@ impl ToolWindowLayout {
             entries: entries.into_iter().collect(),
             open: [None; 3],
         }
+    }
+
+    /// 覚えておいた「ツールウィンドウ・置き場所・開いているか」の並びから作る。
+    ///
+    /// 重複は先のものを残し、並びにないツールウィンドウは既定の辺の末尾に閉じて置く。
+    /// 1 つの辺で 2 つ以上が開いていれば、最初のものだけを開く。
+    pub fn restore(saved: impl IntoIterator<Item = (ToolWindow, DockSide, bool)>) -> Self {
+        let mut layout = Self::new([]);
+        for (tool, side, open) in saved {
+            if layout.side_of(tool).is_some() {
+                continue;
+            }
+            layout.entries.push((tool, side));
+            if open {
+                layout.open[side.index()].get_or_insert(tool);
+            }
+        }
+        for (tool, side) in ToolWindow::DEFAULT_PLACEMENT {
+            if layout.side_of(tool).is_none() {
+                layout.entries.push((tool, side));
+            }
+        }
+        layout
+    }
+
+    /// すべてのツールウィンドウと置き場所。アイコンを並べる順。
+    pub fn entries(&self) -> impl Iterator<Item = (ToolWindow, DockSide)> + '_ {
+        self.entries.iter().copied()
     }
 
     pub fn tools(&self, side: DockSide) -> impl Iterator<Item = ToolWindow> + '_ {
@@ -144,6 +176,38 @@ mod tests {
         for side in DockSide::ALL {
             assert_eq!(layout.open_tool(side), None);
         }
+    }
+
+    #[test]
+    fn restore_keeps_the_order_and_what_was_open() {
+        let mut layout = ToolWindowLayout::new(ToolWindow::DEFAULT_PLACEMENT);
+        layout.move_tool(Problems, DockSide::Bottom, Some(Terminal));
+        layout.move_tool(Project, DockSide::Right, None);
+        layout.toggle(Problems);
+        layout.toggle(Project);
+
+        let saved: Vec<_> = layout
+            .entries()
+            .map(|(tool, side)| (tool, side, layout.is_open(tool)))
+            .collect();
+        assert_eq!(ToolWindowLayout::restore(saved), layout);
+    }
+
+    #[test]
+    fn restore_repairs_duplicates_missing_tools_and_two_open_on_a_side() {
+        let layout = ToolWindowLayout::restore([
+            (Terminal, DockSide::Bottom, true),
+            (Problems, DockSide::Bottom, true),
+            (Terminal, DockSide::Left, true),
+        ]);
+        assert_eq!(layout.open_tool(DockSide::Bottom), Some(Terminal));
+        assert_eq!(layout.open_tool(DockSide::Left), None);
+        assert_eq!(
+            tools(&layout, DockSide::Bottom),
+            [Terminal, Problems, ToolWindow::Git]
+        );
+        assert_eq!(tools(&layout, DockSide::Left), [Project]);
+        assert_eq!(tools(&layout, DockSide::Right), [Notifications]);
     }
 
     #[test]

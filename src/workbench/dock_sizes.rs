@@ -2,7 +2,7 @@
 //!
 //! 閉じている間も値を残し、開き直すと前の大きさに戻る。
 
-use gpui_kit::{Bounds, Pixels, Point, Rems, rems};
+use gpui_kit::{Bounds, Pixels, Point, Rems, Size, rems};
 
 use super::layout::DockSide;
 
@@ -14,7 +14,7 @@ const MIN_BOTTOM_HEIGHT: Rems = rems(6.);
 const MIN_CENTER_WIDTH: Rems = rems(10.);
 const MIN_CENTER_HEIGHT: Rems = rems(6.);
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DockSizes {
     left: Pixels,
     right: Pixels,
@@ -28,6 +28,33 @@ impl DockSizes {
             right: DEFAULT_SIDE_WIDTH.to_pixels(rem_size),
             bottom: DEFAULT_BOTTOM_HEIGHT.to_pixels(rem_size),
         }
+    }
+
+    /// 覚えておいた大きさから作る。
+    pub fn from_saved(left: Pixels, right: Pixels, bottom: Pixels) -> Self {
+        Self {
+            left,
+            right,
+            bottom,
+        }
+    }
+
+    /// `window` の大きさのウィンドウで描くときの、`side` の大きさ。
+    ///
+    /// 覚えた大きさがいまのウィンドウに収まらなければ、描く大きさだけを詰める。覚えた値は
+    /// 変えないので、ウィンドウが広くなれば元の大きさに戻る。
+    pub fn shown(&self, side: DockSide, window: Size<Pixels>, rem_size: Pixels) -> Pixels {
+        let (min, room) = match side {
+            DockSide::Left | DockSide::Right => (
+                MIN_SIDE_WIDTH,
+                window.width - MIN_CENTER_WIDTH.to_pixels(rem_size),
+            ),
+            DockSide::Bottom => (
+                MIN_BOTTOM_HEIGHT,
+                window.height - MIN_CENTER_HEIGHT.to_pixels(rem_size),
+            ),
+        };
+        self.get(side).min(room).max(min.to_pixels(rem_size))
     }
 
     /// 左右のペインなら幅、下パネルなら高さ。
@@ -98,6 +125,28 @@ mod tests {
         assert_eq!(sizes.get(DockSide::Left), px(288.));
         assert_eq!(sizes.get(DockSide::Right), px(288.));
         assert_eq!(sizes.get(DockSide::Bottom), px(256.));
+    }
+
+    #[test]
+    fn shown_fits_the_window_without_forgetting_the_size() {
+        let sizes = DockSizes::from_saved(px(900.), px(300.), px(700.));
+        let small = size(px(800.), px(500.));
+        assert_eq!(sizes.shown(DockSide::Left, small, REM), px(640.));
+        assert_eq!(sizes.shown(DockSide::Right, small, REM), px(300.));
+        assert_eq!(sizes.shown(DockSide::Bottom, small, REM), px(404.));
+
+        let large = size(px(1600.), px(1000.));
+        assert_eq!(sizes.shown(DockSide::Left, large, REM), px(900.));
+        assert_eq!(sizes.shown(DockSide::Bottom, large, REM), px(700.));
+    }
+
+    #[test]
+    fn shown_does_not_go_below_the_minimum() {
+        let sizes = DockSizes::from_saved(px(1.), px(300.), px(1.));
+        let window = size(px(200.), px(100.));
+        assert_eq!(sizes.shown(DockSide::Left, window, REM), px(160.));
+        assert_eq!(sizes.shown(DockSide::Right, window, REM), px(160.));
+        assert_eq!(sizes.shown(DockSide::Bottom, window, REM), px(96.));
     }
 
     #[test]

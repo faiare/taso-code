@@ -47,7 +47,7 @@ impl ToolWindow {
         }
     }
 
-    /// `ElementId` に使う、ツールウィンドウごとに一意な名前。
+    /// `ElementId` と保存に使う、ツールウィンドウごとに一意な名前。
     pub fn key(self) -> &'static str {
         match self {
             Self::Project => "project",
@@ -56,6 +56,13 @@ impl ToolWindow {
             Self::Terminal => "terminal",
             Self::Problems => "problems",
         }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::DEFAULT_PLACEMENT
+            .into_iter()
+            .map(|(tool, _)| tool)
+            .find(|tool| tool.key() == key)
     }
 
     /// まだ実装していないツールウィンドウの、仮の中身。
