@@ -395,6 +395,11 @@ impl Workbench {
         if let GitIntegration::Repository { state, .. } = &self.git {
             state.update(cx, |state, cx| state.files_changed(changes, cx));
         }
+        if let Some(language) = &self.language_servers {
+            language
+                .servers
+                .update(cx, |servers, cx| servers.files_changed(changes, cx));
+        }
     }
 
     /// 信頼するかを確かめる。
@@ -491,6 +496,13 @@ impl Workbench {
                 }
                 LanguageServersEvent::Notice { title, message } => window.push_notification(
                     Notification::warning(message.clone()).title(title.clone()),
+                    cx,
+                ),
+                LanguageServersEvent::LaravelEnabled => window.push_notification(
+                    Notification::info(
+                        "ルート・設定・ビューなどの補完・診断・定義へ移動を使えます。",
+                    )
+                    .title("Laravel LSP を有効にしました"),
                     cx,
                 ),
                 LanguageServersEvent::OpenLocation {

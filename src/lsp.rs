@@ -6,6 +6,7 @@
 mod client;
 mod combined;
 mod download;
+mod laravel;
 mod position;
 mod providers;
 mod servers;
@@ -24,23 +25,27 @@ use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, SharedString, Subscription, Task, Window,
 };
 use lsp_types::notification::{
-    DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, DidSaveTextDocument,
-    Initialized, PublishDiagnostics,
+    DidChangeTextDocument, DidChangeWatchedFiles, DidCloseTextDocument, DidOpenTextDocument,
+    DidSaveTextDocument, Initialized, PublishDiagnostics,
 };
 use lsp_types::request::{DocumentDiagnosticRequest, Initialize};
 use lsp_types::{
     ClientCapabilities, ClientInfo, CompletionClientCapabilities, CompletionItemCapability,
-    Diagnostic, DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
-    DidSaveTextDocumentParams, DocumentDiagnosticParams, DocumentDiagnosticReport,
-    DocumentDiagnosticReportResult, GeneralClientCapabilities, GotoCapability,
-    HoverClientCapabilities, InitializeParams, InitializeResult, MarkupKind, PartialResultParams,
-    Position, PositionEncodingKind, PublishDiagnosticsClientCapabilities, PublishDiagnosticsParams,
+    Diagnostic, DidChangeTextDocumentParams, DidChangeWatchedFilesParams,
+    DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
+    DocumentDiagnosticParams, DocumentDiagnosticReport, DocumentDiagnosticReportResult,
+    FileChangeType, FileEvent, GeneralClientCapabilities, GotoCapability, HoverClientCapabilities,
+    InitializeParams, InitializeResult, MarkupKind, PartialResultParams, Position,
+    PositionEncodingKind, PublishDiagnosticsClientCapabilities, PublishDiagnosticsParams,
     TextDocumentClientCapabilities, TextDocumentContentChangeEvent, TextDocumentIdentifier,
     TextDocumentItem, TextDocumentSyncCapability, TextDocumentSyncClientCapabilities,
     TextDocumentSyncKind, Uri, VersionedTextDocumentIdentifier, WorkDoneProgressParams,
     WorkspaceFolder,
 };
 
+use serde_json::Value;
+
+use crate::file_watcher::FileChanges;
 use crate::languages;
 use client::{LanguageServer, ServerMessage};
 use combined::CombinedProvider;
@@ -66,6 +71,8 @@ pub enum LanguageServersEvent {
         title: SharedString,
         message: SharedString,
     },
+    /// Laravel のアプリと分かり、Laravel LSP を使い始めた。
+    LaravelEnabled,
 }
 
 /// ダウンロードを尋ねるときに見せること。一緒に使うものは、1 度にまとめて尋ねる。
@@ -88,6 +95,13 @@ pub struct LanguageServers {
     search_path: Vec<PathBuf>,
     /// ダウンロードしたサーバーを置くディレクトリ。`None` ならダウンロードを使わない。
     servers_dir: Option<PathBuf>,
+    /// Laravel LSP に見せるアプリのディレクトリ。最初に見つけたものにし、ほかのアプリの
+    /// ファイルは見せない（1 つのサーバーは 1 つのアプリしか扱えない）。
+    laravel_app: Option<PathBuf>,
+    /// Laravel LSP を使い始めたことを知らせたか。起動し直したときは知らせない。
+    laravel_announced: bool,
+    /// 変更が落ち着いたら Laravel LSP を起動し直す。
+    laravel_restart: Option<Task<()>>,
     servers: HashMap<ServerKind, Server>,
     documents: Vec<Document>,
     /// 診断の問い合わせ。次の問い合わせを決めたら、前のものは捨てる。
@@ -96,6 +110,9 @@ pub struct LanguageServers {
 
 /// 編集が止まってから、診断を問い合わせるまでの時間。
 const PULL_DELAY: Duration = Duration::from_millis(300);
+
+/// 大量の変更が落ち着いてから、Laravel LSP を起動し直すまでの時間。
+const RESTART_DELAY: Duration = Duration::from_secs(1);
 
 enum Server {
     Starting,
@@ -218,6 +235,9 @@ impl LanguageServers {
             root,
             search_path,
             servers_dir,
+            laravel_app: None,
+            laravel_announced: false,
+            laravel_restart: None,
             servers: HashMap::new(),
             documents: Vec::new(),
             pulls: HashMap::new(),
@@ -231,8 +251,38 @@ impl LanguageServers {
         editor: Entity<EditorState>,
         cx: &mut Context<Self>,
     ) {
-        let kinds = ServerKind::for_language(languages::language_for(&path));
-        self.show_to(kinds.as_slice(), path, editor, cx);
+        let kinds = self.kinds_for(&path);
+        self.show_to(&kinds, path, editor, cx);
+    }
+
+    /// `path` を見せるサーバー。
+    fn kinds_for(&mut self, path: &Path) -> Vec<ServerKind> {
+        let Some(kind) = ServerKind::for_language(languages::language_for(path)) else {
+            return Vec::new();
+        };
+        if kind != ServerKind::Php {
+            return vec![kind];
+        }
+        let Some(app) = laravel::app_dir(path, &self.root) else {
+            return vec![kind];
+        };
+        // Phpactor は Blade の構文を知らず、誤った診断を出すので、Laravel のアプリでは見せない。
+        let mut kinds = Vec::new();
+        if !laravel::is_blade(path) {
+            kinds.push(kind);
+        }
+        if *self.laravel_app.get_or_insert_with(|| app.clone()) == app {
+            kinds.push(ServerKind::Laravel);
+        }
+        kinds
+    }
+
+    /// `kind` のサーバーに見せるディレクトリ。
+    fn root_for(&self, kind: ServerKind) -> &Path {
+        match (kind, &self.laravel_app) {
+            (ServerKind::Laravel, Some(app)) => app,
+            _ => &self.root,
+        }
     }
 
     /// `path` を、`kinds` のサーバーに見せる。起動していなければ起動する。
@@ -504,10 +554,18 @@ impl LanguageServers {
             program,
             args,
             settings,
+            initialization_options,
         } = launch;
-        let root = self.root.clone();
+        let root = self.root_for(kind).to_path_buf();
         let (incoming, mut messages) = async_mpsc::unbounded();
-        let server = match LanguageServer::spawn(&program, &args, settings, &root, incoming) {
+        let server = match LanguageServer::spawn(
+            &program,
+            &args,
+            settings,
+            &root,
+            &self.search_path,
+            incoming,
+        ) {
             Ok(server) => Rc::new(server),
             Err(error) => {
                 self.unavailable(kind, Some(error.to_string()), cx);
@@ -516,7 +574,7 @@ impl LanguageServers {
         };
         cx.spawn(async move |this, cx| {
             let initialized = server
-                .request::<Initialize>(&initialize_params(&root))
+                .request::<Initialize>(&initialize_params(&root, initialization_options))
                 .await;
             let result = match initialized {
                 Ok(result) => result,
@@ -543,10 +601,16 @@ impl LanguageServers {
                 }
             });
             this.update(cx, |this, cx| {
-                this.servers
-                    .insert(kind, Server::Running(running(server, &result, receive)));
+                this.servers.insert(
+                    kind,
+                    Server::Running(running(kind, server, &result, receive)),
+                );
                 for ix in 0..this.documents.len() {
                     this.open_on_server(ix, kind, cx);
+                }
+                if kind == ServerKind::Laravel && !this.laravel_announced {
+                    this.laravel_announced = true;
+                    cx.emit(LanguageServersEvent::LaravelEnabled);
                 }
             })
             .ok();
@@ -554,19 +618,74 @@ impl LanguageServers {
         .detach();
     }
 
-    fn unavailable(&mut self, kind: ServerKind, message: Option<String>, cx: &mut Context<Self>) {
-        self.servers.insert(kind, Server::Unavailable);
+    /// プロジェクトのファイルが変わった。集めた情報を捨ててもらうよう、Laravel LSP に知らせる。
+    /// ほかのサーバーは、自分で見張るか、開いているファイルだけで足りる。
+    pub fn files_changed(&mut self, changes: &FileChanges, cx: &mut Context<Self>) {
+        let (Some(app), Some(Server::Running(running))) =
+            (&self.laravel_app, self.servers.get(&ServerKind::Laravel))
+        else {
+            return;
+        };
+        if changes.needs_rescan() {
+            // どこが変わったか分からないので、起動し直して集め直させる。ビルドなどで続く間は待つ。
+            let settled = cx.background_executor().timer(RESTART_DELAY);
+            self.laravel_restart = Some(cx.spawn(async move |this, cx| {
+                settled.await;
+                this.update(cx, Self::restart_laravel).ok();
+            }));
+            return;
+        }
+        let changes: Vec<FileEvent> = changes
+            .paths()
+            .iter()
+            .filter(|path| laravel::is_relevant(path, app))
+            .filter_map(|path| uri::from_path(path))
+            // Laravel LSP はパスしか見ないので、作成・削除を調べて分けることはしない。
+            .map(|uri| FileEvent::new(uri, FileChangeType::CHANGED))
+            .collect();
+        if !changes.is_empty() {
+            running
+                .server
+                .notify::<DidChangeWatchedFiles>(&DidChangeWatchedFilesParams { changes });
+        }
+    }
+
+    fn restart_laravel(&mut self, cx: &mut Context<Self>) {
+        let kind = ServerKind::Laravel;
+        if !matches!(self.servers.get(&kind), Some(Server::Running(_))) {
+            return;
+        }
+        let Some(file) = self
+            .documents
+            .iter()
+            .find(|document| document.views.iter().any(|view| view.kind == kind))
+            .map(|document| document.path.clone())
+        else {
+            // 見せているファイルがなければ、次に開いたときに起動する。
+            self.servers.remove(&kind);
+            return;
+        };
+        self.disconnect(kind, cx);
+        self.start(vec![kind], file, cx);
+    }
+
+    /// `kind` のサーバーの診断と補完などを、エディタから外す。ほかのサーバーの機能は残す。
+    fn disconnect(&mut self, kind: ServerKind, cx: &mut Context<Self>) {
         for ix in 0..self.documents.len() {
             let Some(view) = self.documents[ix].view_mut(kind) else {
                 continue;
             };
             view.diagnostics.clear();
-            // ほかのサーバーの機能は残す。
             if view.provider.take().is_some() {
                 self.documents[ix].show_diagnostics(cx);
                 self.connect_editor(ix, cx);
             }
         }
+    }
+
+    fn unavailable(&mut self, kind: ServerKind, message: Option<String>, cx: &mut Context<Self>) {
+        self.servers.insert(kind, Server::Unavailable);
+        self.disconnect(kind, cx);
         if let Some(message) = message {
             cx.emit(LanguageServersEvent::Notice {
                 title: format!("{} を使えません", kind.name()).into(),
@@ -813,7 +932,12 @@ impl LanguageServers {
     }
 }
 
-fn running(server: Rc<LanguageServer>, result: &InitializeResult, receive: Task<()>) -> Running {
+fn running(
+    kind: ServerKind,
+    server: Rc<LanguageServer>,
+    result: &InitializeResult,
+    receive: Task<()>,
+) -> Running {
     let capabilities = &result.capabilities;
     let change = match &capabilities.text_document_sync {
         Some(TextDocumentSyncCapability::Kind(kind)) => Some(*kind),
@@ -823,7 +947,10 @@ fn running(server: Rc<LanguageServer>, result: &InitializeResult, receive: Task<
     let full_sync = change == Some(TextDocumentSyncKind::FULL);
     Running {
         server,
-        encoding: Encoding::from_server(capabilities.position_encoding.as_ref()),
+        encoding: Encoding::from_server(
+            capabilities.position_encoding.as_ref(),
+            kind.unstated_encoding(),
+        ),
         full_sync,
         pull_diagnostics: capabilities.diagnostic_provider.is_some(),
         trigger_characters: capabilities
@@ -847,7 +974,7 @@ fn clear_language_features(editor: &mut EditorState) {
 }
 
 #[allow(deprecated)]
-fn initialize_params(root: &Path) -> InitializeParams {
+fn initialize_params(root: &Path, initialization_options: Value) -> InitializeParams {
     let root_uri = uri::from_path(root);
     let name = root
         .file_name()
@@ -855,6 +982,7 @@ fn initialize_params(root: &Path) -> InitializeParams {
     InitializeParams {
         process_id: Some(std::process::id()),
         root_uri: root_uri.clone(),
+        initialization_options: Some(initialization_options).filter(|options| !options.is_null()),
         workspace_folders: root_uri.map(|uri| vec![WorkspaceFolder { uri, name }]),
         client_info: Some(ClientInfo {
             name: "taso-code".into(),

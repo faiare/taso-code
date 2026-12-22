@@ -15,12 +15,13 @@ pub enum Encoding {
 }
 
 impl Encoding {
-    /// サーバーが選んだ数え方。書いていなければ UTF-16（LSP の既定）。
-    pub fn from_server(kind: Option<&PositionEncodingKind>) -> Self {
+    /// サーバーが選んだ数え方。書いていなければ `unstated`。
+    pub fn from_server(kind: Option<&PositionEncodingKind>, unstated: Self) -> Self {
         match kind.map(PositionEncodingKind::as_str) {
             Some("utf-8") => Self::Utf8,
             Some("utf-32") => Self::Utf32,
-            _ => Self::Utf16,
+            Some(_) => Self::Utf16,
+            None => unstated,
         }
     }
 

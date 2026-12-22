@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use super::download::{self, Package};
+use super::position::Encoding;
 use crate::languages;
 
 /// 言語ごとのサーバーの枠。1 つのプロジェクトで、枠ごとに 1 つのサーバーを起動する。
@@ -21,7 +22,11 @@ pub enum ServerKind {
     Html,
     Css,
     Json,
+    /// PHP 全般（Phpactor）。
     Php,
+    /// Laravel のルート・設定・ビューなど（Laravel LSP）。Laravel のアプリでだけ、
+    /// `Php` と並べて使う。
+    Laravel,
 }
 
 /// サーバーを起動するコマンド。
@@ -31,6 +36,8 @@ pub struct Launch {
     pub args: Vec<String>,
     /// サーバーに尋ねられたときに返す設定（`workspace/configuration`）。
     pub settings: Value,
+    /// 初期化のときに渡す設定（`initializationOptions`）。
+    pub initialization_options: Value,
 }
 
 /// サーバーを探した結果。
@@ -65,6 +72,16 @@ impl ServerKind {
             Self::Css => "CSS",
             Self::Json => "JSON",
             Self::Php => "PHP",
+            Self::Laravel => "Laravel",
+        }
+    }
+
+    /// サーバーが列の数え方を書いていないときの数え方。
+    pub fn unstated_encoding(self) -> Encoding {
+        match self {
+            // LSP の既定の UTF-16 ではなく、バイトで数える。
+            Self::Laravel => Encoding::Utf8,
+            _ => Encoding::Utf16,
         }
     }
 }
@@ -115,6 +132,7 @@ pub fn locate(
         },
         ServerKind::Html | ServerKind::Css | ServerKind::Json => Package::WebServers,
         ServerKind::Php => Package::Phpactor,
+        ServerKind::Laravel => Package::LaravelLsp,
     };
     let runtime = match find_runtime(package, search_path) {
         Ok(runtime) => runtime,
@@ -139,7 +157,8 @@ fn runtime(package: Package) -> Option<(&'static str, &'static str)> {
     match package {
         Package::RustAnalyzer | Package::Tsc => None,
         Package::Vtsls | Package::WebServers => Some(("node", "Node.js")),
-        Package::Phpactor => Some(("php", "PHP")),
+        // Laravel LSP の本体は PHP なしで動くが、アプリの情報を集めるのに PHP を使う。
+        Package::Phpactor | Package::LaravelLsp => Some(("php", "PHP")),
     }
 }
 
@@ -157,6 +176,7 @@ pub fn installed_launch(
             .chain(args.iter().map(|arg| (*arg).to_owned()))
             .collect(),
         settings: Value::Null,
+        initialization_options: Value::Null,
     };
     match package {
         Package::RustAnalyzer => plain(dir.join("rust-analyzer"), &[]),
@@ -196,6 +216,11 @@ pub fn installed_launch(
             "phpactor.phar",
             &["language-server", "--config-extra", &phpactor_config()],
         ),
+        Package::LaravelLsp => Launch {
+            // 既定では、Pest の補完のためのファイルをプロジェクトに書く。
+            initialization_options: json!({"pestGenerateDocBlocks": false}),
+            ..plain(dir.join("laravel-lsp"), &[])
+        },
     }
 }
 
@@ -235,6 +260,7 @@ fn plain(program: PathBuf, args: &[&str]) -> Launch {
         program,
         args: args.iter().map(|arg| (*arg).to_owned()).collect(),
         settings: Value::Null,
+        initialization_options: Value::Null,
     }
 }
 
