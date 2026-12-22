@@ -4,6 +4,7 @@
 //! 初めて開いたときに起動し、プロジェクトのウィンドウを閉じると止める。
 
 mod client;
+mod combined;
 mod download;
 mod position;
 mod providers;
@@ -29,7 +30,7 @@ use lsp_types::notification::{
 use lsp_types::request::{DocumentDiagnosticRequest, Initialize};
 use lsp_types::{
     ClientCapabilities, ClientInfo, CompletionClientCapabilities, CompletionItemCapability,
-    DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
+    Diagnostic, DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
     DidSaveTextDocumentParams, DocumentDiagnosticParams, DocumentDiagnosticReport,
     DocumentDiagnosticReportResult, GeneralClientCapabilities, GotoCapability,
     HoverClientCapabilities, InitializeParams, InitializeResult, MarkupKind, PartialResultParams,
@@ -42,6 +43,7 @@ use lsp_types::{
 
 use crate::languages;
 use client::{LanguageServer, ServerMessage};
+use combined::CombinedProvider;
 use download::Package;
 pub use position::{Encoding, to_editor as to_editor_position};
 use providers::DocumentProvider;
@@ -114,14 +116,90 @@ struct Running {
 struct Document {
     uri: Uri,
     path: PathBuf,
-    kind: ServerKind,
     editor: Entity<EditorState>,
+    /// このファイルを見せるサーバー。答えを並べるときは、この順にする。
+    views: Vec<ServerView>,
+    _edits: Subscription,
+}
+
+/// 1 つのサーバーに見せているファイルの状態。
+struct ServerView {
+    kind: ServerKind,
     version: i32,
     /// サーバーに送ったテキスト。次の編集の範囲は、これの上で数える。
     synced: Rope,
-    /// `didOpen` を送ったか。サーバーの起動を待っている間は送っていない。
-    opened: bool,
-    _edits: Subscription,
+    /// サーバーへの問い合わせ。`didOpen` を送るまで（サーバーの起動を待っている間）は `None`。
+    provider: Option<Rc<DocumentProvider>>,
+    /// このサーバーの診断。位置はエディタの単位。
+    diagnostics: Vec<Diagnostic>,
+}
+
+impl Document {
+    fn view_mut(&mut self, kind: ServerKind) -> Option<&mut ServerView> {
+        self.views.iter_mut().find(|view| view.kind == kind)
+    }
+
+    /// `didOpen` を送ってあるサーバー。
+    fn opened(&self) -> impl Iterator<Item = ServerKind> {
+        self.views
+            .iter()
+            .filter(|view| view.provider.is_some())
+            .map(|view| view.kind)
+    }
+
+    /// すべてのサーバーの診断を、まとめてエディタに出す。
+    fn show_diagnostics(&self, cx: &mut App) {
+        let mut diagnostics: Vec<Diagnostic> = self
+            .views
+            .iter()
+            .flat_map(|view| view.diagnostics.iter().cloned())
+            .collect();
+        // エディタは、位置の順に並んでいるものとして探す。
+        diagnostics.sort_by_key(|diagnostic| diagnostic.range.start);
+        self.editor.update(cx, |editor, cx| {
+            let text = editor.text().clone();
+            if let Some(set) = editor.diagnostics_mut() {
+                set.reset(&text);
+                set.extend(diagnostics);
+            }
+            cx.notify();
+        });
+    }
+}
+
+impl ServerView {
+    /// `event` の編集を、`running` のサーバーに送る形にする。`text` は編集の後の全体。
+    fn changes(
+        &self,
+        event: &InputEditsEvent,
+        text: &Rope,
+        running: &Running,
+    ) -> Vec<TextDocumentContentChangeEvent> {
+        let in_sync = event
+            .edits()
+            .iter()
+            .all(|(edit, _)| edit.old_end_byte <= self.synced.len());
+        if running.full_sync || !in_sync {
+            return vec![TextDocumentContentChangeEvent {
+                range: None,
+                range_length: None,
+                text: text.to_string(),
+            }];
+        }
+        let mut before = &self.synced;
+        let mut changes = Vec::new();
+        for (edit, after) in event.edits() {
+            let start = position::to_lsp(before, edit.start_byte, running.encoding);
+            let end = position::to_lsp(before, edit.old_end_byte, running.encoding);
+            changes.push(TextDocumentContentChangeEvent {
+                range: Some(lsp_types::Range::new(start, end)),
+                range_length: None,
+                text: after.slice(edit.start_byte..edit.new_end_byte).to_string(),
+            });
+            before = after;
+        }
+        changes
+    }
 }
 
 impl EventEmitter<LanguageServersEvent> for LanguageServers {}
@@ -149,9 +227,21 @@ impl LanguageServers {
         editor: Entity<EditorState>,
         cx: &mut Context<Self>,
     ) {
-        let Some(kind) = ServerKind::for_language(languages::language_for(&path)) else {
+        let kinds = ServerKind::for_language(languages::language_for(&path));
+        self.show_to(kinds.as_slice(), path, editor, cx);
+    }
+
+    /// `path` を、`kinds` のサーバーに見せる。起動していなければ起動する。
+    fn show_to(
+        &mut self,
+        kinds: &[ServerKind],
+        path: PathBuf,
+        editor: Entity<EditorState>,
+        cx: &mut Context<Self>,
+    ) {
+        if kinds.is_empty() {
             return;
-        };
+        }
         let Some(uri) = uri::from_path(&path) else {
             return;
         };
@@ -168,19 +258,27 @@ impl LanguageServers {
         let synced = editor.read(cx).text().clone();
         self.documents.push(Document {
             uri,
-            path: path.clone(),
-            kind,
+            path,
             editor,
-            version: 0,
-            synced,
-            opened: false,
+            views: kinds
+                .iter()
+                .map(|kind| ServerView {
+                    kind: *kind,
+                    version: 0,
+                    synced: synced.clone(),
+                    provider: None,
+                    diagnostics: Vec::new(),
+                })
+                .collect(),
             _edits: edits,
         });
         let ix = self.documents.len() - 1;
-        match self.servers.get(&kind) {
-            None => self.start(kind, path, cx),
-            Some(Server::Running(_)) => self.open_on_server(ix, cx),
-            Some(Server::Starting | Server::Offered(_) | Server::Unavailable) => {}
+        for kind in kinds {
+            match self.servers.get(kind) {
+                None => self.start(*kind, self.documents[ix].path.clone(), cx),
+                Some(Server::Running(_)) => self.open_on_server(ix, *kind, cx),
+                Some(Server::Starting | Server::Offered(_) | Server::Unavailable) => {}
+            }
         }
     }
 
@@ -193,9 +291,10 @@ impl LanguageServers {
         else {
             return;
         };
-        if let Some(Server::Running(running)) = self.servers.get(&document.kind)
-            && document.opened
-        {
+        for kind in document.opened() {
+            let Some(Server::Running(running)) = self.servers.get(&kind) else {
+                continue;
+            };
             running
                 .server
                 .notify::<DidSaveTextDocument>(&DidSaveTextDocumentParams {
@@ -217,13 +316,16 @@ impl LanguageServers {
             return;
         };
         let document = self.documents.remove(ix);
-        if let Some(Server::Running(running)) = self.servers.get(&document.kind)
-            && document.opened
-        {
+        for kind in document.opened() {
+            let Some(Server::Running(running)) = self.servers.get(&kind) else {
+                continue;
+            };
             running
                 .server
                 .notify::<DidCloseTextDocument>(&DidCloseTextDocumentParams {
-                    text_document: TextDocumentIdentifier { uri: document.uri },
+                    text_document: TextDocumentIdentifier {
+                        uri: document.uri.clone(),
+                    },
                 });
         }
     }
@@ -402,9 +504,7 @@ impl LanguageServers {
                 this.servers
                     .insert(kind, Server::Running(running(server, &result, receive)));
                 for ix in 0..this.documents.len() {
-                    if this.documents[ix].kind == kind {
-                        this.open_on_server(ix, cx);
-                    }
+                    this.open_on_server(ix, kind, cx);
                 }
             })
             .ok();
@@ -414,15 +514,16 @@ impl LanguageServers {
 
     fn unavailable(&mut self, kind: ServerKind, message: Option<String>, cx: &mut Context<Self>) {
         self.servers.insert(kind, Server::Unavailable);
-        for document in self
-            .documents
-            .iter()
-            .filter(|document| document.kind == kind)
-        {
-            document.editor.update(cx, |editor, cx| {
-                clear_language_features(editor);
-                cx.notify();
-            });
+        for ix in 0..self.documents.len() {
+            let Some(view) = self.documents[ix].view_mut(kind) else {
+                continue;
+            };
+            view.diagnostics.clear();
+            // ほかのサーバーの機能は残す。
+            if view.provider.take().is_some() {
+                self.documents[ix].show_diagnostics(cx);
+                self.connect_editor(ix, cx);
+            }
         }
         if let Some(message) = message {
             cx.emit(LanguageServersEvent::Notice {
@@ -432,36 +533,61 @@ impl LanguageServers {
         }
     }
 
-    /// `ix` のファイルを開いたことをサーバーに知らせ、エディタに補完などの受け口を付ける。
-    fn open_on_server(&mut self, ix: usize, cx: &mut Context<Self>) {
-        let Some(Server::Running(running)) = self.servers.get(&self.documents[ix].kind) else {
+    /// `ix` のファイルを開いたことを `kind` のサーバーに知らせ、エディタに補完などの受け口を
+    /// 付ける。そのサーバーに見せるファイルでなければ、何もしない。
+    fn open_on_server(&mut self, ix: usize, kind: ServerKind, cx: &mut Context<Self>) {
+        let Some(Server::Running(running)) = self.servers.get(&kind) else {
             return;
         };
         let document = &mut self.documents[ix];
         let text = document.editor.read(cx).text().clone();
-        document.version = 1;
-        document.synced = text.clone();
-        document.opened = true;
+        let uri = document.uri.clone();
+        let language_id = servers::language_id(&document.path).to_owned();
+        let Some(view) = document.view_mut(kind) else {
+            return;
+        };
+        view.version = 1;
+        view.synced = text.clone();
         running
             .server
             .notify::<DidOpenTextDocument>(&DidOpenTextDocumentParams {
                 text_document: TextDocumentItem {
-                    uri: document.uri.clone(),
-                    language_id: servers::language_id(&document.path).to_owned(),
-                    version: document.version,
+                    uri: uri.clone(),
+                    language_id,
+                    version: view.version,
                     text: text.to_string(),
                 },
             });
-        let provider = Rc::new(DocumentProvider::new(
+        view.provider = Some(Rc::new(DocumentProvider::new(
             running.server.clone(),
-            document.uri.clone(),
+            uri,
             running.encoding,
             running.trigger_characters.clone(),
-        ));
+        )));
+        self.connect_editor(ix, cx);
+        self.pull_diagnostics(kind, cx);
+    }
+
+    /// `ix` のファイルのエディタの補完などの受け口を、いま見せているサーバーにつなぎ直す。
+    fn connect_editor(&self, ix: usize, cx: &mut Context<Self>) {
+        let document = &self.documents[ix];
+        let providers: Vec<_> = document
+            .views
+            .iter()
+            .filter_map(|view| view.provider.clone())
+            .collect();
+        if providers.is_empty() {
+            document.editor.update(cx, |editor, cx| {
+                clear_language_features(editor);
+                cx.notify();
+            });
+            return;
+        }
+        let provider = Rc::new(CombinedProvider::new(providers));
         let open_location = {
             let this = cx.entity().downgrade();
             let own_uri = document.uri.clone();
-            let encoding = running.encoding;
+            let provider = provider.clone();
             Rc::new(
                 move |params: &lsp_types::ShowDocumentParams, _: &mut Window, cx: &mut App| {
                     if params.uri == own_uri {
@@ -471,6 +597,7 @@ impl LanguageServers {
                         return false;
                     };
                     let position = params.selection.map_or_default(|range| range.start);
+                    let encoding = provider.encoding_of(params);
                     this.update(cx, |_, cx| {
                         cx.emit(LanguageServersEvent::OpenLocation {
                             path,
@@ -490,8 +617,6 @@ impl LanguageServers {
             lsp.show_document = Some(open_location);
             cx.notify();
         });
-        let kind = self.documents[ix].kind;
-        self.pull_diagnostics(kind, cx);
     }
 
     fn sync_edits(
@@ -510,49 +635,33 @@ impl LanguageServers {
         let Some((_, latest)) = event.edits().last() else {
             return;
         };
-        if !document.opened {
-            document.synced = latest.clone();
-            return;
-        }
-        let Some(Server::Running(running)) = self.servers.get(&document.kind) else {
-            return;
-        };
-        let mut changes = Vec::new();
-        let in_sync = event
-            .edits()
-            .iter()
-            .all(|(edit, _)| edit.old_end_byte <= document.synced.len());
-        if running.full_sync || !in_sync {
-            changes.push(TextDocumentContentChangeEvent {
-                range: None,
-                range_length: None,
-                text: editor.read(cx).text().to_string(),
-            });
-        } else {
-            for (edit, after) in event.edits() {
-                let start = position::to_lsp(&document.synced, edit.start_byte, running.encoding);
-                let end = position::to_lsp(&document.synced, edit.old_end_byte, running.encoding);
-                changes.push(TextDocumentContentChangeEvent {
-                    range: Some(lsp_types::Range::new(start, end)),
-                    range_length: None,
-                    text: after.slice(edit.start_byte..edit.new_end_byte).to_string(),
-                });
-                document.synced = after.clone();
+        let text = editor.read(cx).text().clone();
+        let mut changed = Vec::new();
+        for view in &mut document.views {
+            if view.provider.is_none() {
+                view.synced = latest.clone();
+                continue;
             }
+            let Some(Server::Running(running)) = self.servers.get(&view.kind) else {
+                continue;
+            };
+            let content_changes = view.changes(event, &text, running);
+            view.synced = text.clone();
+            view.version += 1;
+            running
+                .server
+                .notify::<DidChangeTextDocument>(&DidChangeTextDocumentParams {
+                    text_document: VersionedTextDocumentIdentifier {
+                        uri: document.uri.clone(),
+                        version: view.version,
+                    },
+                    content_changes,
+                });
+            changed.push(view.kind);
         }
-        document.synced = editor.read(cx).text().clone();
-        document.version += 1;
-        running
-            .server
-            .notify::<DidChangeTextDocument>(&DidChangeTextDocumentParams {
-                text_document: VersionedTextDocumentIdentifier {
-                    uri: document.uri.clone(),
-                    version: document.version,
-                },
-                content_changes: changes,
-            });
-        let kind = document.kind;
-        self.pull_diagnostics(kind, cx);
+        for kind in changed {
+            self.pull_diagnostics(kind, cx);
+        }
     }
 
     fn handle_message(&mut self, kind: ServerKind, message: ServerMessage, cx: &mut Context<Self>) {
@@ -561,7 +670,7 @@ impl LanguageServers {
                 if method == <PublishDiagnostics as lsp_types::notification::Notification>::METHOD
                     && let Ok(params) = serde_json::from_value::<PublishDiagnosticsParams>(params)
                 {
-                    self.publish_diagnostics(kind, &params, cx);
+                    self.set_diagnostics(kind, &params.uri, &params.diagnostics, cx);
                 } else if method == client::DIAGNOSTIC_REFRESH {
                     self.pull_diagnostics(kind, cx);
                 }
@@ -580,22 +689,38 @@ impl LanguageServers {
         }
     }
 
-    fn publish_diagnostics(
+    /// `kind` のサーバーが答えた、`uri` のファイルの診断（位置はサーバーの単位）を出す。
+    fn set_diagnostics(
         &mut self,
         kind: ServerKind,
-        params: &PublishDiagnosticsParams,
+        uri: &Uri,
+        diagnostics: &[Diagnostic],
         cx: &mut Context<Self>,
     ) {
         let Some(Server::Running(running)) = self.servers.get(&kind) else {
             return;
         };
-        let encoding = running.encoding;
         for document in self
             .documents
-            .iter()
-            .filter(|document| document.uri == params.uri)
+            .iter_mut()
+            .filter(|document| document.uri == *uri)
         {
-            show_diagnostics(&document.editor, &params.diagnostics, encoding, cx);
+            let text = document.editor.read(cx).text().clone();
+            let Some(view) = document.view_mut(kind) else {
+                continue;
+            };
+            view.diagnostics = diagnostics
+                .iter()
+                .cloned()
+                .map(|mut diagnostic| {
+                    diagnostic.range = lsp_types::Range::new(
+                        position::to_editor(&text, diagnostic.range.start, running.encoding),
+                        position::to_editor(&text, diagnostic.range.end, running.encoding),
+                    );
+                    diagnostic
+                })
+                .collect();
+            document.show_diagnostics(cx);
         }
     }
 
@@ -610,23 +735,22 @@ impl LanguageServers {
             return;
         }
         let server = running.server.clone();
-        let encoding = running.encoding;
         let delay = cx.background_executor().timer(PULL_DELAY);
         let task = cx.spawn(async move |this, cx| {
             delay.await;
             let Ok(documents) = this.update(cx, |this, _| {
                 this.documents
                     .iter()
-                    .filter(|document| document.kind == kind && document.opened)
-                    .map(|document| (document.uri.clone(), document.editor.clone()))
+                    .filter(|document| document.opened().any(|opened| opened == kind))
+                    .map(|document| document.uri.clone())
                     .collect::<Vec<_>>()
             }) else {
                 return;
             };
-            for (uri, editor) in documents {
+            for uri in documents {
                 let report = server
                     .request::<DocumentDiagnosticRequest>(&DocumentDiagnosticParams {
-                        text_document: TextDocumentIdentifier { uri },
+                        text_document: TextDocumentIdentifier { uri: uri.clone() },
                         identifier: None,
                         previous_result_id: None,
                         work_done_progress_params: WorkDoneProgressParams::default(),
@@ -637,14 +761,9 @@ impl LanguageServers {
                     report,
                 ))) = report
                 {
-                    cx.update(|cx| {
-                        show_diagnostics(
-                            &editor,
-                            &report.full_document_diagnostic_report.items,
-                            encoding,
-                            cx,
-                        );
-                    });
+                    let items = report.full_document_diagnostic_report.items;
+                    this.update(cx, |this, cx| this.set_diagnostics(kind, &uri, &items, cx))
+                        .ok();
                 }
             }
         });
@@ -672,34 +791,6 @@ fn running(server: Rc<LanguageServer>, result: &InitializeResult, receive: Task<
             .unwrap_or_default(),
         _messages: receive,
     }
-}
-
-/// `diagnostics`（位置はサーバーの単位）をエディタに出す。
-fn show_diagnostics(
-    editor: &Entity<EditorState>,
-    diagnostics: &[lsp_types::Diagnostic],
-    encoding: Encoding,
-    cx: &mut App,
-) {
-    editor.update(cx, |editor, cx| {
-        let text = editor.text().clone();
-        let diagnostics: Vec<lsp_types::Diagnostic> = diagnostics
-            .iter()
-            .cloned()
-            .map(|mut diagnostic| {
-                diagnostic.range = lsp_types::Range::new(
-                    position::to_editor(&text, diagnostic.range.start, encoding),
-                    position::to_editor(&text, diagnostic.range.end, encoding),
-                );
-                diagnostic
-            })
-            .collect();
-        if let Some(set) = editor.diagnostics_mut() {
-            set.reset(&text);
-            set.extend(diagnostics);
-        }
-        cx.notify();
-    });
 }
 
 fn clear_language_features(editor: &mut EditorState) {
