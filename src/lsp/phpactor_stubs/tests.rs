@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use super::{Aliases, alias_stub, aliases, class_map, prepare};
+use super::{Aliases, alias_stub, aliases, class_map, prepare, write_launcher};
 
 const FACADE: &str = r"<?php
 
@@ -259,5 +259,20 @@ fn each_project_has_its_own_stubs_and_unchanged_ones_are_not_rewritten() {
     assert_ne!(
         other.run().parent().unwrap().file_name(),
         first.parent().unwrap().file_name()
+    );
+}
+
+#[test]
+fn the_launcher_is_written_next_to_the_phar_it_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let phar = dir.path().join("phpactor.phar");
+    let launcher = write_launcher(&phar).unwrap();
+    assert_eq!(launcher, dir.path().join("launcher.php"));
+    assert_eq!(fs::read_to_string(&launcher).unwrap(), super::LAUNCHER);
+    let written = fs::metadata(&launcher).unwrap().modified().unwrap();
+    write_launcher(&phar).unwrap();
+    assert_eq!(
+        fs::metadata(&launcher).unwrap().modified().unwrap(),
+        written
     );
 }
