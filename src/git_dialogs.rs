@@ -257,19 +257,9 @@ mod tests {
             window.press("enter", cx);
         })
         .unwrap();
-        cx.executor().allow_parking();
-        for _ in 0..100 {
-            cx.run_until_parked();
-            if git(dir.path(), &["branch", "--list", "topic"]).contains("topic") {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-
-        assert!(git(dir.path(), &["branch", "--list", "topic"]).contains("topic"));
-        assert_eq!(
-            git(dir.path(), &["branch", "--show-current"]).trim(),
-            "topic"
-        );
+        // ブランチは切り替えより先にできるので、切り替わるまで待つ。
+        crate::test_wait::wait_until(cx, |_| {
+            git(dir.path(), &["branch", "--show-current"]).trim() == "topic"
+        });
     }
 }

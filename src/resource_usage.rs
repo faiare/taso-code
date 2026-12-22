@@ -108,7 +108,7 @@ mod tests {
     /// このプロセスが CPU を `amount` 使うまで回る。
     fn burn(amount: Duration) {
         let from = cpu_time();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + crate::test_wait::TIMEOUT;
         while cpu_time().saturating_sub(from) < amount {
             assert!(Instant::now() < deadline, "CPU 時間が進みません");
             std::hint::spin_loop();

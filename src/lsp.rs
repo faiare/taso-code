@@ -1378,22 +1378,17 @@ pub(crate) mod tests {
         .unwrap()
     }
 
-    /// 条件が成り立つまで（最大 5 秒）、子プロセスとのやり取りを進めながら待つ。
+    /// 条件が成り立つまで、子プロセスとのやり取りを進めながら待つ。
+    #[track_caller]
     pub(super) fn wait_until(
         cx: &mut TestAppContext,
         mut done: impl FnMut(&mut TestAppContext) -> bool,
     ) {
-        cx.executor().allow_parking();
-        for _ in 0..250 {
-            cx.run_until_parked();
+        crate::test_wait::wait_until(cx, |cx| {
             // 診断の問い合わせの待ち時間（`PULL_DELAY`）を進める。
             cx.executor().advance_clock(Duration::from_millis(100));
-            if done(cx) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        cx.run_until_parked();
+            done(cx)
+        });
     }
 
     /// 偽のサーバーが記録したメッセージのうち、`method` のもの。

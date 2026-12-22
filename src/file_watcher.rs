@@ -184,7 +184,6 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
-    use std::time::Duration;
 
     use gpui_kit::{AppContext as _, TestAppContext};
     use notify::event::{AccessKind, CreateKind, Flag};
@@ -282,19 +281,14 @@ mod tests {
 
         fs::write(&path, "hello").unwrap();
 
-        for _ in 0..500 {
+        crate::test_wait::wait_until(cx, |cx| {
             // まとめて知らせるまでの待ちは、テストの時計では自分で進める。
             cx.executor().advance_clock(SETTLE);
             cx.run_until_parked();
-            if received
+            received
                 .borrow()
                 .iter()
                 .any(|changes| changes.paths().contains(&path))
-            {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        panic!("timed out: {:?}", received.borrow());
+        });
     }
 }

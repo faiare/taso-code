@@ -123,14 +123,30 @@ impl Pty {
         set_environment(&mut command);
         // 子を新しいセッションのリーダーにし、PTY をその制御端末にする。これがないと、シェルの
         // ジョブ制御（Ctrl+C・Ctrl+Z）が効かない。
+        // シグナルの扱いも既定に戻す。アプリがシグナルを無視する状態で起動されると（`nohup` や、
+        // 対話的でないシェルの `&`）、シェルもその中のコマンドもそれを引き継ぎ、Ctrl+C や、
+        // タブを閉じたときの SIGHUP で終わらなくなる。
         #[expect(
             unsafe_code,
-            reason = "fork と exec の間で、制御端末を結びつける（標準ライブラリに方法がない）"
+            reason = "fork と exec の間で、シグナルと制御端末を整える（標準ライブラリに方法がない）"
         )]
-        // SAFETY: `pre_exec` の中では、async-signal-safe なシステムコール（setsid・ioctl）
+        // SAFETY: `pre_exec` の中では、async-signal-safe なもの（signal・setsid・ioctl）
         // だけを呼ぶ。メモリの確保もロックもしない。
         unsafe {
             command.pre_exec(|| {
+                for signal in [
+                    libc::SIGHUP,
+                    libc::SIGINT,
+                    libc::SIGQUIT,
+                    libc::SIGTERM,
+                    libc::SIGTSTP,
+                    libc::SIGTTIN,
+                    libc::SIGTTOU,
+                ] {
+                    if libc::signal(signal, libc::SIG_DFL) == libc::SIG_ERR {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
                 rustix::process::setsid()?;
                 rustix::process::ioctl_tiocsctty(rustix::stdio::stdin())?;
                 Ok(())
@@ -245,7 +261,7 @@ fn read_output(mut master: File, mut output: async_mpsc::Sender<Vec<u8>>) {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     use futures::StreamExt as _;
 
@@ -271,7 +287,7 @@ mod tests {
         let cwd = tempfile::tempdir().unwrap();
         let (pty, mut output) = Pty::spawn(program, cwd.path(), SIZE).unwrap();
         pty.write(input);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + crate::test_wait::TIMEOUT;
         let mut bytes = Vec::new();
         futures::executor::block_on(async {
             while let Some(chunk) = output.next().await {
@@ -335,7 +351,7 @@ mod tests {
     #[test]
     fn dropping_the_pty_hangs_up_the_program() {
         let cwd = tempfile::tempdir().unwrap();
-        let (pty, mut output) = Pty::spawn(&sh("echo ready; sleep 30"), cwd.path(), SIZE).unwrap();
+        let (pty, mut output) = Pty::spawn(&sh("echo ready; sleep 120"), cwd.path(), SIZE).unwrap();
         let started = Instant::now();
         futures::executor::block_on(async {
             assert!(output.next().await.is_some());
@@ -343,6 +359,47 @@ mod tests {
             // 子が終わると、出力の受け手も終わる。
             while output.next().await.is_some() {}
         });
-        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(started.elapsed() < crate::test_wait::TIMEOUT);
+    }
+
+    #[test]
+    fn ctrl_c_stops_the_program_even_if_the_app_ignores_signals() {
+        // テストのプロセスのシグナルの扱いは並列のほかのテストに及ぶので、SIGINT・SIGHUP を
+        // 無視する状態で自分自身を起動し直し、その中で確かめる。
+        const IGNORING: &str = "TASO_CODE_PTY_TEST_IGNORING_SIGNALS";
+        if std::env::var_os(IGNORING).is_none() {
+            let result = std::process::Command::new("/bin/sh")
+                .args(["-c", r#"trap "" INT HUP; exec "$0" "$@""#])
+                .arg(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "terminal::pty::tests::ctrl_c_stops_the_program_even_if_the_app_ignores_signals",
+                    "--nocapture",
+                ])
+                .env(IGNORING, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(result.status.success(), "{stdout}\n{stderr}");
+            // テスト名が合わず 1 件も動かなくても成功になるので、動いたことも確かめる。
+            assert!(stdout.contains("1 passed"), "{stdout}\n{stderr}");
+            return;
+        }
+
+        let cwd = tempfile::tempdir().unwrap();
+        let (pty, mut output) =
+            Pty::spawn(&sh("echo ready; exec sleep 60"), cwd.path(), SIZE).unwrap();
+        futures::executor::block_on(async {
+            let mut bytes = Vec::new();
+            while !String::from_utf8_lossy(&bytes).contains("ready") {
+                bytes.extend(output.next().await.expect("the program ended early"));
+            }
+            let started = Instant::now();
+            pty.write(b"\x03");
+            // Ctrl+C が効けば、`sleep` が終わるのを待たずに出力の受け手が終わる。
+            while output.next().await.is_some() {}
+            assert!(started.elapsed() < crate::test_wait::TIMEOUT);
+        });
     }
 }

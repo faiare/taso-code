@@ -802,6 +802,7 @@ mod tests {
     use crate::git::test_repo::{git, init};
     use crate::git::{Comparison, Repository, Revisions};
     use crate::git_state::GitState;
+    use crate::test_wait::wait_until;
 
     const SAVE_KEY: &str = if cfg!(target_os = "macos") {
         "cmd-s"
@@ -849,29 +850,19 @@ mod tests {
             .unwrap();
     }
 
-    /// 読み込みはバックグラウンドで行うので、タブが `count` 個になる（または諦める）まで待つ。
+    /// 読み込みはバックグラウンドで行うので、終わるまで待つ（開けなくても終わる）。
     fn open_file(
         cx: &mut TestAppContext,
         handle: AnyWindowHandle,
         tabs: &Entity<EditorTabs>,
         path: &Path,
-        count: usize,
     ) {
         let path: PathBuf = path.to_path_buf();
         cx.update_window(handle, |_, window, cx| {
             tabs.update(cx, |tabs, cx| tabs.open(path, window, cx));
         })
         .unwrap();
-        cx.executor().allow_parking();
-        for _ in 0..100 {
-            cx.run_until_parked();
-            if tab_count(cx, tabs) == count {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        // 失敗の通知など、読み込みの後始末を済ませる。
-        cx.run_until_parked();
+        wait_until(cx, |cx| cx.read(|cx| tabs.read(cx).loading.is_empty()));
         render(cx, handle);
     }
 
@@ -946,7 +937,7 @@ mod tests {
         let path = dir.path().join("note.txt");
         fs::write(&path, "hello").unwrap();
         let (handle, tabs) = setup(cx).await;
-        open_file(cx, handle, &tabs, &path, 1);
+        open_file(cx, handle, &tabs, &path);
         type_text(cx, handle, "X");
         assert_eq!(unsaved(cx, &tabs), 1);
         (dir, path, handle, tabs)
@@ -959,7 +950,7 @@ mod tests {
         fs::write(&path, "hello\nworld").unwrap();
         let (handle, tabs) = setup(cx).await;
 
-        open_file(cx, handle, &tabs, &path, 1);
+        open_file(cx, handle, &tabs, &path);
 
         assert_eq!(tab_count(cx, &tabs), 1);
         assert_eq!(
@@ -979,9 +970,9 @@ mod tests {
         let path = dir.path().join("note.txt");
         fs::write(&path, "hello").unwrap();
         let (handle, tabs) = setup(cx).await;
-        open_file(cx, handle, &tabs, &path, 1);
+        open_file(cx, handle, &tabs, &path);
 
-        open_file(cx, handle, &tabs, &path, 2);
+        open_file(cx, handle, &tabs, &path);
 
         assert_eq!(tab_count(cx, &tabs), 1);
     }
@@ -993,7 +984,7 @@ mod tests {
         fs::write(&path, [0xff, 0xfe, 0x00, 0x01, 0xc3, 0x28]).unwrap();
         let (handle, tabs) = setup(cx).await;
 
-        open_file(cx, handle, &tabs, &path, 1);
+        open_file(cx, handle, &tabs, &path);
 
         assert_eq!(tab_count(cx, &tabs), 0);
         assert_eq!(active(cx, &tabs), None);
@@ -1007,16 +998,8 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), "hello");
 
         press(cx, handle, SAVE_KEY);
-        cx.executor().allow_parking();
-        for _ in 0..100 {
-            cx.run_until_parked();
-            if unsaved(cx, &tabs) == 0 {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        wait_until(cx, |cx| unsaved(cx, &tabs) == 0);
 
-        assert_eq!(unsaved(cx, &tabs), 0);
         let content = active(cx, &tabs).unwrap().1;
         assert!(content.contains('X'), "{content:?}");
         assert_eq!(fs::read_to_string(&path).unwrap(), content);
@@ -1029,7 +1012,7 @@ mod tests {
         let path = dir.path().join("note.txt");
         fs::write(&path, "hello").unwrap();
         let (handle, tabs) = setup(cx).await;
-        open_file(cx, handle, &tabs, &path, 1);
+        open_file(cx, handle, &tabs, &path);
 
         press(cx, handle, CLOSE_KEY);
 
@@ -1086,7 +1069,7 @@ mod tests {
         let path = dir.path().join("note.txt");
         fs::write(&path, "hello").unwrap();
         let (handle, tabs) = setup(cx).await;
-        open_file(cx, handle, &tabs, &path, 1);
+        open_file(cx, handle, &tabs, &path);
 
         press(cx, handle, CLOSE_KEY);
 
@@ -1202,7 +1185,7 @@ mod tests {
         let (dir, state, staged, unstaged) = changed_repo(cx);
         let path = dir.path().join("README.md");
         open_diff(cx, handle, &tabs, &state, &staged);
-        open_file(cx, handle, &tabs, &path, 2);
+        open_file(cx, handle, &tabs, &path);
         open_diff(cx, handle, &tabs, &state, &unstaged);
         cx.update_window(handle, |_, window, cx| {
             tabs.update(cx, |tabs, cx| tabs.activate(1, window, cx));
@@ -1268,7 +1251,7 @@ mod tests {
         let path = dir.path().join("note.txt");
         fs::write(&path, "one\ntwo\nthree").unwrap();
         let (handle, tabs) = setup(cx).await;
-        open_file(cx, handle, &tabs, &path, 1);
+        open_file(cx, handle, &tabs, &path);
         let editor = active_editor(cx, &tabs);
         cx.update_window(handle, |_, window, cx| {
             editor.update(cx, |state, cx| {
@@ -1331,7 +1314,7 @@ mod tests {
         let path = dir.path().join("note.txt");
         fs::write(&path, "hello").unwrap();
         let (handle, tabs) = setup(cx).await;
-        open_file(cx, handle, &tabs, &path, 1);
+        open_file(cx, handle, &tabs, &path);
         fs::remove_file(&path).unwrap();
 
         files_changed(cx, handle, &tabs, &path);
@@ -1364,10 +1347,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join("dir")).unwrap();
         let (handle, tabs) = setup(cx).await;
-        for (count, name) in ["dir/a.txt", "dir/b.txt", "keep.txt"].iter().enumerate() {
+        for name in ["dir/a.txt", "dir/b.txt", "keep.txt"] {
             let path = dir.path().join(name);
             fs::write(&path, "x").unwrap();
-            open_file(cx, handle, &tabs, &path, count + 1);
+            open_file(cx, handle, &tabs, &path);
         }
         (dir, handle, tabs)
     }
@@ -1380,7 +1363,7 @@ mod tests {
         let (handle, tabs) = setup(cx).await;
         assert_eq!(active_path(cx, &tabs), None);
 
-        open_file(cx, handle, &tabs, &path, 1);
+        open_file(cx, handle, &tabs, &path);
 
         assert_eq!(active_path(cx, &tabs), Some(path));
     }
@@ -1424,7 +1407,7 @@ mod tests {
         let (dir, handle, tabs) = three_files(cx).await;
         let root = dir.path().to_path_buf();
         // `dir/b.txt` を前面に出して、未保存にする。
-        open_file(cx, handle, &tabs, &root.join("dir/b.txt"), 3);
+        open_file(cx, handle, &tabs, &root.join("dir/b.txt"));
         type_text(cx, handle, "Y");
         assert_eq!(unsaved(cx, &tabs), 1);
 
@@ -1478,7 +1461,7 @@ mod tests {
         let path = dir.path().join("a.txt");
         fs::write(&path, "abcdef\n\nghi\n").unwrap();
         let (handle, tabs) = setup(cx).await;
-        open_file(cx, handle, &tabs, &path, 1);
+        open_file(cx, handle, &tabs, &path);
         let editor = active_editor(cx, &tabs);
         cx.update_window(handle, |_, window, cx| {
             editor.update(cx, |editor, cx| {

@@ -20,8 +20,9 @@ env:
 jobs:
   check:
     name: fmt / clippy / test
-    # アプリは macOS だけに対応している。macOS 27 のランナーのラベルは、macos-27 でなく xcode-27。
-    runs-on: xcode-27
+    # アプリは macOS だけに対応している。macOS 27（xcode-27）のランナーは割り当てられないまま
+    # 打ち切られることがあるので、台数の多い macOS 26 を使う。
+    runs-on: macos-26
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

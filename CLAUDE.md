@@ -30,7 +30,7 @@ cargo fmt                   # 整形
 - GPUI は `gpui-kit` 経由でだけ使う（`gpui`・`gpui_platform` を直接依存に加えず、`gpui_kit::*` から import する）。`gpui-kit` は既定フィーチャーを切り、`gpui-pre`・`component`・`assets` だけを有効にしている。`x11`・`web-threads` は Linux・wasm 向けなので入れていない。
 - 起動時は `gpui_kit::application().with_assets(assets::Assets).with_quit_mode(QuitMode::Explicit)` の中で `app::init`（`src/app.rs`。部品・キーの割り当て・保存した状態を決まった順に用意する）を呼び、最後に `windows::open_welcome` か `windows::open_project` でウィンドウを開く。初期化を足すときは `main` でなく `app::init` に足す（E2E のテストも同じ手順を通すため）。アセットがないとアイコンが描かれない。
 - テストは `test-support` を足した `gpui-kit` の dev-dependency で書く。dev-dependency のバージョンとフィーチャーは、通常の依存と揃える。テストでは `RecentProjectsStore::init_with_file`・`TrustStore::init_with_file`・`WindowStateStore::init_with_file`・`PaneStateStore::init_with_file` を使い、利用者のデータディレクトリに書かない。プロジェクトのウィンドウを操作するテストは、開く前にそのディレクトリを信頼しておく（信頼の確認ダイアログがアクションを受けてしまう）。シェルを動かすテストは `/bin/sh` を起動し（利用者のシェルの設定を読まない）、PTY を読むスレッドから起こされるので、最初に `allow_parking` を呼ぶ。ファイルの見張りも別のスレッドから届くので、`file_watcher::init` を呼ばなければ動かない。見張りそのものを確かめるテストだけが、`allow_parking` とあわせて呼ぶ（ほかは `files_changed` に `FileChanges::of` を渡す）。ゴミ箱への移動は利用者のゴミ箱に入るので、テストで実行しない（作成・コピーの取り消しもゴミ箱に移す）。Git のテストは `git::test_repo` で一時ディレクトリにリポジトリを作る（利用者の Git の設定を読まない）。
-- アプリ全体を通すシナリオ（E2E）は `src/e2e/` に置く（lib に分けず、同じテストのバイナリに入れる）。`e2e::start` が一時ディレクトリと `/bin/sh` で `app::init` を呼び、見張り・git・シェルは本物を動かす。操作はクリック・キー・文字入力で行い、結果は固定の時間でなく `wait_for` で待つ。部品の中で確かめられることは、その部品のテストに書く。
+- アプリ全体を通すシナリオ（E2E）は `src/e2e/` に置く（lib に分けず、同じテストのバイナリに入れる）。`e2e::start` が一時ディレクトリと `/bin/sh` で `app::init` を呼び、見張り・git・シェルは本物を動かす。操作はクリック・キー・文字入力で行い、結果は固定の時間でなく `wait_for` で待つ。ほかのテストで、別のスレッドやプロセスの結果を待つときは `test_wait::wait_until` を使う（回数で打ち切ると、負荷が高いときに失敗する）。部品の中で確かめられることは、その部品のテストに書く。
 - RSS と CPU の退行テストは `tests/perf/`（macOS だけ）。最適化したビルド（`perf` プロファイルとフィーチャー）のアプリを driver で操作し、外から測る。
   - CPU は時間でなく命令数で比べる。上限は `BUDGETS` で、実測の最大に CPU は 1〜2 割、RSS は 5% ほどを足した値。意図した変更で超えたときだけ、実測し直して上げる。
   - ウィンドウが出るが、フォーカスは奪わない。並行して 2 つ動かさない。driver の `wait` は描画を進めることがあるので、アイドルの計測では使わない。
@@ -57,7 +57,7 @@ cargo fmt                   # 整形
   - 終了（メニュー・ショートカット・Dock）が決まった後は、ウィンドウが閉じても何もしない。
 - アクションやダイアログのボタンは、そのウィンドウの更新の中で届く。その間に同じウィンドウの `handle.update` は失敗するので、ウィンドウをまたぐ処理は `cx.defer` で更新の外に出す。
 - ウィンドウを閉じるアクション（`CloseWindow`・`CloseProject`）は、アプリ全体ではなく各ウィンドウのルートのビュー（`Welcome`・`Workbench`）が受ける。そのためビューは開いたときに自分にフォーカスを置く。`cx.active_window()` で閉じる先を探さない（driver で操作するとウィンドウが前面に出ず、取れない）。
-- キーの割り当ては、同じキーをほかの文脈でも使うなら、文脈（`Welcome`・`Workbench` などの `key_context`）を付ける。GPUI は文脈のない割り当てを最も深い文脈と同じ深さとして扱うので、どの文脈の割り当てよりも勝ってしまう。⌘W は、ウェルカム画面ではウィンドウを閉じ、プロジェクトのウィンドウでは前面のタブを閉じる（タブがなければウィンドウを閉じる）。
+- キーの割り当ては、同じキーをほかの文脈でも使うなら、文脈（`Welcome`・`Workbench` などの `key_context`）を付ける。GPUI は文脈のない割り当てを最も深い文脈と同じ深さとして扱うので、どの文脈の割り当てよりも勝ってしまう。⌘W は、ウェルカム画面ではウィンドウを閉じ、プロジェクトのウィンドウでは前面のタブを閉じる（タブがなければウィンドウを閉じる）。Git のツールウィンドウにフォーカスがあれば、そのパネルだけを閉じる。
   - タブの操作のキー（⌘W・⌘T・⌘⇧[・⌘⇧]）は、エディタ（`EditorTabs`）とターミナル（`TerminalTabs`）で同じキーを使い、フォーカスのある側のタブに効かせる。それぞれの文脈に割り当て、`Workbench` の文脈の ⌘W はエディタのタブに向ける。
   - ターミナル（`Terminal` の文脈）は、キーを割り当ての後の `key_down` で受けるので、割り当てのあるキーはシェルに届かない。シェルに渡すべきキー（Ctrl の組み合わせ・Esc など）を、ターミナルの中で効く文脈に割り当てない。
 - アプリのデータの置き場所は `app_data::file` で決める。`app_data::init` を呼ばなければ `None`（保存しない）になるので、既定の場所（`default_dir`）は `main` だけが渡す。
@@ -89,6 +89,7 @@ cargo fmt                   # 整形
   - 未保存の変更があるまま、タブ・プロジェクトのウィンドウ・アプリを閉じるときは、`src/unsaved_dialog.rs` で保存するかを確かめる。アプリの終了は、`windows.rs` が持つ各ウィンドウの `Workbench` に尋ねる。
 - 言語サーバーは `src/lsp.rs` の `LanguageServers`（プロジェクトごとのエンティティ。信頼したときだけ `Workbench` が作る）。
   - サーバーは、その言語のファイルを最初に開いたときに、言語の枠（`ServerKind`）ごとに 1 つ起動する。探す順は、プロジェクト・`PATH`（GUI から起動すると入らない `~/.cargo/bin`・`~/.volta/bin`・Homebrew も足す）→ ダウンロード済み → 利用者に確かめてからダウンロード（`lsp/servers.rs`・`lsp/download.rs`）。断られたら、そのウィンドウでは尋ね直さない。一緒に使うサーバーは `start` にまとめて渡し、確認を 1 つのダイアログにする。
+  - サーバーは、見張り（`client.rs` の `ProcessGroup`）をリーダーにしたプロセスグループで起動し、グループごと止める。標準入力が閉じても終わらないサーバー（Phpactor）や孫のプロセスがあり、残ると macOS が「バックグラウンドで実行中」と出す。アプリが強制終了されても、見張りがパイプの切断に気づいて止める。
   - 1 つのファイルを複数のサーバーに見せられる。送った内容・診断はサーバーごとに持ち（`ServerView`）、エディタの受け口は 1 つずつなので `lsp/combined.rs` でまとめる（補完は合わせ、ホバーと定義は先に届いた中身のある答え）。診断は位置の順に並べてからエディタに渡す。
   - TypeScript は、ファイルから最も近い `node_modules/typescript` で決める。7 以降はそのネイティブの `tsc`、6 以前は vtsls（`vtsls.autoUseWorkspaceTsdk` でプロジェクトの TypeScript を使わせる）、なければダウンロードした TypeScript 7 の `tsc`。
   - Node.js（vtsls・HTML/CSS/JSON）と PHP（Phpactor・Laravel LSP）は利用者のものを使う。見つからなければ、ダウンロードを尋ねずに知らせる。
@@ -107,7 +108,7 @@ cargo fmt                   # 整形
   - 応答を待っている要求は、待つ側が捨てるとサーバーに取りやめを知らせる（`client.rs` の `InFlight`）。要らなくなった要求の Future を持ち続けない。
   - 定義へ移動は、⌘ クリックも `editor_tabs.rs` の `go_to_clicked_definition` でキーと同じアクションに渡す（部品に任せると、マウスを重ねて尋ねた答えが届く前のクリックは捨てられる）。定義の問い合わせは、同じ単語の間は `DocumentProvider` が使い回す。
 - ターミナルは `src/terminal_tabs.rs` の `TerminalTabs`（下パネル。タブごとに `src/terminal.rs` の `TerminalView`）。⌥F12（`ToggleTerminal`）で開いてフォーカスを移し、フォーカスがあれば閉じる。シェルが終わるとタブを閉じ、最後のタブが閉じるとパネルも閉じる。
-  - PTY は `terminal/pty.rs` が rustix で開き、利用者のログインシェルを新しいセッションで起動する（アプリの `unsafe` は、ここの `pre_exec` と `resource_usage.rs` のメモリの読み取りだけ）。出力はバックグラウンドのスレッドで読み、解釈は main スレッドで行う（libghostty-vt の端末は `Send` でない）。
+  - PTY は `terminal/pty.rs` が rustix で開き、利用者のログインシェルを新しいセッションで起動する（アプリの `unsafe` は、ここの `pre_exec` と `resource_usage.rs` のメモリの読み取りだけ）。アプリがシグナルを無視する状態で起動されても Ctrl+C が効くよう、シェルのシグナルの扱いは既定に戻す。出力はバックグラウンドのスレッドで読み、解釈は main スレッドで行う（libghostty-vt の端末は `Send` でない）。
   - エミュレーションは `terminal/emulator.rs` が libghostty-vt を包む。描く内容（`Frame`）・キーやマウスの符号化・貼り付け・選択は、ここで GPUI に依存しない純粋なロジックとして単体テストする。描画は `terminal/element.rs`。
   - 打った文字は入力の受け口（`EntityInputHandler`）から受ける（IME で日本語を打てるように）。`key_down` で符号化するのは、特殊なキーと Ctrl の組み合わせだけ（`terminal/keys.rs`）。macOS の Option は Meta として扱わない（JIS の `¥`・`\` などを打つため）。
   - PTY は Unix の仕組みで開くので、Windows には対応していない（ビルドも通らない）。

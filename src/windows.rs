@@ -680,15 +680,10 @@ mod tests {
         })
         .unwrap();
         // クローンはバックグラウンドの git で行う。
-        cx.executor().allow_parking();
         let dest = parent_path.join(&name);
-        for _ in 0..200 {
-            cx.run_until_parked();
-            if windows(cx).iter().all(|w| !is_welcome(cx, *w)) && !windows(cx).is_empty() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(25));
-        }
+        crate::test_wait::wait_until(cx, |cx| {
+            windows(cx).iter().all(|w| !is_welcome(cx, *w)) && !windows(cx).is_empty()
+        });
 
         assert!(dest.join("README.md").is_file());
         assert!(dest.join(".git").exists());

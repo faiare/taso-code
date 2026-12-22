@@ -26,10 +26,9 @@ use gpui_kit::{
 };
 
 use crate::terminal::Program;
+use crate::test_wait::TIMEOUT;
 use crate::{app, windows};
 
-/// 条件を待つ上限。負荷の高い環境でも失敗しないように長くする（満たせばすぐ先へ進む）。
-const TIMEOUT: Duration = Duration::from_secs(10);
 /// 1 回の待ちで進める、テストの時計。見張りのまとめ待ちや診断の問い合わせの待ちを進める。
 const TICK: Duration = Duration::from_millis(50);
 

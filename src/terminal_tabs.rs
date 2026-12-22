@@ -256,7 +256,6 @@ impl Render for TerminalTabs {
 mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
-    use std::time::Duration;
 
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
@@ -362,19 +361,16 @@ mod tests {
     }
 
     /// シェルは別のスレッドで動くので、`done` になるまで待つ。
+    #[track_caller]
     fn wait_until(
         cx: &mut TestAppContext,
         handle: AnyWindowHandle,
         mut done: impl FnMut(&mut TestAppContext) -> bool,
     ) {
-        for _ in 0..500 {
+        crate::test_wait::wait_until(cx, |cx| {
             render(cx, handle);
-            if done(cx) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        panic!("timed out");
+            done(cx)
+        });
     }
 
     fn tab_count(cx: &TestAppContext, tabs: &Entity<TerminalTabs>) -> usize {
@@ -409,7 +405,7 @@ mod tests {
     async fn control_c_interrupts_the_running_command(cx: &mut TestAppContext) {
         let f = setup(cx).await;
         // 打った行も画面に出るので、出力は計算で作り、行そのものと区別する。
-        type_line(cx, f.handle, "echo started-$((2 + 3)); sleep 30");
+        type_line(cx, f.handle, "echo started-$((2 + 3)); sleep 300");
         wait_until(cx, f.handle, |cx| {
             active_screen(cx, &f.tabs).contains("started-5")
         });
@@ -417,7 +413,7 @@ mod tests {
         press(cx, f.handle, "ctrl-c");
         type_line(cx, f.handle, "echo after-$((1 + 1))");
 
-        // 待つのは 5 秒まで。sleep が終わるより前に、次のコマンドが動く。
+        // 待つ上限は sleep より短いので、止まらなければ失敗する。
         wait_until(cx, f.handle, |cx| {
             active_screen(cx, &f.tabs).contains("after-2")
         });

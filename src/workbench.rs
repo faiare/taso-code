@@ -931,19 +931,46 @@ impl Workbench {
     }
 
     /// ツールウィンドウを開閉する。ターミナルを開いたらフォーカスを移し、フォーカスのあった
-    /// ターミナルを閉じたらフォーカスをウィンドウに戻す（戻さないと、ウィンドウのキーが届かない）。
+    /// ターミナルや Git が閉じたらフォーカスをウィンドウに戻す（戻さないと、ウィンドウのキーが
+    /// 届かない）。
     fn toggle_tool(&mut self, tool: ToolWindow, window: &mut Window, cx: &mut Context<Self>) {
         let terminal_had_focus = self.terminal.read(cx).contains_focus(window, cx);
+        let git_had_focus = self.git_contains_focus(window, cx);
         self.layout.toggle(tool);
-        if self.layout.is_open(ToolWindow::Terminal) {
-            if tool == ToolWindow::Terminal {
-                self.terminal
-                    .update(cx, |terminal, cx| terminal.focus_terminal(window, cx));
-            }
-        } else if terminal_had_focus {
+        if tool == ToolWindow::Terminal && self.layout.is_open(tool) {
+            self.terminal
+                .update(cx, |terminal, cx| terminal.focus_terminal(window, cx));
+        } else if (terminal_had_focus && !self.layout.is_open(ToolWindow::Terminal))
+            || (git_had_focus && !self.layout.is_open(ToolWindow::Git))
+        {
             self.focus_handle.focus(window, cx);
         }
         cx.notify();
+    }
+
+    /// Git のツールウィンドウの中（一覧や検索欄）にフォーカスがあるか。
+    fn git_contains_focus(&self, window: &Window, cx: &App) -> bool {
+        match &self.git {
+            GitIntegration::Repository { log, .. } => {
+                log.focus_handle(cx).contains_focused(window, cx)
+            }
+            _ => false,
+        }
+    }
+
+    /// ⌘W。Git のツールウィンドウにフォーカスがあれば、それを閉じる。ほかでは前面のタブを閉じ、
+    /// タブがなければウィンドウを閉じる（ターミナルは、自分のタブを閉じるので届かない）。
+    fn close_focused(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.layout.is_open(ToolWindow::Git) && self.git_contains_focus(window, cx) {
+            self.toggle_tool(ToolWindow::Git, window, cx);
+            return;
+        }
+        let closed = self
+            .editor
+            .update(cx, |editor, cx| editor.close_active(window, cx));
+        if !closed {
+            self.close_window(window, cx);
+        }
     }
 
     fn toggle_terminal(&mut self, _: &ToggleTerminal, window: &mut Window, cx: &mut Context<Self>) {
@@ -1042,15 +1069,7 @@ impl Render for Workbench {
         v_flex()
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
-            // ⌘W は、どこにフォーカスがあっても前面のタブを閉じる。タブがなければウィンドウを閉じる。
-            .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
-                let closed = this
-                    .editor
-                    .update(cx, |editor, cx| editor.close_active(window, cx));
-                if !closed {
-                    this.close_window(window, cx);
-                }
-            }))
+            .on_action(cx.listener(Self::close_focused))
             .on_action(cx.listener(|this, _: &CloseProject, window, cx| {
                 this.close_window(window, cx);
             }))
@@ -1486,21 +1505,13 @@ mod tests {
         let (handle, workbench) = open_at(cx, repo.path().to_path_buf()).await;
 
         // 見つけて読み込むのはバックグラウンドで行う。
-        cx.executor().allow_parking();
-        for _ in 0..100 {
-            cx.run_until_parked();
-            let found = cx
-                .update_window(handle, |_, window, cx| {
-                    window.render_frame(cx);
-                    window.try_find("branch").is_some()
-                })
-                .unwrap();
-            if found {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        cx.run_until_parked();
+        wait_until(cx, handle, |cx, handle| {
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.try_find("branch").is_some()
+            })
+            .unwrap()
+        });
 
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
@@ -1520,45 +1531,25 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (handle, workbench) = open_at(cx, dir.path().to_path_buf()).await;
 
-        cx.executor().allow_parking();
-        for _ in 0..100 {
-            cx.run_until_parked();
-            let done =
-                cx.update(|cx| matches!(workbench.read(cx).git, super::GitIntegration::None));
-            if done {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        wait_until(cx, handle, |cx, _| {
+            cx.update(|cx| matches!(workbench.read(cx).git, super::GitIntegration::None))
+        });
 
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             assert!(window.try_find("branch").is_none());
         })
         .unwrap();
-        cx.update(|cx| {
-            assert!(matches!(
-                workbench.read(cx).git,
-                super::GitIntegration::None
-            ));
-        });
     }
 
-    /// 条件が成り立つまで（最大 2 秒）、バックグラウンドの処理を進めながら待つ。
+    /// 条件が成り立つまで、バックグラウンドの処理を進めながら待つ。
+    #[track_caller]
     fn wait_until(
         cx: &mut TestAppContext,
         handle: AnyWindowHandle,
         mut done: impl FnMut(&mut TestAppContext, AnyWindowHandle) -> bool,
     ) {
-        cx.executor().allow_parking();
-        for _ in 0..100 {
-            cx.run_until_parked();
-            if done(cx, handle) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        cx.run_until_parked();
+        crate::test_wait::wait_until(cx, |cx| done(cx, handle));
     }
 
     fn has_banner(cx: &mut TestAppContext, handle: AnyWindowHandle) -> bool {
@@ -1895,16 +1886,9 @@ mod tests {
                     .update(cx, |editor, cx| editor.open(path, window, cx));
             })
             .unwrap();
-            cx.executor().allow_parking();
-            for _ in 0..100 {
-                cx.run_until_parked();
-                if tab_names(cx, workbench).len() == if name == "a.txt" { 1 } else { 2 } {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
+            let count = if name == "a.txt" { 1 } else { 2 };
+            wait_until(cx, handle, |cx, _| tab_names(cx, workbench).len() == count);
         }
-        cx.run_until_parked();
         cx.update_window(handle, |_, window, cx| window.render_frame(cx))
             .unwrap();
         assert_eq!(tab_names(cx, workbench).len(), 2);
@@ -2062,29 +2046,22 @@ mod tests {
     }
 
     /// `path` の行の、読み上げ用の名前と選択の有無が `done` を満たすまで待つ。
+    #[track_caller]
     fn wait_for_row(
         cx: &mut TestAppContext,
         handle: AnyWindowHandle,
         path: &std::path::Path,
         done: impl Fn(&str, Option<bool>) -> bool,
     ) {
-        cx.executor().allow_parking();
-        for _ in 0..200 {
-            cx.run_until_parked();
-            let found = cx
-                .update_window(handle, |_, window, cx| {
-                    window.render_frame(cx);
-                    window
-                        .try_find(tree_row_id(path))
-                        .is_some_and(|row| done(row.label().unwrap_or_default(), row.selected()))
-                })
-                .unwrap();
-            if found {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        panic!("row {path:?} did not reach the expected state");
+        wait_until(cx, handle, |cx, handle| {
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window
+                    .try_find(tree_row_id(path))
+                    .is_some_and(|row| done(row.label().unwrap_or_default(), row.selected()))
+            })
+            .unwrap()
+        });
     }
 
     #[gpui_kit::test]
@@ -2118,14 +2095,9 @@ mod tests {
             editor.update(cx, |editor, cx| editor.open(path.clone(), window, cx));
         })
         .unwrap();
-        cx.executor().allow_parking();
-        for _ in 0..200 {
-            cx.run_until_parked();
-            if cx.read(|cx| workbench.read(cx).editor.read(cx).active_path().is_some()) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        wait_until(cx, handle, |cx, _| {
+            cx.read(|cx| workbench.read(cx).editor.read(cx).active_path().is_some())
+        });
         // ツリーを閉じていても、開いて見せる。
         cx.update(|cx| {
             workbench.update(cx, |workbench, _| {
@@ -2191,5 +2163,108 @@ mod tests {
         // 開いているときにもう一度頼んでも、閉じない。
         show(cx);
         cx.read(|cx| assert!(workbench.read(cx).layout.is_open(ToolWindow::Git)));
+    }
+
+    // ---- Git のツールウィンドウの ⌘W ----
+
+    /// 一時リポジトリをプロジェクトとして開き、Git が見つかるまで待つ。
+    fn open_repository_window(
+        cx: &mut TestAppContext,
+        root: &std::path::Path,
+    ) -> (AnyWindowHandle, Entity<Workbench>) {
+        let (handle, workbench) = open_project_window(cx, root);
+        wait_until(cx, handle, |cx, _| {
+            cx.read(|cx| {
+                matches!(
+                    workbench.read(cx).git,
+                    super::GitIntegration::Repository { .. }
+                )
+            })
+        });
+        (handle, workbench)
+    }
+
+    fn focus_git(cx: &mut TestAppContext, handle: AnyWindowHandle, workbench: &Entity<Workbench>) {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let focus = match &workbench.read(cx).git {
+                super::GitIntegration::Repository { log, .. } => {
+                    gpui_kit::Focusable::focus_handle(log.read(cx), cx)
+                }
+                _ => panic!("リポジトリではありません"),
+            };
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
+
+    fn git_is_open(cx: &mut TestAppContext, workbench: &Entity<Workbench>) -> bool {
+        cx.run_until_parked();
+        cx.read(|cx| workbench.read(cx).layout.is_open(ToolWindow::Git))
+    }
+
+    #[gpui_kit::test]
+    fn close_shortcut_closes_only_the_git_tool_window_when_it_is_focused(cx: &mut TestAppContext) {
+        let repo = crate::git::test_repo::init();
+        let (handle, workbench) = open_repository_window(cx, repo.path());
+        open_two_files(cx, handle, &workbench, repo.path());
+        assert!(git_is_open(cx, &workbench));
+        focus_git(cx, handle, &workbench);
+
+        cx.simulate_keystrokes(handle, CLOSE_KEY);
+
+        assert_eq!(
+            remaining_tabs(cx, &workbench),
+            Some(vec!["a.txt".to_owned(), "b.txt".to_owned()])
+        );
+        assert!(!git_is_open(cx, &workbench));
+
+        // フォーカスはウィンドウに戻るので、次の閉じるキーは前面のタブを閉じる。
+        cx.simulate_keystrokes(handle, CLOSE_KEY);
+        assert_eq!(
+            remaining_tabs(cx, &workbench),
+            Some(vec!["a.txt".to_owned()])
+        );
+    }
+
+    #[gpui_kit::test]
+    fn close_shortcut_on_the_git_tool_window_keeps_a_project_window_without_tabs(
+        cx: &mut TestAppContext,
+    ) {
+        let repo = crate::git::test_repo::init();
+        let (handle, workbench) = open_repository_window(cx, repo.path());
+        assert!(git_is_open(cx, &workbench));
+        focus_git(cx, handle, &workbench);
+
+        cx.simulate_keystrokes(handle, CLOSE_KEY);
+
+        assert!(!git_is_open(cx, &workbench));
+        // ウェルカム画面に置き換わらず、同じプロジェクトのウィンドウが残る。
+        assert_eq!(cx.update(|cx| cx.windows()), [handle]);
+    }
+
+    #[gpui_kit::test]
+    fn close_shortcut_in_the_editor_closes_the_tab_and_keeps_the_git_tool_window(
+        cx: &mut TestAppContext,
+    ) {
+        let repo = crate::git::test_repo::init();
+        let (handle, workbench) = open_repository_window(cx, repo.path());
+        open_two_files(cx, handle, &workbench, repo.path());
+        assert!(git_is_open(cx, &workbench));
+        cx.update_window(handle, |_, window, cx| {
+            let editor = workbench.read(cx).editor.clone();
+            let focus = gpui_kit::Focusable::focus_handle(editor.read(cx), cx);
+            window.focus(&focus, cx);
+        })
+        .unwrap();
+
+        cx.simulate_keystrokes(handle, CLOSE_KEY);
+
+        assert_eq!(
+            remaining_tabs(cx, &workbench),
+            Some(vec!["a.txt".to_owned()])
+        );
+        assert!(git_is_open(cx, &workbench));
     }
 }
