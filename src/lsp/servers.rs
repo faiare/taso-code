@@ -34,6 +34,8 @@ pub enum ServerKind {
 pub struct Launch {
     pub program: PathBuf,
     pub args: Vec<String>,
+    /// 足す環境変数。サーバーが起動する子プロセスにも引き継がれる。
+    pub env: Vec<(&'static str, PathBuf)>,
     /// サーバーに尋ねられたときに返す設定（`workspace/configuration`）。
     pub settings: Value,
     /// 初期化のときに渡す設定（`initializationOptions`）。
@@ -175,6 +177,7 @@ pub fn installed_launch(
         args: std::iter::once(dir.join(script).to_string_lossy().into_owned())
             .chain(args.iter().map(|arg| (*arg).to_owned()))
             .collect(),
+        env: Vec::new(),
         settings: Value::Null,
         initialization_options: Value::Null,
     };
@@ -212,10 +215,16 @@ pub fn installed_launch(
                 )
             }
         }
-        Package::Phpactor => script(
-            "phpactor.phar",
-            &["language-server", "--config-extra", &phpactor_config()],
-        ),
+        Package::Phpactor => Launch {
+            // 索引の置き場所。設定（`indexer.index_path`）で変えると、診断を調べる子プロセスに
+            // 伝わらず、空の索引を見て、ヘルパー関数などをすべて未定義と答える。
+            // 除外を変えても作成済みの索引からは消えないので、除外を変えるときはこの名前も変える。
+            env: vec![("XDG_CACHE_HOME", dir.join("cache-1"))],
+            ..script(
+                "phpactor.phar",
+                &["language-server", "--config-extra", &phpactor_config()],
+            )
+        },
         Package::LaravelLsp => Launch {
             // 既定では、Pest の補完のためのファイルをプロジェクトに書く。
             initialization_options: json!({"pestGenerateDocBlocks": false}),
@@ -248,9 +257,6 @@ fn phpactor_config() -> String {
             "/vendor/rector/rector/stubs-rector",
             "/vendor/_laravel_idea/**/*",
         ],
-        // 除外を変えても、作成済みの索引からは消えない。既定の場所の索引と分ける。
-        // 除外を変えるときは、この名前も変えて作り直させる。
-        "indexer.index_path": "%cache%/index-taso-code-1/%project_id%",
     })
     .to_string()
 }
@@ -259,6 +265,7 @@ fn plain(program: PathBuf, args: &[&str]) -> Launch {
     Launch {
         program,
         args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+        env: Vec::new(),
         settings: Value::Null,
         initialization_options: Value::Null,
     }
@@ -649,7 +656,12 @@ mod tests {
         let excluded = config["indexer.exclude_patterns"].as_array().unwrap();
         assert!(excluded.contains(&"/vendor/_laravel_idea/**/*".into()));
         assert!(excluded.contains(&"/vendor/composer/**/*".into()));
-        assert!(config["indexer.index_path"].is_string());
+        // 設定で変えると、診断を調べる子プロセスに伝わらない。
+        assert!(config.get("indexer.index_path").is_none());
+        assert_eq!(
+            launch.env,
+            [("XDG_CACHE_HOME", PathBuf::from("/servers/phpactor/cache-1"))]
+        );
     }
 
     #[test]

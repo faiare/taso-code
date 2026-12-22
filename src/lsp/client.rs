@@ -85,6 +85,7 @@ impl LanguageServer {
     pub fn spawn(
         program: &Path,
         args: &[String],
+        env: &[(&'static str, PathBuf)],
         settings: Value,
         root: &Path,
         search_path: &[PathBuf],
@@ -92,6 +93,7 @@ impl LanguageServer {
     ) -> Result<Self> {
         let mut child = Command::new(program)
             .args(args)
+            .envs(env.iter().map(|(name, value)| (name, value)))
             .env("PATH", std::env::join_paths(search_path)?)
             .current_dir(root)
             .stdin(Stdio::piped())

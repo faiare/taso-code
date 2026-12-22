@@ -28,7 +28,7 @@ use gpui_kit::{
 };
 use lsp_types::notification::{
     DidChangeTextDocument, DidChangeWatchedFiles, DidCloseTextDocument, DidOpenTextDocument,
-    DidSaveTextDocument, Initialized, PublishDiagnostics,
+    DidSaveTextDocument, Initialized, Notification as _, Progress, PublishDiagnostics,
 };
 use lsp_types::request::{DocumentDiagnosticRequest, Initialize};
 use lsp_types::{
@@ -37,12 +37,13 @@ use lsp_types::{
     DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
     DocumentDiagnosticParams, DocumentDiagnosticReport, DocumentDiagnosticReportResult,
     FileChangeType, FileEvent, GeneralClientCapabilities, GotoCapability, HoverClientCapabilities,
-    InitializeParams, InitializeResult, MarkupKind, PartialResultParams, Position,
-    PositionEncodingKind, PublishDiagnosticsClientCapabilities, PublishDiagnosticsParams,
-    TextDocumentClientCapabilities, TextDocumentContentChangeEvent, TextDocumentIdentifier,
-    TextDocumentItem, TextDocumentSyncCapability, TextDocumentSyncClientCapabilities,
-    TextDocumentSyncKind, Uri, VersionedTextDocumentIdentifier, WorkDoneProgressParams,
-    WorkspaceFolder,
+    InitializeParams, InitializeResult, MarkupKind, NumberOrString, PartialResultParams, Position,
+    PositionEncodingKind, ProgressParams, ProgressParamsValue, ProgressToken,
+    PublishDiagnosticsClientCapabilities, PublishDiagnosticsParams, TextDocumentClientCapabilities,
+    TextDocumentContentChangeEvent, TextDocumentIdentifier, TextDocumentItem,
+    TextDocumentSyncCapability, TextDocumentSyncClientCapabilities, TextDocumentSyncKind, Uri,
+    VersionedTextDocumentIdentifier, WindowClientCapabilities, WorkDoneProgress,
+    WorkDoneProgressParams, WorkspaceFolder,
 };
 
 use serde_json::Value;
@@ -113,6 +114,12 @@ pub struct LanguageServers {
 /// 編集が止まってから、診断を問い合わせるまでの時間。
 const PULL_DELAY: Duration = Duration::from_millis(300);
 
+/// Phpactor が索引を作り始めたときの、進み具合の題。
+const INDEXING: &str = "Indexing workspace";
+
+/// Phpactor の、クラスや関数が見つからないという診断。
+const UNRESOLVED_NAME: &str = "worse.unresolved_name";
+
 /// 大量の変更が落ち着いてから、Laravel LSP を起動し直すまでの時間。
 const RESTART_DELAY: Duration = Duration::from_secs(1);
 
@@ -133,6 +140,8 @@ struct Running {
     /// 診断を、サーバーが送ってくるのではなく、こちらから問い合わせる（`textDocument/diagnostic`）。
     pull_diagnostics: bool,
     trigger_characters: Vec<String>,
+    /// Phpactor がプロジェクトの索引を作っている間の、進み具合の知らせの印。
+    indexing: Option<ProgressToken>,
     _messages: Task<()>,
 }
 
@@ -563,6 +572,7 @@ impl LanguageServers {
         let servers::Launch {
             program,
             args,
+            env,
             settings,
             initialization_options,
         } = launch;
@@ -571,6 +581,7 @@ impl LanguageServers {
         let server = match LanguageServer::spawn(
             &program,
             &args,
+            &env,
             settings,
             &root,
             &self.search_path,
@@ -837,15 +848,20 @@ impl LanguageServers {
 
     fn handle_message(&mut self, kind: ServerKind, message: ServerMessage, cx: &mut Context<Self>) {
         match message {
-            ServerMessage::Notification { method, params } => {
-                if method == <PublishDiagnostics as lsp_types::notification::Notification>::METHOD
-                    && let Ok(params) = serde_json::from_value::<PublishDiagnosticsParams>(params)
-                {
-                    self.set_diagnostics(kind, &params.uri, &params.diagnostics, cx);
-                } else if method == client::DIAGNOSTIC_REFRESH {
-                    self.pull_diagnostics(kind, cx);
+            ServerMessage::Notification { method, params } => match method.as_str() {
+                PublishDiagnostics::METHOD => {
+                    if let Ok(params) = serde_json::from_value::<PublishDiagnosticsParams>(params) {
+                        self.set_diagnostics(kind, &params.uri, &params.diagnostics, cx);
+                    }
                 }
-            }
+                Progress::METHOD => {
+                    if let Ok(params) = serde_json::from_value::<ProgressParams>(params) {
+                        self.track_indexing(kind, params, cx);
+                    }
+                }
+                client::DIAGNOSTIC_REFRESH => self.pull_diagnostics(kind, cx),
+                _ => {}
+            },
             ServerMessage::Exited { stderr } => {
                 let detail = stderr.lines().rev().find(|line| !line.trim().is_empty());
                 self.unavailable(
@@ -857,6 +873,59 @@ impl LanguageServers {
                     cx,
                 );
             }
+        }
+    }
+
+    /// Phpactor の索引の作成を追う。終わったら、開いているファイルを調べ直させる
+    /// （Phpactor は、編集されるまで調べ直さない）。
+    fn track_indexing(&mut self, kind: ServerKind, params: ProgressParams, cx: &App) {
+        let Some(Server::Running(running)) = self.servers.get_mut(&kind) else {
+            return;
+        };
+        let ProgressParamsValue::WorkDone(progress) = params.value;
+        match progress {
+            WorkDoneProgress::Begin(begin)
+                if kind == ServerKind::Php && begin.title == INDEXING =>
+            {
+                running.indexing = Some(params.token);
+            }
+            WorkDoneProgress::End(_) if running.indexing.as_ref() == Some(&params.token) => {
+                running.indexing = None;
+                self.resend_documents(kind, cx);
+            }
+            _ => {}
+        }
+    }
+
+    /// 開いているファイルの全体を `kind` のサーバーに送り直し、診断を調べ直させる。
+    fn resend_documents(&mut self, kind: ServerKind, cx: &App) {
+        let Some(Server::Running(running)) = self.servers.get(&kind) else {
+            return;
+        };
+        for document in &mut self.documents {
+            let text = document.editor.read(cx).text().clone();
+            let uri = document.uri.clone();
+            let Some(view) = document
+                .view_mut(kind)
+                .filter(|view| view.provider.is_some())
+            else {
+                continue;
+            };
+            view.version += 1;
+            running
+                .server
+                .notify::<DidChangeTextDocument>(&DidChangeTextDocumentParams {
+                    text_document: VersionedTextDocumentIdentifier {
+                        uri,
+                        version: view.version,
+                    },
+                    content_changes: vec![TextDocumentContentChangeEvent {
+                        range: None,
+                        range_length: None,
+                        text: text.to_string(),
+                    }],
+                });
+            view.synced = text;
         }
     }
 
@@ -882,6 +951,11 @@ impl LanguageServers {
             };
             view.diagnostics = diagnostics
                 .iter()
+                // 索引ができるまでは、実在するものも見つからないと答える。
+                .filter(|diagnostic| {
+                    running.indexing.is_none()
+                        || diagnostic.code != Some(NumberOrString::String(UNRESOLVED_NAME.into()))
+                })
                 .cloned()
                 .map(|mut diagnostic| {
                     diagnostic.range = lsp_types::Range::new(
@@ -968,6 +1042,7 @@ fn running(
             .as_ref()
             .and_then(|completion| completion.trigger_characters.clone())
             .unwrap_or_default(),
+        indexing: None,
         _messages: receive,
     }
 }
@@ -1010,6 +1085,11 @@ fn initialize_params(root: &Path, initialization_options: Value) -> InitializePa
             // 設定を尋ねられたら答える（vtsls は、これがないと設定を尋ねない）。
             workspace: Some(lsp_types::WorkspaceClientCapabilities {
                 configuration: Some(true),
+                ..Default::default()
+            }),
+            // Phpactor の索引の終わりを知るため（`track_indexing`）。
+            window: Some(WindowClientCapabilities {
+                work_done_progress: Some(true),
                 ..Default::default()
             }),
             text_document: Some(TextDocumentClientCapabilities {
@@ -1064,6 +1144,43 @@ pub(crate) mod tests {
     const LOG_ENV: &str = "TASO_FAKE_LSP_LOG";
     const CONFIG_ENV: &str = "TASO_FAKE_LSP_CONFIG";
 
+    /// 偽のサーバーの、設定（`results` など）がないときの答え。
+    fn default_answer(method: &str, message: &Value) -> Option<Value> {
+        Some(match method {
+            "initialize" => json!({"capabilities": {
+                "positionEncoding": "utf-16",
+                "textDocumentSync": 2,
+                "hoverProvider": true,
+                "diagnosticProvider": {
+                    "interFileDependencies": false,
+                    "workspaceDiagnostics": false
+                }
+            }}),
+            "textDocument/diagnostic" => json!({
+                "kind": "full",
+                "items": [{
+                    "range": {
+                        "start": {"line": 0, "character": 0},
+                        "end": {"line": 0, "character": 3}
+                    },
+                    "severity": 1,
+                    "message": "fake error"
+                }]
+            }),
+            "shutdown" => Value::Null,
+            "textDocument/definition" if message["params"]["position"]["line"] == json!(0) => {
+                json!({
+                    "uri": message["params"]["textDocument"]["uri"],
+                    "range": {
+                        "start": {"line": 0, "character": 0},
+                        "end": {"line": 0, "character": 3}
+                    }
+                })
+            }
+            _ => return None,
+        })
+    }
+
     /// 偽の言語サーバー。通常のテストとしては何もしない。
     ///
     /// 環境変数 `TASO_FAKE_LSP` があるときだけ、標準入出力で最小限の LSP を話す
@@ -1076,6 +1193,9 @@ pub(crate) mod tests {
     /// - `capabilities`: `initialize` で答える能力
     /// - `results`: 要求のメソッドごとの答え
     /// - `publish`: `didOpen` を受けたら送る診断
+    /// - `send`: メソッドごとの、送るメッセージの一覧の並び。そのメソッドを n 回目に受けたら
+    ///   n 番目の一覧を順に送る。`publishDiagnostics` の `uri` には、受けたメッセージの
+    ///   ファイルを入れる
     /// - `exitOn`: このメソッドを受けたら終了する
     #[test]
     fn fake_language_server() {
@@ -1089,6 +1209,7 @@ pub(crate) mod tests {
             .unwrap_or_default();
         let mut stdin = BufReader::new(std::io::stdin().lock());
         let mut stdout = std::io::stdout().lock();
+        let mut received = std::collections::HashMap::<String, usize>::new();
         while let Ok(Some(body)) = transport::read_message(&mut stdin) {
             let Ok(message) = serde_json::from_slice::<Value>(&body) else {
                 continue;
@@ -1126,47 +1247,32 @@ pub(crate) mod tests {
                 });
                 transport::write_message(&mut stdout, notification.to_string().as_bytes()).unwrap();
             }
+            if let Some(method) = method {
+                let count = received.entry(method.to_owned()).or_default();
+                for send in config["send"][method][*count]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                {
+                    let mut notification = send.clone();
+                    notification["jsonrpc"] = "2.0".into();
+                    if notification["method"] == "textDocument/publishDiagnostics" {
+                        notification["params"]["uri"] =
+                            message["params"]["textDocument"]["uri"].clone();
+                    }
+                    transport::write_message(&mut stdout, notification.to_string().as_bytes())
+                        .unwrap();
+                }
+                *count += 1;
+            }
             let configured = method.and_then(|method| match method {
                 "initialize" => config
                     .get("capabilities")
                     .map(|capabilities| json!({"capabilities": capabilities})),
                 _ => config["results"].get(method).cloned(),
             });
-            let result = match method {
-                _ if configured.is_some() => configured.unwrap_or_default(),
-                Some("initialize") => json!({"capabilities": {
-                    "positionEncoding": "utf-16",
-                    "textDocumentSync": 2,
-                    "hoverProvider": true,
-                    "diagnosticProvider": {
-                        "interFileDependencies": false,
-                        "workspaceDiagnostics": false
-                    }
-                }}),
-                Some("textDocument/diagnostic") => json!({
-                    "kind": "full",
-                    "items": [{
-                        "range": {
-                            "start": {"line": 0, "character": 0},
-                            "end": {"line": 0, "character": 3}
-                        },
-                        "severity": 1,
-                        "message": "fake error"
-                    }]
-                }),
-                Some("shutdown") => Value::Null,
-                Some("textDocument/definition")
-                    if message["params"]["position"]["line"] == json!(0) =>
-                {
-                    json!({
-                        "uri": message["params"]["textDocument"]["uri"],
-                        "range": {
-                            "start": {"line": 0, "character": 0},
-                            "end": {"line": 0, "character": 3}
-                        }
-                    })
-                }
-                _ => continue,
+            let Some(result) = configured.or_else(|| default_answer(method?, &message)) else {
+                continue;
             };
             // 要求（`id` のあるもの）にだけ答える。
             if let Some(id) = message.get("id") {

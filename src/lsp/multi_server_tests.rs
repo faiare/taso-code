@@ -2,6 +2,7 @@
 //!
 //! どちらも偽のサーバー（`super::tests::fake_language_server`）を動かす。Phpactor は偽の `php` を、
 //! Laravel LSP はインストール先に置いたスクリプトを通す。ネットワークは使わない。
+//! どちらのスクリプトも、受け取った `XDG_CACHE_HOME` をログの隣のファイルに書く。
 
 use std::cell::RefCell;
 use std::fs;
@@ -38,13 +39,20 @@ fn script(path: &Path, log: &Path, config: &Value) {
         format!(
             "#!/bin/sh\nexport TASO_FAKE_LSP=1\nexport TASO_FAKE_LSP_LOG='{}'\n\
              export TASO_FAKE_LSP_CONFIG='{config}'\n\
+             printf '%s' \"${{XDG_CACHE_HOME-}}\" > '{}'\n\
              exec '{}' --exact lsp::tests::fake_language_server --nocapture -q\n",
             log.display(),
+            cache_home_file(log).display(),
             std::env::current_exe().unwrap().display()
         ),
     )
     .unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// `log` のサーバーが受け取った `XDG_CACHE_HOME` を書くファイル。
+fn cache_home_file(log: &Path) -> PathBuf {
+    log.with_extension("cache-home")
 }
 
 fn make_app(dir: &Path) {
@@ -841,5 +849,177 @@ async fn opening_a_template_first_still_asks_for_both_downloads_at_once(cx: &mut
     assert_eq!(
         *session.events.borrow(),
         [Seen::Offer(vec![Package::Phpactor, Package::LaravelLsp])]
+    );
+}
+
+/// Phpactor の、クラスや関数が見つからないという診断。
+fn unresolved(line: u32, message: &str) -> Value {
+    let mut diagnostic = diagnostic(line, message);
+    diagnostic["code"] = "worse.unresolved_name".into();
+    diagnostic
+}
+
+fn publish(items: &[Value]) -> Value {
+    json!({"method": "textDocument/publishDiagnostics", "params": {"diagnostics": items}})
+}
+
+fn progress(token: &str, value: &Value) -> Value {
+    json!({"method": "$/progress", "params": {"token": token, "value": value}})
+}
+
+fn begin(token: &str, title: &str) -> Value {
+    progress(token, &json!({"kind": "begin", "title": title}))
+}
+
+fn end(token: &str) -> Value {
+    progress(token, &json!({"kind": "end"}))
+}
+
+/// 最初のファイルを開くと索引を作り始め、2 回目の保存で終える Phpactor。
+fn indexing_phpactor() -> Value {
+    let checked_again = publish(&[unresolved(1, "still unresolved")]);
+    json!({
+        "capabilities": {"textDocumentSync": 2},
+        "send": {
+            "textDocument/didOpen": [
+                [
+                    begin("index", "Indexing workspace"),
+                    publish(&[
+                        unresolved(0, "not indexed yet"),
+                        diagnostic(1, "syntax"),
+                        {
+                            let mut other = diagnostic(2, "another code");
+                            other["code"] = "worse.missing_return_type".into();
+                            other
+                        },
+                    ]),
+                ],
+                [publish(&[unresolved(0, "not indexed yet"), diagnostic(1, "syntax")])],
+            ],
+            "textDocument/didSave": [
+                // 別の進み具合が終わっても、索引はまだできていない。
+                [
+                    begin("optimise", "optimising index"),
+                    end("optimise"),
+                    end("unknown"),
+                    publish(&[unresolved(0, "not indexed yet"), diagnostic(1, "after optimising")]),
+                ],
+                [end("index")],
+            ],
+            "textDocument/didChange": [[checked_again.clone()], [checked_again]],
+        }
+    })
+}
+
+#[gpui_kit::test]
+async fn unresolved_names_are_hidden_until_indexing_ends_and_open_files_are_checked_again(
+    cx: &mut TestAppContext,
+) {
+    let phpactor = indexing_phpactor();
+    let fixture = Fixture::laravel(&phpactor, &pushing(&[]));
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    let web_text = "<?php\n$a;\n$b;\n";
+    let api_text = "<?php\n$c;\n";
+    let web = session.open(cx, window, &fixture.root.join("routes/web.php"), web_text);
+    wait_until(cx, |cx| diagnostics(cx, &web).len() == 2);
+    assert_eq!(
+        diagnostics(cx, &web),
+        [(1, "syntax".to_owned()), (2, "another code".to_owned())]
+    );
+    let api = session.open(cx, window, &fixture.root.join("routes/api.php"), api_text);
+    wait_until(cx, |cx| diagnostics(cx, &api).len() == 1);
+    assert_eq!(diagnostics(cx, &api), [(1, "syntax".to_owned())]);
+    // Phpactor に見せないファイルは、送り直さない。
+    session.open(cx, window, &fixture.root.join("home.blade.php"), "<div>\n");
+    // 進み具合を受け取れると伝えないと、サーバーは知らせない。
+    assert_eq!(
+        logged(&fixture.phpactor_log, "initialize")[0]["params"]["capabilities"]["window"]["workDoneProgress"],
+        true
+    );
+
+    session.saved(cx, &web);
+    wait_until(cx, |cx| {
+        diagnostics(cx, &web) == [(1, "after optimising".to_owned())]
+    });
+    assert_eq!(diagnostics(cx, &web), [(1, "after optimising".to_owned())]);
+
+    session.saved(cx, &web);
+    wait_until(cx, |cx| {
+        [&web, &api]
+            .iter()
+            .all(|editor| diagnostics(cx, editor) == [(1, "still unresolved".to_owned())])
+    });
+    assert_eq!(diagnostics(cx, &web), [(1, "still unresolved".to_owned())]);
+    assert_eq!(diagnostics(cx, &api), [(1, "still unresolved".to_owned())]);
+
+    // 保存の知らせが届けば、それより前に送ったものはすべて届いている。
+    session.saved(cx, &web);
+    wait_until(cx, |_| {
+        logged(&fixture.phpactor_log, "textDocument/didSave").len() == 3
+            && logged(&fixture.laravel_log, "textDocument/didSave").len() == 3
+    });
+
+    let log = fs::read_to_string(&fixture.phpactor_log).unwrap();
+    let methods: Vec<String> = log
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["method"].clone())
+        .filter_map(|method| method.as_str().map(str::to_owned))
+        .filter(|method| {
+            ["textDocument/didSave", "textDocument/didChange"].contains(&method.as_str())
+        })
+        .collect();
+    // 送り直すのは索引が終わった後（2 回目の保存の後）だけで、ファイルごとに 1 回。
+    assert_eq!(
+        methods,
+        [
+            "textDocument/didSave",
+            "textDocument/didSave",
+            "textDocument/didChange",
+            "textDocument/didChange",
+            "textDocument/didSave",
+        ]
+    );
+    let resent: Vec<Value> = logged(&fixture.phpactor_log, "textDocument/didChange")
+        .iter()
+        .map(|message| message["params"].clone())
+        .collect();
+    let full = |path: &str, text: &str| {
+        let uri = uri::from_path(&fixture.root.join(path)).unwrap();
+        json!({
+            "textDocument": {"uri": uri.as_str(), "version": 2},
+            "contentChanges": [{"text": text}]
+        })
+    };
+    assert_eq!(
+        resent,
+        [
+            full("routes/web.php", web_text),
+            full("routes/api.php", api_text)
+        ]
+    );
+    assert_eq!(
+        logged(&fixture.laravel_log, "textDocument/didChange"),
+        [] as [Value; 0]
+    );
+}
+
+#[gpui_kit::test]
+async fn only_phpactor_is_given_the_place_of_its_index(cx: &mut TestAppContext) {
+    let fixture = Fixture::laravel(&json!({}), &pushing(&[]));
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    session.open(cx, window, &fixture.root.join("routes/web.php"), "<?php\n");
+    wait_until(cx, |_| {
+        !opened(&fixture.phpactor_log).is_empty() && !opened(&fixture.laravel_log).is_empty()
+    });
+
+    let cache_home = |log: &Path| fs::read_to_string(cache_home_file(log)).unwrap();
+    let index = fixture.installed_file(Package::Phpactor, "phpactor", "cache-1");
+    assert_eq!(cache_home(&fixture.phpactor_log), index.to_str().unwrap());
+    // Laravel LSP には、アプリの環境のまま。
+    assert_eq!(
+        cache_home(&fixture.laravel_log),
+        std::env::var("XDG_CACHE_HOME").unwrap_or_default()
     );
 }
