@@ -9,6 +9,7 @@ mod download;
 mod laravel;
 #[cfg(test)]
 mod multi_server_tests;
+mod phpactor_stubs;
 mod position;
 mod providers;
 mod servers;
@@ -226,6 +227,27 @@ impl ServerView {
     }
 }
 
+/// `kind` が Phpactor なら、Laravel のアプリ（`app`）のためのスタブを読ませる。ファイルを
+/// 読み書きするので、バックグラウンドで呼ぶ。
+fn add_laravel_stubs(
+    kind: ServerKind,
+    launch: &mut servers::Launch,
+    app: &Path,
+    root: &Path,
+    servers_dir: &Path,
+) {
+    if kind != ServerKind::Php {
+        return;
+    }
+    let base = servers_dir.join("phpactor-projects");
+    let user_config = phpactor_stubs::user_config_dir();
+    match phpactor_stubs::prepare(app, root, &base, user_config.as_deref()) {
+        Ok(config_home) => launch.env.push(("XDG_CONFIG_HOME", config_home)),
+        // スタブがなくても、別名などが見つからないだけで使える。
+        Err(error) => eprintln!("Laravel のスタブを用意できません: {error}"),
+    }
+}
+
 impl EventEmitter<LanguageServersEvent> for LanguageServers {}
 impl EventEmitter<Notice> for LanguageServers {}
 
@@ -435,19 +457,25 @@ impl LanguageServers {
         let root = self.root.clone();
         let search_path = self.search_path.clone();
         let servers_dir = self.servers_dir.clone();
+        let laravel_app = self.laravel_app.clone();
         cx.spawn(async move |this, cx| {
             let located = cx
                 .background_spawn(async move {
                     kinds
                         .into_iter()
                         .map(|kind| {
-                            let located = servers::locate(
+                            let mut located = servers::locate(
                                 kind,
                                 &file,
                                 &root,
                                 &search_path,
                                 servers_dir.as_deref(),
                             );
+                            if let (Located::Ready(launch), Some(app), Some(servers_dir)) =
+                                (&mut located, &laravel_app, &servers_dir)
+                            {
+                                add_laravel_stubs(kind, launch, app, &root, servers_dir);
+                            }
                             (kind, located)
                         })
                         .collect::<Vec<_>>()
@@ -530,28 +558,39 @@ impl LanguageServers {
             self.servers.insert(*kind, Server::Starting);
         }
         let search_path = self.search_path.clone();
+        let root = self.root.clone();
+        let laravel_app = self.laravel_app.clone();
         cx.spawn(async move |this, cx| {
+            let installing = kinds.clone();
             let installed = cx
                 .background_spawn(async move {
                     let dir = download::install(artifact, &servers_dir, &search_path)?;
                     let runtime = servers::find_runtime(package, &search_path)
                         .map_err(|label| anyhow::anyhow!("{label} が見つかりません"))?;
-                    anyhow::Ok((dir, runtime))
+                    let launches = installing.into_iter().map(|kind| {
+                        let mut launch =
+                            servers::installed_launch(kind, package, &dir, runtime.as_deref());
+                        if let Some(app) = &laravel_app {
+                            add_laravel_stubs(kind, &mut launch, app, &root, &servers_dir);
+                        }
+                        (kind, launch)
+                    });
+                    anyhow::Ok(launches.collect::<Vec<_>>())
                 })
                 .await;
-            this.update(cx, |this, cx| {
-                for kind in kinds {
-                    match &installed {
-                        Ok((dir, runtime)) => {
-                            let launch =
-                                servers::installed_launch(kind, package, dir, runtime.as_deref());
-                            this.run(kind, launch, cx);
-                        }
-                        Err(error) => this.unavailable(
+            this.update(cx, |this, cx| match installed {
+                Ok(launches) => {
+                    for (kind, launch) in launches {
+                        this.run(kind, launch, cx);
+                    }
+                }
+                Err(error) => {
+                    for kind in kinds {
+                        this.unavailable(
                             kind,
                             Some(format!("ダウンロードできません: {error:#}")),
                             cx,
-                        ),
+                        );
                     }
                 }
             })
