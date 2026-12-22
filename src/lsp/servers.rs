@@ -192,7 +192,10 @@ pub fn installed_launch(
                 )
             }
         }
-        Package::Phpactor => script("phpactor.phar", &["language-server"]),
+        Package::Phpactor => script(
+            "phpactor.phar",
+            &["language-server", "--config-extra", &phpactor_config()],
+        ),
     }
 }
 
@@ -206,6 +209,25 @@ pub fn find_runtime(
         Some((name, label)) => find_executable(name, search_path).map(Some).ok_or(label),
         None => Ok(None),
     }
+}
+
+/// Phpactor に足す設定（JSON）。プロジェクトの `.phpactor.json` の同じ項目より優先される。
+fn phpactor_config() -> String {
+    json!({
+        // 既定の値を置き換えるので、既定の 4 つも書く。最後のものは Laravel Idea が生成する、
+        // 中身のないクラスで、本物のクラスの代わりに定義として答えてしまう。
+        "indexer.exclude_patterns": [
+            "/vendor/**/Tests/**/*",
+            "/vendor/**/tests/**/*",
+            "/vendor/composer/**/*",
+            "/vendor/rector/rector/stubs-rector",
+            "/vendor/_laravel_idea/**/*",
+        ],
+        // 除外を変えても、作成済みの索引からは消えない。既定の場所の索引と分ける。
+        // 除外を変えるときは、この名前も変えて作り直させる。
+        "indexer.index_path": "%cache%/index-taso-code-1/%project_id%",
+    })
+    .to_string()
 }
 
 fn plain(program: PathBuf, args: &[&str]) -> Launch {
@@ -519,6 +541,27 @@ mod tests {
             ),
             Located::Download(Package::Phpactor)
         );
+    }
+
+    #[test]
+    fn phpactor_leaves_generated_laravel_classes_out_of_its_own_index() {
+        let launch = super::installed_launch(
+            ServerKind::Php,
+            Package::Phpactor,
+            Path::new("/servers/phpactor"),
+            Some(Path::new("/bin/php")),
+        );
+        assert_eq!(launch.program, Path::new("/bin/php"));
+        let [script, command, option, config] = launch.args.as_slice() else {
+            panic!("{:?}", launch.args);
+        };
+        assert_eq!(script, "/servers/phpactor/phpactor.phar");
+        assert_eq!([command, option], ["language-server", "--config-extra"]);
+        let config: serde_json::Value = serde_json::from_str(config).unwrap();
+        let excluded = config["indexer.exclude_patterns"].as_array().unwrap();
+        assert!(excluded.contains(&"/vendor/_laravel_idea/**/*".into()));
+        assert!(excluded.contains(&"/vendor/composer/**/*".into()));
+        assert!(config["indexer.index_path"].is_string());
     }
 
     #[test]
