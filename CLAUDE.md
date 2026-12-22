@@ -25,7 +25,7 @@ cargo fmt                   # 整形
 ./macos/bundle.sh           # release ビルドから macOS のアプリ（target/release/Taso Code.app）を組み立てる
 ```
 
-- macOS でビルドするには、Xcode 本体と Metal Toolchain（`xcodebuild -downloadComponent MetalToolchain`）が要る。GPUI がビルド時に Metal のシェーダーをコンパイルするため。
+- macOS でビルドするには Xcode が要る。Metal Toolchain は要らない（`gpui-kit` が GPUI の `runtime_shaders` を有効にしていて、シェーダーは起動時にコンパイルされる）。
 - ビルドには Zig 0.17 も要る。ターミナルの `libghostty-vt` が Ghostty の libghostty-vt をビルドして静的に組み込むため。crates.io の版は Zig 0.15 を求めるので、上流のコミットに `rev` で固定している。上げるときは、その版が求める Zig を確かめる。
 - GPUI は `gpui-kit` 経由でだけ使う（`gpui`・`gpui_platform` を直接依存に加えず、`gpui_kit::*` から import する）。`gpui-kit` は既定フィーチャーを切り、`gpui-pre`・`component`・`assets` だけを有効にしている。`x11`・`web-threads` は Linux・wasm 向けなので入れていない。
 - 起動時は `gpui_kit::application().with_assets(assets::Assets).with_quit_mode(QuitMode::Explicit)` の中で `app::init`（`src/app.rs`。部品・キーの割り当て・保存した状態を決まった順に用意する）を呼び、最後に `windows::open_welcome` か `windows::open_project` でウィンドウを開く。初期化を足すときは `main` でなく `app::init` に足す（E2E のテストも同じ手順を通すため）。アセットがないとアイコンが描かれない。
@@ -39,6 +39,7 @@ cargo fmt                   # 整形
 - release のビルドは `strip`・fat LTO にしている（バイナリの大きさのため）。
 - アプリのアイコンは `macos/app-icon.svg` だけを正とし、`.icns` はリポジトリに置かない（`macos/bundle.sh` が macOS 標準の `sips`・`iconutil` で毎回作る）。アプリにアイコンが付くのはバンドルから起動したときだけで、`cargo run` では付かない。
 - lint の設定は `Cargo.toml` の `[lints]`（clippy は `pedantic` まで有効）、整形の設定は `rustfmt.toml` に置く。
+- CI（`.github/workflows/ci.yml`）は、main へのプッシュと PR で fmt・clippy・`cargo test` を macOS のランナーで実行する。`cargo perf` は、上限が手元の実測値でウィンドウも要るので、CI では動かさない。Zig の版を上げるときは、workflow の版も揃える。Action はコミットの SHA で固定する。
 - `.claude/settings.json` の hook が、`.rs` を編集するたびに rustfmt を実行し、Rust の未コミットの変更があれば応答の終了時に `cargo fmt --check` を実行する（失敗すると Claude は止まらずに修正を続ける）。clippy はコミット前のフック `.githooks/pre-commit` が fmt とあわせて実行する。クローンした後に一度 `git config core.hooksPath .githooks` で有効にする。
 
 ## コーディングスタイル

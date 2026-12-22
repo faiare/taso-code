@@ -9,7 +9,7 @@ A lightweight IDE written in Rust with [GPUI](https://www.gpui.rs/). It is still
 You will need:
 
 - Rust (2024 edition)
-- Xcode and the Metal Toolchain (`xcodebuild -downloadComponent MetalToolchain`)
+- Xcode
 - Zig 0.17
 
 To run it:
