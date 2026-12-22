@@ -3,7 +3,7 @@
 //! 持つのは見えている行だけで、折りたたんだディレクトリの子は捨てる。
 //! 展開すると直下を読み直すので、使うメモリは開いているディレクトリの直下の数で決まる。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -83,7 +83,13 @@ impl Row {
 /// ルートのディレクトリから始まる、見えている行の並びと選択。
 pub struct VisibleRows {
     rows: Vec<Row>,
+    /// 選択の中心の行。矢印キーで動き、1 つを対象にする操作はこれに効く。
     selected: Option<usize>,
+    /// 複数を選んでいるときの、選んでいるすべてのパス（`selected` の行も含む）。1 つなら空。
+    /// 見えている行のものだけを持つ。
+    marked: HashSet<PathBuf>,
+    /// 範囲で選ぶときの起点。1 つを選び直すと、その行になる。
+    anchor: Option<PathBuf>,
 }
 
 impl VisibleRows {
@@ -103,6 +109,8 @@ impl VisibleRows {
                 },
             }],
             selected: None,
+            marked: HashSet::new(),
+            anchor: None,
         }
     }
 
@@ -131,27 +139,175 @@ impl VisibleRows {
         self.selected
     }
 
-    /// `ix` の行を選ぶ。選べない行や範囲外なら何もしない。
+    /// `ix` の行を選んでいるか。複数を選んでいれば、そのどれでも `true`。
+    pub fn is_selected(&self, ix: usize) -> bool {
+        self.selected == Some(ix)
+            || (!self.marked.is_empty()
+                && self
+                    .rows
+                    .get(ix)
+                    .and_then(Row::path)
+                    .is_some_and(|path| self.marked.contains(path)))
+    }
+
+    /// 選んでいるすべての行。上から順に並ぶ。
+    pub fn selected_rows(&self) -> impl Iterator<Item = &Row> {
+        // 1 つだけなら、すべての行を調べずに済ませる。
+        let range = match self.selected {
+            Some(ix) if self.marked.is_empty() => ix..ix + 1,
+            None => 0..0,
+            Some(_) => 0..self.rows.len(),
+        };
+        range
+            .filter(|ix| self.is_selected(*ix))
+            .filter_map(|ix| self.rows.get(ix))
+    }
+
+    /// 2 つ以上を選んでいるか。
+    pub fn has_multiple_selected(&self) -> bool {
+        self.marked.len() > 1
+    }
+
+    /// `ix` の行だけを選ぶ。選べない行や範囲外なら何もしない。
     pub fn select(&mut self, ix: usize) {
         if self.rows.get(ix).is_some_and(Row::is_selectable) {
             self.selected = Some(ix);
+            self.marked.clear();
+            self.anchor = None;
         }
+    }
+
+    /// 選んでいる行のうち、`ix` を中心にする。ほかの選択は残す。
+    pub fn focus_selected(&mut self, ix: usize) {
+        if self.is_selected(ix) {
+            self.selected = Some(ix);
+        }
+    }
+
+    /// 複数の選択を、中心の行だけに戻す。
+    pub fn select_only_current(&mut self) {
+        if let Some(ix) = self.selected {
+            self.select(ix);
+        }
+    }
+
+    /// 起点から `ix` までのすべての行を選ぶ。起点は動かない。
+    pub fn extend_to(&mut self, ix: usize) {
+        if !self.rows.get(ix).is_some_and(Row::is_selectable) {
+            return;
+        }
+        let anchor = self
+            .anchor
+            .as_deref()
+            .and_then(|path| self.position(path))
+            .or(self.selected)
+            .unwrap_or(ix);
+        self.anchor = self.path_at(anchor);
+        self.marked = self.rows[anchor.min(ix)..=anchor.max(ix)]
+            .iter()
+            .filter_map(|row| row.path().map(Path::to_path_buf))
+            .collect();
+        self.selected = Some(ix);
+    }
+
+    /// 選択を、次の選べる行まで広げる（起点より上なら縮める）。
+    pub fn extend_next(&mut self) {
+        if let Some(ix) = self.next_selectable() {
+            self.extend_to(ix);
+        }
+    }
+
+    /// 選択を、前の選べる行まで広げる（起点より下なら縮める）。
+    pub fn extend_previous(&mut self) {
+        if let Some(ix) = self.previous_selectable() {
+            self.extend_to(ix);
+        }
+    }
+
+    /// `ix` の行を選択に足すか、選んでいれば外す。最後の 1 つは外さない。
+    pub fn toggle_selected(&mut self, ix: usize) {
+        let Some(path) = self.path_at(ix) else { return };
+        if self.marked.is_empty() {
+            self.marked
+                .extend(self.selected.and_then(|ix| self.path_at(ix)));
+        }
+        if !self.marked.remove(&path) {
+            self.marked.insert(path.clone());
+            self.selected = Some(ix);
+        } else if self.marked.is_empty() {
+            self.marked.insert(path.clone());
+        } else if self.selected == Some(ix) {
+            self.selected = self.marked_near(ix);
+        }
+        self.anchor = Some(path);
+    }
+
+    /// ルートを除く、見えているすべての行を選ぶ。
+    pub fn select_all(&mut self) {
+        let marked: HashSet<PathBuf> = self.rows[1..]
+            .iter()
+            .filter_map(|row| row.path().map(Path::to_path_buf))
+            .collect();
+        if marked.is_empty() {
+            return;
+        }
+        self.marked = marked;
+        if self.selected.is_none_or(|ix| ix == 0) {
+            self.selected = self.marked_near(0);
+        }
+        self.anchor = None;
+    }
+
+    fn path_at(&self, ix: usize) -> Option<PathBuf> {
+        self.rows.get(ix)?.path().map(Path::to_path_buf)
+    }
+
+    /// 複数選んでいる行のうち、`ix` に最も近いもの。
+    fn marked_near(&self, ix: usize) -> Option<usize> {
+        (0..self.rows.len())
+            .filter(|candidate| {
+                self.rows[*candidate]
+                    .path()
+                    .is_some_and(|path| self.marked.contains(path))
+            })
+            .min_by_key(|candidate| candidate.abs_diff(ix))
+    }
+
+    /// 見えなくなった行を、複数の選択から外す。
+    fn forget_hidden(&mut self) {
+        if self.marked.is_empty() {
+            return;
+        }
+        let mut marked = std::mem::take(&mut self.marked);
+        self.marked = self
+            .rows
+            .iter()
+            .filter_map(|row| marked.take(row.path()?))
+            .collect();
     }
 
     /// 次の選べる行を選ぶ。何も選んでいなければ先頭。末尾では止まる。
     pub fn select_next(&mut self) {
-        let start = self.selected.map_or(0, |ix| ix + 1);
-        if let Some(ix) = (start..self.rows.len()).find(|ix| self.rows[*ix].is_selectable()) {
-            self.selected = Some(ix);
+        if let Some(ix) = self.next_selectable() {
+            self.select(ix);
         }
+    }
+
+    fn next_selectable(&self) -> Option<usize> {
+        let start = self.selected.map_or(0, |ix| ix + 1);
+        (start..self.rows.len()).find(|ix| self.rows[*ix].is_selectable())
     }
 
     /// 前の選べる行を選ぶ。何も選んでいなければ末尾。先頭では止まる。
     pub fn select_previous(&mut self) {
-        let end = self.selected.unwrap_or(self.rows.len());
-        if let Some(ix) = (0..end).rev().find(|ix| self.rows[*ix].is_selectable()) {
-            self.selected = Some(ix);
+        if let Some(ix) = self.previous_selectable() {
+            self.select(ix);
         }
+    }
+
+    fn previous_selectable(&self) -> Option<usize> {
+        let end = self.selected.unwrap_or(self.rows.len());
+        (0..end).rev().find(|ix| self.rows[*ix].is_selectable())
     }
 
     /// 最初の行（ルート）を選ぶ。
@@ -161,7 +317,9 @@ impl VisibleRows {
 
     /// 最後の選べる行を選ぶ。
     pub fn select_last(&mut self) {
-        self.selected = self.rows.iter().rposition(Row::is_selectable);
+        if let Some(ix) = self.rows.iter().rposition(Row::is_selectable) {
+            self.select(ix);
+        }
     }
 
     /// 名前が `prefix` で始まる行を、`from` の行から下へ（末尾まで行ったら先頭から）探して選ぶ。
@@ -176,8 +334,8 @@ impl VisibleRows {
                 }
                 RowKind::Omitted { .. } | RowKind::Unreadable { .. } => false,
             });
-        if found.is_some() {
-            self.selected = found;
+        if let Some(ix) = found {
+            self.select(ix);
         }
     }
 
@@ -204,7 +362,8 @@ impl VisibleRows {
     }
 
     /// `ix` のディレクトリを折りたたみ、子孫の行を捨てる。
-    /// 捨てた行を選んでいたら、選択は `ix` に移る。
+    /// 捨てた行を選んでいたら、選択は `ix` に移る。複数を選んでいて中心の行を捨てたら、
+    /// `ix` だけを選ぶ（選んでいないディレクトリが、ほかの選択に混ざらないように）。
     pub fn collapse(&mut self, ix: usize) {
         let Some(Row {
             depth,
@@ -217,15 +376,12 @@ impl VisibleRows {
         let depth = *depth;
         let end = self.subtree_end(ix, depth);
         self.rows.drain(ix + 1..end);
-        self.selected = self.selected.map(|selected| {
-            if selected >= end {
-                selected - (end - ix - 1)
-            } else if selected > ix {
-                ix
-            } else {
-                selected
-            }
-        });
+        match self.selected {
+            Some(selected) if selected >= end => self.selected = Some(selected - (end - ix - 1)),
+            Some(selected) if selected > ix => self.select(ix),
+            _ => {}
+        }
+        self.forget_hidden();
     }
 
     /// `ix` のディレクトリが折りたたまれていれば展開し（読むべきパスを返す）、
@@ -243,7 +399,8 @@ impl VisibleRows {
     /// 開いているか読み込み中の `dir` の直下を、読んだ結果に合わせる。行が変わったら `true`。
     ///
     /// 読み直しなら、残っているサブディレクトリは開いたままにし、選択も同じパスに保つ。
-    /// 選んでいたパスが消えたら、同じ位置に来た行（なければ `dir`）を選ぶ。
+    /// 選んでいたパスが消えたら、同じ位置に来た行（なければ `dir`）を選ぶ。複数を選んでいて
+    /// ほかが残っていれば、その中から選ぶ。
     /// 読んでいる間に折りたたまれていたら、結果は捨てる。
     pub fn apply_listing(&mut self, dir: &Path, result: io::Result<Listing>) -> bool {
         let Some(ix) = self.position(dir) else {
@@ -293,6 +450,16 @@ impl VisibleRows {
             (Some(selected), None) if selected >= end => Some(selected - end + new_end),
             (selected, _) => selected,
         };
+        self.forget_hidden();
+        // 位置で選び直した行が、選んでいなかったものなら、残っている選択に混ぜない。
+        if let Some(ix) = self.selected
+            && !self.marked.is_empty()
+            && !self
+                .path_at(ix)
+                .is_some_and(|path| self.marked.contains(&path))
+        {
+            self.selected = self.marked_near(ix);
+        }
         true
     }
 
@@ -315,6 +482,7 @@ impl VisibleRows {
     /// 開いていれば最初の子を選ぶ。
     pub fn expand_or_descend(&mut self) -> Option<PathBuf> {
         let ix = self.selected?;
+        self.select(ix);
         match self.rows[ix].dir_state()? {
             DirState::Collapsed => self.expand(ix),
             DirState::Loading => None,
@@ -336,11 +504,12 @@ impl VisibleRows {
     /// そうでなければ親のディレクトリを選ぶ。
     pub fn collapse_or_ascend(&mut self) {
         let Some(ix) = self.selected else { return };
+        self.select(ix);
         match self.rows[ix].dir_state() {
             Some(DirState::Loading | DirState::Expanded) => self.collapse(ix),
             Some(DirState::Collapsed) | None => {
                 if let Some(parent) = self.parent(ix) {
-                    self.selected = Some(parent);
+                    self.select(parent);
                 }
             }
         }

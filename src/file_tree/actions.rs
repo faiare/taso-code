@@ -2,6 +2,7 @@
 //!
 //! キーと右クリックメニューのどちらからも、同じアクションとして届く。
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use gpui_kit::component::WindowExt as _;
@@ -12,9 +13,10 @@ use gpui_kit::{
     SharedString, Window, actions,
 };
 
-use super::rows::RowKind;
+use super::rows::{Row, RowKind};
+use super::undo::{Origin, Step};
 use super::{FileTree, FileTreeEvent};
-use crate::file_ops::{self, FileOperation, display_name};
+use crate::file_ops::{self, FileOperation, describe_paths, display_name};
 use crate::name_dialog::{self, NamePrompt};
 
 actions!(
@@ -28,6 +30,12 @@ actions!(
         Copy,
         Paste,
         MoveToTrash,
+        Undo,
+        Redo,
+        SelectAll,
+        ExtendPrevious,
+        ExtendNext,
+        SelectOnlyCurrent,
         CopyPath,
         CopyRelativePath,
         RevealInFileManager,
@@ -41,6 +49,12 @@ actions!(
 /// ツリーから書いたクリップボードの印。文字列としてはパスが入る。
 const CLIPBOARD_KEY: &str = "kanata-ide-file";
 
+/// 失敗の通知に並べる数。
+const MAX_FAILURES: usize = 5;
+
+/// 済んだ操作と、その結果のパス。
+type Done = Vec<(FileOperation, Option<PathBuf>)>;
+
 /// 貼り付けるもの。
 #[derive(Debug, PartialEq, Eq)]
 struct Clipped {
@@ -49,11 +63,11 @@ struct Clipped {
     cut: bool,
 }
 
-fn clip(path: &Path, cut: bool) -> ClipboardItem {
-    let text = path.to_string_lossy().into_owned();
+fn clip(paths: &[PathBuf], cut: bool) -> ClipboardItem {
+    let paths: Vec<_> = paths.iter().map(|path| path.to_string_lossy()).collect();
     ClipboardItem::new_string_with_json_metadata(
-        text,
-        serde_json::json!({ CLIPBOARD_KEY: path.to_string_lossy(), "cut": cut }),
+        paths.join("\n"),
+        serde_json::json!({ CLIPBOARD_KEY: paths, "cut": cut }),
     )
 }
 
@@ -67,8 +81,12 @@ fn clipped(item: &ClipboardItem) -> Option<Clipped> {
         }),
         ClipboardEntry::String(ClipboardString { metadata, .. }) => {
             let value: serde_json::Value = serde_json::from_str(metadata.as_ref()?).ok()?;
+            let paths = value.get(CLIPBOARD_KEY)?.as_array()?;
             Some(Clipped {
-                paths: vec![value.get(CLIPBOARD_KEY)?.as_str()?.into()],
+                paths: paths
+                    .iter()
+                    .map(|path| path.as_str().map(PathBuf::from))
+                    .collect::<Option<_>>()?,
                 cut: value.get("cut")?.as_bool()?,
             })
         }
@@ -84,19 +102,23 @@ pub(super) fn can_paste(cx: &gpui_kit::App) -> bool {
 // ダイアログは、開いたときにフォーカスのあった所へ、閉じるときに戻す。メニューから開くと、もう
 // 閉じたメニューに戻ってしまうので、開く前にツリーへフォーカスを移しておく。
 impl FileTree {
-    /// 選んでいるファイルかディレクトリ。プロジェクトのルートは除く。
-    fn selected_entry(&self) -> Option<PathBuf> {
-        self.selected_path()
-            .filter(|path| *path != self.root)
-            .map(Path::to_path_buf)
+    /// 選んでいるファイルとディレクトリ。プロジェクトのルートと、選んでいるディレクトリの中に
+    /// あるもの（一緒に動く）は除く。
+    pub(super) fn selected_entries(&self) -> Vec<PathBuf> {
+        outermost(
+            self.rows
+                .selected_rows()
+                .filter_map(Row::path)
+                .filter(|path| *path != self.root),
+        )
     }
 
-    /// 選んでいる行のパス。
+    /// 選択の中心の行のパス。
     pub(super) fn selected_path(&self) -> Option<&Path> {
         self.rows.row(self.rows.selected()?)?.path()
     }
 
-    /// 選んでいるディレクトリか、選んでいるファイルのあるディレクトリ。なければルート。
+    /// 選択の中心のディレクトリか、中心のファイルのあるディレクトリ。なければルート。
     fn selected_dir(&self) -> PathBuf {
         let kind = self
             .rows
@@ -112,59 +134,113 @@ impl FileTree {
         }
     }
 
-    /// 操作をバックグラウンドで行い、結果をツリーに反映する。失敗は通知に出す。
-    pub(super) fn perform(operation: FileOperation, window: &mut Window, cx: &mut Context<Self>) {
+    /// 利用者の操作をバックグラウンドで順に行い、結果をツリーに反映する。失敗は通知に出す。
+    pub(super) fn perform(
+        &mut self,
+        operations: Vec<FileOperation>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let label = FileOperation::label(&operations);
+        self.perform_as(Origin::User, label, operations, window, cx);
+    }
+
+    fn perform_as(
+        &mut self,
+        origin: Origin,
+        label: String,
+        operations: Vec<FileOperation>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if operations.is_empty() {
+            return;
+        }
+        self.operating += 1;
         cx.spawn_in(window, async move |this, cx| {
-            let result = cx
-                .background_spawn({
-                    let operation = operation.clone();
-                    async move { operation.run() }
-                })
+            let (done, failed) = cx
+                .background_spawn(async move { run_all(operations) })
                 .await;
-            this.update_in(cx, |this, window, cx| match result {
-                Ok(created) => this.finish(&operation, created, cx),
-                Err(error) => window.push_notification(
-                    Notification::error(error.to_string()).title(operation.failure_title()),
-                    cx,
-                ),
+            this.update_in(cx, |this, window, cx| {
+                this.operating -= 1;
+                if let Some((operation, error)) = failed.first() {
+                    let message = if failed.len() == 1 {
+                        error.clone()
+                    } else {
+                        summarize_failures(&failed)
+                    };
+                    window.push_notification(
+                        Notification::error(message).title(operation.failure_title()),
+                        cx,
+                    );
+                } else if let Some(what) = match origin {
+                    Origin::User => None,
+                    Origin::Undo => Some("取り消しました"),
+                    Origin::Redo => Some("やり直しました"),
+                } {
+                    window.push_notification(Notification::success(format!("{label}を{what}")), cx);
+                }
+                this.finish(origin, label, &done, cx);
             })
             .ok();
         })
         .detach();
     }
 
-    fn finish(
-        &mut self,
-        operation: &FileOperation,
-        created: Option<PathBuf>,
-        cx: &mut Context<Self>,
-    ) {
-        match operation {
-            FileOperation::Rename { from, to } => {
-                self.reload_around(from, cx);
-                // 切り取ったものを移し終えたら、次の貼り付けは移した先からのコピーにする。
-                let moved_cut = cx
-                    .read_from_clipboard()
-                    .and_then(|item| clipped(&item))
-                    .is_some_and(|clipped| clipped.cut && clipped.paths == [from.clone()]);
-                if moved_cut {
-                    cx.write_to_clipboard(clip(to, false));
-                }
-                cx.emit(FileTreeEvent::Renamed {
-                    from: from.clone(),
-                    to: to.clone(),
-                });
-            }
-            FileOperation::Trash(path) => {
-                self.reload_around(path, cx);
-                cx.emit(FileTreeEvent::Removed(path.clone()));
-            }
-            FileOperation::CreateFile(path) => cx.emit(FileTreeEvent::Open(path.clone())),
-            FileOperation::CreateDirectory(_) | FileOperation::CopyInto { .. } => {}
+    /// 済んだ操作 `done` をツリー・クリップボード・取り消しの記録に反映し、ほかに知らせる。
+    fn finish(&mut self, origin: Origin, label: String, done: &Done, cx: &mut Context<Self>) {
+        if done.is_empty() {
+            return;
         }
-        if let Some(created) = created {
-            self.reload_around(&created, cx);
-            self.reveal(created, cx);
+        let mut renamed = HashMap::new();
+        let mut shown = None;
+        for (operation, result) in done {
+            match operation {
+                FileOperation::Rename { from, to } => {
+                    self.reload_around(from, cx);
+                    renamed.insert(from.clone(), to.clone());
+                    cx.emit(FileTreeEvent::Renamed {
+                        from: from.clone(),
+                        to: to.clone(),
+                    });
+                }
+                FileOperation::Trash(path) => {
+                    self.reload_around(path, cx);
+                    cx.emit(FileTreeEvent::Removed(path.clone()));
+                    // 結果はゴミ箱の中なので、ツリーには出ない。
+                    continue;
+                }
+                FileOperation::CreateFile(path) => cx.emit(FileTreeEvent::Open(path.clone())),
+                FileOperation::CreateDirectory(_) | FileOperation::CopyInto { .. } => {}
+            }
+            if let Some(result) = result {
+                self.reload_around(result, cx);
+                shown = Some(result.clone());
+            }
+        }
+        if let Some(path) = shown {
+            self.reveal(path, cx);
+        }
+        update_clipboard(&renamed, cx);
+        self.undo.record(origin, Step::reversing(label, done));
+    }
+
+    pub(super) fn undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
+        self.step_history(Origin::Undo, window, cx);
+    }
+
+    pub(super) fn redo(&mut self, _: &Redo, window: &mut Window, cx: &mut Context<Self>) {
+        self.step_history(Origin::Redo, window, cx);
+    }
+
+    fn step_history(&mut self, origin: Origin, window: &mut Window, cx: &mut Context<Self>) {
+        // 済んでいない操作はまだ記録にないので、待たずに取り消すと 1 つ前のものを戻してしまう。
+        if self.operating > 0 {
+            return;
+        }
+        if let Some(step) = self.undo.take(origin) {
+            let label = step.label().to_owned();
+            self.perform_as(origin, label, step.operations().to_vec(), window, cx);
         }
     }
 
@@ -209,7 +285,7 @@ impl FileTree {
                 if name.ends_with('/') && matches!(operation, FileOperation::CreateFile(_)) {
                     return Err("ファイルの名前は「/」で終われません".into());
                 }
-                this.update(cx, |_, cx| Self::perform(operation, window, cx))
+                this.update(cx, |this, cx| this.perform(vec![operation], window, cx))
                     .ok();
                 Ok(())
             },
@@ -219,9 +295,11 @@ impl FileTree {
     }
 
     pub(super) fn rename(&mut self, _: &Rename, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(from) = self.selected_entry() else {
+        // 名前は 1 つずつしか決められない。
+        let [from] = &self.selected_entries()[..] else {
             return;
         };
+        let from = from.clone();
         let Some(dir) = from.parent().map(Path::to_path_buf) else {
             return;
         };
@@ -247,8 +325,8 @@ impl FileTree {
                 let to = file_ops::check_name(&dir, name, false, Some(&from))?;
                 if to != from {
                     let from = from.clone();
-                    this.update(cx, |_, cx| {
-                        Self::perform(FileOperation::Rename { from, to }, window, cx);
+                    this.update(cx, |this, cx| {
+                        this.perform(vec![FileOperation::Rename { from, to }], window, cx);
                     })
                     .ok();
                 }
@@ -260,22 +338,29 @@ impl FileTree {
     }
 
     pub(super) fn duplicate(&mut self, _: &Duplicate, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(from) = self.selected_entry()
-            && let Some(into) = from.parent().map(Path::to_path_buf)
-        {
-            Self::perform(FileOperation::CopyInto { from, into }, window, cx);
-        }
+        let operations = self
+            .selected_entries()
+            .into_iter()
+            .filter_map(|from| {
+                let into = from.parent()?.to_path_buf();
+                Some(FileOperation::CopyInto { from, into })
+            })
+            .collect();
+        self.perform(operations, window, cx);
     }
 
     pub(super) fn cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(path) = self.selected_entry() {
-            cx.write_to_clipboard(clip(&path, true));
-        }
+        self.write_selected(true, cx);
     }
 
     pub(super) fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(path) = self.selected_entry() {
-            cx.write_to_clipboard(clip(&path, false));
+        self.write_selected(false, cx);
+    }
+
+    fn write_selected(&self, cut: bool, cx: &mut Context<Self>) {
+        let paths = self.selected_entries();
+        if !paths.is_empty() {
+            cx.write_to_clipboard(clip(&paths, cut));
         }
     }
 
@@ -284,19 +369,19 @@ impl FileTree {
         else {
             return;
         };
-        let target = self.selected_dir();
-        for from in paths {
-            // コピーしたディレクトリを選んだまま貼り付けたら、その隣に置く。
-            let into = match from.parent() {
-                Some(parent) if from == target => parent.to_path_buf(),
-                _ => target.clone(),
-            };
-            if !cut {
-                Self::perform(FileOperation::CopyInto { from, into }, window, cx);
-            } else if let Some(to) = moved_path(&from, &into) {
-                Self::perform(FileOperation::Rename { from, to }, window, cx);
-            }
+        // コピーしたディレクトリを選んだまま貼り付けたら、その隣に置く。
+        let mut into = self.selected_dir();
+        if paths.contains(&into)
+            && let Some(parent) = into.parent()
+        {
+            into = parent.to_path_buf();
         }
+        let operations = if cut {
+            moves(&paths, &into)
+        } else {
+            copies(&paths, &into)
+        };
+        self.perform(operations, window, cx);
     }
 
     pub(super) fn move_to_trash(
@@ -305,49 +390,69 @@ impl FileTree {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(path) = self.selected_entry() else {
+        let paths = self.selected_entries();
+        if paths.is_empty() {
             return;
-        };
+        }
         self.focus_handle.focus(window, cx);
-        let description = if path.is_dir() {
-            "中のファイルもすべて移します。ゴミ箱から元に戻せます。"
+        let description = if paths.iter().any(|path| path.is_dir()) {
+            "ディレクトリは、中のファイルもすべて移します。ゴミ箱から元に戻せます。"
         } else {
             "ゴミ箱から元に戻せます。"
         };
         Self::confirm(
-            format!("「{}」をゴミ箱に移しますか？", display_name(&path)),
+            format!("{}をゴミ箱に移しますか？", describe_paths(&paths)),
             description,
             "ゴミ箱に移す",
             ButtonVariant::Danger,
-            FileOperation::Trash(path),
+            paths.into_iter().map(FileOperation::Trash).collect(),
             window,
             cx,
         );
     }
 
-    /// ドラッグした `from` を `into` に移す。誤って動かしやすいので、確かめてから行う。
+    /// ドラッグした行を動かすときに、一緒に動かすもの。選んでいる行なら、選んでいるすべて。
+    pub(super) fn dragged_entries(&self, path: &Path) -> Vec<PathBuf> {
+        let selected = self
+            .rows
+            .position(path)
+            .is_some_and(|ix| self.rows.is_selected(ix));
+        if selected {
+            self.selected_entries()
+        } else {
+            vec![path.to_path_buf()]
+        }
+    }
+
+    /// ドラッグした `path` の行を `into` に移す。誤って動かしやすいので、確かめてから行う。
     pub(super) fn drop_entry(
-        from: &Path,
+        &self,
+        path: &Path,
         into: &Path,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(to) = moved_path(from, into) else {
+        let operations = moves(&self.dragged_entries(path), into);
+        let moved: Vec<&Path> = operations
+            .iter()
+            .filter_map(|operation| match operation {
+                FileOperation::Rename { from, .. } => Some(from.as_path()),
+                _ => None,
+            })
+            .collect();
+        if moved.is_empty() {
             return;
-        };
+        }
         Self::confirm(
             format!(
-                "「{}」を「{}」に移しますか？",
-                display_name(from),
+                "{}を「{}」に移しますか？",
+                describe_paths(&moved),
                 display_name(into)
             ),
             "ファイルの中の参照（import など）は書き換えません。",
             "移動",
             ButtonVariant::Primary,
-            FileOperation::Rename {
-                from: from.to_path_buf(),
-                to,
-            },
+            operations,
             window,
             cx,
         );
@@ -355,18 +460,13 @@ impl FileTree {
 
     /// ほかのアプリからドラッグしたファイルを、`into` にコピーする。
     pub(super) fn drop_external(
+        &mut self,
         paths: &ExternalPaths,
         into: &Path,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        for from in paths.paths() {
-            let operation = FileOperation::CopyInto {
-                from: from.clone(),
-                into: into.to_path_buf(),
-            };
-            Self::perform(operation, window, cx);
-        }
+        self.perform(copies(paths.paths(), into), window, cx);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -375,7 +475,7 @@ impl FileTree {
         description: &'static str,
         ok_label: &'static str,
         variant: ButtonVariant,
-        operation: FileOperation,
+        operations: Vec<FileOperation>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -383,7 +483,7 @@ impl FileTree {
         let this = cx.entity().downgrade();
         window.open_alert_dialog(cx, move |alert, _, _| {
             let this = this.clone();
-            let operation = operation.clone();
+            let operations = operations.clone();
             alert
                 .title(title.clone())
                 .description(description)
@@ -392,19 +492,51 @@ impl FileTree {
                 .ok_variant(variant)
                 .cancel_text("キャンセル")
                 .on_ok(move |_, window, cx| {
-                    let operation = operation.clone();
-                    this.update(cx, |_, cx| Self::perform(operation, window, cx))
+                    let operations = operations.clone();
+                    this.update(cx, |this, cx| this.perform(operations, window, cx))
                         .ok();
                     true
                 })
         });
     }
 
-    pub(super) fn copy_path(&mut self, _: &CopyPath, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(path) = self.selected_path() {
-            let text = path.to_string_lossy().into_owned();
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+    pub(super) fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        self.rows.select_all();
+        cx.notify();
+    }
+
+    pub(super) fn extend_previous(
+        &mut self,
+        _: &ExtendPrevious,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.rows.extend_previous();
+        self.reveal_selected(cx);
+    }
+
+    pub(super) fn extend_next(&mut self, _: &ExtendNext, _: &mut Window, cx: &mut Context<Self>) {
+        self.rows.extend_next();
+        self.reveal_selected(cx);
+    }
+
+    /// 複数の選択をやめる。1 つなら、Esc をほかに譲る。
+    pub(super) fn select_only_current(
+        &mut self,
+        _: &SelectOnlyCurrent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.rows.has_multiple_selected() {
+            self.rows.select_only_current();
+            cx.notify();
+        } else {
+            cx.propagate();
         }
+    }
+
+    pub(super) fn copy_path(&mut self, _: &CopyPath, _: &mut Window, cx: &mut Context<Self>) {
+        self.copy_paths(|path| Some(path), cx);
     }
 
     pub(super) fn copy_relative_path(
@@ -413,12 +545,26 @@ impl FileTree {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(relative) = self
-            .selected_entry()
-            .and_then(|path| path.strip_prefix(&self.root).ok().map(Path::to_path_buf))
-        {
-            let text = relative.to_string_lossy().into_owned();
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        let root = self.root.clone();
+        self.copy_paths(
+            |path| {
+                path.strip_prefix(&root)
+                    .ok()
+                    .filter(|path| !path.as_os_str().is_empty())
+            },
+            cx,
+        );
+    }
+
+    /// 選んでいる行のパスを、1 行に 1 つずつの文字列でコピーする。
+    fn copy_paths(&self, form: impl Fn(&Path) -> Option<&Path>, cx: &mut Context<Self>) {
+        let paths: Vec<_> = self
+            .rows
+            .selected_rows()
+            .filter_map(|row| Some(form(row.path()?)?.to_string_lossy()))
+            .collect();
+        if !paths.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(paths.join("\n")));
         }
     }
 
@@ -468,6 +614,94 @@ impl FileTree {
     ) {
         self.collapse_all(cx);
     }
+}
+
+/// 順に行い、済んだものと、失敗したもの（と理由）に分ける。1 つが失敗しても残りは続ける。
+fn run_all(operations: Vec<FileOperation>) -> (Done, Vec<(FileOperation, String)>) {
+    let mut done = Vec::new();
+    let mut failed = Vec::new();
+    for operation in operations {
+        match operation.run() {
+            Ok(result) => done.push((operation, result)),
+            Err(error) => failed.push((operation, error.to_string())),
+        }
+    }
+    (done, failed)
+}
+
+fn summarize_failures(failed: &[(FileOperation, String)]) -> String {
+    let mut lines: Vec<String> = failed
+        .iter()
+        .take(MAX_FAILURES)
+        .map(|(operation, error)| format!("{}: {error}", operation.failure_title()))
+        .collect();
+    if failed.len() > MAX_FAILURES {
+        lines.push(format!("ほか {} 件", failed.len() - MAX_FAILURES));
+    }
+    lines.join("\n")
+}
+
+/// クリップボードにあるファイルを移したら、次の貼り付けは移した先からのコピーにする。
+/// 切り取ったうちの一部だけを移せたなら、残りを切り取ったままにする。
+fn update_clipboard(renamed: &HashMap<PathBuf, PathBuf>, cx: &mut gpui_kit::App) {
+    if renamed.is_empty() {
+        return;
+    }
+    let Some(Clipped { paths, cut }) = cx.read_from_clipboard().and_then(|item| clipped(&item))
+    else {
+        return;
+    };
+    let (moved, left): (Vec<_>, Vec<_>) = paths
+        .iter()
+        .cloned()
+        .partition(|path| renamed.contains_key(path));
+    if moved.is_empty() {
+        return;
+    }
+    let item = if cut && !left.is_empty() {
+        clip(&left, true)
+    } else {
+        let paths: Vec<PathBuf> = paths
+            .into_iter()
+            .map(|path| renamed.get(&path).cloned().unwrap_or(path))
+            .collect();
+        clip(&paths, false)
+    };
+    cx.write_to_clipboard(item);
+}
+
+/// `paths` のうち、ほかの `paths` の中にないもの。
+fn outermost<'a>(paths: impl Iterator<Item = &'a Path>) -> Vec<PathBuf> {
+    let paths: Vec<&Path> = paths.collect();
+    let all: HashSet<&Path> = paths.iter().copied().collect();
+    paths
+        .into_iter()
+        .filter(|path| !path.ancestors().skip(1).any(|dir| all.contains(dir)))
+        .map(Path::to_path_buf)
+        .collect()
+}
+
+fn copies(paths: &[PathBuf], into: &Path) -> Vec<FileOperation> {
+    paths
+        .iter()
+        .map(|from| FileOperation::CopyInto {
+            from: from.clone(),
+            into: into.to_path_buf(),
+        })
+        .collect()
+}
+
+/// `paths` を `into` の中に移す操作。すでにそこにあるものは除く。
+fn moves(paths: &[PathBuf], into: &Path) -> Vec<FileOperation> {
+    paths
+        .iter()
+        .filter_map(|from| {
+            Some(FileOperation::Rename {
+                from: from.clone(),
+                to: moved_path(from, into)?,
+            })
+        })
+        .collect()
 }
 
 /// `from` を `into` の中に移した後のパス。すでにそこにあれば `None`。

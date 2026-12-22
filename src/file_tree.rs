@@ -10,6 +10,7 @@ mod listing;
 mod menu;
 mod rows;
 mod status_color;
+mod undo;
 
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
@@ -19,25 +20,31 @@ use std::time::{Duration, Instant};
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::menu::ContextMenuExt as _;
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex};
 use gpui_kit::{
-    App, AppContext as _, Context, ElementId, Entity, EventEmitter, ExternalPaths, FocusHandle,
-    Focusable, InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent, MouseButton,
-    MouseDownEvent, ParentElement as _, Render, Role, ScrollStrategy, SharedString,
-    StatefulInteractiveElement, Styled as _, Subscription, UniformListScrollHandle, Window,
-    actions, div, prelude::FluentBuilder as _, px, uniform_list,
+    App, AppContext as _, ClickEvent, Context, ElementId, Entity, EventEmitter, ExternalPaths,
+    FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent,
+    Modifiers, MouseButton, MouseDownEvent, ParentElement as _, Render, Role, ScrollStrategy,
+    SharedString, StatefulInteractiveElement, Styled as _, Subscription, UniformListScrollHandle,
+    Window, actions, div, prelude::FluentBuilder as _, px, uniform_list,
 };
 
+use crate::file_ops::describe_paths;
 use crate::file_watcher::FileChanges;
-use crate::git::{Comparison, PathStatus};
+use crate::git::{Comparison, HistoryTarget, PathStatus};
 use crate::git_state::GitState;
-use actions::{Copy, CopyPath, Cut, Duplicate, MoveToTrash, NewFile, Paste, Rename};
+use actions::{
+    Copy, CopyPath, Cut, Duplicate, ExtendNext, ExtendPrevious, MoveToTrash, NewFile, Paste, Redo,
+    Rename, SelectAll, SelectOnlyCurrent, Undo,
+};
 use file_icon::{directory_icon, file_icon};
 use listing::read_listing;
 use rows::{DirState, Row, RowKind, VisibleRows};
 use status_color::status_color;
+use undo::UndoHistory;
 
 actions!(
     file_tree,
@@ -56,6 +63,9 @@ const CONTEXT: &str = "FileTree";
 
 /// 1 つのディレクトリの直下から読むエントリの上限。超えた分は件数だけを出す。
 const ENTRY_LIMIT: usize = 5_000;
+
+/// 一度に開けるファイルの数。
+const MAX_OPEN: usize = 20;
 
 /// 名前を続けて打っているとみなす間隔。
 const TYPE_AHEAD: Duration = Duration::from_secs(1);
@@ -79,6 +89,9 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("right", ExpandOrDescend, Some(CONTEXT)),
         KeyBinding::new("left", CollapseOrAscend, Some(CONTEXT)),
         KeyBinding::new("enter", ToggleSelected, Some(CONTEXT)),
+        KeyBinding::new("shift-up", ExtendPrevious, Some(CONTEXT)),
+        KeyBinding::new("shift-down", ExtendNext, Some(CONTEXT)),
+        KeyBinding::new("escape", SelectOnlyCurrent, Some(CONTEXT)),
         KeyBinding::new("home", SelectFirst, Some(CONTEXT)),
         KeyBinding::new("end", SelectLast, Some(CONTEXT)),
         // JetBrains 系 IDE と同じキー。
@@ -92,6 +105,13 @@ pub fn init(cx: &mut App) {
         KeyBinding::new(secondary("cmd-c", "ctrl-c"), Copy, Some(CONTEXT)),
         KeyBinding::new(secondary("cmd-v", "ctrl-v"), Paste, Some(CONTEXT)),
         KeyBinding::new(secondary("cmd-d", "ctrl-d"), Duplicate, Some(CONTEXT)),
+        KeyBinding::new(secondary("cmd-a", "ctrl-a"), SelectAll, Some(CONTEXT)),
+        KeyBinding::new(secondary("cmd-z", "ctrl-z"), Undo, Some(CONTEXT)),
+        KeyBinding::new(
+            secondary("cmd-shift-z", "ctrl-shift-z"),
+            Redo,
+            Some(CONTEXT),
+        ),
         KeyBinding::new(
             secondary("cmd-shift-c", "ctrl-shift-c"),
             CopyPath,
@@ -114,6 +134,8 @@ pub enum FileTreeEvent {
     OpenTerminal(PathBuf),
     /// ファイルの新旧の比較を開く。
     Compare(Comparison),
+    /// ファイルかディレクトリの、コミットの履歴を出す。
+    ShowHistory(HistoryTarget),
 }
 
 impl EventEmitter<FileTreeEvent> for FileTree {}
@@ -129,6 +151,11 @@ pub struct FileTree {
     typed: (String, Instant),
     /// 信頼した Git のリポジトリでだけ持つ。行に状態を出す。
     git: Option<GitLink>,
+    undo: UndoHistory,
+    /// まだ終わっていないファイル操作の数。
+    operating: usize,
+    /// いま届いている右クリックを、行が受け取ったか。
+    right_clicked_row: bool,
     focus_handle: FocusHandle,
     scroll_handle: UniformListScrollHandle,
 }
@@ -156,19 +183,27 @@ impl FileTree {
         };
         // ルートは動かせない。
         let item = item.when(row.depth() > 0, |item| {
-            item.on_drag(DraggedEntry { path, name }, |dragged, _, _, cx| {
-                cx.new(|_| dragged.clone())
+            let tree = cx.entity();
+            item.on_drag(DraggedEntry { path, name }, move |dragged, _, _, cx| {
+                let entries = tree.read(cx).dragged_entries(&dragged.path);
+                let mut dragged = dragged.clone();
+                if entries.len() > 1 {
+                    dragged.name = describe_paths(&entries).into();
+                }
+                cx.new(|_| dragged)
             })
         });
         let Some(into) = into else { return item };
         let external_into = into.clone();
         item.drag_over::<DraggedEntry>(|style, _, _, cx| style.bg(cx.theme().drop_target))
             .drag_over::<ExternalPaths>(|style, _, _, cx| style.bg(cx.theme().drop_target))
-            .on_drop(cx.listener(move |_, dragged: &DraggedEntry, window, cx| {
-                Self::drop_entry(&dragged.path, &into, window, cx);
-            }))
-            .on_drop(cx.listener(move |_, paths: &ExternalPaths, window, cx| {
-                Self::drop_external(paths, &external_into, window, cx);
+            .on_drop(
+                cx.listener(move |this, dragged: &DraggedEntry, window, cx| {
+                    this.drop_entry(&dragged.path, &into, window, cx);
+                }),
+            )
+            .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
+                this.drop_external(paths, &external_into, window, cx);
             }))
     }
 
@@ -183,6 +218,9 @@ impl FileTree {
             revealing: None,
             typed: (String::new(), Instant::now()),
             git: None,
+            undo: UndoHistory::default(),
+            operating: 0,
+            right_clicked_row: false,
             focus_handle: cx.focus_handle(),
             scroll_handle: UniformListScrollHandle::default(),
         };
@@ -338,10 +376,15 @@ impl FileTree {
         cx.stop_propagation();
     }
 
-    /// 右クリックした行を選び、フォーカスを受け取る。メニューは選んでいる行に効く。
+    /// 右クリックした行を選び、フォーカスを受け取る。メニューは選んでいる行に効くので、
+    /// 選んでいる行の上なら、複数の選択もそのまま残す。
     fn right_click(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_handle.focus(window, cx);
-        self.rows.select(ix);
+        if self.rows.is_selected(ix) {
+            self.rows.focus_selected(ix);
+        } else {
+            self.rows.select(ix);
+        }
         cx.notify();
     }
 
@@ -362,10 +405,25 @@ impl FileTree {
             .collect()
     }
 
-    fn click_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+    /// 修飾キーがなければ、選んで開く。⇧ なら範囲で、⌘（Ctrl）なら 1 つずつ、選択に足すだけ。
+    fn click_row(
+        &mut self,
+        ix: usize,
+        modifiers: Modifiers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.focus_handle.focus(window, cx);
-        self.rows.select(ix);
-        self.toggle_or_open(ix, cx);
+        if modifiers.shift {
+            self.rows.extend_to(ix);
+            cx.notify();
+        } else if modifiers.secondary(cx) {
+            self.rows.toggle_selected(ix);
+            cx.notify();
+        } else {
+            self.rows.select(ix);
+            self.toggle_or_open(ix, cx);
+        }
     }
 
     /// ディレクトリなら開閉し、ファイルなら開くよう知らせる。
@@ -410,11 +468,34 @@ impl FileTree {
         self.reveal_selected(cx);
     }
 
-    fn toggle_selected(&mut self, _: &ToggleSelected, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(ix) = self.rows.selected() else {
+    fn toggle_selected(&mut self, _: &ToggleSelected, window: &mut Window, cx: &mut Context<Self>) {
+        if self.rows.has_multiple_selected() {
+            self.open_selected_files(window, cx);
+        } else if let Some(ix) = self.rows.selected() {
+            self.toggle_or_open(ix, cx);
+        }
+    }
+
+    /// 選んでいるファイルをすべて開く。多すぎるときは、選び間違いとみなして開かない。
+    fn open_selected_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let files: Vec<PathBuf> = self
+            .rows
+            .selected_rows()
+            .filter_map(|row| match row.kind() {
+                RowKind::File { path, .. } => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+        if files.len() > MAX_OPEN {
+            window.push_notification(
+                Notification::warning(format!("一度に開けるのは {MAX_OPEN} 個までです")),
+                cx,
+            );
             return;
-        };
-        self.toggle_or_open(ix, cx);
+        }
+        for file in files {
+            cx.emit(FileTreeEvent::Open(file));
+        }
     }
 
     fn reveal_selected(&mut self, cx: &mut Context<Self>) {
@@ -434,7 +515,7 @@ impl FileTree {
     fn render_row(&self, ix: usize, row: &Row, cx: &mut Context<Self>) -> ListItem {
         let muted = cx.theme().muted_foreground;
         let (id, expanded, icon, label) = describe(row);
-        let selected = self.rows.selected() == Some(ix);
+        let selected = self.rows.is_selected(ix);
         // プロジェクト全体の状態は、ルートの行に付けても情報にならない。
         let status = row
             .path()
@@ -509,10 +590,13 @@ impl FileTree {
                     )
                     .children(badge),
             )
-            .on_click(cx.listener(move |this, _, window, cx| this.click_row(ix, window, cx)))
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                this.click_row(ix, event.modifiers(), window, cx);
+            }))
             // メニューは押したときに開くので、それより先に（キャプチャで）選んでおく。
             .capture_any_mouse_down(cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                 if event.button == MouseButton::Right {
+                    this.right_clicked_row = true;
                     this.right_click(ix, window, cx);
                 }
             }));
@@ -608,6 +692,12 @@ impl Render for FileTree {
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::move_to_trash))
+            .on_action(cx.listener(Self::undo))
+            .on_action(cx.listener(Self::redo))
+            .on_action(cx.listener(Self::select_all))
+            .on_action(cx.listener(Self::extend_previous))
+            .on_action(cx.listener(Self::extend_next))
+            .on_action(cx.listener(Self::select_only_current))
             .on_action(cx.listener(Self::copy_path))
             .on_action(cx.listener(Self::copy_relative_path))
             .on_action(cx.listener(Self::reveal_in_file_manager))
@@ -616,12 +706,15 @@ impl Render for FileTree {
             .on_action(cx.listener(Self::reload_action))
             .on_action(cx.listener(Self::collapse_all_action))
             .on_key_down(cx.listener(Self::key_down))
-            // 行のない所を右クリックしたら、ルートのメニューを出す。行の上なら、行が選び直す。
-            .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                if event.button == MouseButton::Right {
-                    this.right_click(0, window, cx);
-                }
-            }))
+            // 行のない所を右クリックしたら、ルートのメニューを出す。
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, window, cx| {
+                    if !std::mem::take(&mut this.right_clicked_row) {
+                        this.right_click(0, window, cx);
+                    }
+                }),
+            )
             .child(
                 uniform_list(
                     "file-tree-rows",
@@ -1175,6 +1268,7 @@ mod tests {
                     FileTreeEvent::Removed(path) => ("removed", path.clone()),
                     FileTreeEvent::OpenTerminal(path) => ("terminal", path.clone()),
                     FileTreeEvent::Compare(_) => ("compare", PathBuf::new()),
+                    FileTreeEvent::ShowHistory(target) => ("history", target.path().into()),
                 });
             })
             .detach();

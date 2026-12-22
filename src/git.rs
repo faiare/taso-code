@@ -21,7 +21,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 pub use comparison::{Comparison, Revisions};
-pub use log::{ChangeKind, ChangedFile, Commit, CommitDetails, relative_time};
+pub use log::{
+    ChangeKind, ChangedFile, Commit, CommitDetails, HistoryTarget, PathHistory, relative_time,
+};
 pub use operation::{Operation, ResetMode, short_rev};
 pub use refs::{Head, Ref, RefKind};
 pub use status::WorkingChanges;
@@ -309,6 +311,35 @@ impl Repository {
         };
         details.set_changes(log::parse_name_status(&changes));
         Ok(details)
+    }
+
+    /// 今のブランチで `target` を変えたコミットを、新しい方から `limit` 件読む。ファイルなら、
+    /// 名前を変える前までさかのぼる。
+    pub fn path_history(&self, target: &HistoryTarget, limit: usize) -> Result<PathHistory> {
+        // コミットがまだなければ、読む履歴もない。
+        if self.head()?.oid().is_none() {
+            return Ok(PathHistory::default());
+        }
+        // 1 件多く読んで、上限の先にまだあるかを知る。
+        let count = format!("--max-count={}", limit + 1);
+        let mut args = vec![
+            // パスに含まれる `*` などを、パターンとして読ませない。
+            "--literal-pathspecs",
+            "log",
+            "-z",
+            "--name-status",
+            "--no-ext-diff",
+            "--diff-merges=first-parent",
+            &count,
+            log::HISTORY_FORMAT,
+            DATE_FORMAT,
+        ];
+        // `--follow` は、1 つのファイルにしか使えない。
+        if !target.is_dir() {
+            args.push("--follow");
+        }
+        args.extend(["HEAD", "--", target.path()]);
+        Ok(PathHistory::parse(&self.run(args)?, limit))
     }
 
     /// `comparison` のパッチ。違いがなければ空。
@@ -1262,7 +1293,7 @@ mod tests {
         let repo = Repository::discover(dir.path()).unwrap();
 
         repo.run_operation(&Operation::Stage {
-            path: "a*.txt".into(),
+            paths: vec!["a*.txt".into()],
         })
         .unwrap();
         assert_eq!(
@@ -1332,8 +1363,10 @@ mod tests {
         write(dir.path(), "README.md", "outside\n");
         let repo = Repository::discover(dir.path()).unwrap();
 
-        repo.run_operation(&Operation::Discard { path: "d".into() })
-            .unwrap();
+        repo.run_operation(&Operation::Discard {
+            paths: vec!["d".into()],
+        })
+        .unwrap();
 
         let read = |file: &str| std::fs::read_to_string(dir.path().join(file)).unwrap();
         assert_eq!(read("d/a.txt"), "staged\n");

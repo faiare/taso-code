@@ -7,7 +7,10 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::{App, ClipboardItem, Context, Entity, Window};
 
-use crate::git::{Comparison, Operation, Ref, RefKind, ResetMode, Revisions, Snapshot, Stage};
+use crate::file_ops::describe_paths;
+use crate::git::{
+    Comparison, Operation, Ref, RefKind, ResetMode, Revisions, Snapshot, Stage, WorkingChanges,
+};
 use crate::git_dialogs;
 use crate::git_state::GitState;
 
@@ -389,88 +392,133 @@ pub fn commit_menu(
     menu
 }
 
-/// ファイルツリーの右クリックメニューに足す、`path`（リポジトリの最上位からの相対パス）の操作。
-/// 変更がなければ何も足さない。`compare` は、選んだ比較を開く。
+/// ファイルツリーの右クリックメニューに足す、`paths`（リポジトリの最上位からの相対パスと、
+/// ディレクトリか）の操作。変更のないものと無視しているものは対象にしない。
+/// `compare` は、選んだ比較を開く。
 pub fn file_items(
     menu: PopupMenu,
     state: &Entity<GitState>,
-    path: &str,
-    is_dir: bool,
+    paths: &[(String, bool)],
     compare: impl Fn(Comparison, &mut App) + Clone + 'static,
     cx: &App,
 ) -> PopupMenu {
     let target = Target::new(state, cx);
     let loaded = state.read(cx).loaded().clone();
-    let Some(status) = loaded.tree_status().get(path) else {
-        return menu;
-    };
-    let progress = status.stage();
-    if progress == Stage::Ignored {
-        return menu;
-    }
     let changes = loaded.snapshot().changes();
-    let (staged, unstaged) = (changes.staged_file(path), changes.unstaged_file(path));
+    let targets: Vec<(&(String, bool), Stage)> = paths
+        .iter()
+        .filter_map(|entry| Some((entry, loaded.tree_status().get(&entry.0)?.stage())))
+        .filter(|(_, stage)| *stage != Stage::Ignored)
+        .collect();
+    let paths_in = |stages: &[Stage]| -> Vec<String> {
+        targets
+            .iter()
+            .filter(|(_, stage)| stages.contains(stage))
+            .map(|((path, _), _)| path.clone())
+            .collect()
+    };
     let mut menu = menu;
-    for (label, revisions, file) in [
-        ("作業ツリーの変更を比較", Revisions::Unstaged, unstaged),
-        ("ステージ済みの変更を比較", Revisions::Staged, staged),
-    ] {
-        if let Some(file) = file {
-            let comparison = Comparison::new(revisions, file.clone());
-            let compare = compare.clone();
-            menu = menu.item(
-                PopupMenuItem::new(label).on_click(move |_, _, cx| compare(comparison.clone(), cx)),
-            );
+    if let [(path, _)] = paths {
+        for (label, revisions, file) in [
+            (
+                "作業ツリーの変更を比較",
+                Revisions::Unstaged,
+                changes.unstaged_file(path),
+            ),
+            (
+                "ステージ済みの変更を比較",
+                Revisions::Staged,
+                changes.staged_file(path),
+            ),
+        ] {
+            if let Some(file) = file {
+                let comparison = Comparison::new(revisions, file.clone());
+                let compare = compare.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(label)
+                        .on_click(move |_, _, cx| compare(comparison.clone(), cx)),
+                );
+            }
         }
     }
-    if progress != Stage::Staged {
-        let label = if progress == Stage::Conflicted {
+    let conflicted = paths_in(&[Stage::Conflicted]);
+    let stageable = paths_in(&[
+        Stage::Partial,
+        Stage::Unstaged,
+        Stage::Untracked,
+        Stage::Conflicted,
+    ]);
+    if !stageable.is_empty() {
+        let label = if conflicted.is_empty() {
+            "ステージ"
+        } else if conflicted.len() == stageable.len() {
             "解決済みとしてステージ"
         } else {
-            "ステージ"
+            "ステージ（競合は解決済みにする）"
         };
-        let path = path.to_owned();
-        menu = menu.item(target.run(label, Operation::Stage { path }));
+        menu = menu.item(target.run(label, Operation::Stage { paths: stageable }));
     }
-    if matches!(progress, Stage::Staged | Stage::Partial) {
-        let mut paths = vec![path.to_owned()];
-        // 名前の変更は、元のパスの削除も一緒に取り消す。ディレクトリなら、中のファイルの分も。
-        let inside = format!("{path}/");
-        paths.extend(
-            changes
-                .staged()
-                .iter()
-                .filter(|file| file.path() == path || file.path().starts_with(&inside))
-                .filter_map(|file| file.old_path().map(str::to_owned)),
-        );
+    let staged = paths_in(&[Stage::Staged, Stage::Partial]);
+    if !staged.is_empty() {
+        let paths = with_old_paths(staged, changes);
         menu = menu.item(target.run("アンステージ", Operation::Unstage { paths }));
     }
-    if matches!(progress, Stage::Unstaged | Stage::Partial) {
-        let path = path.to_owned();
-        menu = menu.item(
-            target
-                .open("変更を破棄…", move |state, window, cx| {
-                    git_dialogs::confirm(
-                        state,
-                        format!("「{path}」の変更を破棄しますか？"),
-                        "ステージしていない変更は失われ、元に戻せません。ステージ済みの変更と、\
-                         追跡していないファイルは残ります。",
-                        "破棄",
-                        Operation::Discard { path: path.clone() },
-                        window,
-                        cx,
-                    );
-                })
-                .danger(),
-        );
+    let discardable = paths_in(&[Stage::Unstaged, Stage::Partial]);
+    if !discardable.is_empty() {
+        menu = menu.item(discard_item(&target, discardable));
     }
-    if progress == Stage::Untracked {
-        let path = path.to_owned();
+    let untracked: Vec<(String, bool)> = targets
+        .iter()
+        .filter(|(_, stage)| *stage == Stage::Untracked)
+        .map(|(entry, _)| (*entry).clone())
+        .collect();
+    if !untracked.is_empty() {
         menu = menu.item(target.open(".gitignore に追加", move |state, _, cx| {
-            state.update(cx, |state, cx| state.ignore(path.clone(), is_dir, cx));
+            state.update(cx, |state, cx| state.ignore(untracked.clone(), cx));
         }));
     }
     menu
+}
+
+/// 名前の変更は、元のパスの削除も一緒に取り消す。ディレクトリなら、中のファイルの分も。
+fn with_old_paths(mut paths: Vec<String>, changes: &WorkingChanges) -> Vec<String> {
+    let old: Vec<String> = changes
+        .staged()
+        .iter()
+        .filter(|file| {
+            paths.iter().any(|path| {
+                file.path()
+                    .strip_prefix(path.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
+        })
+        .filter_map(|file| file.old_path().map(str::to_owned))
+        .collect();
+    paths.extend(old);
+    paths
+}
+
+fn discard_item(target: &Target, paths: Vec<String>) -> PopupMenuItem {
+    target
+        .open("変更を破棄…", move |state, window, cx| {
+            git_dialogs::confirm(
+                state,
+                match &paths[..] {
+                    // 元に戻せないので、同じ名前のファイルと取り違えないようにパスで出す。
+                    [path] => format!("「{path}」の変更を破棄しますか？"),
+                    _ => format!("{}の変更を破棄しますか？", describe_paths(&paths)),
+                },
+                "ステージしていない変更は失われ、元に戻せません。ステージ済みの変更と、\
+                 追跡していないファイルは残ります。",
+                "破棄",
+                Operation::Discard {
+                    paths: paths.clone(),
+                },
+                window,
+                cx,
+            );
+        })
+        .danger()
 }
 
 #[cfg(test)]

@@ -1,15 +1,17 @@
 //! ファイルツリーの右クリックメニュー。選んでいる行に効く。
 
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
-use gpui_kit::{Action, Context, Entity, Window};
+use gpui_kit::{Action, App, Context, Entity, Window};
 
 use super::actions::{
     CollapseAll, Copy, CopyPath, CopyRelativePath, Cut, Duplicate, MoveToTrash, NewDirectory,
-    NewFile, OpenInTerminal, OpenWithSystem, Paste, Reload, Rename, RevealInFileManager, can_paste,
+    NewFile, OpenInTerminal, OpenWithSystem, Paste, Reload, Rename, RevealInFileManager, Undo,
+    can_paste,
 };
 use super::{FileTree, FileTreeEvent, ToggleSelected};
-use crate::git::Stage;
+use crate::git::{ChangedFile, HistoryTarget, PathStatus, Stage};
 use crate::git_menus;
+use crate::git_state::GitState;
 
 const REVEAL_LABEL: &str = if cfg!(target_os = "macos") {
     "Finder で表示"
@@ -33,7 +35,12 @@ pub fn build(
     };
     let is_dir = row.dir_state().is_some();
     let is_root = row.path() == Some(&this.root);
+    let many = this.rows.has_multiple_selected();
+    let undo = this.undo.next_undo().map(|step| step.label().to_owned());
     let mut menu = menu.action_context(this.focus_handle.clone());
+    if many {
+        return many_menu(menu, undo, tree, window, cx);
+    }
     if !is_dir {
         menu = menu.item(item("開く", ToggleSelected));
     }
@@ -51,6 +58,7 @@ pub fn build(
             .item(item("名前を変更…", Rename))
             .item(item("ゴミ箱に移す…", MoveToTrash).danger());
     }
+    menu = undo_item(menu, undo);
     menu = menu.separator().item(item("パスをコピー", CopyPath));
     if !is_root {
         menu = menu.item(item("相対パスをコピー", CopyRelativePath));
@@ -72,7 +80,45 @@ pub fn build(
     menu
 }
 
-/// Git の操作のサブメニュー。変更がないか、Git を使っていなければ何も足さない。
+/// 複数を選んでいるときのメニュー。1 つを対象にする操作は出さない。
+fn many_menu(
+    menu: PopupMenu,
+    undo: Option<String>,
+    tree: &Entity<FileTree>,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let has_file = tree
+        .read(cx)
+        .rows
+        .selected_rows()
+        .any(|row| row.dir_state().is_none());
+    let mut menu = menu;
+    if has_file {
+        menu = menu.item(item("開く", ToggleSelected)).separator();
+    }
+    menu = menu
+        .item(item("切り取り", Cut))
+        .item(item("コピー", Copy))
+        .item(item("複製", Duplicate))
+        .item(item("ゴミ箱に移す…", MoveToTrash).danger());
+    menu = undo_item(menu, undo)
+        .separator()
+        .item(item("パスをコピー", CopyPath))
+        .item(item("相対パスをコピー", CopyRelativePath));
+    git_submenu(menu, tree, window, cx)
+}
+
+fn undo_item(menu: PopupMenu, undo: Option<String>) -> PopupMenu {
+    match undo {
+        Some(label) => {
+            menu.item(PopupMenuItem::new(format!("{label}を取り消す")).action(Box::new(Undo)))
+        }
+        None => menu,
+    }
+}
+
+/// Git の操作のサブメニュー。Git を使っていないか、できることがなければ何も足さない。
 fn git_submenu(
     menu: PopupMenu,
     tree: &Entity<FileTree>,
@@ -80,38 +126,80 @@ fn git_submenu(
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
     let this = tree.read(cx);
-    let (Some(git), Some(path)) = (&this.git, this.selected_path()) else {
-        return menu;
+    let Some(git) = &this.git else { return menu };
+    let state = git.state.clone();
+    let entries = this.selected_entries();
+    let paths: Vec<(String, bool)> = {
+        let repository = state.read(cx).repository();
+        entries
+            .iter()
+            .filter_map(|path| {
+                let is_dir = this
+                    .rows
+                    .position(path)
+                    .and_then(|ix| this.rows.row(ix)?.dir_state())
+                    .is_some();
+                Some((repository.repo_path(path)?, is_dir))
+            })
+            .collect()
     };
-    let changed = this
-        .git_status(path, cx)
-        .is_some_and(|status| status.stage() != Stage::Ignored);
-    let Some(repo_path) = git.state.read(cx).repository().repo_path(path) else {
-        return menu;
+    let changed = entries.iter().any(|path| {
+        this.git_status(path, cx)
+            .is_some_and(|status| status.stage() != Stage::Ignored)
+    });
+    let history = match &paths[..] {
+        [(path, is_dir)] => history_target(&state, path, *is_dir, cx),
+        _ => None,
     };
-    if !changed {
+    if !changed && history.is_none() {
         return menu;
     }
-    let state = git.state.clone();
-    let is_dir = this
-        .rows
-        .selected()
-        .and_then(|ix| this.rows.row(ix)?.dir_state())
-        .is_some();
     let tree = tree.downgrade();
     menu.separator()
         .submenu("Git", window, cx, move |menu, _, cx| {
-            let tree = tree.clone();
+            let compare_tree = tree.clone();
+            let mut menu = menu;
+            if let Some(target) = history.clone() {
+                let tree = tree.clone();
+                menu = menu.item(PopupMenuItem::new("履歴を表示").on_click(move |_, _, cx| {
+                    let event = FileTreeEvent::ShowHistory(target.clone());
+                    tree.update(cx, |_, cx| cx.emit(event)).ok();
+                }));
+            }
             git_menus::file_items(
                 menu,
                 &state,
-                &repo_path,
-                is_dir,
+                &paths,
                 move |comparison, cx| {
-                    tree.update(cx, |_, cx| cx.emit(FileTreeEvent::Compare(comparison)))
+                    compare_tree
+                        .update(cx, |_, cx| cx.emit(FileTreeEvent::Compare(comparison)))
                         .ok();
                 },
                 cx,
             )
         })
+}
+
+/// `path` の履歴として調べるもの。まだコミットにないものと無視しているものなら `None`。
+fn history_target(
+    state: &Entity<GitState>,
+    path: &str,
+    is_dir: bool,
+    cx: &App,
+) -> Option<HistoryTarget> {
+    let loaded = state.read(cx).loaded();
+    match loaded.tree_status().get(path).map(PathStatus::stage) {
+        Some(Stage::Ignored) => return None,
+        // ディレクトリは、中に追跡していないファイルが 1 つでもあればこの状態になる。
+        Some(Stage::Untracked) if !is_dir => return None,
+        _ => {}
+    }
+    // ステージした名前の変更は、まだコミットにない。元の名前で調べる。
+    let committed = loaded
+        .snapshot()
+        .changes()
+        .staged_file(path)
+        .and_then(ChangedFile::old_path)
+        .unwrap_or(path);
+    Some(HistoryTarget::new(committed, is_dir))
 }

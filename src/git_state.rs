@@ -11,8 +11,8 @@ use gpui_kit::{AppContext as _, Context, EventEmitter, Task};
 use crate::file_watcher::FileChanges;
 use crate::git::graph::{self, GraphRow};
 use crate::git::{
-    CommitDetails, Comparison, Operation, Ref, Reload, Repository, Snapshot, TreeStatus,
-    WorkingChanges,
+    CommitDetails, Comparison, HistoryTarget, Operation, PathHistory, Ref, Reload, Repository,
+    Snapshot, TreeStatus, WorkingChanges,
 };
 
 /// 一度に読むコミットの数。続きは「さらに読み込む」で同じ数ずつ足す。
@@ -237,12 +237,16 @@ impl GitState {
         cx.notify();
     }
 
-    /// `path` を無視するよう、リポジトリの最上位の `.gitignore` に書き足す。
-    pub fn ignore(&mut self, path: String, is_dir: bool, cx: &mut Context<Self>) {
+    /// `paths`（とディレクトリか）を無視するよう、リポジトリの最上位の `.gitignore` に書き足す。
+    pub fn ignore(&mut self, paths: Vec<(String, bool)>, cx: &mut Context<Self>) {
         let repository = self.repository.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { repository.ignore(&path, is_dir) })
+                .background_spawn(async move {
+                    paths
+                        .iter()
+                        .try_for_each(|(path, is_dir)| repository.ignore(path, *is_dir))
+                })
                 .await;
             this.update(cx, |this, cx| {
                 if let Err(error) = result {
@@ -266,6 +270,17 @@ impl GitState {
     ) -> Task<crate::git::Result<CommitDetails>> {
         let repository = self.repository.clone();
         cx.background_spawn(async move { repository.commit_details(&oid) })
+    }
+
+    /// `target` の履歴を、新しい方から `limit` 件、バックグラウンドで読む。
+    pub fn path_history(
+        &self,
+        target: HistoryTarget,
+        limit: usize,
+        cx: &mut Context<Self>,
+    ) -> Task<crate::git::Result<PathHistory>> {
+        let repository = self.repository.clone();
+        cx.background_spawn(async move { repository.path_history(&target, limit) })
     }
 
     /// `comparison` のパッチをバックグラウンドで読む。

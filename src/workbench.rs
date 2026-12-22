@@ -217,6 +217,16 @@ impl Workbench {
                     .update(cx, |terminal, cx| terminal.new_tab(dir, window, cx));
                 cx.notify();
             }
+            FileTreeEvent::ShowHistory(target) => {
+                if let GitIntegration::Repository { log, .. } = &self.git {
+                    log.update(cx, |log, cx| log.show_history(target.clone(), cx));
+                    log.focus_handle(cx).focus(window, cx);
+                    if !self.layout.is_open(ToolWindow::Git) {
+                        self.layout.toggle(ToolWindow::Git);
+                    }
+                    cx.notify();
+                }
+            }
             FileTreeEvent::Compare(comparison) => {
                 if let GitIntegration::Repository { state, .. } = &self.git {
                     self.editor.update(cx, |editor, cx| {

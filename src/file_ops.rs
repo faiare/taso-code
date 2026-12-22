@@ -31,7 +31,8 @@ pub enum FileOperation {
 }
 
 impl FileOperation {
-    /// 実行する。結果としてできたもののパスを返す（ゴミ箱に移したなら `None`）。
+    /// 実行する。結果としてできたもののパスを返す。ゴミ箱に移したなら、ゴミ箱の中のパス
+    /// （分からなければ `None`）。
     pub fn run(&self) -> io::Result<Option<PathBuf>> {
         match self {
             Self::CreateFile(path) => {
@@ -49,8 +50,47 @@ impl FileOperation {
                 Ok(Some(to.clone()))
             }
             Self::CopyInto { from, into } => copy_into(from, into).map(Some),
-            Self::Trash(path) => trash(path).map(|()| None),
+            Self::Trash(path) => trash(path),
         }
+    }
+
+    /// 結果が `result` だった操作を、元に戻す操作。戻せなければ `None`。
+    pub fn reverse(&self, result: Option<&Path>) -> Option<Self> {
+        match self {
+            Self::CreateFile(_) | Self::CreateDirectory(_) | Self::CopyInto { .. } => {
+                result.map(|path| Self::Trash(path.to_path_buf()))
+            }
+            Self::Rename { from, to } => Some(Self::Rename {
+                from: to.clone(),
+                to: from.clone(),
+            }),
+            Self::Trash(path) => result.map(|trashed| Self::Rename {
+                from: trashed.to_path_buf(),
+                to: path.clone(),
+            }),
+        }
+    }
+
+    /// 操作の対象の、いまの場所。
+    fn subject(&self) -> &Path {
+        match self {
+            Self::CreateFile(path) | Self::CreateDirectory(path) | Self::Trash(path) => path,
+            Self::Rename { from, .. } | Self::CopyInto { from, .. } => from,
+        }
+    }
+
+    /// まとめて行う `operations` の説明。「「a.rs」の作成」のような名詞にする。
+    pub fn label(operations: &[Self]) -> String {
+        let what = match operations {
+            [Self::CreateFile(_) | Self::CreateDirectory(_), ..] => "作成",
+            [Self::Rename { from, to }, ..] if from.parent() == to.parent() => "名前の変更",
+            [Self::Rename { .. }, ..] => "移動",
+            [Self::CopyInto { .. }, ..] => "コピー",
+            [Self::Trash(_), ..] => "ゴミ箱への移動",
+            [] => "操作",
+        };
+        let subjects: Vec<&Path> = operations.iter().map(Self::subject).collect();
+        format!("{}の{what}", describe_paths(&subjects))
     }
 
     /// 失敗したときの通知の見出し。
@@ -74,6 +114,14 @@ pub fn display_name(path: &Path) -> String {
         || path.display().to_string(),
         |name| name.to_string_lossy().into_owned(),
     )
+}
+
+/// 通知や確認の文に出す、`paths` の呼び方。
+pub fn describe_paths<P: AsRef<Path>>(paths: &[P]) -> String {
+    match paths {
+        [path] => format!("「{}」", display_name(path.as_ref())),
+        _ => format!("{} 個の項目", paths.len()),
+    }
 }
 
 /// `dir` の中に作る（または名前を変える）ときの、入力した名前を確かめる。使えれば、そのパスを返す。
@@ -247,26 +295,29 @@ fn copy_contents(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// ゴミ箱に移し、その中でのパスを返す。
 #[cfg(target_os = "macos")]
-fn trash(path: &Path) -> io::Result<()> {
+fn trash(path: &Path) -> io::Result<Option<PathBuf>> {
     use objc2_foundation::{NSFileManager, NSURL};
 
     let url = NSURL::from_file_path(path)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "正しくないパスです"))?;
+    let mut trashed = None;
     NSFileManager::defaultManager()
-        .trashItemAtURL_resultingItemURL_error(&url, None)
-        .map_err(|error| io::Error::other(error.localizedDescription().to_string()))
+        .trashItemAtURL_resultingItemURL_error(&url, Some(&mut trashed))
+        .map_err(|error| io::Error::other(error.localizedDescription().to_string()))?;
+    Ok(trashed.and_then(|url| url.to_file_path()))
 }
 
-/// `gio` は GNOME 以外のデスクトップにも、GLib とともに入っている。
+/// `gio` は GNOME 以外のデスクトップにも、GLib とともに入っている。移した先は知らせてこない。
 #[cfg(not(target_os = "macos"))]
-fn trash(path: &Path) -> io::Result<()> {
+fn trash(path: &Path) -> io::Result<Option<PathBuf>> {
     let output = std::process::Command::new("gio")
         .args(["trash", "--"])
         .arg(path)
         .output()?;
     if output.status.success() {
-        return Ok(());
+        return Ok(None);
     }
     Err(io::Error::other(
         String::from_utf8_lossy(&output.stderr).trim().to_owned(),

@@ -14,6 +14,7 @@ gpui_kit::assets::icon_assets!(
         CloudDownload,
         GitBranch,
         GitGraph,
+        RotateCcwClock,
         Tag,
         // ファイルの種類。
         FileArchive,

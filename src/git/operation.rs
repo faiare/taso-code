@@ -79,7 +79,7 @@ pub enum Operation {
     },
     /// ファイルか、ディレクトリの中の変更をステージする。競合は解決済みになる。
     Stage {
-        path: String,
+        paths: Vec<String>,
     },
     /// ステージを取り消す。変更は作業ツリーに残る。名前の変更なら、元のパスも渡す。
     Unstage {
@@ -87,7 +87,7 @@ pub enum Operation {
     },
     /// 作業ツリーの変更を捨てて、インデックスの中身に戻す。
     Discard {
-        path: String,
+        paths: Vec<String>,
     },
 }
 
@@ -152,16 +152,9 @@ impl Operation {
                 rev,
                 "--",
             ],
-            // パスに含まれる `*` などを、パターンとして読ませない。
-            Self::Stage { path } => vec!["--literal-pathspecs", "add", "--", path],
-            Self::Unstage { paths } => {
-                let mut args = vec!["--literal-pathspecs", "reset", "--quiet", "--"];
-                args.extend(paths.iter().map(String::as_str));
-                args
-            }
-            Self::Discard { path } => {
-                vec!["--literal-pathspecs", "restore", "--worktree", "--", path]
-            }
+            Self::Stage { paths } => with_paths(&["add"], paths),
+            Self::Unstage { paths } => with_paths(&["reset", "--quiet"], paths),
+            Self::Discard { paths } => with_paths(&["restore", "--worktree"], paths),
         };
         args.into_iter().map(str::to_owned).collect()
     }
@@ -191,12 +184,11 @@ impl Operation {
             Self::CherryPick { rev } => format!("{} をチェリーピックしています…", short_rev(rev)),
             Self::Revert { rev } => format!("{} を元に戻しています…", short_rev(rev)),
             Self::Reset { rev, .. } => format!("{} にリセットしています…", short_rev(rev)),
-            Self::Stage { path } => format!("{path} をステージしています…"),
+            Self::Stage { paths } => format!("{} をステージしています…", summarize(paths)),
             Self::Unstage { paths } => {
-                let path = paths.first().map_or("", String::as_str);
-                format!("{path} をアンステージしています…")
+                format!("{} をアンステージしています…", summarize(paths))
             }
-            Self::Discard { path } => format!("{path} の変更を破棄しています…"),
+            Self::Discard { paths } => format!("{} の変更を破棄しています…", summarize(paths)),
         }
     }
 
@@ -221,10 +213,28 @@ impl Operation {
             Self::CherryPick { rev } => format!("{} をチェリーピックしました", short_rev(rev)),
             Self::Revert { rev } => format!("{} を元に戻すコミットを作りました", short_rev(rev)),
             Self::Reset { rev, .. } => format!("{} にリセットしました", short_rev(rev)),
-            Self::Discard { path } => format!("{path} の変更を破棄しました"),
+            Self::Discard { paths } => format!("{} の変更を破棄しました", summarize(paths)),
             Self::Stage { .. } | Self::Unstage { .. } => return None,
         };
         Some(label)
+    }
+}
+
+/// パスを受ける `command` の引数。パスに含まれる `*` などを、パターンとして読ませない。
+fn with_paths<'a>(command: &[&'a str], paths: &'a [String]) -> Vec<&'a str> {
+    let mut args = vec!["--literal-pathspecs"];
+    args.extend(command);
+    args.push("--");
+    args.extend(paths.iter().map(String::as_str));
+    args
+}
+
+/// 説明に出す、パスの並びの短い書き方。
+fn summarize(paths: &[String]) -> String {
+    match paths {
+        [] => String::new(),
+        [path] => path.clone(),
+        [first, ..] => format!("{first} など"),
     }
 }
 
@@ -301,7 +311,12 @@ mod tests {
         // オプションにも、パターンにも見える名前。
         let path = "-*[a]?".to_owned();
         for (operation, command) in [
-            (Operation::Stage { path: path.clone() }, &["add"][..]),
+            (
+                Operation::Stage {
+                    paths: vec![path.clone()],
+                },
+                &["add"][..],
+            ),
             (
                 Operation::Unstage {
                     paths: vec![path.clone(), ":(top)".into()],
@@ -309,7 +324,9 @@ mod tests {
                 &["reset", "--quiet"][..],
             ),
             (
-                Operation::Discard { path: path.clone() },
+                Operation::Discard {
+                    paths: vec![path.clone()],
+                },
                 &["restore", "--worktree"][..],
             ),
         ] {
