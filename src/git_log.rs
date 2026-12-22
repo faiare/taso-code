@@ -105,7 +105,7 @@ pub struct LogPaneSizes {
 impl Default for LogPaneSizes {
     fn default() -> Self {
         Self {
-            branches: px(200.),
+            branches: px(240.),
             details: px(300.),
         }
     }
@@ -253,8 +253,10 @@ impl GitLog {
             .filter(|(_, commit)| self.filter.matches(commit, now))
             .map(|(ix, _)| ix)
             .collect();
-        // 選んでいたコミットが消えたら、詳細も消す。
+        // 選んでいたコミットが消えたら、詳細も消す。並んでいなくても、左の一覧から選べる
+        // ブランチ・タグの指すコミットは残す。
         if let Some(selected) = &self.selected
+            && self.loaded().refs_at(selected).next().is_none()
             && !self.commits().iter().any(|commit| commit.oid() == selected)
         {
             self.selected = None;
@@ -1078,7 +1080,7 @@ impl Render for GitLog {
                         resizable_panel()
                             .size(branches)
                             .when(fits, ResizablePanel::fixed)
-                            .size_range(px(120.)..px(480.))
+                            .size_range(px(160.)..px(480.))
                             .child(
                                 div()
                                     .size_full()
