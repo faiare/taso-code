@@ -47,9 +47,11 @@ tree-sitter-xml = "0.7"
 # crates.io の版は古い Zig（0.15）を求めるので、Zig 0.17 で通る上流のコミットに固定する。
 libghostty-vt = { git = "https://github.com/uzaaft/libghostty-rs", rev = "2ebb50de3415da4fe3c473f3a10951347a268c87", default-features = false, features = ["vendored"] }
 
-[target.'cfg(target_os = "macos")'.dependencies]
-# 使っているメモリの読み取り（すでに入っているもの）。
+[target.'cfg(unix)'.dependencies]
+# ターミナルのシェルのシグナルの扱いと、使っているメモリの読み取り（すでに入っているもの）。
 libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
 # ゴミ箱への移動（GPUI がすでに使っている）。
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSError", "NSFileManager", "NSString", "NSURL"] }
 

@@ -25,6 +25,8 @@ mod status_bar;
 mod tabs;
 mod terminal;
 mod terminal_tabs;
+#[cfg(test)]
+mod test_wait;
 mod trust;
 mod unsaved_dialog;
 mod welcome;
