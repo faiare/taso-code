@@ -511,6 +511,7 @@ mod tests {
         cx.update(|cx| crate::trust::TrustStore::init_with_file(None, cx));
         cx.update(|cx| WindowStateStore::init_with_file(None, cx));
         cx.update(|cx| crate::workbench::PaneStateStore::init_with_file(None, cx));
+        cx.update(|cx| crate::workbench::SessionStore::init_with_file(None, cx));
         cx.update(|cx| super::init(Program::login_shell(), cx));
     }
 

@@ -8,7 +8,7 @@ use crate::recent_projects::RecentProjectsStore;
 use crate::terminal::{self, Program};
 use crate::trust::TrustStore;
 use crate::window_state::WindowStateStore;
-use crate::workbench::PaneStateStore;
+use crate::workbench::{PaneStateStore, SessionStore};
 use crate::{
     app_data, editor_tabs, file_tree, file_watcher, git_log, languages, terminal_tabs, windows,
 };
@@ -32,5 +32,6 @@ pub fn init(data_dir: Option<PathBuf>, shell: Program, cx: &mut App) {
     TrustStore::init(cx);
     WindowStateStore::init(cx);
     PaneStateStore::init(cx);
+    SessionStore::init(cx);
     windows::init(shell, cx);
 }
