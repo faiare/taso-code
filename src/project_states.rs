@@ -270,4 +270,17 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(load(&file).get(Path::new("/a")), Some(&Pair(3, 4)));
     }
+
+    #[gpui_kit::test]
+    fn flush_writes_the_pending_state_without_waiting_for_the_delay(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pairs");
+        cx.update(|cx| ProjectStateStore::<Pair>::init_with_file(Some(file.clone()), cx));
+        cx.update(|cx| ProjectStateStore::record("/a".into(), Pair(1, 2), cx));
+
+        let flushed = cx.update(ProjectStateStore::<Pair>::flush);
+        cx.foreground_executor().block_test(flushed);
+
+        assert_eq!(load(&file).get(Path::new("/a")), Some(&Pair(1, 2)));
+    }
 }

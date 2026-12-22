@@ -192,4 +192,23 @@ mod tests {
         assert_eq!(items(&tabs), ["c", "b", "a"]);
         assert_eq!(tabs.active_item(), Some(&"a"));
     }
+
+    #[test]
+    fn take_empties_the_tabs_and_returns_the_active_position() {
+        let mut tabs = tabs(&["a", "b", "c"], 1);
+        assert_eq!(tabs.take(), (vec!["a", "b", "c"], Some(1)));
+        assert_eq!(tabs.len(), 0);
+        assert_eq!(tabs.active(), None);
+    }
+
+    #[test]
+    fn replace_activates_the_given_tab_or_the_first_one_if_out_of_range() {
+        let mut tabs: Tabs<&str> = Tabs::new();
+        tabs.replace(vec!["a", "b"], 1);
+        assert_eq!(tabs.active_item(), Some(&"b"));
+        tabs.replace(vec!["c", "d"], 2);
+        assert_eq!(tabs.active_item(), Some(&"c"));
+        tabs.replace(Vec::new(), 0);
+        assert_eq!(tabs.active(), None);
+    }
 }

@@ -548,7 +548,8 @@ impl EditorTabs {
             ));
         }
         tabs.extend(rest);
-        let current = tabs.iter().position(|(front, _)| *front);
+        // 前面のタブを閉じたときは、隣に移った前面を引き継がず、先頭を前面に出す。
+        let current = tabs.iter().position(|(front, _)| *front && !front_removed);
         let wanted = saved
             .active
             .and_then(|path| tabs.iter().position(|(_, tab)| tab.path() == Some(&path)));
@@ -557,7 +558,7 @@ impl EditorTabs {
         } else {
             wanted.or(current)
         };
-        let changed = front_removed || active.is_none() || active != current;
+        let changed = active.is_none() || active != current;
         let tabs = tabs.into_iter().map(|(_, tab)| tab).collect();
         self.tabs.replace(tabs, active.unwrap_or(0));
         // 前面のタブが同じなら、その中のどこにフォーカスがあるかも変えない。
@@ -1143,6 +1144,7 @@ impl Render for EditorTabs {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
@@ -1157,7 +1159,7 @@ mod tests {
     };
     use lsp_types::LocationLink;
 
-    use super::{AUTO_SAVE_DELAY, EditorTabs};
+    use super::{AUTO_SAVE_DELAY, EditorTabs, EditorView, SavedTab, SavedTabs};
     use crate::file_watcher::FileChanges;
     use crate::git::test_repo::{git, init};
     use crate::git::{Comparison, Repository, Revisions};
@@ -2036,5 +2038,330 @@ mod tests {
         cx.executor().advance_clock(DEFINITION_DELAY);
         cx.run_until_parked();
         assert_eq!(cursor_line(cx, &editor), 0);
+    }
+
+    // ---- 開いていたタブの保存と復元 ----
+
+    /// `dir` に `names` を、行が並ぶ中身で置く。
+    fn files(names: &[&str]) -> (tempfile::TempDir, Vec<PathBuf>) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = names
+            .iter()
+            .map(|name| {
+                let path = dir.path().join(name);
+                fs::write(&path, "one\ntwo\nthree\n").unwrap();
+                path
+            })
+            .collect();
+        (dir, paths)
+    }
+
+    fn saved(paths: &[&PathBuf], active: Option<&PathBuf>) -> SavedTabs {
+        SavedTabs {
+            tabs: paths
+                .iter()
+                .map(|path| SavedTab {
+                    path: (*path).clone(),
+                    view: EditorView::default(),
+                })
+                .collect(),
+            active: active.cloned(),
+        }
+    }
+
+    /// `Workbench` と同じく、切り替える直前の前面のタブを `front` に渡して戻す。
+    fn restore(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        tabs: &Entity<EditorTabs>,
+        saved: SavedTabs,
+        stale: &[&PathBuf],
+    ) {
+        let stale: HashSet<PathBuf> = stale.iter().map(|path| (*path).clone()).collect();
+        let front = active_path(cx, tabs);
+        cx.update_window(handle, |_, window, cx| {
+            tabs.update(cx, |tabs, cx| {
+                tabs.restore(saved, &stale, front.as_deref(), window, cx);
+            });
+        })
+        .unwrap();
+        render(cx, handle);
+    }
+
+    /// 前面のタブが読み終わるまで待つ。
+    fn wait_front_loaded(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        tabs: &Entity<EditorTabs>,
+    ) {
+        wait_until(cx, |cx| {
+            cx.read(|cx| tabs.read(cx).active_editor().is_some())
+        });
+        render(cx, handle);
+    }
+
+    fn all_paths(cx: &TestAppContext, tabs: &Entity<EditorTabs>) -> Vec<PathBuf> {
+        cx.read(|cx| tabs.read(cx).paths().map(Path::to_path_buf).collect())
+    }
+
+    fn saved_tabs(cx: &TestAppContext, tabs: &Entity<EditorTabs>) -> SavedTabs {
+        cx.read(|cx| tabs.read(cx).saved_tabs(cx))
+    }
+
+    #[gpui_kit::test]
+    async fn restored_tabs_keep_their_order_and_only_the_front_one_is_read(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, paths) = files(&["a", "b", "c"]);
+        let (handle, tabs) = setup(cx).await;
+        let wanted = saved(&[&paths[0], &paths[1], &paths[2]], Some(&paths[1]));
+
+        restore(cx, handle, &tabs, wanted.clone(), &[]);
+        wait_front_loaded(cx, handle, &tabs);
+
+        assert_eq!(all_paths(cx, &tabs), paths);
+        assert_eq!(active_path(cx, &tabs), Some(paths[1].clone()));
+        assert_eq!(open_paths(cx, &tabs), [paths[1].clone()]);
+        // まだ読んでいないタブも、そのまま覚え直せる。
+        assert_eq!(saved_tabs(cx, &tabs), wanted);
+        for path in &paths {
+            cx.update_window(handle, |_, window, _| {
+                assert!(window.try_find(close_button(path)).is_some());
+            })
+            .unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn a_restored_tab_is_read_when_it_comes_to_the_front(cx: &mut TestAppContext) {
+        let (_dir, paths) = files(&["a", "b"]);
+        let (handle, tabs) = setup(cx).await;
+        restore(cx, handle, &tabs, saved(&[&paths[0], &paths[1]], None), &[]);
+        wait_front_loaded(cx, handle, &tabs);
+        // 戻した後の中身が出るなら、戻したときには読んでいない。
+        fs::write(&paths[1], "changed later").unwrap();
+
+        cx.update_window(handle, |_, window, cx| {
+            tabs.update(cx, |tabs, cx| tabs.open(paths[1].clone(), window, cx));
+        })
+        .unwrap();
+        wait_front_loaded(cx, handle, &tabs);
+
+        assert_eq!(
+            active(cx, &tabs),
+            Some(("b".to_owned(), "changed later".to_owned()))
+        );
+        assert_eq!(all_paths(cx, &tabs), paths);
+    }
+
+    #[gpui_kit::test]
+    async fn restoring_does_not_take_the_focus(cx: &mut TestAppContext) {
+        let (_dir, paths) = files(&["a"]);
+        let (handle, tabs) = setup(cx).await;
+
+        restore(cx, handle, &tabs, saved(&[&paths[0]], Some(&paths[0])), &[]);
+        wait_front_loaded(cx, handle, &tabs);
+
+        cx.update_window(handle, |_, window, cx| {
+            assert!(!tabs.read(cx).focus_handle.contains_focused(window, cx));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn the_first_tab_comes_to_the_front_when_the_saved_front_file_is_gone_at_startup(
+        cx: &mut TestAppContext,
+    ) {
+        let (dir, paths) = files(&["a", "b"]);
+        let gone = dir.path().join("gone");
+        let (handle, tabs) = setup(cx).await;
+
+        restore(
+            cx,
+            handle,
+            &tabs,
+            saved(&[&paths[0], &paths[1]], Some(&gone)),
+            &[],
+        );
+
+        assert_eq!(active_path(cx, &tabs), Some(paths[0].clone()));
+    }
+
+    #[gpui_kit::test]
+    async fn the_first_tab_comes_to_the_front_when_the_front_file_is_gone_after_a_switch(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, paths) = files(&["a", "b", "gone"]);
+        let (handle, tabs) = setup(cx).await;
+        for path in &paths {
+            open_file(cx, handle, &tabs, path);
+        }
+        fs::remove_file(&paths[2]).unwrap();
+
+        // 覚えていないブランチへの切り替え: 直前の状態から、なくなったファイルを除いて渡される。
+        restore(
+            cx,
+            handle,
+            &tabs,
+            saved(&[&paths[0], &paths[1]], Some(&paths[2])),
+            &[&paths[2]],
+        );
+
+        assert_eq!(all_paths(cx, &tabs), paths[..2]);
+        assert_eq!(active_path(cx, &tabs), Some(paths[0].clone()));
+    }
+
+    #[gpui_kit::test]
+    async fn switching_closes_stale_tabs_but_keeps_unsaved_and_other_ones(cx: &mut TestAppContext) {
+        let (_dir, paths) = files(&["clean", "dirty", "other", "target"]);
+        let [clean, dirty, other, target] = [&paths[0], &paths[1], &paths[2], &paths[3]];
+        let (handle, tabs) = setup(cx).await;
+        open_file(cx, handle, &tabs, clean);
+        open_file(cx, handle, &tabs, other);
+        open_file(cx, handle, &tabs, dirty);
+        type_text(cx, handle, "X");
+
+        restore(
+            cx,
+            handle,
+            &tabs,
+            saved(&[target], Some(target)),
+            &[clean, dirty],
+        );
+        wait_front_loaded(cx, handle, &tabs);
+
+        // 戻したものを先頭に並べ、残すものは後ろ。
+        assert_eq!(
+            all_paths(cx, &tabs),
+            [target.clone(), other.clone(), dirty.clone()]
+        );
+        assert_eq!(active_path(cx, &tabs), Some(target.clone()));
+        assert_eq!(unsaved(cx, &tabs), 1);
+    }
+
+    #[gpui_kit::test]
+    async fn the_tab_the_user_chose_while_restoring_stays_in_front(cx: &mut TestAppContext) {
+        let (_dir, paths) = files(&["mine", "saved"]);
+        let (handle, tabs) = setup(cx).await;
+        open_file(cx, handle, &tabs, &paths[0]);
+
+        // 戻し始めたときは何も前面になかった（`front` が `None`）。
+        cx.update_window(handle, |_, window, cx| {
+            tabs.update(cx, |tabs, cx| {
+                tabs.restore(
+                    saved(&[&paths[1]], Some(&paths[1])),
+                    &HashSet::new(),
+                    None,
+                    window,
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+
+        assert_eq!(all_paths(cx, &tabs), [paths[1].clone(), paths[0].clone()]);
+        assert_eq!(active_path(cx, &tabs), Some(paths[0].clone()));
+    }
+
+    #[gpui_kit::test]
+    async fn the_cursor_is_restored(cx: &mut TestAppContext) {
+        let (_dir, paths) = files(&["a"]);
+        let (handle, tabs) = setup(cx).await;
+        let mut wanted = saved(&[&paths[0]], Some(&paths[0]));
+        wanted.tabs[0].view.cursor = Position::new(1, 2);
+
+        restore(cx, handle, &tabs, wanted.clone(), &[]);
+        wait_front_loaded(cx, handle, &tabs);
+
+        let editor = active_editor(cx, &tabs);
+        assert_eq!(
+            cx.read(|cx| editor.read(cx).cursor_position()),
+            Position::new(1, 2)
+        );
+        assert_eq!(saved_tabs(cx, &tabs), wanted);
+    }
+
+    /// 長いファイルを `view` で戻して、描いた後の位置を返す。
+    async fn restored_view(cx: &mut TestAppContext, view: EditorView) -> EditorView {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long.txt");
+        fs::write(&path, "line\n".repeat(300)).unwrap();
+        let (handle, tabs) = setup(cx).await;
+        let mut wanted = saved(&[&path], Some(&path));
+        wanted.tabs[0].view = view;
+
+        restore(cx, handle, &tabs, wanted, &[]);
+        wait_front_loaded(cx, handle, &tabs);
+        for _ in 0..3 {
+            cx.run_until_parked();
+            render(cx, handle);
+        }
+
+        saved_tabs(cx, &tabs).tabs[0].view
+    }
+
+    #[gpui_kit::test]
+    async fn the_scroll_position_is_restored(cx: &mut TestAppContext) {
+        let view = EditorView {
+            cursor: Position::new(100, 0),
+            scroll: (0., -1800.),
+        };
+        assert_eq!(restored_view(cx, view).await, view);
+    }
+
+    #[gpui_kit::test]
+    async fn a_scroll_position_away_from_the_cursor_is_restored(cx: &mut TestAppContext) {
+        let view = EditorView {
+            cursor: Position::new(0, 0),
+            scroll: (0., -1800.),
+        };
+        assert_eq!(restored_view(cx, view).await, view);
+    }
+
+    #[gpui_kit::test]
+    async fn comparisons_are_not_saved(cx: &mut TestAppContext) {
+        let (handle, tabs) = setup(cx).await;
+        let (dir, state, staged, _) = changed_repo(cx);
+        let path = dir.path().join("README.md");
+        open_file(cx, handle, &tabs, &path);
+        open_diff(cx, handle, &tabs, &state, &staged);
+
+        let saved = saved_tabs(cx, &tabs);
+
+        assert_eq!(
+            saved.tabs.iter().map(|tab| &tab.path).collect::<Vec<_>>(),
+            [&path]
+        );
+        assert_eq!(saved.active, None);
+    }
+
+    #[gpui_kit::test]
+    async fn renaming_and_removing_apply_to_tabs_that_are_not_read_yet(cx: &mut TestAppContext) {
+        let (dir, paths) = files(&["front", "renamed", "removed"]);
+        let (handle, tabs) = setup(cx).await;
+        restore(
+            cx,
+            handle,
+            &tabs,
+            saved(&[&paths[0], &paths[1], &paths[2]], Some(&paths[0])),
+            &[],
+        );
+        wait_front_loaded(cx, handle, &tabs);
+        let to = dir.path().join("new-name");
+        fs::rename(&paths[1], &to).unwrap();
+
+        cx.update_window(handle, |_, window, cx| {
+            tabs.update(cx, |tabs, cx| {
+                tabs.path_renamed(&paths[1], &to, cx);
+                tabs.path_removed(&paths[2], window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(all_paths(cx, &tabs), [paths[0].clone(), to.clone()]);
+        open_file(cx, handle, &tabs, &to);
+        wait_front_loaded(cx, handle, &tabs);
+        assert_eq!(active(cx, &tabs).unwrap().0, "new-name");
     }
 }

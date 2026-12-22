@@ -1598,4 +1598,122 @@ mod tests {
         assert_eq!(chosen(&rows), ["a"]);
         assert_eq!(rows.selected(), Some(1));
     }
+
+    // ---- 開いておくディレクトリ ----
+
+    fn dirs(paths: &[&str]) -> std::collections::BTreeSet<PathBuf> {
+        paths.iter().map(PathBuf::from).collect()
+    }
+
+    /// proj
+    ///   src
+    ///     sub
+    ///       x.txt
+    ///   b.txt
+    fn nested() -> VisibleRows {
+        let mut rows = VisibleRows::new(root());
+        load(&mut rows, 0, &[("src", true), ("b.txt", false)], 0);
+        load(&mut rows, 1, &[("sub", true)], 0);
+        load(&mut rows, 2, &[("x.txt", false)], 0);
+        rows
+    }
+
+    #[test]
+    fn wanted_dirs_are_the_open_and_loading_directories_below_the_root() {
+        let mut rows = VisibleRows::new(root());
+        load(&mut rows, 0, &[("a", true), ("b", true), ("c", true)], 0);
+        load(&mut rows, 1, &[], 0);
+        rows.expand(2).unwrap();
+
+        assert_eq!(rows.wanted_dirs(), dirs(&["/proj/a", "/proj/b"]));
+    }
+
+    #[test]
+    fn wanted_directories_are_opened_level_by_level_as_listings_arrive() {
+        let mut rows = VisibleRows::new(root());
+        rows.expand(0).unwrap();
+        rows.set_wanted_dirs(dirs(&["/proj/src", "/proj/src/sub"]));
+        assert_eq!(rows.take_reopenable(), Vec::<PathBuf>::new());
+        // 読む前のものも、覚えておく対象に含む。
+        assert_eq!(rows.wanted_dirs(), dirs(&["/proj/src", "/proj/src/sub"]));
+
+        reread(&mut rows, "/proj", &[("src", true)]);
+        assert_eq!(rows.take_reopenable(), [PathBuf::from("/proj/src")]);
+        assert_eq!(state(&rows, 1), DirState::Loading);
+
+        reread(&mut rows, "/proj/src", &[("sub", true)]);
+        assert_eq!(rows.take_reopenable(), [PathBuf::from("/proj/src/sub")]);
+        assert_eq!(rows.take_reopenable(), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn setting_wanted_dirs_closes_the_other_open_directories() {
+        let mut rows = nested();
+
+        rows.set_wanted_dirs(dirs(&[]));
+
+        assert_eq!(
+            outline(&rows),
+            labels(&[(0, "proj"), (1, "src"), (1, "b.txt")])
+        );
+        assert_eq!(rows.wanted_dirs(), dirs(&[]));
+    }
+
+    #[test]
+    fn a_directory_removed_while_open_reopens_with_its_descendants_when_it_returns() {
+        let mut rows = nested();
+
+        reread(&mut rows, "/proj", &[("b.txt", false)]);
+        assert_eq!(rows.wanted_dirs(), dirs(&["/proj/src", "/proj/src/sub"]));
+
+        reread(&mut rows, "/proj", &[("src", true), ("b.txt", false)]);
+        assert_eq!(rows.take_reopenable(), [PathBuf::from("/proj/src")]);
+        reread(&mut rows, "/proj/src", &[("sub", true)]);
+        assert_eq!(rows.take_reopenable(), [PathBuf::from("/proj/src/sub")]);
+    }
+
+    #[test]
+    fn descendants_stay_wanted_when_the_failed_listing_of_a_removed_directory_arrives_first() {
+        let mut rows = nested();
+
+        rows.apply_listing(Path::new("/proj/src"), Err(io::Error::other("gone")));
+        reread(&mut rows, "/proj", &[("b.txt", false)]);
+
+        assert_eq!(rows.wanted_dirs(), dirs(&["/proj/src", "/proj/src/sub"]));
+    }
+
+    #[test]
+    fn a_directory_the_user_collapsed_does_not_reopen_when_it_returns() {
+        let mut rows = nested();
+        rows.collapse(1);
+
+        reread(&mut rows, "/proj", &[("b.txt", false)]);
+        reread(&mut rows, "/proj", &[("src", true), ("b.txt", false)]);
+
+        assert_eq!(rows.take_reopenable(), Vec::<PathBuf>::new());
+        assert_eq!(rows.wanted_dirs(), dirs(&[]));
+    }
+
+    #[test]
+    fn collapsing_a_parent_forgets_the_missing_directories_inside_it() {
+        let mut rows = nested();
+        reread(&mut rows, "/proj/src", &[]);
+        assert_eq!(rows.wanted_dirs(), dirs(&["/proj/src", "/proj/src/sub"]));
+
+        rows.collapse(1);
+
+        assert_eq!(rows.wanted_dirs(), dirs(&[]));
+    }
+
+    #[test]
+    fn collapse_all_forgets_the_missing_directories() {
+        let mut rows = nested();
+        reread(&mut rows, "/proj", &[("b.txt", false)]);
+
+        rows.collapse_all();
+        reread(&mut rows, "/proj", &[("src", true), ("b.txt", false)]);
+
+        assert_eq!(rows.take_reopenable(), Vec::<PathBuf>::new());
+        assert_eq!(rows.wanted_dirs(), dirs(&[]));
+    }
 }

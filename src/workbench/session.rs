@@ -255,3 +255,155 @@ impl Workbench {
         self.remember_session(cx);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::path::{Path, PathBuf};
+
+    use gpui_kit::component::input::Position;
+
+    use super::{BRANCH_LIMIT, SavedSessions, Session};
+    use crate::editor_tabs::{EditorView, SavedTab, SavedTabs};
+    use crate::project_states::ProjectState as _;
+
+    fn tabs(paths: &[&Path], active: Option<&Path>) -> SavedTabs {
+        SavedTabs {
+            tabs: paths
+                .iter()
+                .map(|path| SavedTab {
+                    path: path.to_path_buf(),
+                    view: EditorView {
+                        cursor: Position::new(3, 4),
+                        scroll: (-5., -60.),
+                    },
+                })
+                .collect(),
+            active: active.map(Path::to_path_buf),
+        }
+    }
+
+    /// `name` だけを開いた状態。
+    fn session(name: &str) -> Session {
+        Session {
+            files: tabs(&[Path::new(name)], Some(Path::new(name))),
+            dirs: BTreeSet::from([PathBuf::from("/proj/src")]),
+        }
+    }
+
+    #[test]
+    fn each_branch_has_its_own_session() {
+        let mut sessions = SavedSessions::default();
+        assert!(sessions.record(Some("main"), session("/a")));
+        assert!(sessions.record(Some("feature"), session("/b")));
+        assert!(sessions.record(None, session("/c")));
+
+        assert_eq!(sessions.get_or_latest(Some("main")), Some(&session("/a")));
+        assert_eq!(
+            sessions.get_or_latest(Some("feature")),
+            Some(&session("/b"))
+        );
+        assert_eq!(sessions.get_or_latest(None), Some(&session("/c")));
+    }
+
+    #[test]
+    fn an_unknown_branch_gets_the_latest_session() {
+        let mut sessions = SavedSessions::default();
+        assert_eq!(sessions.get_or_latest(Some("main")), None);
+
+        sessions.record(Some("main"), session("/a"));
+        sessions.record(Some("feature"), session("/b"));
+        sessions.record(Some("main"), session("/c"));
+
+        assert_eq!(sessions.get_or_latest(Some("other")), Some(&session("/c")));
+        assert_eq!(sessions.get_or_latest(None), Some(&session("/c")));
+    }
+
+    #[test]
+    fn recording_the_latest_session_again_reports_no_change() {
+        let mut sessions = SavedSessions::default();
+        sessions.record(Some("main"), session("/a"));
+        assert!(!sessions.record(Some("main"), session("/a")));
+        // ブランチが違えば、同じ中身でも変化。
+        assert!(sessions.record(Some("feature"), session("/a")));
+        // 先頭でないブランチは、同じ中身でも先頭に移る。
+        assert!(sessions.record(Some("main"), session("/a")));
+    }
+
+    #[test]
+    fn only_the_most_recent_branches_are_kept() {
+        let mut sessions = SavedSessions::default();
+        for n in 0..=BRANCH_LIMIT {
+            sessions.record(Some(&format!("b{n}")), session(&format!("/{n}")));
+        }
+
+        assert_eq!(BRANCH_LIMIT, 20);
+        assert_eq!(sessions.0.len(), BRANCH_LIMIT);
+        // 最も古い b0 は忘れ、最後に記録したものを引き継ぐ。
+        assert_eq!(
+            sessions.get_or_latest(Some("b0")),
+            Some(&session(&format!("/{BRANCH_LIMIT}")))
+        );
+        assert_eq!(sessions.get_or_latest(Some("b1")), Some(&session("/1")));
+    }
+
+    #[test]
+    fn sessions_are_written_as_one_field_on_one_line_and_read_back() {
+        let mut sessions = SavedSessions::default();
+        sessions.record(Some("main"), session("/with\ttab/and\nbreak"));
+        sessions.record(None, session("/日本語.txt"));
+
+        let text = sessions.serialize();
+
+        assert!(!text.contains(['\t', '\n']), "{text}");
+        assert_eq!(SavedSessions::parse(&[&text]), Some(sessions));
+    }
+
+    #[test]
+    fn a_broken_field_is_not_read() {
+        assert_eq!(SavedSessions::parse(&["{broken"]), None);
+        assert_eq!(SavedSessions::parse(&[]), None);
+    }
+
+    #[test]
+    fn paths_that_are_not_utf8_are_dropped() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let broken = PathBuf::from(std::ffi::OsStr::from_bytes(b"/proj/\xff"));
+        let ok = Path::new("/proj/ok");
+        let session = Session {
+            files: tabs(&[&broken, ok], Some(&broken)),
+            dirs: BTreeSet::from([broken.clone(), ok.to_path_buf()]),
+        };
+
+        assert_eq!(
+            session.without_unprintable_paths(),
+            Session {
+                files: tabs(&[ok], None),
+                dirs: BTreeSet::from([ok.to_path_buf()]),
+            }
+        );
+    }
+
+    #[test]
+    fn missing_files_and_directories_are_not_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        let sub = dir.path().join("sub");
+        std::fs::write(&file, "").unwrap();
+        std::fs::create_dir(&sub).unwrap();
+        let missing = dir.path().join("missing");
+        // ディレクトリになったファイルと、ファイルになったディレクトリも戻さない。
+        let session = Session {
+            files: tabs(&[&missing, &file, &sub], Some(&file)),
+            dirs: BTreeSet::from([missing.clone(), sub.clone(), file.clone()]),
+        };
+
+        assert_eq!(
+            session.existing(),
+            Session {
+                files: tabs(&[&file], Some(&file)),
+                dirs: BTreeSet::from([sub]),
+            }
+        );
+    }
+}
