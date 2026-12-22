@@ -89,6 +89,7 @@ cargo fmt                   # 整形
   - 未保存の変更があるまま、タブ・プロジェクトのウィンドウ・アプリを閉じるときは、`src/unsaved_dialog.rs` で保存するかを確かめる。アプリの終了は、`windows.rs` が持つ各ウィンドウの `Workbench` に尋ねる。
 - 言語サーバーは `src/lsp.rs` の `LanguageServers`（プロジェクトごとのエンティティ。信頼したときだけ `Workbench` が作る）。
   - サーバーは、その言語のファイルを最初に開いたときに、言語の枠（`ServerKind`）ごとに 1 つ起動する。探す順は、プロジェクト・`PATH`（GUI から起動すると入らない `~/.cargo/bin`・`~/.volta/bin`・Homebrew も足す）→ ダウンロード済み → 利用者に確かめてからダウンロード（`lsp/servers.rs`・`lsp/download.rs`）。断られたら、そのウィンドウでは尋ね直さない。一緒に使うサーバーは `start` にまとめて渡し、確認を 1 つのダイアログにする。
+  - サーバーは、見張り（`client.rs` の `ProcessGroup`）をリーダーにしたプロセスグループで起動し、グループごと止める。標準入力が閉じても終わらないサーバー（Phpactor）や孫のプロセスがあり、残ると macOS が「バックグラウンドで実行中」と出す。アプリが強制終了されても、見張りがパイプの切断に気づいて止める。
   - 1 つのファイルを複数のサーバーに見せられる。送った内容・診断はサーバーごとに持ち（`ServerView`）、エディタの受け口は 1 つずつなので `lsp/combined.rs` でまとめる（補完は合わせ、ホバーと定義は先に届いた中身のある答え）。診断は位置の順に並べてからエディタに渡す。
   - TypeScript は、ファイルから最も近い `node_modules/typescript` で決める。7 以降はそのネイティブの `tsc`、6 以前は vtsls（`vtsls.autoUseWorkspaceTsdk` でプロジェクトの TypeScript を使わせる）、なければダウンロードした TypeScript 7 の `tsc`。
   - Node.js（vtsls・HTML/CSS/JSON）と PHP（Phpactor・Laravel LSP）は利用者のものを使う。見つからなければ、ダウンロードを尋ねずに知らせる。
