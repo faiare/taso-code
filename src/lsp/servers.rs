@@ -61,7 +61,8 @@ impl ServerKind {
             "html" => Some(Self::Html),
             "css" => Some(Self::Css),
             "json" => Some(Self::Json),
-            "php" => Some(Self::Php),
+            // Blade を Phpactor に見せるかは、`LanguageServers::kinds_for` で決める。
+            "php" | "blade" => Some(Self::Php),
             _ => None,
         }
     }
@@ -102,6 +103,8 @@ pub fn language_id(path: &Path) -> &'static str {
         // コメントを書ける JSON。
         Some("jsonc" | "code-workspace") => "jsonc",
         _ if path.file_name() == Some(OsStr::new(".babelrc")) => "jsonc",
+        // Laravel LSP には、Blade も PHP として見せる。
+        _ if super::laravel::is_blade(path) => "php",
         // ほかは、ハイライトの言語の名前と同じ（`composer.lock` など、名前で決まるものも含む）。
         _ => languages::language_for(path),
     }
@@ -450,10 +453,13 @@ mod tests {
             Some(ServerKind::TypeScript)
         );
         assert_eq!(ServerKind::for_language("php"), Some(ServerKind::Php));
+        assert_eq!(ServerKind::for_language("blade"), Some(ServerKind::Php));
         assert_eq!(ServerKind::for_language("css"), Some(ServerKind::Css));
         assert_eq!(ServerKind::for_language("toml"), None);
         assert_eq!(language_id(Path::new("a.scss")), "scss");
         assert_eq!(language_id(Path::new("a.phtml")), "php");
+        // Blade はハイライトだけの言語なので、サーバーには PHP として見せる。
+        assert_eq!(language_id(Path::new("home.blade.php")), "php");
         assert_eq!(language_id(Path::new("a.tsx")), "typescriptreact");
         assert_eq!(language_id(Path::new("a.mjs")), "javascript");
         assert_eq!(language_id(Path::new("a.mts")), "typescript");

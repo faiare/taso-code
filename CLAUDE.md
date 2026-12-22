@@ -94,6 +94,7 @@ cargo fmt                   # 整形
   - 言語の判定は `src/languages.rs`（拡張子より先に、`.env.local`・`Dockerfile` などの名前で決める）。言語サーバーもこの名前で選ぶので、書式の違うファイルを `json` などに含めない（誤った診断が出る）。
   - ハイライトする文法は、gpui-component にあるものは `Cargo.toml` の `tree-sitter-*` フィーチャーで、ないものは文法のクレートを足して `src/languages/grammars.rs` で組み込む。クエリ（`languages/queries/*.scm`）のキャプチャには、テーマに色のある名前だけを使う（部品やクレートに付属のクエリは、空だったり色のない名前を使っていたりする）。
     - 1 つごとにバイナリが増えるので、足す前に大きさを測る。SQL（約 26 MB）・Kotlin・C#・Swift・C++・Ruby（4〜11 MB）は、大きいので入れていない。`.env`・`.gitignore` などの単純な書式は、properties の文法を共有する。
+    - Blade の文法は自作（`crates/tree-sitter-blade`。公開されている文法は約 3 MB ある）。要素を入れ子にせずに平らに読み、PHP の式は語に分けるだけにして小さく保つ（キーワードの見分けなどはクエリで行う）。部品は injection を入れ子にしないので、`<script>`・`<style>` は Blade の文法が直接読む。`grammar.js` を変えたら `parser.c` を生成し直す（手順は `src/lib.rs`）。
   - 未保存の変更があるまま、タブ・プロジェクトのウィンドウ・アプリを閉じるときは、自動保存を待たずに済ませてから閉じる。自動では保存できない変更が残るときだけ、`src/unsaved_dialog.rs` で保存するかを確かめる。アプリの終了は、`windows.rs` が持つ各ウィンドウの `Workbench` に尋ねる。
 - 言語サーバーは `src/lsp.rs` の `LanguageServers`（プロジェクトごとのエンティティ。信頼したときだけ `Workbench` が作る）。
   - サーバーは、その言語のファイルを最初に開いたときに、言語の枠（`ServerKind`）ごとに 1 つ起動する。探す順は、プロジェクト・`PATH`（GUI から起動すると入らない `~/.cargo/bin`・`~/.volta/bin`・Homebrew も足す）→ ダウンロード済み → 利用者に確かめてからダウンロード（`lsp/servers.rs`・`lsp/download.rs`）。断られたら、そのウィンドウでは尋ね直さない。一緒に使うサーバーは `start` にまとめて渡し、確認を 1 つのダイアログにする。

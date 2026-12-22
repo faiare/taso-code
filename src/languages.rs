@@ -43,6 +43,7 @@ fn language_for_name(name: &str) -> Option<&'static str> {
         | "podfile.lock" | "pubspec.lock" => "yaml",
         // Laravel のコマンド。
         "artisan" => "php",
+        _ if name.ends_with(".blade.php") => "blade",
         _ if name.starts_with(".env.") => "dotenv",
         _ if name.starts_with("dockerfile.") || name.starts_with("containerfile.") => {
             "containerfile"
@@ -100,7 +101,7 @@ fn is_nginx(name: &str, path: &Path) -> bool {
 /// 新しく字下げするときの幅。
 pub fn indent_width(language: &str) -> usize {
     match language {
-        "rust" | "php" | "python" | "go" | "make" | "nginx" => 4,
+        "rust" | "php" | "blade" | "python" | "go" | "make" | "nginx" => 4,
         _ => 2,
     }
 }

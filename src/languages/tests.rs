@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use gpui_kit::Hsla;
 use gpui_kit::component::Rope;
 use gpui_kit::component::highlighter::{HighlightTheme, SyntaxHighlighter};
 
@@ -12,13 +13,38 @@ fn assert_languages(cases: &[(&str, &str)]) {
     }
 }
 
-/// `code` の中の `context`（最初の出現）にある `token`（その中の最初の出現）が、
-/// 両方のテーマで `style` の色だけになることを、組ごとに確かめる。
-fn assert_highlights(language: &str, code: &str, expected: &[(&str, &str, &str)]) {
+/// `code` を `language` としてハイライトする。
+fn highlighted(language: &str, code: &str) -> SyntaxHighlighter {
     grammars::init();
     let mut highlighter = SyntaxHighlighter::new(language);
     assert_eq!(highlighter.language().as_ref(), language);
     highlighter.update(None, &Rope::from(code), None);
+    highlighter
+}
+
+/// `code` の中の `context`（最初の出現）にある `token`（その中の最初の出現）の範囲の、
+/// `theme` での色。
+fn colors(
+    highlighter: &SyntaxHighlighter,
+    theme: &HighlightTheme,
+    code: &str,
+    context: &str,
+    token: &str,
+) -> Vec<Option<Hsla>> {
+    let start = code.find(context).expect("context が本文にない")
+        + context.find(token).expect("token が context にない");
+    let range = start..start + token.len();
+    highlighter
+        .styles(&range, theme)
+        .iter()
+        .filter(|(part, _)| part.start < range.end && range.start < part.end)
+        .map(|(_, style)| style.color)
+        .collect()
+}
+
+/// `context` の中の `token` が、両方のテーマで `style` の色だけになることを、組ごとに確かめる。
+fn assert_highlights(language: &str, code: &str, expected: &[(&str, &str, &str)]) {
+    let highlighter = highlighted(language, code);
 
     for theme in [
         HighlightTheme::default_dark(),
@@ -28,18 +54,29 @@ fn assert_highlights(language: &str, code: &str, expected: &[(&str, &str, &str)]
             let color = theme.style(style).and_then(|style| style.color);
             assert!(color.is_some(), "テーマに {style} の色がない");
 
-            let start = code.find(context).expect("context が本文にない")
-                + context.find(token).expect("token が context にない");
-            let range = start..start + token.len();
-            let styles = highlighter.styles(&range, &*theme);
-            let colors: Vec<_> = styles
-                .iter()
-                .filter(|(part, _)| part.start < range.end && range.start < part.end)
-                .map(|(_, style)| style.color)
-                .collect();
+            let colors = colors(&highlighter, &theme, code, context, token);
             assert!(
                 !colors.is_empty() && colors.iter().all(|&actual| actual == color),
-                "{language} ({}): {context:?} の {token:?} が {style} でない: {styles:?}",
+                "{language} ({}): {context:?} の {token:?} が {style} でない: {colors:?}",
+                theme.name
+            );
+        }
+    }
+}
+
+/// `context` の中の `token` に、両方のテーマで色が付かないことを、組ごとに確かめる。
+fn assert_uncolored(language: &str, code: &str, expected: &[(&str, &str)]) {
+    let highlighter = highlighted(language, code);
+
+    for theme in [
+        HighlightTheme::default_dark(),
+        HighlightTheme::default_light(),
+    ] {
+        for &(context, token) in expected {
+            let colors = colors(&highlighter, &theme, code, context, token);
+            assert!(
+                colors.iter().all(Option::is_none),
+                "{language} ({}): {context:?} の {token:?} に色が付く: {colors:?}",
                 theme.name
             );
         }
@@ -209,6 +246,17 @@ fn ignores_the_case_of_names_and_extensions() {
 }
 
 #[test]
+fn picks_blade_from_the_end_of_the_name() {
+    assert_languages(&[
+        ("resources/views/home.blade.php", "blade"),
+        ("Home.BLADE.PHP", "blade"),
+        // 名前が `blade.php` そのものや、ディレクトリの名前は、ふつうの PHP。
+        ("blade.php", "php"),
+        ("views.blade.php/User.php", "php"),
+    ]);
+}
+
+#[test]
 fn falls_back_to_text() {
     assert_languages(&[
         ("README", "text"),
@@ -221,7 +269,7 @@ fn falls_back_to_text() {
 
 #[test]
 fn indents_by_four_or_two_depending_on_the_language() {
-    for language in ["rust", "php", "python", "go", "make", "nginx"] {
+    for language in ["rust", "php", "blade", "python", "go", "make", "nginx"] {
         assert_eq!(indent_width(language), 4, "{language}");
     }
     for language in [
@@ -271,6 +319,7 @@ fn every_language_has_a_grammar_that_colors_something() {
         ("gitignore", "*.log\n"),
         ("gitattributes", "*.txt text\n"),
         ("nginx", "listen 80;\n"),
+        ("blade", "@if($a)\n@endif\n"),
     ];
     grammars::init();
     // 部品の登録は何度呼んでもよい。
@@ -492,4 +541,254 @@ fn highlights_keywords_of_bash_python_and_go() {
 #[test]
 fn highlights_make_variable_names() {
     assert_highlights("make", "NAME = value\n", &[("NAME =", "NAME", "constant")]);
+}
+
+#[test]
+fn highlights_blade_directives() {
+    let code = r"@if($a)
+@else
+@endif
+@foo
+@php
+@endphp
+<p>完了@endif</p>
+";
+    assert_highlights(
+        "blade",
+        code,
+        &[
+            ("@if", "@if", "keyword"),
+            ("@else", "@else", "keyword"),
+            ("@endif", "@endif", "keyword"),
+            ("@foo", "@foo", "keyword"),
+            ("@php", "@php", "keyword"),
+            ("@endphp", "@endphp", "keyword"),
+            // 日本語の直後でもディレクティブとして読む。
+            ("完了@endif", "@endif", "keyword"),
+        ],
+    );
+}
+
+#[test]
+fn highlights_blade_and_html_comments() {
+    assert_highlights(
+        "blade",
+        "{{-- blade note --}}\n<!-- html note -->\n",
+        &[
+            ("{{-- blade note --}}", "{{-- blade note --}}", "comment"),
+            ("<!-- html note -->", "<!-- html note -->", "comment"),
+        ],
+    );
+}
+
+#[test]
+fn highlights_php_in_blade_echoes_and_directive_arguments() {
+    // 暗いテーマには `variable` の色がないので、PHP の変数は `property` の色にする。
+    let code = r"<p>{{ route('home', 42) }}</p>
+<p>{!! $body !!}</p>
+<p>{{ new App\Models\User(true, false, null) }}</p>
+<p>{{ App\Models\Post::count() /* note */ }}</p>
+@foreach ($users as $user)
+@endforeach
+@include('partials.nav', ['f' => fn () => 7])
+";
+    assert_highlights(
+        "blade",
+        code,
+        &[
+            ("{{ route", "{{", "keyword"),
+            ("42) }}", "}}", "keyword"),
+            ("{!! $body !!}", "{!!", "keyword"),
+            ("{!! $body !!}", "!!}", "keyword"),
+            ("route(", "route", "function"),
+            ("'home'", "'home'", "string"),
+            ("42", "42", "number"),
+            ("$body", "body", "property"),
+            ("new App", "new", "keyword"),
+            ("true,", "true", "boolean"),
+            ("false,", "false", "boolean"),
+            ("null)", "null", "boolean"),
+            (r"Models\Post", "Post", "type"),
+            ("count()", "count", "function"),
+            ("/* note */", "/* note */", "comment"),
+            ("$users as", "users", "property"),
+            (" as $user", "as", "keyword"),
+            ("'partials.nav'", "'partials.nav'", "string"),
+            ("fn ()", "fn", "keyword"),
+            ("=> 7", "7", "number"),
+        ],
+    );
+}
+
+#[test]
+fn highlights_php_blocks_in_blade() {
+    let code = r#"@php
+    // first
+    $total = 1;
+@endphp
+<?php
+    $name = 'a';
+?>
+<p class="after">x</p>
+"#;
+    assert_highlights(
+        "blade",
+        code,
+        &[
+            ("// first", "// first", "comment"),
+            ("$total", "total", "property"),
+            ("= 1", "1", "number"),
+            ("$name", "name", "property"),
+            ("'a'", "'a'", "string"),
+            ("class=", "class", "attribute"),
+        ],
+    );
+}
+
+#[test]
+fn highlights_html_in_blade() {
+    let code = r#"<!DOCTYPE html>
+<div class="box">
+    <x-alert type="info" :message="$message" @click="open = true" />
+</div>
+"#;
+    assert_highlights(
+        "blade",
+        code,
+        &[
+            ("<!DOCTYPE html>", "<!DOCTYPE html>", "constant"),
+            ("<div", "div", "tag"),
+            ("</div>", "div", "tag"),
+            ("<x-alert", "x-alert", "tag"),
+            ("class=", "class", "attribute"),
+            (r#""box""#, "box", "string"),
+            (":message", ":message", "attribute"),
+            // 値の付いた `@click` は、ディレクティブではなく属性の名前。
+            ("@click=", "@click", "attribute"),
+            (r#""info""#, "info", "string"),
+        ],
+    );
+}
+
+#[test]
+fn highlights_blade_inside_tags_and_attribute_values() {
+    let code = r#"<div class="box {{ $color }} @if($active) on @endif">
+<input @if($locked) hidden @endif>
+"#;
+    assert_highlights(
+        "blade",
+        code,
+        &[
+            ("$color", "color", "property"),
+            ("@if($active)", "@if", "keyword"),
+            ("$active", "active", "property"),
+            ("on @endif", "@endif", "keyword"),
+            ("@if($locked)", "@if", "keyword"),
+            ("$locked", "locked", "property"),
+            ("hidden", "hidden", "attribute"),
+            ("hidden @endif", "@endif", "keyword"),
+        ],
+    );
+}
+
+#[test]
+fn highlights_html_after_an_unbalanced_tag_in_a_blade_directive() {
+    let code = r#"@if($a)
+<div class="open">
+@endif
+<span id="after">x</span>
+</div>
+"#;
+    assert_highlights(
+        "blade",
+        code,
+        &[
+            ("<span", "span", "tag"),
+            ("id=", "id", "attribute"),
+            (r#""after""#, "after", "string"),
+            ("</div>", "div", "tag"),
+        ],
+    );
+}
+
+#[test]
+fn highlights_scripts_and_styles_in_blade() {
+    let code = r#"<script>
+const a = {{ $x }};
+const b = @json($y);
+let c = 3;
+</script>
+<style>
+@media print { a { margin: 1px; } }
+@font-face { font-family: "f"; }
+p { margin: 0; }
+</style>
+"#;
+    assert_highlights(
+        "blade",
+        code,
+        &[
+            ("const a", "const", "keyword"),
+            ("$x", "x", "property"),
+            // 埋め込んだ Blade の後ろの JavaScript も読む。
+            ("const b", "const", "keyword"),
+            ("@json", "@json", "keyword"),
+            ("$y", "y", "property"),
+            ("let c", "let", "keyword"),
+            ("= 3", "3", "number"),
+            // `@media`・`@font-face` は CSS の規則で、後ろの CSS も壊れない。
+            ("@media", "@media", "keyword"),
+            ("@font-face", "@font-face", "keyword"),
+            ("p { margin: 0", "p", "tag"),
+            ("margin: 0", "0", "number"),
+        ],
+    );
+}
+
+#[test]
+fn ends_blade_directive_arguments_at_their_parentheses() {
+    let code = r#"@if (count($a) > 0 && f([1, 2]))
+<p>new items as true 42</p>
+@endif
+@php($x = 1)
+<p class="after">as new</p>
+@auth
+(new as true)
+@endauth
+"#;
+    assert_highlights(
+        "blade",
+        code,
+        &[
+            ("count(", "count", "function"),
+            ("[1, 2]", "2", "number"),
+            ("$x = 1", "x", "property"),
+            // `@php(...)` は、`@endphp` までのブロックではない。
+            ("class=", "class", "attribute"),
+            (r#""after""#, "after", "string"),
+        ],
+    );
+    assert_uncolored(
+        "blade",
+        code,
+        &[
+            ("new items as true 42", "new items as true 42"),
+            (">as new<", "as new"),
+            // 次の行の括弧は、引数ではない。
+            ("(new as true)", "new as true"),
+        ],
+    );
+}
+
+#[test]
+fn leaves_escaped_blade_syntax_and_mail_addresses_uncolored() {
+    assert_uncolored(
+        "blade",
+        "<p>a@example.com</p>\n<p>@@if</p>\n<p>@{{ $x }}</p>\n",
+        &[
+            ("a@example.com", "@example.com"),
+            ("@@if", "@@if"),
+            ("@{{ $x }}", "@{{ $x }}"),
+        ],
+    );
 }
