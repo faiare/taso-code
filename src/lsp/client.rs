@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::io::{BufReader, Read as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -79,15 +79,22 @@ impl Drop for InFlight {
 
 impl LanguageServer {
     /// `program` を `root` で起動する。サーバーからの知らせは `incoming` に流す。
+    ///
+    /// サーバーが呼ぶプログラム（`php` など）も見つかるよう、`search_path` を `PATH` にする
+    /// （GUI から起動すると、`PATH` に入っていないことが多い）。
     pub fn spawn(
         program: &Path,
         args: &[String],
+        env: &[(&'static str, PathBuf)],
         settings: Value,
         root: &Path,
+        search_path: &[PathBuf],
         incoming: async_mpsc::UnboundedSender<ServerMessage>,
     ) -> Result<Self> {
         let mut child = Command::new(program)
             .args(args)
+            .envs(env.iter().map(|(name, value)| (name, value)))
+            .env("PATH", std::env::join_paths(search_path)?)
             .current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

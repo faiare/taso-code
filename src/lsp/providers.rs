@@ -19,8 +19,8 @@ use lsp_types::request::{Completion, GotoDefinition, HoverRequest};
 use lsp_types::{
     CompletionContext, CompletionItem, CompletionParams, CompletionResponse, CompletionTextEdit,
     GotoDefinitionParams, GotoDefinitionResponse, Hover, HoverParams, LocationLink,
-    PartialResultParams, Range, TextDocumentIdentifier, TextDocumentPositionParams, Uri,
-    WorkDoneProgressParams,
+    PartialResultParams, Range, ShowDocumentParams, TextDocumentIdentifier,
+    TextDocumentPositionParams, Uri, WorkDoneProgressParams,
 };
 
 use super::client::LanguageServer;
@@ -79,6 +79,39 @@ impl DocumentProvider {
             trigger_characters,
             definition: RefCell::default(),
         }
+    }
+
+    /// 最後に尋ねた定義の答えに、`target` があるか。
+    pub fn defined(&self, target: &ShowDocumentParams) -> bool {
+        self.definition
+            .borrow()
+            .as_ref()
+            .and_then(|asked| asked.links.peek())
+            .and_then(|links| links.as_ref().ok())
+            .is_some_and(|links| {
+                links.iter().any(|link| {
+                    link.target_uri == target.uri
+                        && target
+                            .selection
+                            .is_none_or(|range| range == link.target_selection_range)
+                })
+            })
+    }
+
+    /// `trigger` の補完に答えうるか。打った語の途中か、このサーバーの始める文字なら答えうる。
+    pub fn wants(&self, trigger: &CompletionContext) -> bool {
+        trigger
+            .trigger_character
+            .as_deref()
+            .is_none_or(|typed| typed.is_empty() || self.starts_completion(typed))
+    }
+
+    fn starts_completion(&self, typed: &str) -> bool {
+        typed.ends_with(|ch: char| ch.is_alphanumeric() || ch == '_')
+            || self
+                .trigger_characters
+                .iter()
+                .any(|trigger| typed.ends_with(trigger.as_str()))
     }
 
     /// `offset` の定義をサーバーに尋ねる。

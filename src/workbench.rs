@@ -83,6 +83,28 @@ struct LanguageIntegration {
     _events: Subscription,
 }
 
+/// ダウンロードを尋ねるダイアログの説明。
+fn describe_offer(offer: &DownloadOffer) -> String {
+    let mut lines =
+        vec!["見つからない言語サーバーがあります。ダウンロードして使いますか？".to_owned()];
+    for item in &offer.items {
+        lines.push(format!(
+            "{}: {}（{}、約 {} MB）",
+            item.name, item.source, item.version, item.megabytes
+        ));
+    }
+    if offer.items.len() > 1 {
+        let total: u32 = offer.items.iter().map(|item| item.megabytes).sum();
+        lines.push(format!("合計: 約 {total} MB"));
+    }
+    lines.push(format!("保存先: {}", offer.destination.display()));
+    lines.push(
+        "ダウンロードしたファイルは、アプリに組み込んだハッシュと一致するときだけ使います。"
+            .to_owned(),
+    );
+    lines.join("\n")
+}
+
 /// プロジェクトが Git のリポジトリかどうかと、そうなら Git の状態とツールウィンドウ。
 enum GitIntegration {
     /// 制限モード。Git はリポジトリの設定（`.git/config`）に従ってコマンドを実行できるので、
@@ -373,6 +395,11 @@ impl Workbench {
         if let GitIntegration::Repository { state, .. } = &self.git {
             state.update(cx, |state, cx| state.files_changed(changes, cx));
         }
+        if let Some(language) = &self.language_servers {
+            language
+                .servers
+                .update(cx, |servers, cx| servers.files_changed(changes, cx));
+        }
     }
 
     /// 信頼するかを確かめる。
@@ -405,33 +432,35 @@ impl Workbench {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let kind = offer.kind;
-        let name = offer.name;
-        let description = format!(
-            "{name} が見つかりません。ダウンロードして使いますか？\n\
-             取得元: {}（{}、約 {} MB）\n\
-             保存先: {}\n\
-             ダウンロードしたファイルは、アプリに組み込んだハッシュと一致するときだけ使います。",
-            offer.source,
-            offer.version,
-            offer.megabytes,
-            offer.destination.display(),
-        );
+        let packages: Vec<_> = offer.items.iter().map(|item| item.package).collect();
+        let names = offer
+            .items
+            .iter()
+            .map(|item| item.name)
+            .collect::<Vec<_>>()
+            .join(" と ");
+        let description = describe_offer(offer);
         window.open_alert_dialog(cx, move |alert, _, _| {
             let servers = servers.clone();
+            let packages = packages.clone();
+            let names = names.clone();
             alert
-                .title(format!("{name} をダウンロードしますか？"))
+                .title(format!("{names} をダウンロードしますか？"))
                 .description(description.clone())
                 .confirm()
                 .ok_text("ダウンロード")
                 .cancel_text("使わない")
                 .on_ok(move |_, window, cx| {
                     window.push_notification(
-                        Notification::info(format!("{name} をダウンロードしています…")),
+                        Notification::info(format!("{names} をダウンロードしています…")),
                         cx,
                     );
                     servers
-                        .update(cx, |servers, cx| servers.download(kind, cx))
+                        .update(cx, |servers, cx| {
+                            for package in &packages {
+                                servers.download(*package, cx);
+                            }
+                        })
                         .ok();
                     true
                 })
@@ -467,6 +496,13 @@ impl Workbench {
                 }
                 LanguageServersEvent::Notice { title, message } => window.push_notification(
                     Notification::warning(message.clone()).title(title.clone()),
+                    cx,
+                ),
+                LanguageServersEvent::LaravelEnabled => window.push_notification(
+                    Notification::info(
+                        "ルート・設定・ビューなどの補完・診断・定義へ移動を使えます。",
+                    )
+                    .title("Laravel LSP を有効にしました"),
                     cx,
                 ),
                 LanguageServersEvent::OpenLocation {
@@ -1071,7 +1107,46 @@ mod tests {
 
     use std::path::PathBuf;
 
-    use super::{DockSide, PaneStateStore, Program, ToolWindow, TrustStore, Workbench};
+    use super::{
+        DockSide, PaneStateStore, Program, ToolWindow, TrustStore, Workbench, describe_offer,
+    };
+    use crate::lsp::{DownloadItem, DownloadOffer, Package};
+
+    fn offer(items: Vec<DownloadItem>) -> DownloadOffer {
+        DownloadOffer {
+            items,
+            destination: PathBuf::from("/data/servers"),
+        }
+    }
+
+    fn item(package: Package, name: &'static str, megabytes: u32) -> DownloadItem {
+        DownloadItem {
+            package,
+            name,
+            source: "取得元",
+            version: "1.0",
+            megabytes,
+        }
+    }
+
+    #[test]
+    fn an_offer_of_one_server_has_no_total() {
+        let description = describe_offer(&offer(vec![item(Package::Phpactor, "Phpactor", 5)]));
+        assert!(description.contains("Phpactor: 取得元（1.0、約 5 MB）"));
+        assert!(description.contains("保存先: /data/servers"));
+        assert!(!description.contains("合計"), "{description}");
+    }
+
+    #[test]
+    fn an_offer_of_two_servers_lists_both_and_their_total_size() {
+        let description = describe_offer(&offer(vec![
+            item(Package::Phpactor, "Phpactor", 5),
+            item(Package::LaravelLsp, "Laravel LSP", 56),
+        ]));
+        assert!(description.contains("Phpactor: 取得元（1.0、約 5 MB）"));
+        assert!(description.contains("Laravel LSP: 取得元（1.0、約 56 MB）"));
+        assert!(description.contains("合計: 約 61 MB"), "{description}");
+    }
 
     async fn open(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<Workbench>) {
         open_at(cx, PathBuf::from(env!("CARGO_MANIFEST_DIR"))).await

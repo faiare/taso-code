@@ -4,7 +4,11 @@
 //! 初めて開いたときに起動し、プロジェクトのウィンドウを閉じると止める。
 
 mod client;
+mod combined;
 mod download;
+mod laravel;
+#[cfg(test)]
+mod multi_server_tests;
 mod position;
 mod providers;
 mod servers;
@@ -23,26 +27,32 @@ use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, SharedString, Subscription, Task, Window,
 };
 use lsp_types::notification::{
-    DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, DidSaveTextDocument,
-    Initialized, PublishDiagnostics,
+    DidChangeTextDocument, DidChangeWatchedFiles, DidCloseTextDocument, DidOpenTextDocument,
+    DidSaveTextDocument, Initialized, Notification as _, Progress, PublishDiagnostics,
 };
 use lsp_types::request::{DocumentDiagnosticRequest, Initialize};
 use lsp_types::{
     ClientCapabilities, ClientInfo, CompletionClientCapabilities, CompletionItemCapability,
-    DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
-    DidSaveTextDocumentParams, DocumentDiagnosticParams, DocumentDiagnosticReport,
-    DocumentDiagnosticReportResult, GeneralClientCapabilities, GotoCapability,
-    HoverClientCapabilities, InitializeParams, InitializeResult, MarkupKind, PartialResultParams,
-    Position, PositionEncodingKind, PublishDiagnosticsClientCapabilities, PublishDiagnosticsParams,
-    TextDocumentClientCapabilities, TextDocumentContentChangeEvent, TextDocumentIdentifier,
-    TextDocumentItem, TextDocumentSyncCapability, TextDocumentSyncClientCapabilities,
-    TextDocumentSyncKind, Uri, VersionedTextDocumentIdentifier, WorkDoneProgressParams,
-    WorkspaceFolder,
+    Diagnostic, DidChangeTextDocumentParams, DidChangeWatchedFilesParams,
+    DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
+    DocumentDiagnosticParams, DocumentDiagnosticReport, DocumentDiagnosticReportResult,
+    FileChangeType, FileEvent, GeneralClientCapabilities, GotoCapability, HoverClientCapabilities,
+    InitializeParams, InitializeResult, MarkupKind, NumberOrString, PartialResultParams, Position,
+    PositionEncodingKind, ProgressParams, ProgressParamsValue, ProgressToken,
+    PublishDiagnosticsClientCapabilities, PublishDiagnosticsParams, TextDocumentClientCapabilities,
+    TextDocumentContentChangeEvent, TextDocumentIdentifier, TextDocumentItem,
+    TextDocumentSyncCapability, TextDocumentSyncClientCapabilities, TextDocumentSyncKind, Uri,
+    VersionedTextDocumentIdentifier, WindowClientCapabilities, WorkDoneProgress,
+    WorkDoneProgressParams, WorkspaceFolder,
 };
 
+use serde_json::Value;
+
+use crate::file_watcher::FileChanges;
 use crate::languages;
 use client::{LanguageServer, ServerMessage};
-use download::Package;
+use combined::CombinedProvider;
+pub use download::Package;
 pub use position::{Encoding, to_editor as to_editor_position};
 use providers::DocumentProvider;
 use servers::Located;
@@ -64,16 +74,22 @@ pub enum LanguageServersEvent {
         title: SharedString,
         message: SharedString,
     },
+    /// Laravel のアプリと分かり、Laravel LSP を使い始めた。
+    LaravelEnabled,
 }
 
-/// ダウンロードを尋ねるときに見せること。
+/// ダウンロードを尋ねるときに見せること。一緒に使うものは、1 度にまとめて尋ねる。
 pub struct DownloadOffer {
-    pub kind: ServerKind,
+    pub items: Vec<DownloadItem>,
+    pub destination: PathBuf,
+}
+
+pub struct DownloadItem {
+    pub package: Package,
     pub name: &'static str,
     pub source: &'static str,
     pub version: &'static str,
     pub megabytes: u32,
-    pub destination: PathBuf,
 }
 
 /// 1 つのプロジェクトの言語サーバーと、それに見せているファイル。
@@ -82,6 +98,13 @@ pub struct LanguageServers {
     search_path: Vec<PathBuf>,
     /// ダウンロードしたサーバーを置くディレクトリ。`None` ならダウンロードを使わない。
     servers_dir: Option<PathBuf>,
+    /// Laravel LSP に見せるアプリのディレクトリ。最初に見つけたものにし、ほかのアプリの
+    /// ファイルは見せない（1 つのサーバーは 1 つのアプリしか扱えない）。
+    laravel_app: Option<PathBuf>,
+    /// Laravel LSP を使い始めたことを知らせたか。起動し直したときは知らせない。
+    laravel_announced: bool,
+    /// 変更が落ち着いたら Laravel LSP を起動し直す。
+    laravel_restart: Option<Task<()>>,
     servers: HashMap<ServerKind, Server>,
     documents: Vec<Document>,
     /// 診断の問い合わせ。次の問い合わせを決めたら、前のものは捨てる。
@@ -90,6 +113,15 @@ pub struct LanguageServers {
 
 /// 編集が止まってから、診断を問い合わせるまでの時間。
 const PULL_DELAY: Duration = Duration::from_millis(300);
+
+/// Phpactor が索引を作り始めたときの、進み具合の題。
+const INDEXING: &str = "Indexing workspace";
+
+/// Phpactor の、クラスや関数が見つからないという診断。
+const UNRESOLVED_NAME: &str = "worse.unresolved_name";
+
+/// 大量の変更が落ち着いてから、Laravel LSP を起動し直すまでの時間。
+const RESTART_DELAY: Duration = Duration::from_secs(1);
 
 enum Server {
     Starting,
@@ -108,20 +140,98 @@ struct Running {
     /// 診断を、サーバーが送ってくるのではなく、こちらから問い合わせる（`textDocument/diagnostic`）。
     pull_diagnostics: bool,
     trigger_characters: Vec<String>,
+    /// Phpactor がプロジェクトの索引を作っている間の、進み具合の知らせの印。
+    indexing: Option<ProgressToken>,
     _messages: Task<()>,
 }
 
 struct Document {
     uri: Uri,
     path: PathBuf,
-    kind: ServerKind,
     editor: Entity<EditorState>,
+    /// このファイルを見せるサーバー。答えを並べるときは、この順にする。
+    views: Vec<ServerView>,
+    _edits: Subscription,
+}
+
+/// 1 つのサーバーに見せているファイルの状態。
+struct ServerView {
+    kind: ServerKind,
     version: i32,
     /// サーバーに送ったテキスト。次の編集の範囲は、これの上で数える。
     synced: Rope,
-    /// `didOpen` を送ったか。サーバーの起動を待っている間は送っていない。
-    opened: bool,
-    _edits: Subscription,
+    /// サーバーへの問い合わせ。`didOpen` を送るまで（サーバーの起動を待っている間）は `None`。
+    provider: Option<Rc<DocumentProvider>>,
+    /// このサーバーの診断。位置はエディタの単位。
+    diagnostics: Vec<Diagnostic>,
+}
+
+impl Document {
+    fn view_mut(&mut self, kind: ServerKind) -> Option<&mut ServerView> {
+        self.views.iter_mut().find(|view| view.kind == kind)
+    }
+
+    /// `didOpen` を送ってあるサーバー。
+    fn opened(&self) -> impl Iterator<Item = ServerKind> {
+        self.views
+            .iter()
+            .filter(|view| view.provider.is_some())
+            .map(|view| view.kind)
+    }
+
+    /// すべてのサーバーの診断を、まとめてエディタに出す。
+    fn show_diagnostics(&self, cx: &mut App) {
+        let mut diagnostics: Vec<Diagnostic> = self
+            .views
+            .iter()
+            .flat_map(|view| view.diagnostics.iter().cloned())
+            .collect();
+        // エディタは、位置の順に並んでいるものとして探す。
+        diagnostics.sort_by_key(|diagnostic| diagnostic.range.start);
+        self.editor.update(cx, |editor, cx| {
+            let text = editor.text().clone();
+            if let Some(set) = editor.diagnostics_mut() {
+                set.reset(&text);
+                set.extend(diagnostics);
+            }
+            cx.notify();
+        });
+    }
+}
+
+impl ServerView {
+    /// `event` の編集を、`running` のサーバーに送る形にする。`text` は編集の後の全体。
+    fn changes(
+        &self,
+        event: &InputEditsEvent,
+        text: &Rope,
+        running: &Running,
+    ) -> Vec<TextDocumentContentChangeEvent> {
+        let in_sync = event
+            .edits()
+            .iter()
+            .all(|(edit, _)| edit.old_end_byte <= self.synced.len());
+        if running.full_sync || !in_sync {
+            return vec![TextDocumentContentChangeEvent {
+                range: None,
+                range_length: None,
+                text: text.to_string(),
+            }];
+        }
+        let mut before = &self.synced;
+        let mut changes = Vec::new();
+        for (edit, after) in event.edits() {
+            let start = position::to_lsp(before, edit.start_byte, running.encoding);
+            let end = position::to_lsp(before, edit.old_end_byte, running.encoding);
+            changes.push(TextDocumentContentChangeEvent {
+                range: Some(lsp_types::Range::new(start, end)),
+                range_length: None,
+                text: after.slice(edit.start_byte..edit.new_end_byte).to_string(),
+            });
+            before = after;
+        }
+        changes
+    }
 }
 
 impl EventEmitter<LanguageServersEvent> for LanguageServers {}
@@ -136,6 +246,9 @@ impl LanguageServers {
             root,
             search_path,
             servers_dir,
+            laravel_app: None,
+            laravel_announced: false,
+            laravel_restart: None,
             servers: HashMap::new(),
             documents: Vec::new(),
             pulls: HashMap::new(),
@@ -149,9 +262,51 @@ impl LanguageServers {
         editor: Entity<EditorState>,
         cx: &mut Context<Self>,
     ) {
-        let Some(kind) = ServerKind::for_language(languages::language_for(&path)) else {
-            return;
+        let kinds = self.kinds_for(&path);
+        self.show_to(&kinds, path, editor, cx);
+    }
+
+    /// `path` を見せるサーバー。
+    fn kinds_for(&mut self, path: &Path) -> Vec<ServerKind> {
+        let Some(kind) = ServerKind::for_language(languages::language_for(path)) else {
+            return Vec::new();
         };
+        if kind != ServerKind::Php {
+            return vec![kind];
+        }
+        let Some(app) = laravel::app_dir(path, &self.root) else {
+            return vec![kind];
+        };
+        // Phpactor は Blade の構文を知らず、誤った診断を出すので、Laravel のアプリでは見せない。
+        let mut kinds = Vec::new();
+        if !laravel::is_blade(path) {
+            kinds.push(kind);
+        }
+        if *self.laravel_app.get_or_insert_with(|| app.clone()) == app {
+            kinds.push(ServerKind::Laravel);
+        }
+        kinds
+    }
+
+    /// `kind` のサーバーに見せるディレクトリ。
+    fn root_for(&self, kind: ServerKind) -> &Path {
+        match (kind, &self.laravel_app) {
+            (ServerKind::Laravel, Some(app)) => app,
+            _ => &self.root,
+        }
+    }
+
+    /// `path` を、`kinds` のサーバーに見せる。起動していなければ起動する。
+    fn show_to(
+        &mut self,
+        kinds: &[ServerKind],
+        path: PathBuf,
+        editor: Entity<EditorState>,
+        cx: &mut Context<Self>,
+    ) {
+        if kinds.is_empty() {
+            return;
+        }
         let Some(uri) = uri::from_path(&path) else {
             return;
         };
@@ -168,19 +323,39 @@ impl LanguageServers {
         let synced = editor.read(cx).text().clone();
         self.documents.push(Document {
             uri,
-            path: path.clone(),
-            kind,
+            path,
             editor,
-            version: 0,
-            synced,
-            opened: false,
+            views: kinds
+                .iter()
+                .map(|kind| ServerView {
+                    kind: *kind,
+                    version: 0,
+                    synced: synced.clone(),
+                    provider: None,
+                    diagnostics: Vec::new(),
+                })
+                .collect(),
             _edits: edits,
         });
         let ix = self.documents.len() - 1;
-        match self.servers.get(&kind) {
-            None => self.start(kind, path, cx),
-            Some(Server::Running(_)) => self.open_on_server(ix, cx),
-            Some(Server::Starting | Server::Offered(_) | Server::Unavailable) => {}
+        let mut missing = Vec::new();
+        for kind in kinds {
+            match self.servers.get(kind) {
+                None => missing.push(*kind),
+                Some(Server::Running(_)) => self.open_on_server(ix, *kind, cx),
+                Some(Server::Starting | Server::Offered(_) | Server::Unavailable) => {}
+            }
+        }
+        // Laravel のアプリでは Phpactor も使うので、Blade を先に開いても一緒に起動する
+        // （ダウンロードの確認や、PHP がないことの知らせを 2 度に分けない）。
+        if missing.contains(&ServerKind::Laravel)
+            && !missing.contains(&ServerKind::Php)
+            && !self.servers.contains_key(&ServerKind::Php)
+        {
+            missing.insert(0, ServerKind::Php);
+        }
+        if !missing.is_empty() {
+            self.start(missing, self.documents[ix].path.clone(), cx);
         }
     }
 
@@ -193,9 +368,10 @@ impl LanguageServers {
         else {
             return;
         };
-        if let Some(Server::Running(running)) = self.servers.get(&document.kind)
-            && document.opened
-        {
+        for kind in document.opened() {
+            let Some(Server::Running(running)) = self.servers.get(&kind) else {
+                continue;
+            };
             running
                 .server
                 .notify::<DidSaveTextDocument>(&DidSaveTextDocumentParams {
@@ -217,13 +393,16 @@ impl LanguageServers {
             return;
         };
         let document = self.documents.remove(ix);
-        if let Some(Server::Running(running)) = self.servers.get(&document.kind)
-            && document.opened
-        {
+        for kind in document.opened() {
+            let Some(Server::Running(running)) = self.servers.get(&kind) else {
+                continue;
+            };
             running
                 .server
                 .notify::<DidCloseTextDocument>(&DidCloseTextDocumentParams {
-                    text_document: TextDocumentIdentifier { uri: document.uri },
+                    text_document: TextDocumentIdentifier {
+                        uri: document.uri.clone(),
+                    },
                 });
         }
     }
@@ -254,61 +433,92 @@ impl LanguageServers {
         self.servers.clear();
     }
 
-    /// `kind` のサーバーを探して起動する。プロジェクトや `PATH` になく、ダウンロードした
-    /// ものもなければ、ダウンロードしてよいかを尋ねる。
-    fn start(&mut self, kind: ServerKind, file: PathBuf, cx: &mut Context<Self>) {
-        self.servers.insert(kind, Server::Starting);
+    /// `kinds` のサーバーを探して起動する。プロジェクトや `PATH` になく、ダウンロードした
+    /// ものもなければ、ダウンロードしてよいかをまとめて尋ねる。
+    fn start(&mut self, kinds: Vec<ServerKind>, file: PathBuf, cx: &mut Context<Self>) {
+        for kind in &kinds {
+            self.servers.insert(*kind, Server::Starting);
+        }
         let root = self.root.clone();
         let search_path = self.search_path.clone();
         let servers_dir = self.servers_dir.clone();
         cx.spawn(async move |this, cx| {
             let located = cx
                 .background_spawn(async move {
-                    servers::locate(kind, &file, &root, &search_path, servers_dir.as_deref())
+                    kinds
+                        .into_iter()
+                        .map(|kind| {
+                            let located = servers::locate(
+                                kind,
+                                &file,
+                                &root,
+                                &search_path,
+                                servers_dir.as_deref(),
+                            );
+                            (kind, located)
+                        })
+                        .collect::<Vec<_>>()
                 })
                 .await;
-            this.update(cx, |this, cx| match located {
-                Located::Ready(launch) => this.run(kind, launch, cx),
-                Located::Download(package) => this.offer_download(kind, package, cx),
-                Located::Unavailable(message) => this.unavailable(kind, message, cx),
+            this.update(cx, |this, cx| {
+                let mut downloads = Vec::new();
+                let mut notified = false;
+                for (kind, located) in located {
+                    match located {
+                        Located::Ready(launch) => this.run(kind, launch, cx),
+                        Located::Download(package) => downloads.push((kind, package)),
+                        Located::Unavailable(message) => {
+                            // 一緒に使うサーバーは同じ理由（PHP がないなど）で使えないので、
+                            // 1 度だけ知らせる。
+                            let message = message.filter(|_| !notified);
+                            notified |= message.is_some();
+                            this.unavailable(kind, message, cx);
+                        }
+                    }
+                }
+                this.offer_downloads(downloads, cx);
             })
             .ok();
         })
         .detach();
     }
 
-    fn offer_download(&mut self, kind: ServerKind, package: Package, cx: &mut Context<Self>) {
-        let (Some(servers_dir), Some(artifact)) = (&self.servers_dir, download::artifact(package))
-        else {
-            self.unavailable(kind, None, cx);
-            return;
-        };
-        // HTML・CSS・JSON は 1 つのパッケージを分け合う。尋ねている最中なら、重ねて尋ねない。
-        let asked = self
-            .servers
-            .values()
-            .any(|server| matches!(server, Server::Offered(offered) if *offered == package));
-        self.servers.insert(kind, Server::Offered(package));
-        if asked {
-            return;
+    fn offer_downloads(&mut self, downloads: Vec<(ServerKind, Package)>, cx: &mut Context<Self>) {
+        let mut items: Vec<DownloadItem> = Vec::new();
+        for (kind, package) in downloads {
+            let Some(artifact) = download::artifact(package).filter(|_| self.servers_dir.is_some())
+            else {
+                self.unavailable(kind, None, cx);
+                continue;
+            };
+            // HTML・CSS・JSON は 1 つのパッケージを分け合う。尋ねている最中なら、重ねて尋ねない。
+            let asked = self
+                .servers
+                .values()
+                .any(|server| matches!(server, Server::Offered(offered) if *offered == package));
+            self.servers.insert(kind, Server::Offered(package));
+            if !asked {
+                items.push(DownloadItem {
+                    package,
+                    name: artifact.name,
+                    source: artifact.source,
+                    version: artifact.version,
+                    megabytes: artifact.megabytes,
+                });
+            }
         }
-        cx.emit(LanguageServersEvent::OfferDownload(DownloadOffer {
-            kind,
-            name: artifact.name,
-            source: artifact.source,
-            version: artifact.version,
-            megabytes: artifact.megabytes,
-            destination: servers_dir.clone(),
-        }));
+        if let Some(destination) = self.servers_dir.clone()
+            && !items.is_empty()
+        {
+            cx.emit(LanguageServersEvent::OfferDownload(DownloadOffer {
+                items,
+                destination,
+            }));
+        }
     }
 
-    /// 尋ねた `kind` のサーバーをダウンロードして起動する。同じパッケージを待っている
-    /// ほかのサーバーも起動する。
-    pub fn download(&mut self, kind: ServerKind, cx: &mut Context<Self>) {
-        let Some(Server::Offered(package)) = self.servers.get(&kind) else {
-            return;
-        };
-        let package = *package;
+    /// 尋ねた `package` をダウンロードして、それを待っているサーバーを起動する。
+    pub fn download(&mut self, package: Package, cx: &mut Context<Self>) {
         let (Some(servers_dir), Some(artifact)) =
             (self.servers_dir.clone(), download::artifact(package))
         else {
@@ -320,6 +530,9 @@ impl LanguageServers {
             .filter(|(_, server)| matches!(server, Server::Offered(offered) if *offered == package))
             .map(|(kind, _)| *kind)
             .collect();
+        if kinds.is_empty() {
+            return;
+        }
         for kind in &kinds {
             self.servers.insert(*kind, Server::Starting);
         }
@@ -359,11 +572,21 @@ impl LanguageServers {
         let servers::Launch {
             program,
             args,
+            env,
             settings,
+            initialization_options,
         } = launch;
-        let root = self.root.clone();
+        let root = self.root_for(kind).to_path_buf();
         let (incoming, mut messages) = async_mpsc::unbounded();
-        let server = match LanguageServer::spawn(&program, &args, settings, &root, incoming) {
+        let server = match LanguageServer::spawn(
+            &program,
+            &args,
+            &env,
+            settings,
+            &root,
+            &self.search_path,
+            incoming,
+        ) {
             Ok(server) => Rc::new(server),
             Err(error) => {
                 self.unavailable(kind, Some(error.to_string()), cx);
@@ -372,7 +595,7 @@ impl LanguageServers {
         };
         cx.spawn(async move |this, cx| {
             let initialized = server
-                .request::<Initialize>(&initialize_params(&root))
+                .request::<Initialize>(&initialize_params(&root, initialization_options))
                 .await;
             let result = match initialized {
                 Ok(result) => result,
@@ -399,12 +622,16 @@ impl LanguageServers {
                 }
             });
             this.update(cx, |this, cx| {
-                this.servers
-                    .insert(kind, Server::Running(running(server, &result, receive)));
+                this.servers.insert(
+                    kind,
+                    Server::Running(running(kind, server, &result, receive)),
+                );
                 for ix in 0..this.documents.len() {
-                    if this.documents[ix].kind == kind {
-                        this.open_on_server(ix, cx);
-                    }
+                    this.open_on_server(ix, kind, cx);
+                }
+                if kind == ServerKind::Laravel && !this.laravel_announced {
+                    this.laravel_announced = true;
+                    cx.emit(LanguageServersEvent::LaravelEnabled);
                 }
             })
             .ok();
@@ -412,18 +639,74 @@ impl LanguageServers {
         .detach();
     }
 
-    fn unavailable(&mut self, kind: ServerKind, message: Option<String>, cx: &mut Context<Self>) {
-        self.servers.insert(kind, Server::Unavailable);
-        for document in self
+    /// プロジェクトのファイルが変わった。集めた情報を捨ててもらうよう、Laravel LSP に知らせる。
+    /// ほかのサーバーは、自分で見張るか、開いているファイルだけで足りる。
+    pub fn files_changed(&mut self, changes: &FileChanges, cx: &mut Context<Self>) {
+        let (Some(app), Some(Server::Running(running))) =
+            (&self.laravel_app, self.servers.get(&ServerKind::Laravel))
+        else {
+            return;
+        };
+        if changes.needs_rescan() {
+            // どこが変わったか分からないので、起動し直して集め直させる。ビルドなどで続く間は待つ。
+            let settled = cx.background_executor().timer(RESTART_DELAY);
+            self.laravel_restart = Some(cx.spawn(async move |this, cx| {
+                settled.await;
+                this.update(cx, Self::restart_laravel).ok();
+            }));
+            return;
+        }
+        let changes: Vec<FileEvent> = changes
+            .paths()
+            .iter()
+            .filter(|path| laravel::is_relevant(path, app))
+            .filter_map(|path| uri::from_path(path))
+            // Laravel LSP はパスしか見ないので、作成・削除を調べて分けることはしない。
+            .map(|uri| FileEvent::new(uri, FileChangeType::CHANGED))
+            .collect();
+        if !changes.is_empty() {
+            running
+                .server
+                .notify::<DidChangeWatchedFiles>(&DidChangeWatchedFilesParams { changes });
+        }
+    }
+
+    fn restart_laravel(&mut self, cx: &mut Context<Self>) {
+        let kind = ServerKind::Laravel;
+        if !matches!(self.servers.get(&kind), Some(Server::Running(_))) {
+            return;
+        }
+        let Some(file) = self
             .documents
             .iter()
-            .filter(|document| document.kind == kind)
-        {
-            document.editor.update(cx, |editor, cx| {
-                clear_language_features(editor);
-                cx.notify();
-            });
+            .find(|document| document.views.iter().any(|view| view.kind == kind))
+            .map(|document| document.path.clone())
+        else {
+            // 見せているファイルがなければ、次に開いたときに起動する。
+            self.servers.remove(&kind);
+            return;
+        };
+        self.disconnect(kind, cx);
+        self.start(vec![kind], file, cx);
+    }
+
+    /// `kind` のサーバーの診断と補完などを、エディタから外す。ほかのサーバーの機能は残す。
+    fn disconnect(&mut self, kind: ServerKind, cx: &mut Context<Self>) {
+        for ix in 0..self.documents.len() {
+            let Some(view) = self.documents[ix].view_mut(kind) else {
+                continue;
+            };
+            view.diagnostics.clear();
+            if view.provider.take().is_some() {
+                self.documents[ix].show_diagnostics(cx);
+                self.connect_editor(ix, cx);
+            }
         }
+    }
+
+    fn unavailable(&mut self, kind: ServerKind, message: Option<String>, cx: &mut Context<Self>) {
+        self.servers.insert(kind, Server::Unavailable);
+        self.disconnect(kind, cx);
         if let Some(message) = message {
             cx.emit(LanguageServersEvent::Notice {
                 title: format!("{} を使えません", kind.name()).into(),
@@ -432,36 +715,61 @@ impl LanguageServers {
         }
     }
 
-    /// `ix` のファイルを開いたことをサーバーに知らせ、エディタに補完などの受け口を付ける。
-    fn open_on_server(&mut self, ix: usize, cx: &mut Context<Self>) {
-        let Some(Server::Running(running)) = self.servers.get(&self.documents[ix].kind) else {
+    /// `ix` のファイルを開いたことを `kind` のサーバーに知らせ、エディタに補完などの受け口を
+    /// 付ける。そのサーバーに見せるファイルでなければ、何もしない。
+    fn open_on_server(&mut self, ix: usize, kind: ServerKind, cx: &mut Context<Self>) {
+        let Some(Server::Running(running)) = self.servers.get(&kind) else {
             return;
         };
         let document = &mut self.documents[ix];
         let text = document.editor.read(cx).text().clone();
-        document.version = 1;
-        document.synced = text.clone();
-        document.opened = true;
+        let uri = document.uri.clone();
+        let language_id = servers::language_id(&document.path).to_owned();
+        let Some(view) = document.view_mut(kind) else {
+            return;
+        };
+        view.version = 1;
+        view.synced = text.clone();
         running
             .server
             .notify::<DidOpenTextDocument>(&DidOpenTextDocumentParams {
                 text_document: TextDocumentItem {
-                    uri: document.uri.clone(),
-                    language_id: servers::language_id(&document.path).to_owned(),
-                    version: document.version,
+                    uri: uri.clone(),
+                    language_id,
+                    version: view.version,
                     text: text.to_string(),
                 },
             });
-        let provider = Rc::new(DocumentProvider::new(
+        view.provider = Some(Rc::new(DocumentProvider::new(
             running.server.clone(),
-            document.uri.clone(),
+            uri,
             running.encoding,
             running.trigger_characters.clone(),
-        ));
+        )));
+        self.connect_editor(ix, cx);
+        self.pull_diagnostics(kind, cx);
+    }
+
+    /// `ix` のファイルのエディタの補完などの受け口を、いま見せているサーバーにつなぎ直す。
+    fn connect_editor(&self, ix: usize, cx: &mut Context<Self>) {
+        let document = &self.documents[ix];
+        let providers: Vec<_> = document
+            .views
+            .iter()
+            .filter_map(|view| view.provider.clone())
+            .collect();
+        if providers.is_empty() {
+            document.editor.update(cx, |editor, cx| {
+                clear_language_features(editor);
+                cx.notify();
+            });
+            return;
+        }
+        let provider = Rc::new(CombinedProvider::new(providers));
         let open_location = {
             let this = cx.entity().downgrade();
             let own_uri = document.uri.clone();
-            let encoding = running.encoding;
+            let provider = provider.clone();
             Rc::new(
                 move |params: &lsp_types::ShowDocumentParams, _: &mut Window, cx: &mut App| {
                     if params.uri == own_uri {
@@ -471,6 +779,7 @@ impl LanguageServers {
                         return false;
                     };
                     let position = params.selection.map_or_default(|range| range.start);
+                    let encoding = provider.encoding_of(params);
                     this.update(cx, |_, cx| {
                         cx.emit(LanguageServersEvent::OpenLocation {
                             path,
@@ -490,8 +799,6 @@ impl LanguageServers {
             lsp.show_document = Some(open_location);
             cx.notify();
         });
-        let kind = self.documents[ix].kind;
-        self.pull_diagnostics(kind, cx);
     }
 
     fn sync_edits(
@@ -510,62 +817,51 @@ impl LanguageServers {
         let Some((_, latest)) = event.edits().last() else {
             return;
         };
-        if !document.opened {
-            document.synced = latest.clone();
-            return;
-        }
-        let Some(Server::Running(running)) = self.servers.get(&document.kind) else {
-            return;
-        };
-        let mut changes = Vec::new();
-        let in_sync = event
-            .edits()
-            .iter()
-            .all(|(edit, _)| edit.old_end_byte <= document.synced.len());
-        if running.full_sync || !in_sync {
-            changes.push(TextDocumentContentChangeEvent {
-                range: None,
-                range_length: None,
-                text: editor.read(cx).text().to_string(),
-            });
-        } else {
-            for (edit, after) in event.edits() {
-                let start = position::to_lsp(&document.synced, edit.start_byte, running.encoding);
-                let end = position::to_lsp(&document.synced, edit.old_end_byte, running.encoding);
-                changes.push(TextDocumentContentChangeEvent {
-                    range: Some(lsp_types::Range::new(start, end)),
-                    range_length: None,
-                    text: after.slice(edit.start_byte..edit.new_end_byte).to_string(),
-                });
-                document.synced = after.clone();
+        let text = editor.read(cx).text().clone();
+        let mut changed = Vec::new();
+        for view in &mut document.views {
+            if view.provider.is_none() {
+                view.synced = latest.clone();
+                continue;
             }
+            let Some(Server::Running(running)) = self.servers.get(&view.kind) else {
+                continue;
+            };
+            let content_changes = view.changes(event, &text, running);
+            view.synced = text.clone();
+            view.version += 1;
+            running
+                .server
+                .notify::<DidChangeTextDocument>(&DidChangeTextDocumentParams {
+                    text_document: VersionedTextDocumentIdentifier {
+                        uri: document.uri.clone(),
+                        version: view.version,
+                    },
+                    content_changes,
+                });
+            changed.push(view.kind);
         }
-        document.synced = editor.read(cx).text().clone();
-        document.version += 1;
-        running
-            .server
-            .notify::<DidChangeTextDocument>(&DidChangeTextDocumentParams {
-                text_document: VersionedTextDocumentIdentifier {
-                    uri: document.uri.clone(),
-                    version: document.version,
-                },
-                content_changes: changes,
-            });
-        let kind = document.kind;
-        self.pull_diagnostics(kind, cx);
+        for kind in changed {
+            self.pull_diagnostics(kind, cx);
+        }
     }
 
     fn handle_message(&mut self, kind: ServerKind, message: ServerMessage, cx: &mut Context<Self>) {
         match message {
-            ServerMessage::Notification { method, params } => {
-                if method == <PublishDiagnostics as lsp_types::notification::Notification>::METHOD
-                    && let Ok(params) = serde_json::from_value::<PublishDiagnosticsParams>(params)
-                {
-                    self.publish_diagnostics(kind, &params, cx);
-                } else if method == client::DIAGNOSTIC_REFRESH {
-                    self.pull_diagnostics(kind, cx);
+            ServerMessage::Notification { method, params } => match method.as_str() {
+                PublishDiagnostics::METHOD => {
+                    if let Ok(params) = serde_json::from_value::<PublishDiagnosticsParams>(params) {
+                        self.set_diagnostics(kind, &params.uri, &params.diagnostics, cx);
+                    }
                 }
-            }
+                Progress::METHOD => {
+                    if let Ok(params) = serde_json::from_value::<ProgressParams>(params) {
+                        self.track_indexing(kind, params, cx);
+                    }
+                }
+                client::DIAGNOSTIC_REFRESH => self.pull_diagnostics(kind, cx),
+                _ => {}
+            },
             ServerMessage::Exited { stderr } => {
                 let detail = stderr.lines().rev().find(|line| !line.trim().is_empty());
                 self.unavailable(
@@ -580,22 +876,96 @@ impl LanguageServers {
         }
     }
 
-    fn publish_diagnostics(
+    /// Phpactor の索引の作成を追う。終わったら、開いているファイルを調べ直させる
+    /// （Phpactor は、編集されるまで調べ直さない）。
+    fn track_indexing(&mut self, kind: ServerKind, params: ProgressParams, cx: &App) {
+        let Some(Server::Running(running)) = self.servers.get_mut(&kind) else {
+            return;
+        };
+        let ProgressParamsValue::WorkDone(progress) = params.value;
+        match progress {
+            WorkDoneProgress::Begin(begin)
+                if kind == ServerKind::Php && begin.title == INDEXING =>
+            {
+                running.indexing = Some(params.token);
+            }
+            WorkDoneProgress::End(_) if running.indexing.as_ref() == Some(&params.token) => {
+                running.indexing = None;
+                self.resend_documents(kind, cx);
+            }
+            _ => {}
+        }
+    }
+
+    /// 開いているファイルの全体を `kind` のサーバーに送り直し、診断を調べ直させる。
+    fn resend_documents(&mut self, kind: ServerKind, cx: &App) {
+        let Some(Server::Running(running)) = self.servers.get(&kind) else {
+            return;
+        };
+        for document in &mut self.documents {
+            let text = document.editor.read(cx).text().clone();
+            let uri = document.uri.clone();
+            let Some(view) = document
+                .view_mut(kind)
+                .filter(|view| view.provider.is_some())
+            else {
+                continue;
+            };
+            view.version += 1;
+            running
+                .server
+                .notify::<DidChangeTextDocument>(&DidChangeTextDocumentParams {
+                    text_document: VersionedTextDocumentIdentifier {
+                        uri,
+                        version: view.version,
+                    },
+                    content_changes: vec![TextDocumentContentChangeEvent {
+                        range: None,
+                        range_length: None,
+                        text: text.to_string(),
+                    }],
+                });
+            view.synced = text;
+        }
+    }
+
+    /// `kind` のサーバーが答えた、`uri` のファイルの診断（位置はサーバーの単位）を出す。
+    fn set_diagnostics(
         &mut self,
         kind: ServerKind,
-        params: &PublishDiagnosticsParams,
+        uri: &Uri,
+        diagnostics: &[Diagnostic],
         cx: &mut Context<Self>,
     ) {
         let Some(Server::Running(running)) = self.servers.get(&kind) else {
             return;
         };
-        let encoding = running.encoding;
         for document in self
             .documents
-            .iter()
-            .filter(|document| document.uri == params.uri)
+            .iter_mut()
+            .filter(|document| document.uri == *uri)
         {
-            show_diagnostics(&document.editor, &params.diagnostics, encoding, cx);
+            let text = document.editor.read(cx).text().clone();
+            let Some(view) = document.view_mut(kind) else {
+                continue;
+            };
+            view.diagnostics = diagnostics
+                .iter()
+                // 索引ができるまでは、実在するものも見つからないと答える。
+                .filter(|diagnostic| {
+                    running.indexing.is_none()
+                        || diagnostic.code != Some(NumberOrString::String(UNRESOLVED_NAME.into()))
+                })
+                .cloned()
+                .map(|mut diagnostic| {
+                    diagnostic.range = lsp_types::Range::new(
+                        position::to_editor(&text, diagnostic.range.start, running.encoding),
+                        position::to_editor(&text, diagnostic.range.end, running.encoding),
+                    );
+                    diagnostic
+                })
+                .collect();
+            document.show_diagnostics(cx);
         }
     }
 
@@ -610,23 +980,22 @@ impl LanguageServers {
             return;
         }
         let server = running.server.clone();
-        let encoding = running.encoding;
         let delay = cx.background_executor().timer(PULL_DELAY);
         let task = cx.spawn(async move |this, cx| {
             delay.await;
             let Ok(documents) = this.update(cx, |this, _| {
                 this.documents
                     .iter()
-                    .filter(|document| document.kind == kind && document.opened)
-                    .map(|document| (document.uri.clone(), document.editor.clone()))
+                    .filter(|document| document.opened().any(|opened| opened == kind))
+                    .map(|document| document.uri.clone())
                     .collect::<Vec<_>>()
             }) else {
                 return;
             };
-            for (uri, editor) in documents {
+            for uri in documents {
                 let report = server
                     .request::<DocumentDiagnosticRequest>(&DocumentDiagnosticParams {
-                        text_document: TextDocumentIdentifier { uri },
+                        text_document: TextDocumentIdentifier { uri: uri.clone() },
                         identifier: None,
                         previous_result_id: None,
                         work_done_progress_params: WorkDoneProgressParams::default(),
@@ -637,14 +1006,9 @@ impl LanguageServers {
                     report,
                 ))) = report
                 {
-                    cx.update(|cx| {
-                        show_diagnostics(
-                            &editor,
-                            &report.full_document_diagnostic_report.items,
-                            encoding,
-                            cx,
-                        );
-                    });
+                    let items = report.full_document_diagnostic_report.items;
+                    this.update(cx, |this, cx| this.set_diagnostics(kind, &uri, &items, cx))
+                        .ok();
                 }
             }
         });
@@ -652,7 +1016,12 @@ impl LanguageServers {
     }
 }
 
-fn running(server: Rc<LanguageServer>, result: &InitializeResult, receive: Task<()>) -> Running {
+fn running(
+    kind: ServerKind,
+    server: Rc<LanguageServer>,
+    result: &InitializeResult,
+    receive: Task<()>,
+) -> Running {
     let capabilities = &result.capabilities;
     let change = match &capabilities.text_document_sync {
         Some(TextDocumentSyncCapability::Kind(kind)) => Some(*kind),
@@ -662,7 +1031,10 @@ fn running(server: Rc<LanguageServer>, result: &InitializeResult, receive: Task<
     let full_sync = change == Some(TextDocumentSyncKind::FULL);
     Running {
         server,
-        encoding: Encoding::from_server(capabilities.position_encoding.as_ref()),
+        encoding: Encoding::from_server(
+            capabilities.position_encoding.as_ref(),
+            kind.unstated_encoding(),
+        ),
         full_sync,
         pull_diagnostics: capabilities.diagnostic_provider.is_some(),
         trigger_characters: capabilities
@@ -670,36 +1042,9 @@ fn running(server: Rc<LanguageServer>, result: &InitializeResult, receive: Task<
             .as_ref()
             .and_then(|completion| completion.trigger_characters.clone())
             .unwrap_or_default(),
+        indexing: None,
         _messages: receive,
     }
-}
-
-/// `diagnostics`（位置はサーバーの単位）をエディタに出す。
-fn show_diagnostics(
-    editor: &Entity<EditorState>,
-    diagnostics: &[lsp_types::Diagnostic],
-    encoding: Encoding,
-    cx: &mut App,
-) {
-    editor.update(cx, |editor, cx| {
-        let text = editor.text().clone();
-        let diagnostics: Vec<lsp_types::Diagnostic> = diagnostics
-            .iter()
-            .cloned()
-            .map(|mut diagnostic| {
-                diagnostic.range = lsp_types::Range::new(
-                    position::to_editor(&text, diagnostic.range.start, encoding),
-                    position::to_editor(&text, diagnostic.range.end, encoding),
-                );
-                diagnostic
-            })
-            .collect();
-        if let Some(set) = editor.diagnostics_mut() {
-            set.reset(&text);
-            set.extend(diagnostics);
-        }
-        cx.notify();
-    });
 }
 
 fn clear_language_features(editor: &mut EditorState) {
@@ -714,7 +1059,7 @@ fn clear_language_features(editor: &mut EditorState) {
 }
 
 #[allow(deprecated)]
-fn initialize_params(root: &Path) -> InitializeParams {
+fn initialize_params(root: &Path, initialization_options: Value) -> InitializeParams {
     let root_uri = uri::from_path(root);
     let name = root
         .file_name()
@@ -722,6 +1067,7 @@ fn initialize_params(root: &Path) -> InitializeParams {
     InitializeParams {
         process_id: Some(std::process::id()),
         root_uri: root_uri.clone(),
+        initialization_options: Some(initialization_options).filter(|options| !options.is_null()),
         workspace_folders: root_uri.map(|uri| vec![WorkspaceFolder { uri, name }]),
         client_info: Some(ClientInfo {
             name: "taso-code".into(),
@@ -739,6 +1085,11 @@ fn initialize_params(root: &Path) -> InitializeParams {
             // 設定を尋ねられたら答える（vtsls は、これがないと設定を尋ねない）。
             workspace: Some(lsp_types::WorkspaceClientCapabilities {
                 configuration: Some(true),
+                ..Default::default()
+            }),
+            // Phpactor の索引の終わりを知るため（`track_indexing`）。
+            window: Some(WindowClientCapabilities {
+                work_done_progress: Some(true),
                 ..Default::default()
             }),
             text_document: Some(TextDocumentClientCapabilities {
@@ -791,31 +1142,89 @@ pub(crate) mod tests {
 
     const FAKE_ENV: &str = "TASO_FAKE_LSP";
     const LOG_ENV: &str = "TASO_FAKE_LSP_LOG";
+    const CONFIG_ENV: &str = "TASO_FAKE_LSP_CONFIG";
+
+    /// 偽のサーバーの、設定（`results` など）がないときの答え。
+    fn default_answer(method: &str, message: &Value) -> Option<Value> {
+        Some(match method {
+            "initialize" => json!({"capabilities": {
+                "positionEncoding": "utf-16",
+                "textDocumentSync": 2,
+                "hoverProvider": true,
+                "diagnosticProvider": {
+                    "interFileDependencies": false,
+                    "workspaceDiagnostics": false
+                }
+            }}),
+            "textDocument/diagnostic" => json!({
+                "kind": "full",
+                "items": [{
+                    "range": {
+                        "start": {"line": 0, "character": 0},
+                        "end": {"line": 0, "character": 3}
+                    },
+                    "severity": 1,
+                    "message": "fake error"
+                }]
+            }),
+            "shutdown" => Value::Null,
+            "textDocument/definition" if message["params"]["position"]["line"] == json!(0) => {
+                json!({
+                    "uri": message["params"]["textDocument"]["uri"],
+                    "range": {
+                        "start": {"line": 0, "character": 0},
+                        "end": {"line": 0, "character": 3}
+                    }
+                })
+            }
+            _ => return None,
+        })
+    }
 
     /// 偽の言語サーバー。通常のテストとしては何もしない。
     ///
     /// 環境変数 `TASO_FAKE_LSP` があるときだけ、標準入出力で最小限の LSP を話す
     /// （`node_modules` に置いた `sh` のスクリプトが、このテストを子プロセスとして起動する）。
     /// 定義は、1 行目なら同じファイルの先頭と答え、ほかの行なら答えない。
-    /// 受け取った `didOpen`・`didChange`・`didClose`・定義の要求・取りやめは、1 行 1 件で `TASO_FAKE_LSP_LOG` のファイルに足す。
+    /// 受け取った `initialize`・ファイルの知らせ・補完などの要求・取りやめは、1 行 1 件で
+    /// `TASO_FAKE_LSP_LOG` のファイルに足す。
+    ///
+    /// `TASO_FAKE_LSP_CONFIG`（JSON）があれば、ふるまいを変える。
+    /// - `capabilities`: `initialize` で答える能力
+    /// - `results`: 要求のメソッドごとの答え
+    /// - `publish`: `didOpen` を受けたら送る診断
+    /// - `send`: メソッドごとの、送るメッセージの一覧の並び。そのメソッドを n 回目に受けたら
+    ///   n 番目の一覧を順に送る。`publishDiagnostics` の `uri` には、受けたメッセージの
+    ///   ファイルを入れる
+    /// - `exitOn`: このメソッドを受けたら終了する
     #[test]
     fn fake_language_server() {
         if std::env::var_os(FAKE_ENV).is_none() {
             return;
         }
         let log_path = std::env::var_os(LOG_ENV).map(PathBuf::from);
+        let config: Value = std::env::var(CONFIG_ENV)
+            .ok()
+            .and_then(|config| serde_json::from_str(&config).ok())
+            .unwrap_or_default();
         let mut stdin = BufReader::new(std::io::stdin().lock());
         let mut stdout = std::io::stdout().lock();
+        let mut received = std::collections::HashMap::<String, usize>::new();
         while let Ok(Some(body)) = transport::read_message(&mut stdin) {
             let Ok(message) = serde_json::from_slice::<Value>(&body) else {
                 continue;
             };
             let method = message.get("method").and_then(Value::as_str);
             if let Some(
-                "textDocument/didOpen"
+                "initialize"
+                | "textDocument/didOpen"
                 | "textDocument/didChange"
+                | "textDocument/didSave"
                 | "textDocument/didClose"
+                | "textDocument/completion"
+                | "textDocument/hover"
                 | "textDocument/definition"
+                | "workspace/didChangeWatchedFiles"
                 | "$/cancelRequest",
             ) = method
                 && let Some(path) = &log_path
@@ -823,40 +1232,47 @@ pub(crate) mod tests {
             {
                 writeln!(file, "{message}").unwrap();
             }
-            let result = match method {
-                Some("initialize") => json!({"capabilities": {
-                    "positionEncoding": "utf-16",
-                    "textDocumentSync": 2,
-                    "hoverProvider": true,
-                    "diagnosticProvider": {
-                        "interFileDependencies": false,
-                        "workspaceDiagnostics": false
-                    }
-                }}),
-                Some("textDocument/diagnostic") => json!({
-                    "kind": "full",
-                    "items": [{
-                        "range": {
-                            "start": {"line": 0, "character": 0},
-                            "end": {"line": 0, "character": 3}
-                        },
-                        "severity": 1,
-                        "message": "fake error"
-                    }]
-                }),
-                Some("shutdown") => Value::Null,
-                Some("textDocument/definition")
-                    if message["params"]["position"]["line"] == json!(0) =>
-                {
-                    json!({
+            if method.is_some() && method == config["exitOn"].as_str() {
+                eprintln!("fake server crashed");
+                std::process::exit(1);
+            }
+            if method == Some("textDocument/didOpen") && config["publish"].is_array() {
+                let notification = json!({
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/publishDiagnostics",
+                    "params": {
                         "uri": message["params"]["textDocument"]["uri"],
-                        "range": {
-                            "start": {"line": 0, "character": 0},
-                            "end": {"line": 0, "character": 3}
-                        }
-                    })
+                        "diagnostics": config["publish"]
+                    }
+                });
+                transport::write_message(&mut stdout, notification.to_string().as_bytes()).unwrap();
+            }
+            if let Some(method) = method {
+                let count = received.entry(method.to_owned()).or_default();
+                for send in config["send"][method][*count]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                {
+                    let mut notification = send.clone();
+                    notification["jsonrpc"] = "2.0".into();
+                    if notification["method"] == "textDocument/publishDiagnostics" {
+                        notification["params"]["uri"] =
+                            message["params"]["textDocument"]["uri"].clone();
+                    }
+                    transport::write_message(&mut stdout, notification.to_string().as_bytes())
+                        .unwrap();
                 }
-                _ => continue,
+                *count += 1;
+            }
+            let configured = method.and_then(|method| match method {
+                "initialize" => config
+                    .get("capabilities")
+                    .map(|capabilities| json!({"capabilities": capabilities})),
+                _ => config["results"].get(method).cloned(),
+            });
+            let Some(result) = configured.or_else(|| default_answer(method?, &message)) else {
+                continue;
             };
             // 要求（`id` のあるもの）にだけ答える。
             if let Some(id) = message.get("id") {
@@ -925,7 +1341,7 @@ pub(crate) mod tests {
         }
     }
 
-    async fn open_window(cx: &mut TestAppContext) -> AnyWindowHandle {
+    pub(super) async fn open_window(cx: &mut TestAppContext) -> AnyWindowHandle {
         cx.update(gpui_kit::init);
         let (handle, _) = cx
             .update(|cx| {
@@ -946,7 +1362,7 @@ pub(crate) mod tests {
         handle
     }
 
-    fn new_editor(
+    pub(super) fn new_editor(
         cx: &mut TestAppContext,
         handle: AnyWindowHandle,
         text: &str,
@@ -963,7 +1379,10 @@ pub(crate) mod tests {
     }
 
     /// 条件が成り立つまで（最大 5 秒）、子プロセスとのやり取りを進めながら待つ。
-    fn wait_until(cx: &mut TestAppContext, mut done: impl FnMut(&mut TestAppContext) -> bool) {
+    pub(super) fn wait_until(
+        cx: &mut TestAppContext,
+        mut done: impl FnMut(&mut TestAppContext) -> bool,
+    ) {
         cx.executor().allow_parking();
         for _ in 0..250 {
             cx.run_until_parked();
@@ -987,7 +1406,7 @@ pub(crate) mod tests {
             .collect()
     }
 
-    fn diagnostic_count(cx: &mut TestAppContext, editor: &Entity<EditorState>) -> usize {
+    pub(super) fn diagnostic_count(cx: &mut TestAppContext, editor: &Entity<EditorState>) -> usize {
         cx.update(|cx| {
             editor
                 .read(cx)

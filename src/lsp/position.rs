@@ -15,12 +15,13 @@ pub enum Encoding {
 }
 
 impl Encoding {
-    /// サーバーが選んだ数え方。書いていなければ UTF-16（LSP の既定）。
-    pub fn from_server(kind: Option<&PositionEncodingKind>) -> Self {
+    /// サーバーが選んだ数え方。書いていなければ `unstated`。
+    pub fn from_server(kind: Option<&PositionEncodingKind>, unstated: Self) -> Self {
         match kind.map(PositionEncodingKind::as_str) {
             Some("utf-8") => Self::Utf8,
             Some("utf-32") => Self::Utf32,
-            _ => Self::Utf16,
+            Some(_) => Self::Utf16,
+            None => unstated,
         }
     }
 
@@ -104,7 +105,7 @@ pub fn to_editor(text: &Rope, position: Position, encoding: Encoding) -> Positio
 #[cfg(test)]
 mod tests {
     use gpui_kit::component::input::Rope;
-    use lsp_types::Position;
+    use lsp_types::{Position, PositionEncodingKind};
 
     use super::{Encoding, byte_from_column, column_from_byte, from_lsp, to_editor, to_lsp};
 
@@ -138,6 +139,22 @@ mod tests {
             to_editor(&text, position, Encoding::Utf16),
             Position::new(1, 10)
         );
+    }
+
+    #[test]
+    fn the_declared_encoding_wins_over_the_unstated_one() {
+        for (declared, expected) in [
+            (PositionEncodingKind::UTF8, Encoding::Utf8),
+            (PositionEncodingKind::UTF16, Encoding::Utf16),
+            (PositionEncodingKind::UTF32, Encoding::Utf32),
+        ] {
+            for unstated in [Encoding::Utf8, Encoding::Utf16, Encoding::Utf32] {
+                assert_eq!(Encoding::from_server(Some(&declared), unstated), expected);
+            }
+        }
+        for unstated in [Encoding::Utf8, Encoding::Utf16, Encoding::Utf32] {
+            assert_eq!(Encoding::from_server(None, unstated), unstated);
+        }
     }
 
     #[test]

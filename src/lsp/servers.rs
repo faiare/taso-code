@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use super::download::{self, Package};
+use super::position::Encoding;
 use crate::languages;
 
 /// 言語ごとのサーバーの枠。1 つのプロジェクトで、枠ごとに 1 つのサーバーを起動する。
@@ -21,7 +22,11 @@ pub enum ServerKind {
     Html,
     Css,
     Json,
+    /// PHP 全般（Phpactor）。
     Php,
+    /// Laravel のルート・設定・ビューなど（Laravel LSP）。Laravel のアプリでだけ、
+    /// `Php` と並べて使う。
+    Laravel,
 }
 
 /// サーバーを起動するコマンド。
@@ -29,8 +34,12 @@ pub enum ServerKind {
 pub struct Launch {
     pub program: PathBuf,
     pub args: Vec<String>,
+    /// 足す環境変数。サーバーが起動する子プロセスにも引き継がれる。
+    pub env: Vec<(&'static str, PathBuf)>,
     /// サーバーに尋ねられたときに返す設定（`workspace/configuration`）。
     pub settings: Value,
+    /// 初期化のときに渡す設定（`initializationOptions`）。
+    pub initialization_options: Value,
 }
 
 /// サーバーを探した結果。
@@ -65,6 +74,16 @@ impl ServerKind {
             Self::Css => "CSS",
             Self::Json => "JSON",
             Self::Php => "PHP",
+            Self::Laravel => "Laravel LSP",
+        }
+    }
+
+    /// サーバーが列の数え方を書いていないときの数え方。
+    pub fn unstated_encoding(self) -> Encoding {
+        match self {
+            // LSP の既定の UTF-16 ではなく、バイトで数える。
+            Self::Laravel => Encoding::Utf8,
+            _ => Encoding::Utf16,
         }
     }
 }
@@ -115,6 +134,7 @@ pub fn locate(
         },
         ServerKind::Html | ServerKind::Css | ServerKind::Json => Package::WebServers,
         ServerKind::Php => Package::Phpactor,
+        ServerKind::Laravel => Package::LaravelLsp,
     };
     let runtime = match find_runtime(package, search_path) {
         Ok(runtime) => runtime,
@@ -139,7 +159,8 @@ fn runtime(package: Package) -> Option<(&'static str, &'static str)> {
     match package {
         Package::RustAnalyzer | Package::Tsc => None,
         Package::Vtsls | Package::WebServers => Some(("node", "Node.js")),
-        Package::Phpactor => Some(("php", "PHP")),
+        // Laravel LSP の本体は PHP なしで動くが、アプリの情報を集めるのに PHP を使う。
+        Package::Phpactor | Package::LaravelLsp => Some(("php", "PHP")),
     }
 }
 
@@ -156,7 +177,9 @@ pub fn installed_launch(
         args: std::iter::once(dir.join(script).to_string_lossy().into_owned())
             .chain(args.iter().map(|arg| (*arg).to_owned()))
             .collect(),
+        env: Vec::new(),
         settings: Value::Null,
+        initialization_options: Value::Null,
     };
     match package {
         Package::RustAnalyzer => plain(dir.join("rust-analyzer"), &[]),
@@ -192,10 +215,21 @@ pub fn installed_launch(
                 )
             }
         }
-        Package::Phpactor => script(
-            "phpactor.phar",
-            &["language-server", "--config-extra", &phpactor_config()],
-        ),
+        Package::Phpactor => Launch {
+            // 索引の置き場所。設定（`indexer.index_path`）で変えると、診断を調べる子プロセスに
+            // 伝わらず、空の索引を見て、ヘルパー関数などをすべて未定義と答える。
+            // 除外を変えても作成済みの索引からは消えないので、除外を変えるときはこの名前も変える。
+            env: vec![("XDG_CACHE_HOME", dir.join("cache-1"))],
+            ..script(
+                "phpactor.phar",
+                &["language-server", "--config-extra", &phpactor_config()],
+            )
+        },
+        Package::LaravelLsp => Launch {
+            // 既定では、Pest の補完のためのファイルをプロジェクトに書く。
+            initialization_options: json!({"pestGenerateDocBlocks": false}),
+            ..plain(dir.join("laravel-lsp"), &[])
+        },
     }
 }
 
@@ -223,9 +257,6 @@ fn phpactor_config() -> String {
             "/vendor/rector/rector/stubs-rector",
             "/vendor/_laravel_idea/**/*",
         ],
-        // 除外を変えても、作成済みの索引からは消えない。既定の場所の索引と分ける。
-        // 除外を変えるときは、この名前も変えて作り直させる。
-        "indexer.index_path": "%cache%/index-taso-code-1/%project_id%",
     })
     .to_string()
 }
@@ -234,7 +265,9 @@ fn plain(program: PathBuf, args: &[&str]) -> Launch {
     Launch {
         program,
         args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+        env: Vec::new(),
         settings: Value::Null,
+        initialization_options: Value::Null,
     }
 }
 
@@ -374,6 +407,7 @@ mod tests {
         search_path, typescript_major,
     };
     use crate::lsp::download::{self, Package};
+    use crate::lsp::position::Encoding;
 
     fn make_executable(path: &Path) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -544,6 +578,67 @@ mod tests {
     }
 
     #[test]
+    fn laravel_lsp_needs_php_and_is_downloaded_when_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("routes/web.php");
+        let Located::Unavailable(Some(message)) =
+            locate(ServerKind::Laravel, &file, &root, &[], None)
+        else {
+            panic!("PHP がないことを知らせない");
+        };
+        assert!(message.contains("PHP"));
+        let bin = root.join("bin");
+        make_executable(&bin.join("php"));
+        assert_eq!(
+            locate(
+                ServerKind::Laravel,
+                &file,
+                &root,
+                std::slice::from_ref(&bin),
+                Some(&root.join("servers"))
+            ),
+            Located::Download(Package::LaravelLsp)
+        );
+    }
+
+    #[test]
+    fn installed_laravel_lsp_runs_without_writing_pest_helpers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let bin = root.join("bin");
+        make_executable(&bin.join("php"));
+        let servers = root.join("servers");
+        let program = servers
+            .join("laravel-lsp")
+            .join(download::artifact(Package::LaravelLsp).unwrap().version)
+            .join("laravel-lsp");
+        make_executable(&program);
+        let Located::Ready(launch) = locate(
+            ServerKind::Laravel,
+            &root.join("routes/web.php"),
+            &root,
+            std::slice::from_ref(&bin),
+            Some(&servers),
+        ) else {
+            panic!("インストールした Laravel LSP を使わない");
+        };
+        // 本体は、PHP を通さずに起動する。
+        assert_eq!(launch.program, program);
+        assert_eq!(launch.args, [] as [String; 0]);
+        assert_eq!(
+            launch.initialization_options,
+            json!({"pestGenerateDocBlocks": false})
+        );
+    }
+
+    #[test]
+    fn laravel_lsp_counts_bytes_when_it_does_not_declare_an_encoding() {
+        assert_eq!(ServerKind::Laravel.unstated_encoding(), Encoding::Utf8);
+        assert_eq!(ServerKind::Php.unstated_encoding(), Encoding::Utf16);
+    }
+
+    #[test]
     fn phpactor_leaves_generated_laravel_classes_out_of_its_own_index() {
         let launch = super::installed_launch(
             ServerKind::Php,
@@ -561,7 +656,12 @@ mod tests {
         let excluded = config["indexer.exclude_patterns"].as_array().unwrap();
         assert!(excluded.contains(&"/vendor/_laravel_idea/**/*".into()));
         assert!(excluded.contains(&"/vendor/composer/**/*".into()));
-        assert!(config["indexer.index_path"].is_string());
+        // 設定で変えると、診断を調べる子プロセスに伝わらない。
+        assert!(config.get("indexer.index_path").is_none());
+        assert_eq!(
+            launch.env,
+            [("XDG_CACHE_HOME", PathBuf::from("/servers/phpactor/cache-1"))]
+        );
     }
 
     #[test]

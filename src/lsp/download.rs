@@ -31,6 +31,9 @@ pub enum Package {
     WebServers,
     /// Phpactor（PHP で動く）。
     Phpactor,
+    /// Laravel 公式の言語サーバー。PHP を組み込んだ実行ファイル（同じ版の phar は、PHP 8.6 で
+    /// 動かない）。
+    LaravelLsp,
 }
 
 /// ダウンロードするもの。
@@ -128,6 +131,7 @@ pub fn artifact(package: Package) -> Option<&'static Artifact> {
         Package::Vtsls => Some(&VTSLS),
         Package::WebServers => Some(&WEB_SERVERS),
         Package::Phpactor => Some(&PHPACTOR),
+        Package::LaravelLsp => laravel_lsp(),
     }
 }
 
@@ -177,6 +181,27 @@ macro_rules! typescript_artifact {
     };
 }
 
+macro_rules! laravel_lsp_artifact {
+    ($target:literal, $megabytes:literal, $sha256:literal) => {
+        Artifact {
+            name: "Laravel LSP",
+            slug: "laravel-lsp",
+            version: "0.0.32",
+            fetch: Fetch::File {
+                url: concat!(
+                    "https://github.com/laravel/lsp/releases/download/v0.0.32/server-v0.0.32-",
+                    $target
+                ),
+                digest: Digest::Sha256($sha256),
+                format: Format::Plain,
+            },
+            source: concat!("GitHub の laravel/lsp（server-v0.0.32-", $target, "）"),
+            megabytes: $megabytes,
+            marker: "laravel-lsp",
+        }
+    };
+}
+
 fn rust_analyzer() -> Option<&'static Artifact> {
     static AARCH64_MACOS: Artifact = rust_analyzer_artifact!(
         "aarch64-apple-darwin",
@@ -197,6 +222,36 @@ fn rust_analyzer() -> Option<&'static Artifact> {
         "x86_64-unknown-linux-gnu",
         16,
         "44c2436c03cc11c5d937bcb6724f7af28ee82912bc8dfd40d93d552b4f683584"
+    );
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => Some(&AARCH64_MACOS),
+        ("macos", "x86_64") => Some(&X86_64_MACOS),
+        ("linux", "aarch64") => Some(&AARCH64_LINUX),
+        ("linux", "x86_64") => Some(&X86_64_LINUX),
+        _ => None,
+    }
+}
+
+fn laravel_lsp() -> Option<&'static Artifact> {
+    static AARCH64_MACOS: Artifact = laravel_lsp_artifact!(
+        "arm64-darwin",
+        56,
+        "61574921e252f477151efc4c6b714bf8175d33e3a0da95ae9bc2a9fd02b69765"
+    );
+    static X86_64_MACOS: Artifact = laravel_lsp_artifact!(
+        "x64-darwin",
+        56,
+        "6894b04d505c9556a59363407bd40da45f60540fb061df8046e52299082962ec"
+    );
+    static AARCH64_LINUX: Artifact = laravel_lsp_artifact!(
+        "arm64-linux",
+        36,
+        "fadf14d1e63ba57b72ec43e5ec5b421e284b4595647d1a2b2c2ea3adea942a4c"
+    );
+    static X86_64_LINUX: Artifact = laravel_lsp_artifact!(
+        "x64-linux",
+        35,
+        "6ff952fa518d8b304fb8a4f8ddd18c3d67358a7fde38358066e5f3e611ea96cf"
     );
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("macos", "aarch64") => Some(&AARCH64_MACOS),
@@ -461,12 +516,13 @@ mod tests {
 
     use super::{Digest, Fetch, Format, Package, artifact, hash_file, install, unpack, verify};
 
-    const PACKAGES: [Package; 5] = [
+    const PACKAGES: [Package; 6] = [
         Package::RustAnalyzer,
         Package::Tsc,
         Package::Vtsls,
         Package::WebServers,
         Package::Phpactor,
+        Package::LaravelLsp,
     ];
 
     #[test]
