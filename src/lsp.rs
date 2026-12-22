@@ -772,7 +772,7 @@ fn initialize_params(root: &Path) -> InitializeParams {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::fs;
     use std::io::{BufReader, Write as _};
     use std::path::{Path, PathBuf};
@@ -852,16 +852,16 @@ mod tests {
         }
     }
 
-    struct Project {
+    pub(crate) struct Project {
         /// 消えないよう持っておく。
         _dir: tempfile::TempDir,
-        root: PathBuf,
-        file: PathBuf,
-        log: PathBuf,
+        pub(crate) root: PathBuf,
+        pub(crate) file: PathBuf,
+        pub(crate) log: PathBuf,
     }
 
     /// `node_modules` に TypeScript `version` と、その `tsc` として偽のサーバーを置いたプロジェクト。
-    fn project(version: &str) -> Project {
+    pub(crate) fn project(version: &str) -> Project {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let log = root.join("lsp.log");
@@ -964,7 +964,7 @@ mod tests {
     }
 
     /// 偽のサーバーが記録したメッセージのうち、`method` のもの。
-    fn logged(log: &Path, method: &str) -> Vec<Value> {
+    pub(crate) fn logged(log: &Path, method: &str) -> Vec<Value> {
         fs::read_to_string(log)
             .unwrap_or_default()
             .lines()

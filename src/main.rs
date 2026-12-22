@@ -4,6 +4,8 @@ mod appearance;
 mod assets;
 mod diff_view;
 mod document;
+#[cfg(test)]
+mod e2e;
 mod editor_tabs;
 mod file_ops;
 mod file_tree;
