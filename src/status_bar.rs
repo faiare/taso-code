@@ -210,3 +210,164 @@ impl SelectionSize {
         format!("{} 文字、{} 行を選択", self.chars, self.lines)
     }
 }
+
+#[cfg(test)]
+// 選択が 1 つだけの場合も、範囲の並びとして渡す。
+#[expect(clippy::single_range_in_vec_init)]
+mod tests {
+    use std::ops::Range;
+
+    use gpui_kit::component::input::Rope;
+
+    use super::{SelectionSize, Usage};
+
+    fn size(text: &str, selections: &[Range<usize>]) -> Option<SelectionSize> {
+        SelectionSize::of(&Rope::from(text), selections.iter().cloned())
+    }
+
+    #[test]
+    fn nothing_selected_has_no_size() {
+        assert_eq!(size("abc", &[]), None);
+    }
+
+    #[test]
+    fn only_empty_ranges_have_no_size() {
+        assert_eq!(size("ab\ncd", &[0..0, 3..3, 5..5]), None);
+    }
+
+    #[test]
+    fn a_selection_within_a_line_counts_one_line() {
+        assert_eq!(
+            size("abcdef", &[1..4]),
+            Some(SelectionSize { chars: 3, lines: 1 })
+        );
+    }
+
+    #[test]
+    fn characters_are_counted_instead_of_bytes() {
+        let text = "日本語😀a";
+        assert_eq!(
+            size(text, &[0..text.len()]),
+            Some(SelectionSize { chars: 5, lines: 1 })
+        );
+    }
+
+    #[test]
+    fn newlines_count_as_characters() {
+        // "b\ncd\ne"
+        assert_eq!(
+            size("ab\ncd\nef", &[1..7]),
+            Some(SelectionSize { chars: 6, lines: 3 })
+        );
+    }
+
+    #[test]
+    fn a_line_selected_with_its_newline_is_one_line() {
+        assert_eq!(
+            size("ab\ncd", &[0..3]),
+            Some(SelectionSize { chars: 3, lines: 1 })
+        );
+    }
+
+    #[test]
+    fn a_line_where_the_selection_ends_at_its_start_is_not_counted() {
+        assert_eq!(
+            size("ab\ncd\nef", &[0..6]),
+            Some(SelectionSize { chars: 6, lines: 2 })
+        );
+    }
+
+    #[test]
+    fn a_selected_newline_alone_is_one_line() {
+        assert_eq!(
+            size("ab\ncd", &[2..3]),
+            Some(SelectionSize { chars: 1, lines: 1 })
+        );
+    }
+
+    #[test]
+    fn several_selections_on_one_line_count_it_once() {
+        assert_eq!(
+            size("abcdef", &[0..1, 2..3, 4..6]),
+            Some(SelectionSize { chars: 4, lines: 1 })
+        );
+    }
+
+    #[test]
+    fn selections_on_separate_lines_add_up() {
+        // 2 行目は選んでいないので数えない。
+        assert_eq!(
+            size("ab\ncd\nef", &[0..1, 6..8]),
+            Some(SelectionSize { chars: 3, lines: 2 })
+        );
+    }
+
+    #[test]
+    fn a_line_shared_by_two_multiline_selections_is_counted_once() {
+        // 1〜2 行目と、2〜3 行目。
+        assert_eq!(
+            size("abc\ndef\nghi", &[1..5, 6..9]),
+            Some(SelectionSize { chars: 7, lines: 3 })
+        );
+    }
+
+    #[test]
+    fn the_order_of_the_selections_does_not_matter() {
+        let text = "abc\ndef\nghi";
+
+        assert_eq!(size(text, &[6..9, 1..5]), size(text, &[1..5, 6..9]));
+        assert_eq!(
+            size(text, &[10..11, 0..1, 5..6]),
+            Some(SelectionSize { chars: 3, lines: 3 })
+        );
+    }
+
+    #[test]
+    fn empty_ranges_among_selections_are_ignored() {
+        // 選択のないカーソルがある行は数えない。
+        assert_eq!(
+            size("ab\ncd\nef", &[7..7, 0..2, 4..4]),
+            Some(SelectionSize { chars: 2, lines: 1 })
+        );
+    }
+
+    #[test]
+    fn the_selection_label_shows_characters_and_lines() {
+        let size = SelectionSize {
+            chars: 16,
+            lines: 3,
+        };
+
+        assert_eq!(size.label(), "16 文字、3 行を選択");
+    }
+
+    #[test]
+    fn the_usage_label_shows_cpu_and_memory_separated_by_a_fullwidth_space() {
+        let usage = Usage {
+            cpu_percent: Some(3),
+            memory_mb: Some(120),
+        };
+
+        assert_eq!(usage.label(), "CPU 3%\u{3000}メモリ 120 MB");
+    }
+
+    #[test]
+    fn unmeasured_usage_is_shown_as_a_dash() {
+        assert_eq!(Usage::default().label(), "CPU –\u{3000}メモリ –");
+    }
+
+    #[test]
+    fn each_unmeasured_value_is_shown_as_a_dash_by_itself() {
+        let cpu_only = Usage {
+            cpu_percent: Some(250),
+            memory_mb: None,
+        };
+        let memory_only = Usage {
+            cpu_percent: None,
+            memory_mb: Some(0),
+        };
+
+        assert_eq!(cpu_only.label(), "CPU 250%\u{3000}メモリ –");
+        assert_eq!(memory_only.label(), "CPU –\u{3000}メモリ 0 MB");
+    }
+}

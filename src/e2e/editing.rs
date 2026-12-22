@@ -125,3 +125,58 @@ fn changes_made_outside_the_app_reach_the_editor_tree_branch_and_log(cx: &mut Te
     window.wait_for_label(cx, "Outside commit");
     window.wait_label(cx, &project.row("note.txt"), "note.txt");
 }
+
+#[gpui_kit::test]
+fn the_status_bar_follows_the_cursor_and_selection_of_the_front_editor(cx: &mut TestAppContext) {
+    // 絵文字は、UTF-8 のバイト数とも UTF-16 の長さとも、文字数が違う。
+    let project = Dir::with_files(&[("note.txt", "abc\n日本語😀text\nlast line\n")]);
+    let data = Dir::empty();
+    start(cx, &data.path);
+    let window = open_trusted(cx, &project.path);
+    window.wait(cx, "resource-usage");
+    assert!(!window.has(cx, "cursor-position"));
+    assert!(!window.has(cx, "selection-size"));
+
+    open_file(cx, window, &project, "note.txt");
+    window.wait_label(cx, "cursor-position", "1 行、1 列");
+    assert!(!window.has(cx, "selection-size"));
+
+    window.press(cx, "down");
+    window.wait_label(cx, "cursor-position", "2 行、1 列");
+    for _ in 0..4 {
+        window.press(cx, "right");
+    }
+    window.wait_label(cx, "cursor-position", "2 行、5 列");
+
+    window.press(cx, "shift-left");
+    window.press(cx, "shift-left");
+    window.wait_label(cx, "cursor-position", "2 行、3 列");
+    window.wait_label(cx, "selection-size", "2 文字、1 行を選択");
+
+    // 左に動かすと、選択を解いて先頭に移る。
+    window.press(cx, "left");
+    window.wait_gone(cx, "selection-size");
+    window.wait_label(cx, "cursor-position", "2 行、3 列");
+
+    // 改行まで選ぶと、次の行は数えない。
+    window.press(cx, "home");
+    window.wait_label(cx, "cursor-position", "2 行、1 列");
+    window.press(cx, "shift-down");
+    window.wait_label(cx, "cursor-position", "3 行、1 列");
+    window.wait_label(cx, "selection-size", "9 文字、1 行を選択");
+    window.press(cx, "shift-right");
+    window.wait_label(cx, "cursor-position", "3 行、2 列");
+    window.wait_label(cx, "selection-size", "10 文字、2 行を選択");
+
+    window.press(cx, "right");
+    window.wait_gone(cx, "selection-size");
+
+    // 選択したままタブを閉じても、右側の表示は残らない。
+    window.press(cx, "shift-right");
+    window.wait_label(cx, "selection-size", "1 文字、1 行を選択");
+    window.click(cx, &project.tab("note.txt"));
+    window.wait_gone(cx, &project.tab("note.txt"));
+    window.wait_gone(cx, "cursor-position");
+    window.wait_gone(cx, "selection-size");
+    assert!(window.has(cx, "resource-usage"));
+}

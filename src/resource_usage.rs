@@ -63,3 +63,97 @@ pub fn memory_bytes() -> Option<u64> {
 pub fn memory_bytes() -> Option<u64> {
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::{CpuMeter, cpu_time, memory_bytes, percent};
+
+    fn millis(ms: u64) -> Duration {
+        Duration::from_millis(ms)
+    }
+
+    #[track_caller]
+    fn assert_percent(used: Duration, elapsed: Duration, expected: f64) {
+        let actual = percent(used, elapsed);
+        assert!(
+            (actual - expected).abs() < 1e-9,
+            "{used:?} / {elapsed:?} は {expected}% のはずが {actual}%"
+        );
+    }
+
+    #[test]
+    fn using_one_core_for_the_whole_time_is_100_percent() {
+        assert_percent(millis(2000), millis(2000), 100.);
+    }
+
+    #[test]
+    fn using_a_part_of_the_time_is_proportional() {
+        assert_percent(millis(500), millis(2000), 25.);
+        assert_percent(Duration::ZERO, millis(2000), 0.);
+    }
+
+    #[test]
+    fn using_several_cores_exceeds_100_percent() {
+        assert_percent(millis(3000), millis(1000), 300.);
+    }
+
+    #[test]
+    fn no_elapsed_time_is_0_percent() {
+        assert_percent(Duration::ZERO, Duration::ZERO, 0.);
+        assert_percent(millis(10), Duration::ZERO, 0.);
+    }
+
+    /// このプロセスが CPU を `amount` 使うまで回る。
+    fn burn(amount: Duration) {
+        let from = cpu_time();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while cpu_time().saturating_sub(from) < amount {
+            assert!(Instant::now() < deadline, "CPU 時間が進みません");
+            std::hint::spin_loop();
+        }
+    }
+
+    // CPU 時間はプロセス全体の値で、並行するほかのテストの分も入るので、上限は確かめない。
+    #[test]
+    fn a_lap_after_busy_work_reports_usage() {
+        let mut meter = CpuMeter::start();
+        burn(millis(30));
+
+        let usage = meter.lap();
+
+        assert!(usage > 0., "使ったはずの CPU が {usage}%");
+        assert!(usage.is_finite(), "{usage}");
+    }
+
+    #[test]
+    fn each_lap_starts_the_next_measurement() {
+        let mut meter = CpuMeter::start();
+        burn(millis(10));
+        let (at, used) = (meter.at, meter.used);
+
+        meter.lap();
+
+        assert!(meter.at > at, "測り始めの時刻が進んでいません");
+        assert!(
+            meter.used >= used + millis(10),
+            "測り始めの CPU 時間が進んでいません"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_memory_of_this_process_is_read_in_bytes() {
+        let bytes = memory_bytes().expect("メモリを読めるはず");
+
+        // テストのプロセスは 1 MiB より小さくならない（単位の取り違えを見つける）。
+        assert!(bytes > 1024 * 1024, "{bytes} バイト");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn the_memory_is_unknown_on_other_systems() {
+        assert_eq!(memory_bytes(), None);
+    }
+}
