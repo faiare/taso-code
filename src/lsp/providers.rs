@@ -3,10 +3,17 @@
 //! サーバーとは列をサーバーの単位で、エディタとは文字で数えるので、受け取った範囲は
 //! エディタの位置に直してから渡す。
 
+use std::cell::RefCell;
+use std::ops::Range as ByteRange;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
-use anyhow::Result;
-use gpui_kit::component::input::{CompletionProvider, DefinitionProvider, HoverProvider, Rope};
+use anyhow::{Result, anyhow};
+use futures::FutureExt as _;
+use futures::future::{BoxFuture, Shared};
+use gpui_kit::component::input::{
+    CompletionProvider, DefinitionProvider, HoverProvider, Rope, RopeExt as _,
+};
 use gpui_kit::{App, AppContext as _, Task, Window};
 use lsp_types::request::{Completion, GotoDefinition, HoverRequest};
 use lsp_types::{
@@ -26,9 +33,84 @@ pub struct DocumentProvider {
     pub encoding: Encoding,
     /// 補完を始める文字（`.` など）。サーバーが決める。
     pub trigger_characters: Vec<String>,
+    /// 最後に尋ねた定義。
+    definition: RefCell<Option<AskedDefinition>>,
+}
+
+/// 尋ねた定義を、同じ単語について使い回す時間。サーバーに見せていないファイルが外で
+/// 変わったときに、古い答えを使い続けないよう短くする。
+const DEFINITION_LIFETIME: Duration = Duration::from_secs(5);
+
+type Definition = Shared<BoxFuture<'static, Result<Vec<LocationLink>, String>>>;
+
+/// 単語について尋ねた定義。応答を待っている間も、届いた後も使い回す。
+struct AskedDefinition {
+    word: ByteRange<usize>,
+    /// 尋ねたときの [`LanguageServer::notified`]。
+    notified: u64,
+    asked_at: Instant,
+    links: Definition,
+}
+
+impl AskedDefinition {
+    /// 見つからなかった・失敗した答えは、サーバーの準備が済めば変わりうるので使い回さない。
+    fn answers(&self, word: &ByteRange<usize>, notified: u64) -> bool {
+        self.word == *word
+            && self.notified == notified
+            && self.asked_at.elapsed() < DEFINITION_LIFETIME
+            && self
+                .links
+                .peek()
+                .is_none_or(|links| links.as_ref().is_ok_and(|links| !links.is_empty()))
+    }
 }
 
 impl DocumentProvider {
+    pub fn new(
+        server: Rc<LanguageServer>,
+        uri: Uri,
+        encoding: Encoding,
+        trigger_characters: Vec<String>,
+    ) -> Self {
+        Self {
+            server,
+            uri,
+            encoding,
+            trigger_characters,
+            definition: RefCell::default(),
+        }
+    }
+
+    /// `offset` の定義をサーバーに尋ねる。
+    fn ask_definition(&self, text: &Rope, offset: usize) -> Definition {
+        let request = self
+            .server
+            .request::<GotoDefinition>(&GotoDefinitionParams {
+                text_document_position_params: self.position_params(text, offset),
+                work_done_progress_params: WorkDoneProgressParams::default(),
+                partial_result_params: PartialResultParams::default(),
+            });
+        let text = text.clone();
+        let encoding = self.encoding;
+        let uri = self.uri.clone();
+        async move {
+            let links = match request.await.map_err(|error| format!("{error:#}"))? {
+                None => Vec::new(),
+                Some(GotoDefinitionResponse::Scalar(location)) => vec![location_link(location)],
+                Some(GotoDefinitionResponse::Array(locations)) => {
+                    locations.into_iter().map(location_link).collect()
+                }
+                Some(GotoDefinitionResponse::Link(links)) => links,
+            };
+            Ok(links
+                .into_iter()
+                .map(|link| link_to_editor(link, &uri, &text, encoding))
+                .collect())
+        }
+        .boxed()
+        .shared()
+    }
+
     fn position_params(&self, text: &Rope, offset: usize) -> TextDocumentPositionParams {
         TextDocumentPositionParams {
             text_document: TextDocumentIdentifier {
@@ -134,9 +216,27 @@ impl HoverProvider for DocumentProvider {
     }
 }
 
+/// 尋ねた側の範囲と、同じファイル（`uri`）の中の定義の範囲を、エディタの位置に直す。
+/// ほかのファイルの定義はサーバーの位置のまま返し、`show_document` の受け口が開くときに直す。
+fn link_to_editor(
+    mut link: LocationLink,
+    uri: &Uri,
+    text: &Rope,
+    encoding: Encoding,
+) -> LocationLink {
+    link.origin_selection_range = link
+        .origin_selection_range
+        .map(|range| to_editor_range(text, range, encoding));
+    if link.target_uri == *uri {
+        link.target_range = to_editor_range(text, link.target_range, encoding);
+        link.target_selection_range = to_editor_range(text, link.target_selection_range, encoding);
+    }
+    link
+}
+
 impl DefinitionProvider for DocumentProvider {
-    /// 同じファイルの中の定義は、エディタの位置に直して返す。ほかのファイルの定義は
-    /// サーバーの位置のまま返し、`show_document` の受け口が開くときに直す。
+    /// エディタは、⌘ を押したままマウスが動くたびに尋ね、クリックでも尋ねる。同じ単語の
+    /// 中では 1 つの問い合わせを分け合い、クリックしたときに答えが届いているようにする。
     fn definitions(
         &self,
         text: &Rope,
@@ -144,37 +244,23 @@ impl DefinitionProvider for DocumentProvider {
         _: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Vec<LocationLink>>> {
-        let request = self
-            .server
-            .request::<GotoDefinition>(&GotoDefinitionParams {
-                text_document_position_params: self.position_params(text, offset),
-                work_done_progress_params: WorkDoneProgressParams::default(),
-                partial_result_params: PartialResultParams::default(),
-            });
-        let text = text.clone();
-        let encoding = self.encoding;
-        let uri = self.uri.clone();
-        cx.background_spawn(async move {
-            let links = match request.await? {
-                None => Vec::new(),
-                Some(GotoDefinitionResponse::Scalar(location)) => vec![location_link(location)],
-                Some(GotoDefinitionResponse::Array(locations)) => {
-                    locations.into_iter().map(location_link).collect()
-                }
-                Some(GotoDefinitionResponse::Link(links)) => links,
-            };
-            Ok(links
-                .into_iter()
-                .map(|mut link| {
-                    if link.target_uri == uri {
-                        link.target_range = to_editor_range(&text, link.target_range, encoding);
-                        link.target_selection_range =
-                            to_editor_range(&text, link.target_selection_range, encoding);
-                    }
-                    link
-                })
-                .collect())
-        })
+        let word = text.word_range(offset).unwrap_or(offset..offset);
+        let notified = self.server.notified();
+        let mut asked = self.definition.borrow_mut();
+        let links = match asked.as_ref() {
+            Some(asked) if asked.answers(&word, notified) => asked.links.clone(),
+            _ => {
+                let links = self.ask_definition(text, offset);
+                *asked = Some(AskedDefinition {
+                    word,
+                    notified,
+                    asked_at: Instant::now(),
+                    links: links.clone(),
+                });
+                links
+            }
+        };
+        cx.background_spawn(async move { links.await.map_err(|error| anyhow!(error)) })
     }
 }
 
@@ -190,9 +276,11 @@ fn location_link(location: lsp_types::Location) -> LocationLink {
 #[cfg(test)]
 mod tests {
     use gpui_kit::component::input::Rope;
-    use lsp_types::{CompletionItem, CompletionTextEdit, Position, Range, TextEdit};
+    use lsp_types::{
+        CompletionItem, CompletionTextEdit, LocationLink, Position, Range, TextEdit, Uri,
+    };
 
-    use super::completion_to_editor;
+    use super::{completion_to_editor, link_to_editor};
     use crate::lsp::position::Encoding;
 
     #[test]
@@ -215,5 +303,28 @@ mod tests {
             edit.range,
             Range::new(Position::new(0, 8), Position::new(0, 10))
         );
+    }
+
+    #[test]
+    fn definition_ranges_are_converted_only_for_the_own_file() {
+        let text = Rope::from("let 😀 = fo");
+        let own: Uri = "file:///a.ts".parse().unwrap();
+        let other: Uri = "file:///b.ts".parse().unwrap();
+        let utf16 = Range::new(Position::new(0, 9), Position::new(0, 11));
+        let chars = Range::new(Position::new(0, 8), Position::new(0, 10));
+        let link = |target_uri: &Uri| LocationLink {
+            origin_selection_range: Some(utf16),
+            target_uri: target_uri.clone(),
+            target_range: utf16,
+            target_selection_range: utf16,
+        };
+
+        let to_own = link_to_editor(link(&own), &own, &text, Encoding::Utf16);
+        assert_eq!(to_own.origin_selection_range, Some(chars));
+        assert_eq!(to_own.target_selection_range, chars);
+
+        let to_other = link_to_editor(link(&other), &own, &text, Encoding::Utf16);
+        assert_eq!(to_other.origin_selection_range, Some(chars));
+        assert_eq!(to_other.target_selection_range, utf16);
     }
 }

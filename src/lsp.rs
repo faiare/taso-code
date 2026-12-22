@@ -452,12 +452,12 @@ impl LanguageServers {
                     text: text.to_string(),
                 },
             });
-        let provider = Rc::new(DocumentProvider {
-            server: running.server.clone(),
-            uri: document.uri.clone(),
-            encoding: running.encoding,
-            trigger_characters: running.trigger_characters.clone(),
-        });
+        let provider = Rc::new(DocumentProvider::new(
+            running.server.clone(),
+            document.uri.clone(),
+            running.encoding,
+            running.trigger_characters.clone(),
+        ));
         let open_location = {
             let this = cx.entity().downgrade();
             let own_uri = document.uri.clone();
@@ -780,9 +780,10 @@ pub(crate) mod tests {
 
     use gpui_kit::component::input::EditorState;
     use gpui_kit::{
-        AnyWindowHandle, AppContext as _, Bounds, Entity, TestAppContext, WindowBounds,
+        AnyWindowHandle, AppContext as _, Bounds, Entity, Task, TestAppContext, WindowBounds,
         WindowOptions, point, px, size,
     };
+    use lsp_types::Position;
     use serde_json::{Value, json};
 
     use super::{LanguageServers, LanguageServersEvent, transport};
@@ -795,7 +796,8 @@ pub(crate) mod tests {
     ///
     /// 環境変数 `TASO_FAKE_LSP` があるときだけ、標準入出力で最小限の LSP を話す
     /// （`node_modules` に置いた `sh` のスクリプトが、このテストを子プロセスとして起動する）。
-    /// 受け取った `didOpen`・`didChange`・`didClose` は、1 行 1 件で `TASO_FAKE_LSP_LOG` のファイルに足す。
+    /// 定義は、1 行目なら同じファイルの先頭と答え、ほかの行なら答えない。
+    /// 受け取った `didOpen`・`didChange`・`didClose`・定義の要求・取りやめは、1 行 1 件で `TASO_FAKE_LSP_LOG` のファイルに足す。
     #[test]
     fn fake_language_server() {
         if std::env::var_os(FAKE_ENV).is_none() {
@@ -809,6 +811,18 @@ pub(crate) mod tests {
                 continue;
             };
             let method = message.get("method").and_then(Value::as_str);
+            if let Some(
+                "textDocument/didOpen"
+                | "textDocument/didChange"
+                | "textDocument/didClose"
+                | "textDocument/definition"
+                | "$/cancelRequest",
+            ) = method
+                && let Some(path) = &log_path
+                && let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path)
+            {
+                writeln!(file, "{message}").unwrap();
+            }
             let result = match method {
                 Some("initialize") => json!({"capabilities": {
                     "positionEncoding": "utf-16",
@@ -831,16 +845,16 @@ pub(crate) mod tests {
                     }]
                 }),
                 Some("shutdown") => Value::Null,
-                Some(
-                    "textDocument/didOpen" | "textDocument/didChange" | "textDocument/didClose",
-                ) => {
-                    if let Some(path) = &log_path
-                        && let Ok(mut file) =
-                            fs::OpenOptions::new().create(true).append(true).open(path)
-                    {
-                        writeln!(file, "{message}").unwrap();
-                    }
-                    continue;
+                Some("textDocument/definition")
+                    if message["params"]["position"]["line"] == json!(0) =>
+                {
+                    json!({
+                        "uri": message["params"]["textDocument"]["uri"],
+                        "range": {
+                            "start": {"line": 0, "character": 0},
+                            "end": {"line": 0, "character": 3}
+                        }
+                    })
                 }
                 _ => continue,
             };
@@ -1050,6 +1064,94 @@ pub(crate) mod tests {
                 "text": "// "
             }])
         );
+    }
+
+    /// 偽のサーバーに `text` を見せたエディタ。
+    async fn served_editor(
+        cx: &mut TestAppContext,
+        project: &Project,
+        text: &str,
+    ) -> (
+        AnyWindowHandle,
+        Entity<EditorState>,
+        Entity<LanguageServers>,
+    ) {
+        let handle = open_window(cx).await;
+        let editor = new_editor(cx, handle, text);
+        let servers = cx.update(|cx| cx.new(|_| LanguageServers::new(project.root.clone(), None)));
+        cx.update(|cx| {
+            servers.update(cx, |servers, cx| {
+                servers.open_document(project.file.clone(), editor.clone(), cx);
+            });
+        });
+        wait_until(cx, |_| {
+            !logged(&project.log, "textDocument/didOpen").is_empty()
+        });
+        (handle, editor, servers)
+    }
+
+    fn definitions(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        editor: &Entity<EditorState>,
+        offset: usize,
+    ) -> Task<anyhow::Result<Vec<lsp_types::LocationLink>>> {
+        cx.update_window(handle, |_, window, cx| {
+            let editor = editor.read(cx);
+            let text = editor.text().clone();
+            let provider = editor.lsp().definition_provider.clone().unwrap();
+            provider.definitions(&text, offset, window, cx)
+        })
+        .unwrap()
+    }
+
+    #[gpui_kit::test]
+    async fn one_definition_request_is_shared_within_a_word_until_an_edit(cx: &mut TestAppContext) {
+        let project = project("7.1.2");
+        let (handle, editor, _servers) = served_editor(cx, &project, "let abc = 1;\n").await;
+        cx.executor().allow_parking();
+
+        // マウスが単語の中を動くと、前の問い合わせの結果を待たずに次を尋ねる。
+        drop(definitions(cx, handle, &editor, 4));
+        let links = definitions(cx, handle, &editor, 5).await.unwrap();
+        assert_eq!(links.len(), 1);
+        // 届いた後も使い回す。
+        assert_eq!(definitions(cx, handle, &editor, 6).await.unwrap(), links);
+        assert_eq!(logged(&project.log, "textDocument/definition").len(), 1);
+        assert_eq!(logged(&project.log, "$/cancelRequest").len(), 0);
+
+        // 別の単語は尋ね直す。
+        definitions(cx, handle, &editor, 1).await.unwrap();
+        assert_eq!(logged(&project.log, "textDocument/definition").len(), 2);
+
+        // 編集の後は、同じ範囲の単語でも尋ね直す。
+        cx.update_window(handle, |_, window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.set_cursor_position(Position::new(0, 12), window, cx);
+                editor.insert(" ", window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        definitions(cx, handle, &editor, 1).await.unwrap();
+        assert_eq!(logged(&project.log, "textDocument/definition").len(), 3);
+    }
+
+    #[gpui_kit::test]
+    async fn a_definition_request_nobody_waits_for_is_cancelled(cx: &mut TestAppContext) {
+        let project = project("7.1.2");
+        let (handle, editor, _servers) = served_editor(cx, &project, "let a;\nabc;\n").await;
+        cx.executor().allow_parking();
+
+        // 2 行目の定義には、偽のサーバーは答えない。
+        drop(definitions(cx, handle, &editor, 8));
+        definitions(cx, handle, &editor, 1).await.unwrap();
+        wait_until(cx, |_| !logged(&project.log, "$/cancelRequest").is_empty());
+
+        let asked = logged(&project.log, "textDocument/definition");
+        let cancelled = logged(&project.log, "$/cancelRequest");
+        assert_eq!(cancelled.len(), 1);
+        assert_eq!(cancelled[0]["params"]["id"], asked[0]["id"]);
     }
 
     #[gpui_kit::test]

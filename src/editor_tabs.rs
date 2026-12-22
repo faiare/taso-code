@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
-    Editor, EditorState, InputEvent, Position, Rope, RopeExt as _, TabSize,
+    Editor, EditorState, GoToDefinition, InputEvent, InputHitArea, Position, Rope, RopeExt as _,
+    TabSize,
 };
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::tab::{Tab, TabBar};
@@ -17,8 +18,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     App, AppContext as _, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render, SharedString,
-    Styled as _, Subscription, Task, Window, actions, div, prelude::FluentBuilder as _,
+    InteractiveElement as _, IntoElement, KeyBinding, MouseButton, MouseDownEvent,
+    ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, Window, actions,
+    div, prelude::FluentBuilder as _,
 };
 
 use crate::diff_view::DiffView;
@@ -668,6 +670,44 @@ impl EditorTabs {
     }
 }
 
+/// ⌘（macOS 以外は Ctrl）を押したクリックで、その位置の定義へ移動する。
+///
+/// 部品は、マウスを重ねて尋ねた定義が届くまで、クリックを受けても移動しない。ここで先に受けて
+/// キーでの移動と同じ処理に渡し、応答が後から届いても移動するようにする。待っている間に
+/// カーソルを動かす・編集する・フォーカスを移すと、部品が移動を取りやめる。
+fn go_to_clicked_definition(
+    state: &Entity<EditorState>,
+    event: &MouseDownEvent,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let modifiers = event.modifiers;
+    if event.button != MouseButton::Left
+        || !modifiers.secondary(cx)
+        || modifiers.alt
+        || modifiers.shift
+    {
+        return;
+    }
+    let editor = state.read(cx);
+    if editor.lsp().definition_provider.is_none() {
+        return;
+    }
+    let Some(InputHitArea::Text { offset, .. }) =
+        editor.hit_test(event.position).map(|hit| hit.area)
+    else {
+        return;
+    };
+    cx.stop_propagation();
+    state.update(cx, |state, cx| {
+        let position = state.text().offset_to_position(offset);
+        state.set_cursor_position(position, window, cx);
+    });
+    state
+        .focus_handle(cx)
+        .dispatch_action(&GoToDefinition, window, cx);
+}
+
 fn fingerprint(text: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     text.hash(&mut hasher);
@@ -702,9 +742,13 @@ impl Render for EditorTabs {
                 .child("開いているファイルはありません");
         };
         let body = match active {
-            OpenTab::File(file) => Editor::new(&file.state)
-                .bordered(false)
+            OpenTab::File(file) => div()
                 .size_full()
+                .capture_any_mouse_down({
+                    let state = file.state.clone();
+                    move |event, window, cx| go_to_clicked_definition(&state, event, window, cx)
+                })
+                .child(Editor::new(&file.state).bordered(false).size_full())
                 .into_any_element(),
             OpenTab::Diff(view) => view.clone().into_any_element(),
         };
@@ -740,14 +784,18 @@ impl Render for EditorTabs {
 mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
+    use std::rc::Rc;
+    use std::time::Duration;
 
     use gpui_kit::component::WindowExt as _;
-    use gpui_kit::component::input::{EditorState, Position};
+    use gpui_kit::component::input::{DefinitionProvider, EditorState, Position, Rope};
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
-        AnyWindowHandle, AppContext as _, Bounds, ElementId, Entity, KeyBinding, TestAppContext,
-        WindowBounds, WindowOptions, point, px, size,
+        AnyWindowHandle, App, AppContext as _, Bounds, ElementId, Entity, InputEvent as _,
+        KeyBinding, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Task, TestAppContext,
+        Window, WindowBounds, WindowOptions, point, px, size,
     };
+    use lsp_types::LocationLink;
 
     use super::EditorTabs;
     use crate::file_watcher::FileChanges;
@@ -1392,5 +1440,110 @@ mod tests {
             [root.join("dir/b.txt"), root.join("keep.txt")]
         );
         assert_eq!(unsaved(cx, &tabs), 1);
+    }
+
+    /// 少し待ってから、同じファイルの 3 行目を定義として答える。
+    struct SlowDefinition;
+
+    const DEFINITION_DELAY: Duration = Duration::from_millis(500);
+
+    impl DefinitionProvider for SlowDefinition {
+        fn definitions(
+            &self,
+            _: &Rope,
+            _: usize,
+            _: &mut Window,
+            cx: &mut App,
+        ) -> Task<anyhow::Result<Vec<LocationLink>>> {
+            let delay = cx.background_executor().timer(DEFINITION_DELAY);
+            cx.background_spawn(async move {
+                delay.await;
+                let range = lsp_types::Range::new(Position::new(2, 0), Position::new(2, 0));
+                Ok(vec![LocationLink {
+                    origin_selection_range: None,
+                    target_uri: "file:///a.txt".parse()?,
+                    target_range: range,
+                    target_selection_range: range,
+                }])
+            })
+        }
+    }
+
+    /// 定義の答えが遅いエディタの 1 行目の文字を、マウスを重ねておかずに `modifiers` で押す。
+    async fn press_first_line(
+        cx: &mut TestAppContext,
+        modifiers: Modifiers,
+    ) -> (tempfile::TempDir, AnyWindowHandle, Entity<EditorState>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        fs::write(&path, "abcdef\n\nghi\n").unwrap();
+        let (handle, tabs) = setup(cx).await;
+        open_file(cx, handle, &tabs, &path, 1);
+        let editor = active_editor(cx, &tabs);
+        cx.update_window(handle, |_, window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.lsp_mut().definition_provider = Some(Rc::new(SlowDefinition));
+                editor.set_cursor_position(Position::new(1, 0), window, cx);
+            });
+            window.render_frame(cx);
+            let position = editor.read(cx).range_to_bounds(&(2..3)).unwrap().center();
+            let press = MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            };
+            window.dispatch_event(press.to_platform_input(), cx);
+            let release = MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers,
+                click_count: 1,
+            };
+            window.dispatch_event(release.to_platform_input(), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        (dir, handle, editor)
+    }
+
+    fn cursor_line(cx: &TestAppContext, editor: &Entity<EditorState>) -> u32 {
+        cx.read_entity(editor, |editor, _| editor.cursor_position().line)
+    }
+
+    #[gpui_kit::test]
+    async fn a_definition_click_jumps_even_if_the_answer_arrives_later(cx: &mut TestAppContext) {
+        let secondary = cx.update(|cx| Modifiers::secondary_key(cx));
+        let (_dir, _, editor) = press_first_line(cx, secondary).await;
+        assert_eq!(cursor_line(cx, &editor), 0);
+
+        cx.executor().advance_clock(DEFINITION_DELAY);
+        cx.run_until_parked();
+        assert_eq!(cursor_line(cx, &editor), 2);
+    }
+
+    #[gpui_kit::test]
+    async fn moving_the_cursor_while_waiting_gives_up_the_jump(cx: &mut TestAppContext) {
+        let secondary = cx.update(|cx| Modifiers::secondary_key(cx));
+        let (_dir, handle, editor) = press_first_line(cx, secondary).await;
+        cx.update_window(handle, |_, window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.set_cursor_position(Position::new(1, 0), window, cx);
+            });
+        })
+        .unwrap();
+
+        cx.executor().advance_clock(DEFINITION_DELAY);
+        cx.run_until_parked();
+        assert_eq!(cursor_line(cx, &editor), 1);
+    }
+
+    #[gpui_kit::test]
+    async fn a_plain_click_only_places_the_cursor(cx: &mut TestAppContext) {
+        let (_dir, _, editor) = press_first_line(cx, Modifiers::default()).await;
+        cx.executor().advance_clock(DEFINITION_DELAY);
+        cx.run_until_parked();
+        assert_eq!(cursor_line(cx, &editor), 0);
     }
 }
