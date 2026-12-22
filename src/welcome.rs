@@ -125,7 +125,7 @@ impl Render for Welcome {
             .gap_6()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .child(div().text_xl().font_semibold().child("Kanata IDE"))
+            .child(div().text_xl().font_semibold().child("Taso Code"))
             .child(
                 h_flex()
                     .gap_2()

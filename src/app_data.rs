@@ -20,7 +20,7 @@ pub fn default_file(name: &str) -> Option<PathBuf> {
             _ => home_dir()?.join(".local/share"),
         }
     };
-    Some(base.join("kanata-ide").join(name))
+    Some(base.join("taso-code").join(name))
 }
 
 /// ホームディレクトリ。分からなければ `None`。

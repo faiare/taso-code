@@ -30,7 +30,7 @@ use placement::{OpenWindow, WindowSizes};
 use registry::{AfterClose, WindowRegistry};
 
 actions!(
-    kanata_ide,
+    taso_code,
     [
         /// ディレクトリを選んでプロジェクトとして開く。
         OpenProject,
@@ -50,7 +50,7 @@ actions!(
     ]
 );
 
-const APP_NAME: &str = "Kanata IDE";
+const APP_NAME: &str = "Taso Code";
 
 const WELCOME_SIZES: WindowSizes = WindowSizes {
     initial: size(px(720.), px(480.)),

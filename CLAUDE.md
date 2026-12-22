@@ -21,7 +21,7 @@ cargo test                  # 全テスト
 cargo test <名前の一部>      # 名前でテストを絞り込んで実行
 cargo clippy --all-targets --all-features -- -D warnings  # lint（警告もエラー扱い）
 cargo fmt                   # 整形
-./macos/bundle.sh           # release ビルドから macOS のアプリ（target/release/Kanata IDE.app）を組み立てる
+./macos/bundle.sh           # release ビルドから macOS のアプリ（target/release/Taso Code.app）を組み立てる
 ```
 
 - macOS でビルドするには、Xcode 本体と Metal Toolchain（`xcodebuild -downloadComponent MetalToolchain`）が要る。GPUI がビルド時に Metal のシェーダーをコンパイルするため。
@@ -52,7 +52,7 @@ cargo fmt                   # 整形
 - キーの割り当ては、同じキーをほかの文脈でも使うなら、文脈（`Welcome`・`Workbench` などの `key_context`）を付ける。GPUI は文脈のない割り当てを最も深い文脈と同じ深さとして扱うので、どの文脈の割り当てよりも勝ってしまう。⌘W は、ウェルカム画面ではウィンドウを閉じ、プロジェクトのウィンドウでは前面のタブを閉じる（タブがなければウィンドウを閉じる）。
   - タブの操作のキー（⌘W・⌘T・⌘⇧[・⌘⇧]）は、エディタ（`EditorTabs`）とターミナル（`TerminalTabs`）で同じキーを使い、フォーカスのある側のタブに効かせる。それぞれの文脈に割り当て、`Workbench` の文脈の ⌘W はエディタのタブに向ける。
   - ターミナル（`Terminal` の文脈）は、キーを割り当ての後の `key_down` で受けるので、割り当てのあるキーはシェルに届かない。シェルに渡すべきキー（Ctrl の組み合わせ・Esc など）を、ターミナルの中で効く文脈に割り当てない。
-- 最近開いたプロジェクト（`src/recent_projects.rs`）と信頼したプロジェクト（`src/trust.rs`）はグローバルに持ち、OS のアプリのデータディレクトリ（macOS は `~/Library/Application Support/kanata-ide/`）に 1 行 1 パスで保存する。読み書きと、バックグラウンドで順番に書く仕組みは `src/app_data.rs` が持つ。
+- 最近開いたプロジェクト（`src/recent_projects.rs`）と信頼したプロジェクト（`src/trust.rs`）はグローバルに持ち、OS のアプリのデータディレクトリ（macOS は `~/Library/Application Support/taso-code/`）に 1 行 1 パスで保存する。読み書きと、バックグラウンドで順番に書く仕組みは `src/app_data.rs` が持つ。
 - プロジェクトのウィンドウは、プロジェクトごとに閉じたときの状態（通常・最大化・フルスクリーンと大きさ・位置）で開き直す。
   - 状態は `src/window_state.rs` の `WindowStateStore`（グローバル）が、ウィンドウの境界が変わるたびに記録し、少し待ってからアプリのデータディレクトリに保存する。位置はディスプレイを原点にした座標で持ち、ディスプレイは UUID で覚える（`DisplayId` は再起動で変わる）。
   - 開くときの置き場所は `windows/placement.rs` の純粋なロジックで決めて単体テストする。覚えたディスプレイがなければ前面のウィンドウのディスプレイ（なければメイン）に移し、どの場合も見える範囲（`visible_bounds`）に大きさと位置を詰める。覚えた状態がなければそのディスプレイの中央に置き、開いているウィンドウと左上が重なればずらす。最後のプロジェクトを閉じて戻るウェルカム画面は、そのプロジェクトのディスプレイに出す。

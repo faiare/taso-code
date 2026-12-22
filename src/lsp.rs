@@ -724,7 +724,7 @@ fn initialize_params(root: &Path) -> InitializeParams {
         root_uri: root_uri.clone(),
         workspace_folders: root_uri.map(|uri| vec![WorkspaceFolder { uri, name }]),
         client_info: Some(ClientInfo {
-            name: "kanata-ide".into(),
+            name: "taso-code".into(),
             version: Some(env!("CARGO_PKG_VERSION").into()),
         }),
         capabilities: ClientCapabilities {
@@ -788,14 +788,14 @@ mod tests {
     use super::{LanguageServers, LanguageServersEvent, transport};
     use crate::editor_tabs::EditorTabs;
 
-    const FAKE_ENV: &str = "KANATA_FAKE_LSP";
-    const LOG_ENV: &str = "KANATA_FAKE_LSP_LOG";
+    const FAKE_ENV: &str = "TASO_FAKE_LSP";
+    const LOG_ENV: &str = "TASO_FAKE_LSP_LOG";
 
     /// 偽の言語サーバー。通常のテストとしては何もしない。
     ///
-    /// 環境変数 `KANATA_FAKE_LSP` があるときだけ、標準入出力で最小限の LSP を話す
+    /// 環境変数 `TASO_FAKE_LSP` があるときだけ、標準入出力で最小限の LSP を話す
     /// （`node_modules` に置いた `sh` のスクリプトが、このテストを子プロセスとして起動する）。
-    /// 受け取った `didOpen`・`didChange`・`didClose` は、1 行 1 件で `KANATA_FAKE_LSP_LOG` のファイルに足す。
+    /// 受け取った `didOpen`・`didChange`・`didClose` は、1 行 1 件で `TASO_FAKE_LSP_LOG` のファイルに足す。
     #[test]
     fn fake_language_server() {
         if std::env::var_os(FAKE_ENV).is_none() {

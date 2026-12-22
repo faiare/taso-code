@@ -1,14 +1,14 @@
 #!/bin/sh
-# release ビルドから macOS のアプリのバンドル（target/release/Kanata IDE.app）を組み立てる。
+# release ビルドから macOS のアプリのバンドル（target/release/Taso Code.app）を組み立てる。
 # アイコンは macos/app-icon.svg から sips・iconutil（macOS 標準）で作る。
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 
-name="Kanata IDE"
-executable="kanata-ide"
-identifier="app.kanata-ide"
+name="Taso Code"
+executable="taso-code"
+identifier="app.taso-code"
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
 
 cargo build --release

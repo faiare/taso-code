@@ -47,7 +47,7 @@ actions!(
 );
 
 /// ツリーから書いたクリップボードの印。文字列としてはパスが入る。
-const CLIPBOARD_KEY: &str = "kanata-ide-file";
+const CLIPBOARD_KEY: &str = "taso-code-file";
 
 /// 失敗の通知に並べる数。
 const MAX_FAILURES: usize = 5;
