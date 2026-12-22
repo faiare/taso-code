@@ -29,15 +29,17 @@ notify = "9"
 # 日本語などのファイル名の正規化（URL の処理がすでに使っている）。
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 sha2 = { version = "0.11", default-features = false }
-# ターミナルの PTY（すでに入っているクレートに、フィーチャーを足すだけ）。
-rustix = { version = "1", features = ["pty", "termios", "process", "stdio"] }
+# ターミナルの PTY と、使った CPU 時間の読み取り（すでに入っているクレートに、フィーチャーを足すだけ）。
+rustix = { version = "1", features = ["pty", "termios", "process", "stdio", "time"] }
 
 # ターミナルのエミュレーション。Ghostty の libghostty-vt（1.1.0）を Zig でビルドし、静的に組み込む。
 # crates.io の版は古い Zig（0.15）を求めるので、Zig 0.17 で通る上流のコミットに固定する。
 libghostty-vt = { git = "https://github.com/uzaaft/libghostty-rs", rev = "2ebb50de3415da4fe3c473f3a10951347a268c87", default-features = false, features = ["vendored"] }
 
-# ゴミ箱への移動（GPUI がすでに使っている）。
 [target.'cfg(target_os = "macos")'.dependencies]
+# 使っているメモリの読み取り（すでに入っているもの）。
+libc = "0.2"
+# ゴミ箱への移動（GPUI がすでに使っている）。
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSError", "NSFileManager", "NSString", "NSURL"] }
 
 [dev-dependencies]

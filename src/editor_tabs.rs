@@ -375,6 +375,11 @@ impl EditorTabs {
         Some(&self.tabs.active_item()?.file()?.path)
     }
 
+    /// 前面のタブのエディタ。比較のタブなら `None`。
+    pub fn active_editor(&self) -> Option<&Entity<EditorState>> {
+        Some(&self.tabs.active_item()?.file()?.state)
+    }
+
     /// `from` が `to` に移った。`from` か、その中のファイルのタブを新しいパスに合わせる。
     pub fn path_renamed(&mut self, from: &Path, to: &Path, cx: &mut Context<Self>) {
         for file in self.tabs.iter_mut().filter_map(OpenTab::file_mut) {
