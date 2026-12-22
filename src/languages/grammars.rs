@@ -25,7 +25,7 @@ pub fn init() {
     }
 }
 
-fn configs() -> [LanguageConfig; 10] {
+fn configs() -> [LanguageConfig; 11] {
     // `.env`・`.gitignore`・`.gitattributes` は、どれも「行頭が # ならコメント、ほかは語と残り」
     // なので、properties の文法を共有する（文法を増やすとバイナリが増える）。
     // `.conf`・`.htaccess` などの緩い書式も同じ。
@@ -36,6 +36,13 @@ fn configs() -> [LanguageConfig; 10] {
         properties("dotenv", include_str!("queries/properties.scm")),
         properties("gitignore", include_str!("queries/gitignore.scm")),
         properties("gitattributes", include_str!("queries/gitattributes.scm")),
+        language(
+            "blade",
+            tree_sitter_blade::LANGUAGE,
+            include_str!("queries/blade.scm"),
+            include_str!("queries/blade_injections.scm"),
+            &["javascript", "css"],
+        ),
         language(
             "ini",
             tree_sitter_ini::LANGUAGE,

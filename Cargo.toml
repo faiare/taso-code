@@ -35,6 +35,7 @@ sha2 = { version = "0.11", default-features = false }
 rustix = { version = "1", features = ["pty", "termios", "process", "stdio", "time"] }
 
 # gpui-component にない文法（`src/languages/grammars.rs` で登録する）。1 つにつき 10〜200 KB ほど。
+tree-sitter-blade = { path = "crates/tree-sitter-blade" }
 tree-sitter-containerfile = "0.9"
 tree-sitter-hcl = "1"
 tree-sitter-ini = "1"

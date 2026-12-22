@@ -5,6 +5,8 @@ use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
 
+use crate::languages;
+
 /// `file` から `root` までさかのぼり、最初に見つかった Laravel のアプリのディレクトリ。
 ///
 /// `artisan` は Laravel LSP が起動の条件にしている。ほかのツールにも同じ名前のものが
@@ -26,9 +28,7 @@ fn requires_laravel(dir: &Path) -> bool {
 
 /// Blade のテンプレートか。
 pub fn is_blade(path: &Path) -> bool {
-    path.file_name()
-        .and_then(OsStr::to_str)
-        .is_some_and(|name| name.to_ascii_lowercase().ends_with(".blade.php"))
+    languages::language_for(path) == "blade"
 }
 
 /// `path` の変更を、`app` のアプリの Laravel LSP に知らせるか。
