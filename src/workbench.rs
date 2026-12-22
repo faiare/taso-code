@@ -1505,21 +1505,13 @@ mod tests {
         let (handle, workbench) = open_at(cx, repo.path().to_path_buf()).await;
 
         // 見つけて読み込むのはバックグラウンドで行う。
-        cx.executor().allow_parking();
-        for _ in 0..100 {
-            cx.run_until_parked();
-            let found = cx
-                .update_window(handle, |_, window, cx| {
-                    window.render_frame(cx);
-                    window.try_find("branch").is_some()
-                })
-                .unwrap();
-            if found {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        cx.run_until_parked();
+        wait_until(cx, handle, |cx, handle| {
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.try_find("branch").is_some()
+            })
+            .unwrap()
+        });
 
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
@@ -1539,45 +1531,25 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (handle, workbench) = open_at(cx, dir.path().to_path_buf()).await;
 
-        cx.executor().allow_parking();
-        for _ in 0..100 {
-            cx.run_until_parked();
-            let done =
-                cx.update(|cx| matches!(workbench.read(cx).git, super::GitIntegration::None));
-            if done {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        wait_until(cx, handle, |cx, _| {
+            cx.update(|cx| matches!(workbench.read(cx).git, super::GitIntegration::None))
+        });
 
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             assert!(window.try_find("branch").is_none());
         })
         .unwrap();
-        cx.update(|cx| {
-            assert!(matches!(
-                workbench.read(cx).git,
-                super::GitIntegration::None
-            ));
-        });
     }
 
-    /// 条件が成り立つまで（最大 2 秒）、バックグラウンドの処理を進めながら待つ。
+    /// 条件が成り立つまで、バックグラウンドの処理を進めながら待つ。
+    #[track_caller]
     fn wait_until(
         cx: &mut TestAppContext,
         handle: AnyWindowHandle,
         mut done: impl FnMut(&mut TestAppContext, AnyWindowHandle) -> bool,
     ) {
-        cx.executor().allow_parking();
-        for _ in 0..100 {
-            cx.run_until_parked();
-            if done(cx, handle) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        cx.run_until_parked();
+        crate::test_wait::wait_until(cx, |cx| done(cx, handle));
     }
 
     fn has_banner(cx: &mut TestAppContext, handle: AnyWindowHandle) -> bool {
@@ -1914,16 +1886,9 @@ mod tests {
                     .update(cx, |editor, cx| editor.open(path, window, cx));
             })
             .unwrap();
-            cx.executor().allow_parking();
-            for _ in 0..100 {
-                cx.run_until_parked();
-                if tab_names(cx, workbench).len() == if name == "a.txt" { 1 } else { 2 } {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
+            let count = if name == "a.txt" { 1 } else { 2 };
+            wait_until(cx, handle, |cx, _| tab_names(cx, workbench).len() == count);
         }
-        cx.run_until_parked();
         cx.update_window(handle, |_, window, cx| window.render_frame(cx))
             .unwrap();
         assert_eq!(tab_names(cx, workbench).len(), 2);
@@ -2081,29 +2046,22 @@ mod tests {
     }
 
     /// `path` の行の、読み上げ用の名前と選択の有無が `done` を満たすまで待つ。
+    #[track_caller]
     fn wait_for_row(
         cx: &mut TestAppContext,
         handle: AnyWindowHandle,
         path: &std::path::Path,
         done: impl Fn(&str, Option<bool>) -> bool,
     ) {
-        cx.executor().allow_parking();
-        for _ in 0..200 {
-            cx.run_until_parked();
-            let found = cx
-                .update_window(handle, |_, window, cx| {
-                    window.render_frame(cx);
-                    window
-                        .try_find(tree_row_id(path))
-                        .is_some_and(|row| done(row.label().unwrap_or_default(), row.selected()))
-                })
-                .unwrap();
-            if found {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        panic!("row {path:?} did not reach the expected state");
+        wait_until(cx, handle, |cx, handle| {
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window
+                    .try_find(tree_row_id(path))
+                    .is_some_and(|row| done(row.label().unwrap_or_default(), row.selected()))
+            })
+            .unwrap()
+        });
     }
 
     #[gpui_kit::test]
@@ -2137,14 +2095,9 @@ mod tests {
             editor.update(cx, |editor, cx| editor.open(path.clone(), window, cx));
         })
         .unwrap();
-        cx.executor().allow_parking();
-        for _ in 0..200 {
-            cx.run_until_parked();
-            if cx.read(|cx| workbench.read(cx).editor.read(cx).active_path().is_some()) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        wait_until(cx, handle, |cx, _| {
+            cx.read(|cx| workbench.read(cx).editor.read(cx).active_path().is_some())
+        });
         // ツリーを閉じていても、開いて見せる。
         cx.update(|cx| {
             workbench.update(cx, |workbench, _| {
@@ -2214,24 +2167,20 @@ mod tests {
 
     // ---- Git のツールウィンドウの ⌘W ----
 
-    /// 一時リポジトリをプロジェクトとして開き、Git が見つかるまで（最大 10 秒）待つ。
+    /// 一時リポジトリをプロジェクトとして開き、Git が見つかるまで待つ。
     fn open_repository_window(
         cx: &mut TestAppContext,
         root: &std::path::Path,
     ) -> (AnyWindowHandle, Entity<Workbench>) {
         let (handle, workbench) = open_project_window(cx, root);
-        cx.executor().allow_parking();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !cx.read(|cx| {
-            matches!(
-                workbench.read(cx).git,
-                super::GitIntegration::Repository { .. }
-            )
-        }) {
-            assert!(std::time::Instant::now() < deadline, "Git が見つかりません");
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            cx.run_until_parked();
-        }
+        wait_until(cx, handle, |cx, _| {
+            cx.read(|cx| {
+                matches!(
+                    workbench.read(cx).git,
+                    super::GitIntegration::Repository { .. }
+                )
+            })
+        });
         (handle, workbench)
     }
 

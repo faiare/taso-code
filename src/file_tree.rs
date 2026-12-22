@@ -1167,21 +1167,16 @@ mod tests {
     // ---- 見せる・名前で選ぶ・右クリックとファイルの操作 ----
 
     /// 条件が満たされるまで、短い間隔で確かめる（ディスクの操作はバックグラウンドで行う）。
+    #[track_caller]
     fn wait_for(
         cx: &mut TestAppContext,
         handle: AnyWindowHandle,
         mut done: impl FnMut(&mut TestAppContext) -> bool,
     ) {
-        cx.executor().allow_parking();
-        for _ in 0..200 {
-            cx.run_until_parked();
+        crate::test_wait::wait_until(cx, |cx| {
             render(cx, handle);
-            if done(cx) {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        panic!("condition was not met");
+            done(cx)
+        });
     }
 
     fn selected_path(cx: &TestAppContext, tree: &Entity<FileTree>) -> Option<PathBuf> {

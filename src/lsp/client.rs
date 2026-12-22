@@ -420,9 +420,9 @@ mod tests {
 
     use super::{LanguageServer, ProcessGroup, answer_server_request, without_nulls};
 
-    /// `ready` が値を返すまで（最大 10 秒）待つ。
+    /// `ready` が値を返すまで待つ。
     fn wait_for<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + crate::test_wait::TIMEOUT;
         loop {
             if let Some(value) = ready() {
                 return value;

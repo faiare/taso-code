@@ -938,6 +938,11 @@ async fn unresolved_names_are_hidden_until_indexing_ends_and_open_files_are_chec
         true
     );
 
+    // 保存は、ファイルを見せ終えたサーバーにだけ知らせる。最後に数えるので、起動を待っておく。
+    wait_until(cx, |_| {
+        opened(&fixture.laravel_log).contains(&"web.php".to_owned())
+    });
+
     session.saved(cx, &web);
     wait_until(cx, |cx| {
         diagnostics(cx, &web) == [(1, "after optimising".to_owned())]
