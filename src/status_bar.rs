@@ -1,6 +1,7 @@
 //! プロジェクトのウィンドウの下端に出すステータスバー。
 //!
-//! 左にこのアプリが使っている CPU とメモリ、右に前面のエディタのカーソルの位置と選択の大きさを出す。
+//! 左にこのアプリが使っている CPU とメモリ、言語サーバーのダウンロードの進み具合、右に前面の
+//! エディタのカーソルの位置と選択の大きさを出す。
 
 use std::ops::Range;
 use std::time::Duration;
@@ -9,12 +10,13 @@ use gpui_kit::component::input::{EditorState, Rope, RopeExt as _};
 use gpui_kit::component::status_bar::StatusBar as Bar;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{
-    Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render, Role,
-    SharedString, StatefulInteractiveElement, Styled as _, Subscription, Task, TestSupportExt as _,
-    Window, div,
+    Context, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    Role, SharedString, StatefulInteractiveElement, Styled as _, Subscription, Task,
+    TestSupportExt as _, Window, div,
 };
 
 use crate::editor_tabs::EditorTabs;
+use crate::lsp::{Download, DownloadProgress, LanguageServers};
 use crate::resource_usage::{self, CpuMeter};
 
 /// CPU とメモリを測り直す間隔。
@@ -22,6 +24,7 @@ pub const SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
 
 pub struct StatusBar {
     editor: Option<ObservedEditor>,
+    language_servers: Option<ObservedServers>,
     usage: Usage,
     /// ウィンドウが前面にある間だけ動かす、使用量の計測。
     sampling: Option<Task<()>>,
@@ -34,6 +37,12 @@ struct ObservedEditor {
     _changes: Subscription,
 }
 
+/// ダウンロードの進み具合を出す言語サーバーと、その見張り。
+struct ObservedServers {
+    servers: Entity<LanguageServers>,
+    _changes: Subscription,
+}
+
 impl StatusBar {
     pub fn new(tabs: &Entity<EditorTabs>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let front_tab = cx.observe(tabs, |this, tabs, cx| {
@@ -43,12 +52,26 @@ impl StatusBar {
         let activation = cx.observe_window_activation(window, Self::sample_while_active);
         let mut this = Self {
             editor: None,
+            language_servers: None,
             usage: Usage::default(),
             sampling: None,
             _subscriptions: [front_tab, activation],
         };
         this.sample_while_active(window, cx);
         this
+    }
+
+    /// ダウンロードの進み具合を出す言語サーバーを替える。制限モードでは `None`。
+    pub fn set_language_servers(
+        &mut self,
+        servers: Option<Entity<LanguageServers>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.language_servers = servers.map(|servers| ObservedServers {
+            _changes: cx.observe(&servers, |_, _, cx| cx.notify()),
+            servers,
+        });
+        cx.notify();
     }
 
     /// 位置を出すエディタを `state` に替える。
@@ -107,6 +130,11 @@ impl Render for StatusBar {
                     .build(window, cx)
             }),
         );
+        if let Some(language) = &self.language_servers {
+            for (ix, download) in language.servers.read(cx).downloads().iter().enumerate() {
+                bar = bar.left(item(("download", ix), download_label(download)));
+            }
+        }
         if let Some(editor) = &self.editor {
             let editor = editor.state.read(cx);
             let selections = editor.selections().into_iter().map(|(range, _)| range);
@@ -125,7 +153,7 @@ impl Render for StatusBar {
 
 /// バーに並べる、読むだけの項目。
 fn item(
-    id: &'static str,
+    id: impl Into<ElementId>,
     label: impl Into<SharedString>,
 ) -> impl StatefulInteractiveElement + IntoElement {
     let label = label.into();
@@ -137,6 +165,17 @@ fn item(
         .test_support()
         .aria_label(label.clone())
         .child(label)
+}
+
+fn download_label(download: &Download) -> String {
+    let name = download.name;
+    match download.progress {
+        DownloadProgress::Downloading(None) => format!("{name} をダウンロード中"),
+        DownloadProgress::Downloading(Some(percent)) => {
+            format!("{name} をダウンロード中 {percent}%")
+        }
+        DownloadProgress::Installing => format!("{name} をインストール中"),
+    }
 }
 
 /// 出す単位に丸めた使用量。まだ測っていないものと、読めないものは `None`。

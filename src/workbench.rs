@@ -572,6 +572,9 @@ impl Workbench {
                 servers.open_document(path, editor, cx);
             }
         });
+        self.status_bar.update(cx, |bar, cx| {
+            bar.set_language_servers(Some(servers.clone()), cx);
+        });
         self.language_servers = Some(LanguageIntegration {
             servers,
             _subscriptions: [events, notices],
@@ -590,6 +593,8 @@ impl Workbench {
         // 落とすと、言語サーバーのプロセスを止める。
         if let Some(language) = self.language_servers.take() {
             language.servers.update(cx, LanguageServers::detach_editors);
+            self.status_bar
+                .update(cx, |bar, cx| bar.set_language_servers(None, cx));
         }
         cx.notify();
     }
@@ -1750,6 +1755,53 @@ mod tests {
             assert!(workbench.read(cx).language_servers.is_none());
         });
     }
+
+    #[gpui_kit::test]
+    async fn the_status_bar_shows_downloads_until_they_finish(cx: &mut TestAppContext) {
+        use crate::lsp::{DownloadProgress, Package};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (handle, workbench) = open_with_trust(cx, dir.path().to_path_buf(), true).await;
+        cx.run_until_parked();
+        let set = |cx: &mut TestAppContext, package, progress| {
+            cx.update(|cx| {
+                let workbench = workbench.read(cx);
+                let servers = workbench.language_servers.as_ref().unwrap().servers.clone();
+                servers.update(cx, |servers, cx| {
+                    servers.set_download_progress(package, progress, cx);
+                });
+            });
+            cx.run_until_parked();
+        };
+        let shows = |cx: &mut TestAppContext, label: &str| {
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.try_find_by_label(label).is_some()
+            })
+            .unwrap()
+        };
+
+        let downloading = |percent| Some(DownloadProgress::Downloading(percent));
+        set(cx, Package::Phpactor, downloading(None));
+        assert!(shows(cx, "Phpactor をダウンロード中"));
+        set(cx, Package::Phpactor, downloading(Some(45)));
+        set(cx, Package::Vtsls, Some(DownloadProgress::Installing));
+        assert!(shows(cx, "Phpactor をダウンロード中 45%"));
+        assert!(shows(cx, "vtsls をインストール中"));
+
+        set(cx, Package::Phpactor, None);
+        assert!(!shows(cx, "Phpactor をダウンロード中 45%"));
+        assert!(shows(cx, "vtsls をインストール中"));
+
+        // 信頼を取り消すと、言語サーバーごと手放す。
+        cx.update_window(handle, |_, window, cx| {
+            window.dispatch_action(Box::new(crate::windows::RevokeTrust), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(!shows(cx, "vtsls をインストール中"));
+    }
+
     #[gpui_kit::test]
     async fn revoking_trust_closes_comparison_tabs_but_keeps_files(cx: &mut TestAppContext) {
         let repo = crate::git::test_repo::init();

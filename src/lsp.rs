@@ -52,7 +52,7 @@ use crate::languages;
 use crate::notifications::Notice;
 use client::{LanguageServer, ServerMessage};
 use combined::CombinedProvider;
-pub use download::Package;
+pub use download::{Package, Progress as DownloadProgress};
 pub use position::{Encoding, to_editor as to_editor_position};
 use providers::DocumentProvider;
 use servers::Located;
@@ -85,6 +85,13 @@ pub struct DownloadItem {
     pub megabytes: u32,
 }
 
+/// ダウンロードしているサーバー。
+pub struct Download {
+    package: Package,
+    pub name: &'static str,
+    pub progress: DownloadProgress,
+}
+
 /// 1 つのプロジェクトの言語サーバーと、それに見せているファイル。
 pub struct LanguageServers {
     root: PathBuf,
@@ -100,6 +107,8 @@ pub struct LanguageServers {
     /// 変更が落ち着いたら Laravel LSP を起動し直す。
     laravel_restart: Option<Task<()>>,
     servers: HashMap<ServerKind, Server>,
+    /// ダウンロードしている最中のもの。始めた順に並べる。
+    downloads: Vec<Download>,
     documents: Vec<Document>,
     /// 診断の問い合わせ。次の問い合わせを決めたら、前のものは捨てる。
     pulls: HashMap<ServerKind, Task<()>>,
@@ -277,6 +286,7 @@ impl LanguageServers {
             announce_laravel: false,
             laravel_restart: None,
             servers: HashMap::new(),
+            downloads: Vec::new(),
             documents: Vec::new(),
             pulls: HashMap::new(),
         }
@@ -550,6 +560,42 @@ impl LanguageServers {
         }
     }
 
+    /// ダウンロードしている最中のもの。変わるたびに `notify` する。
+    pub fn downloads(&self) -> &[Download] {
+        &self.downloads
+    }
+
+    /// `package` のダウンロードの進み具合を覚える。終わったら `None` を渡す。
+    pub fn set_download_progress(
+        &mut self,
+        package: Package,
+        progress: Option<DownloadProgress>,
+        cx: &mut Context<Self>,
+    ) {
+        let ix = self
+            .downloads
+            .iter()
+            .position(|download| download.package == package);
+        match (ix, progress) {
+            (Some(ix), Some(progress)) => self.downloads[ix].progress = progress,
+            (Some(ix), None) => {
+                self.downloads.remove(ix);
+            }
+            (None, Some(progress)) => {
+                let Some(artifact) = download::artifact(package) else {
+                    return;
+                };
+                self.downloads.push(Download {
+                    package,
+                    name: artifact.name,
+                    progress,
+                });
+            }
+            (None, None) => return,
+        }
+        cx.notify();
+    }
+
     /// 尋ねた `package` をダウンロードして、それを待っているサーバーを起動する。
     pub fn download(&mut self, package: Package, cx: &mut Context<Self>) {
         let (Some(servers_dir), Some(artifact)) =
@@ -572,38 +618,52 @@ impl LanguageServers {
         let search_path = self.search_path.clone();
         let root = self.root.clone();
         let laravel_app = self.laravel_app.clone();
+        self.set_download_progress(package, Some(artifact.first_step()), cx);
+        let (report, mut progress) = async_mpsc::unbounded();
         cx.spawn(async move |this, cx| {
             let installing = kinds.clone();
-            let installed = cx
-                .background_spawn(async move {
-                    let dir = download::install(artifact, &servers_dir, &search_path)?;
-                    let runtime = servers::find_runtime(package, &search_path)
-                        .map_err(|label| anyhow::anyhow!("{label} が見つかりません"))?;
-                    let launches = installing.into_iter().map(|kind| {
-                        let mut launch =
-                            servers::installed_launch(kind, package, &dir, runtime.as_deref());
-                        if let Some(app) = &laravel_app {
-                            add_laravel_stubs(kind, &mut launch, app, &root, &servers_dir);
-                        }
-                        (kind, launch)
-                    });
-                    anyhow::Ok(launches.collect::<Vec<_>>())
-                })
-                .await;
-            this.update(cx, |this, cx| match installed {
-                Ok(launches) => {
-                    this.announce_laravel |= package == Package::LaravelLsp;
-                    for (kind, launch) in launches {
-                        this.run(kind, launch, cx);
+            let installed = cx.background_spawn(async move {
+                let dir = download::install(artifact, &servers_dir, &search_path, &|progress| {
+                    report.unbounded_send(progress).ok();
+                })?;
+                let runtime = servers::find_runtime(package, &search_path)
+                    .map_err(|label| anyhow::anyhow!("{label} が見つかりません"))?;
+                let launches = installing.into_iter().map(|kind| {
+                    let mut launch =
+                        servers::installed_launch(kind, package, &dir, runtime.as_deref());
+                    if let Some(app) = &laravel_app {
+                        add_laravel_stubs(kind, &mut launch, app, &root, &servers_dir);
                     }
-                }
-                Err(error) => {
-                    for kind in kinds {
-                        this.unavailable(
-                            kind,
-                            Some(format!("ダウンロードできません: {error:#}")),
-                            cx,
-                        );
+                    (kind, launch)
+                });
+                anyhow::Ok(launches.collect::<Vec<_>>())
+            });
+            // 終わると `report` が捨てられて抜ける。プロジェクトが閉じても、ダウンロードは
+            // 終わりまで続ける。
+            while let Some(progress) = progress.next().await {
+                this.update(cx, |this, cx| {
+                    this.set_download_progress(package, Some(progress), cx);
+                })
+                .ok();
+            }
+            let installed = installed.await;
+            this.update(cx, |this, cx| {
+                this.set_download_progress(package, None, cx);
+                match installed {
+                    Ok(launches) => {
+                        this.announce_laravel |= package == Package::LaravelLsp;
+                        for (kind, launch) in launches {
+                            this.run(kind, launch, cx);
+                        }
+                    }
+                    Err(error) => {
+                        for kind in kinds {
+                            this.unavailable(
+                                kind,
+                                Some(format!("ダウンロードできません: {error:#}")),
+                                cx,
+                            );
+                        }
                     }
                 }
             })

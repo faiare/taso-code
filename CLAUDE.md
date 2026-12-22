@@ -101,7 +101,7 @@ cargo fmt                   # 整形
   - 1 つのファイルを複数のサーバーに見せられる。送った内容・診断はサーバーごとに持ち（`ServerView`）、エディタの受け口は 1 つずつなので `lsp/combined.rs` でまとめる（補完は合わせ、ホバーと定義は先に届いた中身のある答え）。診断は位置の順に並べてからエディタに渡す。
   - TypeScript は、ファイルから最も近い `node_modules/typescript` で決める。7 以降はそのネイティブの `tsc`、6 以前は vtsls（`vtsls.autoUseWorkspaceTsdk` でプロジェクトの TypeScript を使わせる）、なければダウンロードした TypeScript 7 の `tsc`。
   - Node.js（vtsls・HTML/CSS/JSON）と PHP（Phpactor・Laravel LSP）は利用者のものを使う。見つからなければ、ダウンロードを尋ねずに知らせる。
-  - ダウンロードは、取得先・バージョン・ハッシュをアプリに組み込んで固定する。1 つのファイルは利用者の `curl`（https のみ）で取り、ハッシュを確かめてから `gunzip`・`tar` で展開する。npm のパッケージは、依存まで固定した `lsp/packages/<名前>/package-lock.json` を組み込み、`npm ci --ignore-scripts` で入れる（ハッシュは npm が確かめる。`resolved` は registry.npmjs.org だけで、テストで確かめている）。置き場所はアプリのデータディレクトリの `servers/<名前>/<バージョン>/`。サーバーを上げるときは、全 OS・CPU 分の URL とハッシュ、または lockfile を差し替え、`cargo test -- --ignored` で実際に入れて確かめる。テストは `LanguageServers::new` に `None` を渡し、ダウンロードを使わない。
+  - ダウンロードは、取得先・バージョン・ハッシュをアプリに組み込んで固定する。1 つのファイルは利用者の `curl`（https のみ）で取り（進み具合は `--progress-bar` の出力から読む。npm は割合を出さない）、ハッシュを確かめてから `gunzip`・`tar` で展開する。npm のパッケージは、依存まで固定した `lsp/packages/<名前>/package-lock.json` を組み込み、`npm ci --ignore-scripts` で入れる（ハッシュは npm が確かめる。`resolved` は registry.npmjs.org だけで、テストで確かめている）。置き場所はアプリのデータディレクトリの `servers/<名前>/<バージョン>/`。サーバーを上げるときは、全 OS・CPU 分の URL とハッシュ、または lockfile を差し替え、`cargo test -- --ignored` で実際に入れて確かめる。テストは `LanguageServers::new` に `None` を渡し、ダウンロードを使わない。
   - サーバーに渡す設定（`workspace/configuration` への答え）は `servers::installed_launch` で決める。HTML/CSS/JSON は、検証を有効にする設定を渡さないと診断を出さない。
   - Phpactor は診断を別のプロセスで調べ、そこには `--config-extra` が伝わらない。診断に効く設定は環境変数で渡す（索引の置き場所は `XDG_CACHE_HOME`。伝わらないと、ヘルパー関数などをすべて未定義と答える）。
     - 索引の除外（`phpactor_config`）を変えるときは、索引の置き場所の名前も変える（作成済みの索引からは消えない）。
@@ -123,7 +123,7 @@ cargo fmt                   # 整形
   - エミュレーションは `terminal/emulator.rs` が libghostty-vt を包む。描く内容（`Frame`）・キーやマウスの符号化・貼り付け・選択は、ここで GPUI に依存しない純粋なロジックとして単体テストする。描画は `terminal/element.rs`。
   - 打った文字は入力の受け口（`EntityInputHandler`）から受ける（IME で日本語を打てるように）。`key_down` で符号化するのは、特殊なキーと Ctrl の組み合わせだけ（`terminal/keys.rs`）。macOS の Option は Meta として扱わない（JIS の `¥`・`\` などを打つため）。
   - PTY は Unix の仕組みで開くので、Windows には対応していない（ビルドも通らない）。
-- ステータスバーは `src/status_bar.rs` の `StatusBar`。左にアプリ自身（子プロセスは含まない）の CPU とメモリ（`src/resource_usage.rs`）、右に前面のエディタのカーソルの位置と選択の大きさを出す。
+- ステータスバーは `src/status_bar.rs` の `StatusBar`。左にアプリ自身（子プロセスは含まない）の CPU とメモリ（`src/resource_usage.rs`）と言語サーバーのダウンロードの進み具合（`LanguageServers::downloads`）、右に前面のエディタのカーソルの位置と選択の大きさを出す。
   - 使用量は、ウィンドウがアクティブな間だけ `SAMPLE_INTERVAL` ごとに測り、表示が変わるときだけ描き直す。アプリを放置しても動き続けるタイマーは、これだけにする。
   - driver で操作するウィンドウはアクティブにならないので、使用量は「–」のままになり、`cargo perf` にも計測の分は入らない。
 - 利用者への知らせは `src/notifications.rs` の `Notice` を `cx.emit` で発行し、`window.push_notification` を直接呼ばない。`Workbench` が `show_notices` で受け、トーストと通知のツールウィンドウの両方に出す。知らせを出すエンティティを足したら、`EventEmitter<Notice>` を実装して `show_notices` につなぐ（つながないと、何も出ない）。
