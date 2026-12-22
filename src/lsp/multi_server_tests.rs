@@ -227,7 +227,7 @@ impl Session {
     }
 }
 
-/// Laravel LSP を使い始めた知らせか。
+/// Laravel LSP が使えるようになった知らせか。
 fn is_laravel_enabled(seen: &Seen) -> bool {
     matches!(seen, Seen::Notice(text) if text.starts_with("Laravel LSP を有効にしました: "))
 }
@@ -477,7 +477,7 @@ async fn when_one_server_exits_the_other_keeps_serving_the_file(cx: &mut TestApp
         .borrow()
         .iter()
         .filter_map(|seen| match seen {
-            Seen::Notice(text) if !is_laravel_enabled(seen) => Some(text.clone()),
+            Seen::Notice(text) => Some(text.clone()),
             _ => None,
         })
         .collect();
@@ -691,7 +691,7 @@ async fn without_php_it_is_reported_only_once(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-async fn laravel_lsp_is_announced_once_and_told_only_about_relevant_changes(
+async fn an_installed_laravel_lsp_is_not_announced_and_told_only_about_relevant_changes(
     cx: &mut TestAppContext,
 ) {
     let fixture = Fixture::laravel(&json!({}), &pushing(&[]));
@@ -700,13 +700,12 @@ async fn laravel_lsp_is_announced_once_and_told_only_about_relevant_changes(
     let editor = session.open(cx, window, &fixture.root.join("routes/web.php"), "<?php\n");
     session.open(cx, window, &fixture.root.join("routes/api.php"), "<?php\n");
     wait_until(cx, |_| {
-        opened(&fixture.laravel_log).len() == 2
-            && opened(&fixture.phpactor_log).len() == 2
-            && session.laravel_enabled() > 0
+        opened(&fixture.laravel_log).len() == 2 && opened(&fixture.phpactor_log).len() == 2
     });
     session.open(cx, window, &fixture.root.join("app/User.php"), "<?php\n");
     wait_until(cx, |_| opened(&fixture.laravel_log).len() == 3);
-    assert_eq!(session.laravel_enabled(), 1);
+    // ダウンロード済みなので、プロジェクトを開くたびには知らせない。
+    assert_eq!(session.laravel_enabled(), 0);
 
     let root = &fixture.root;
     // 関係のないものだけなら、何も送らない。次の知らせより先に届くはずなので、件数で分かる。
@@ -760,7 +759,7 @@ fn too_many_changes(root: &Path) -> FileChanges {
 }
 
 #[gpui_kit::test]
-async fn too_many_changes_restart_laravel_lsp_without_announcing_it_again(cx: &mut TestAppContext) {
+async fn too_many_changes_restart_laravel_lsp_without_announcing_it(cx: &mut TestAppContext) {
     let fixture = Fixture::laravel(
         &pulling(&[diagnostic(0, "phpactor")]),
         &pushing(&[diagnostic(1, "laravel")]),
@@ -785,12 +784,8 @@ async fn too_many_changes_restart_laravel_lsp_without_announcing_it_again(cx: &m
     assert_eq!(diagnostics(cx, &editor).len(), 2);
     assert_eq!(logged(&fixture.phpactor_log, "initialize").len(), 1);
     assert_eq!(opened(&fixture.phpactor_log), ["web.php"]);
-    // 知らせは最初の 1 回だけで、古いサーバーを止めたことも知らせない。
-    let events = session.events.borrow();
-    assert!(
-        matches!(events.as_slice(), [seen] if is_laravel_enabled(seen)),
-        "{events:?}"
-    );
+    // 起動し直したことも、古いサーバーを止めたことも知らせない。
+    assert_eq!(*session.events.borrow(), [] as [Seen; 0]);
 }
 
 #[gpui_kit::test]
@@ -799,7 +794,7 @@ async fn a_restart_with_no_open_file_waits_until_one_is_opened(cx: &mut TestAppC
     let window = open_window(cx).await;
     let session = fixture.start(cx);
     let editor = session.open(cx, window, &fixture.root.join("home.blade.php"), "<div>\n");
-    wait_until(cx, |_| session.laravel_enabled() == 1);
+    wait_until(cx, |_| opened(&fixture.laravel_log).len() == 1);
     cx.update(|cx| {
         session
             .servers
@@ -814,7 +809,7 @@ async fn a_restart_with_no_open_file_waits_until_one_is_opened(cx: &mut TestAppC
     session.open(cx, window, &fixture.root.join("home.blade.php"), "<div>\n");
     wait_until(cx, |_| opened(&fixture.laravel_log).len() == 2);
     assert_eq!(logged(&fixture.laravel_log, "initialize").len(), 2);
-    assert_eq!(session.laravel_enabled(), 1);
+    assert_eq!(session.laravel_enabled(), 0);
 }
 
 #[gpui_kit::test]

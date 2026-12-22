@@ -94,8 +94,9 @@ pub struct LanguageServers {
     /// Laravel LSP に見せるアプリのディレクトリ。最初に見つけたものにし、ほかのアプリの
     /// ファイルは見せない（1 つのサーバーは 1 つのアプリしか扱えない）。
     laravel_app: Option<PathBuf>,
-    /// Laravel LSP を使い始めたことを知らせたか。起動し直したときは知らせない。
-    laravel_announced: bool,
+    /// Laravel LSP が次に起動したら、使えるようになったことを知らせる。ダウンロードした直後だけ
+    /// 立てる（プロジェクトを開くたびや、起動し直したときには知らせない）。
+    announce_laravel: bool,
     /// 変更が落ち着いたら Laravel LSP を起動し直す。
     laravel_restart: Option<Task<()>>,
     servers: HashMap<ServerKind, Server>,
@@ -273,7 +274,7 @@ impl LanguageServers {
             search_path,
             servers_dir,
             laravel_app: None,
-            laravel_announced: false,
+            announce_laravel: false,
             laravel_restart: None,
             servers: HashMap::new(),
             documents: Vec::new(),
@@ -591,6 +592,7 @@ impl LanguageServers {
                 .await;
             this.update(cx, |this, cx| match installed {
                 Ok(launches) => {
+                    this.announce_laravel |= package == Package::LaravelLsp;
                     for (kind, launch) in launches {
                         this.run(kind, launch, cx);
                     }
@@ -672,8 +674,7 @@ impl LanguageServers {
                 for ix in 0..this.documents.len() {
                     this.open_on_server(ix, kind, cx);
                 }
-                if kind == ServerKind::Laravel && !this.laravel_announced {
-                    this.laravel_announced = true;
+                if kind == ServerKind::Laravel && std::mem::take(&mut this.announce_laravel) {
                     cx.emit(
                         Notice::info(
                             "ルート・設定・ビューなどの補完・診断・定義へ移動を使えます。",
