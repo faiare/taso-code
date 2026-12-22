@@ -292,7 +292,24 @@ fn typescript() -> Option<&'static Artifact> {
     }
 }
 
+/// インストールの進み具合。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress {
+    /// ファイルを取得している。割合（%）は、分かるまで `None`。
+    Downloading(Option<u8>),
+    /// 確かめて展開している。または、npm がパッケージを入れている（npm は割合を出さない）。
+    Installing,
+}
+
 impl Artifact {
+    /// 最初の進み具合。
+    pub fn first_step(&self) -> Progress {
+        match self.fetch {
+            Fetch::File { .. } => Progress::Downloading(None),
+            Fetch::Npm { .. } => Progress::Installing,
+        }
+    }
+
     fn install_dir(&self, base: &Path) -> PathBuf {
         base.join(self.slug).join(self.version)
     }
@@ -305,8 +322,14 @@ impl Artifact {
 }
 
 /// `artifact` をダウンロードして `base` の下にインストールし、そのディレクトリを返す。
-/// npm は `search_path` から探す。時間がかかるので、バックグラウンドで呼ぶ。
-pub fn install(artifact: &Artifact, base: &Path, search_path: &[PathBuf]) -> Result<PathBuf> {
+/// npm は `search_path` から探す。進み具合が変わるたびに `report` を呼ぶ。
+/// 時間がかかるので、バックグラウンドで呼ぶ。
+pub fn install(
+    artifact: &Artifact,
+    base: &Path,
+    search_path: &[PathBuf],
+    report: &dyn Fn(Progress),
+) -> Result<PathBuf> {
     // 同じアプリの別のウィンドウも同時にインストールしうるので、呼び出しごとに名前を変える。
     static STAGING: AtomicUsize = AtomicUsize::new(0);
     if let Some(dir) = artifact.installed(base) {
@@ -325,7 +348,7 @@ pub fn install(artifact: &Artifact, base: &Path, search_path: &[PathBuf]) -> Res
         fs::remove_dir_all(&staging)?;
     }
     fs::create_dir(&staging)?;
-    let result = populate(artifact, &staging, search_path);
+    let result = populate(artifact, &staging, search_path, report);
     let finished = result.and_then(|()| {
         let target = artifact.install_dir(base);
         match fs::rename(&staging, &target) {
@@ -342,7 +365,12 @@ pub fn install(artifact: &Artifact, base: &Path, search_path: &[PathBuf]) -> Res
 }
 
 /// `staging` に `artifact` の中身を用意する。
-fn populate(artifact: &Artifact, staging: &Path, search_path: &[PathBuf]) -> Result<()> {
+fn populate(
+    artifact: &Artifact,
+    staging: &Path,
+    search_path: &[PathBuf],
+    report: &dyn Fn(Progress),
+) -> Result<()> {
     match &artifact.fetch {
         Fetch::File {
             url,
@@ -350,7 +378,10 @@ fn populate(artifact: &Artifact, staging: &Path, search_path: &[PathBuf]) -> Res
             format,
         } => {
             let download = staging.join(".download");
-            fetch(url, &download)?;
+            fetch(url, &download, |percent| {
+                report(Progress::Downloading(Some(percent)));
+            })?;
+            report(Progress::Installing);
             verify(&download, digest)?;
             unpack(&download, format, artifact.marker, staging)?;
             if download.exists() {
@@ -407,10 +438,10 @@ fn npm_ci(dir: &Path, search_path: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
-/// `url`（https のみ）を `to` に保存する。
-fn fetch(url: &str, to: &Path) -> Result<()> {
-    let output = Command::new("curl")
-        .args(["--fail", "--silent", "--show-error", "--location"])
+/// `url`（https のみ）を `to` に保存する。取得した割合（%）が変わるたびに `report` を呼ぶ。
+fn fetch(url: &str, to: &Path, report: impl FnMut(u8)) -> Result<()> {
+    let mut curl = Command::new("curl")
+        .args(["--fail", "--progress-bar", "--show-error", "--location"])
         // リダイレクトの先も https に限る。
         .args(["--proto", "=https", "--proto-redir", "=https", "--tlsv1.2"])
         .args(["--max-filesize", "200000000", "--max-time", "600"])
@@ -419,15 +450,65 @@ fn fetch(url: &str, to: &Path) -> Result<()> {
         .arg("--")
         .arg(url)
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
         .context("curl を実行できません")?;
-    if !output.status.success() {
-        bail!(
-            "ダウンロードできません: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
+    let stderr = curl.stderr.take().expect("標準エラー出力はパイプにした");
+    let error = read_curl_output(stderr, report);
+    let status = curl.wait().context("curl を実行できません")?;
+    if !status.success() {
+        bail!("ダウンロードできません: {}", error?);
     }
     Ok(())
+}
+
+/// curl の標準エラー出力を最後まで読む。進み具合（`--progress-bar` の行）の割合が変わるたびに
+/// `report` を呼び、残りのエラーの文を返す。
+fn read_curl_output(output: impl io::Read, mut report: impl FnMut(u8)) -> io::Result<String> {
+    let mut line = Vec::new();
+    let mut error = String::new();
+    let mut reported = None;
+    let mut finish_line = |line: &mut Vec<u8>| {
+        let text = String::from_utf8_lossy(line);
+        // エラーの文は、改行せずに進み具合の後に続くことがある。
+        if let Some(start) = text.find("curl: ") {
+            if !error.is_empty() {
+                error.push('\n');
+            }
+            error.push_str(text[start..].trim_end());
+        }
+        line.clear();
+    };
+    for byte in io::BufReader::new(output).bytes() {
+        match byte? {
+            // 進み具合は、行の先頭に戻って書き直される。
+            b'\r' | b'\n' => finish_line(&mut line),
+            byte => {
+                line.push(byte);
+                if byte == b'%'
+                    && let Some(percent) = progress_percent(&line)
+                    && reported != Some(percent)
+                {
+                    reported = Some(percent);
+                    report(percent);
+                }
+            }
+        }
+    }
+    finish_line(&mut line);
+    Ok(error)
+}
+
+/// curl の進み具合の行（`####    12.3%`）の割合。小数点以下は捨てる。
+fn progress_percent(line: &[u8]) -> Option<u8> {
+    let number = std::str::from_utf8(line)
+        .ok()?
+        .strip_suffix('%')?
+        .trim_start_matches(['#', ' ']);
+    // 小数点の文字はロケールで変わりうる。
+    let (whole, _) = number.split_once(['.', ','])?;
+    whole.parse().ok().filter(|percent| *percent <= 100)
 }
 
 /// `file` のハッシュが `digest` と一致するかを確かめる。
@@ -511,10 +592,14 @@ fn make_executable(_path: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::fs;
     use std::process::Command;
 
-    use super::{Digest, Fetch, Format, Package, artifact, hash_file, install, unpack, verify};
+    use super::{
+        Digest, Fetch, Format, Package, Progress, artifact, hash_file, install, read_curl_output,
+        unpack, verify,
+    };
 
     const PACKAGES: [Package; 6] = [
         Package::RustAnalyzer,
@@ -582,6 +667,40 @@ mod tests {
         );
     }
 
+    /// curl の出力から読んだ、割合の並びとエラーの文。
+    fn read(output: &str) -> (Vec<u8>, String) {
+        let mut percents = Vec::new();
+        let error = read_curl_output(output.as_bytes(), |percent| percents.push(percent)).unwrap();
+        (percents, error)
+    }
+
+    #[test]
+    fn reports_each_percentage_of_the_curl_progress_bar_once() {
+        let output = "#=#=#          \r               \r\r#      4.3%\r##     4.8%\r\
+                      ######   34,3%\r############ 100.0%\n";
+        assert_eq!(read(output), (vec![4, 34, 100], String::new()));
+    }
+
+    #[test]
+    fn keeps_the_curl_error_that_follows_the_progress_on_the_same_line() {
+        let output = "\r#    1.7%\r###    7.6%curl: (28) Operation timed out at 50.0%\n\n";
+        assert_eq!(
+            read(output),
+            (
+                vec![1, 7],
+                "curl: (28) Operation timed out at 50.0%".to_owned()
+            )
+        );
+        let output = "#=#=#      \rcurl: (22) The requested URL returned error: 404\n";
+        assert_eq!(
+            read(output),
+            (
+                Vec::new(),
+                "curl: (22) The requested URL returned error: 404".to_owned()
+            )
+        );
+    }
+
     #[test]
     fn unpacks_gzip_and_tar_gz() {
         let dir = tempfile::tempdir().unwrap();
@@ -645,7 +764,18 @@ mod tests {
         );
         for package in PACKAGES {
             let artifact = artifact(package).unwrap();
-            let installed = install(artifact, dir.path(), &search_path).unwrap();
+            let steps = RefCell::new(Vec::new());
+            let installed = install(artifact, dir.path(), &search_path, &|step| {
+                steps.borrow_mut().push(step);
+            })
+            .unwrap();
+            if let Fetch::File { .. } = artifact.fetch {
+                let steps = steps.into_inner();
+                assert!(
+                    steps.ends_with(&[Progress::Downloading(Some(100)), Progress::Installing]),
+                    "{package:?}: {steps:?}"
+                );
+            }
             assert_eq!(artifact.installed(dir.path()), Some(installed.clone()));
             if let Package::RustAnalyzer | Package::Tsc = package {
                 let output = Command::new(installed.join(artifact.marker))
