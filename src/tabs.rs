@@ -45,6 +45,17 @@ impl<T> Tabs<T> {
         self.items.get(self.active?)
     }
 
+    /// 並びを空にし、入っていたものと前面の位置を返す。
+    pub fn take(&mut self) -> (Vec<T>, Option<usize>) {
+        (std::mem::take(&mut self.items), self.active.take())
+    }
+
+    /// 並びを `items` に置き換え、`active` を前面に出す（範囲外なら先頭）。
+    pub fn replace(&mut self, items: Vec<T>, active: usize) {
+        self.active = (!items.is_empty()).then_some(if active < items.len() { active } else { 0 });
+        self.items = items;
+    }
+
     /// 前面のタブの右に `item` を足して前面に出し、その位置を返す。
     pub fn insert(&mut self, item: T) -> usize {
         let ix = self.active.map_or(self.items.len(), |active| active + 1);
@@ -180,5 +191,24 @@ mod tests {
         tabs.reorder(1, 0);
         assert_eq!(items(&tabs), ["c", "b", "a"]);
         assert_eq!(tabs.active_item(), Some(&"a"));
+    }
+
+    #[test]
+    fn take_empties_the_tabs_and_returns_the_active_position() {
+        let mut tabs = tabs(&["a", "b", "c"], 1);
+        assert_eq!(tabs.take(), (vec!["a", "b", "c"], Some(1)));
+        assert_eq!(tabs.len(), 0);
+        assert_eq!(tabs.active(), None);
+    }
+
+    #[test]
+    fn replace_activates_the_given_tab_or_the_first_one_if_out_of_range() {
+        let mut tabs: Tabs<&str> = Tabs::new();
+        tabs.replace(vec!["a", "b"], 1);
+        assert_eq!(tabs.active_item(), Some(&"b"));
+        tabs.replace(vec!["c", "d"], 2);
+        assert_eq!(tabs.active_item(), Some(&"c"));
+        tabs.replace(Vec::new(), 0);
+        assert_eq!(tabs.active(), None);
     }
 }

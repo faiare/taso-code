@@ -5,6 +5,8 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use futures::FutureExt as _;
+use futures::future::Shared;
 use gpui_kit::{App, AppContext as _, Global, Task};
 
 /// アプリ全体で使うデータディレクトリ。`None` なら保存しない。
@@ -102,7 +104,7 @@ pub struct SerialWriter {
     file: Option<PathBuf>,
     what: &'static str,
     /// 実行中の保存。次の保存はこれを待ってから書く。
-    saving: Option<Task<()>>,
+    saving: Option<Shared<Task<()>>>,
 }
 
 impl SerialWriter {
@@ -121,19 +123,20 @@ impl SerialWriter {
         };
         let what = self.what;
         let previous = self.saving.take();
-        self.saving = Some(cx.background_spawn(async move {
+        let saving = cx.background_spawn(async move {
             if let Some(previous) = previous {
                 previous.await;
             }
             if let Err(error) = write_atomically(&file, &text) {
                 eprintln!("{what}を保存できません（{}）: {error}", file.display());
             }
-        }));
+        });
+        self.saving = Some(saving.shared());
     }
 
-    /// 実行中の保存。終了時に待つのに使う。
-    pub fn take_pending(&mut self) -> Option<Task<()>> {
-        self.saving.take()
+    /// 実行中の保存。終了時に待つのに使う。待っている間に頼まれた保存も、これの後に書く。
+    pub fn pending(&self) -> Option<Shared<Task<()>>> {
+        self.saving.clone()
     }
 }
 

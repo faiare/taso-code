@@ -291,6 +291,11 @@ impl Repository {
         })
     }
 
+    /// いまいるブランチの名前。ブランチを離れているか、読めなければ `None`。
+    pub fn current_branch(&self) -> Option<String> {
+        self.head().ok()?.branch().map(str::to_owned)
+    }
+
     fn head(&self) -> Result<Head> {
         let oid = self
             .run_allowing_failure(["rev-parse", "--verify", "-q", "HEAD"])

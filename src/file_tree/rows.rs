@@ -3,8 +3,9 @@
 //! 持つのは見えている行だけで、折りたたんだディレクトリの子は捨てる。
 //! 展開すると直下を読み直すので、使うメモリは開いているディレクトリの直下の数で決まる。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use gpui_kit::SharedString;
@@ -78,6 +79,14 @@ impl Row {
             _ => None,
         }
     }
+
+    /// 開いている（読み込み中も含む）ディレクトリか。
+    fn is_open(&self) -> bool {
+        matches!(
+            self.dir_state(),
+            Some(DirState::Loading | DirState::Expanded)
+        )
+    }
 }
 
 /// ルートのディレクトリから始まる、見えている行の並びと選択。
@@ -90,6 +99,9 @@ pub struct VisibleRows {
     marked: HashSet<PathBuf>,
     /// 範囲で選ぶときの起点。1 つを選び直すと、その行になる。
     anchor: Option<PathBuf>,
+    /// 開いておきたいが、まだ行に出ていないディレクトリ。前に開いていた状態に戻している途中か、
+    /// 開いたまま消えたもの。行に出たら開く（`take_reopenable`）。
+    reopen: BTreeSet<PathBuf>,
 }
 
 impl VisibleRows {
@@ -111,6 +123,7 @@ impl VisibleRows {
             selected: None,
             marked: HashSet::new(),
             anchor: None,
+            reopen: BTreeSet::new(),
         }
     }
 
@@ -133,6 +146,58 @@ impl VisibleRows {
             .iter()
             .filter(|row| row.dir_state() == Some(DirState::Expanded))
             .filter_map(Row::path)
+    }
+
+    /// 利用者が開いている、ルートより下のディレクトリ。読み込み中のものと、`reopen` も含む。
+    pub fn wanted_dirs(&self) -> BTreeSet<PathBuf> {
+        self.open_rows(1..self.rows.len())
+            .chain(self.reopen.iter().cloned())
+            .collect()
+    }
+
+    /// `range` の行のうち、閉じていないディレクトリ。
+    fn open_rows(&self, range: Range<usize>) -> impl Iterator<Item = PathBuf> {
+        self.rows[range]
+            .iter()
+            .filter(|row| row.is_open())
+            .filter_map(|row| row.path().map(Path::to_path_buf))
+    }
+
+    /// `dirs` を開いておくようにし、ほかに開いているディレクトリは閉じる。
+    /// 続けて `take_reopenable` を呼び、行に出ているものから開く。
+    pub fn set_wanted_dirs(&mut self, dirs: BTreeSet<PathBuf>) {
+        let mut ix = 1;
+        while ix < self.rows.len() {
+            if self.rows[ix]
+                .path()
+                .is_some_and(|path| !dirs.contains(path))
+            {
+                self.collapse(ix);
+            }
+            ix += 1;
+        }
+        self.reopen = dirs;
+        for open in self.open_rows(0..self.rows.len()).collect::<Vec<_>>() {
+            self.reopen.remove(&open);
+        }
+    }
+
+    /// 開いておきたいディレクトリのうち、行に出ているものを読み込み中にし、読むべきパスを返す。
+    pub fn take_reopenable(&mut self) -> Vec<PathBuf> {
+        if self.reopen.is_empty() {
+            return Vec::new();
+        }
+        let mut dirs = Vec::new();
+        for row in &mut self.rows {
+            if let RowKind::Directory { path, state, .. } = &mut row.kind
+                && *state == DirState::Collapsed
+                && self.reopen.remove(path)
+            {
+                *state = DirState::Loading;
+                dirs.push(path.clone());
+            }
+        }
+        dirs
     }
 
     pub fn selected(&self) -> Option<usize> {
@@ -341,6 +406,7 @@ impl VisibleRows {
 
     /// ルートの直下より深い行をすべて閉じる。
     pub fn collapse_all(&mut self) {
+        self.reopen.clear();
         let mut ix = 1;
         while ix < self.rows.len() {
             self.collapse(ix);
@@ -367,12 +433,13 @@ impl VisibleRows {
     pub fn collapse(&mut self, ix: usize) {
         let Some(Row {
             depth,
-            kind: RowKind::Directory { state, .. },
+            kind: RowKind::Directory { path, state, .. },
         }) = self.rows.get_mut(ix)
         else {
             return;
         };
         *state = DirState::Collapsed;
+        self.reopen.retain(|dir| !dir.starts_with(&*path));
         let depth = *depth;
         let end = self.subtree_end(ix, depth);
         self.rows.drain(ix + 1..end);
@@ -399,6 +466,7 @@ impl VisibleRows {
     /// 開いているか読み込み中の `dir` の直下を、読んだ結果に合わせる。行が変わったら `true`。
     ///
     /// 読み直しなら、残っているサブディレクトリは開いたままにし、選択も同じパスに保つ。
+    /// 開いたまま消えたものは覚えておき、また現れたら開く（ブランチを行き来したときなど）。
     /// 選んでいたパスが消えたら、同じ位置に来た行（なければ `dir`）を選ぶ。複数を選んでいて
     /// ほかが残っていれば、その中から選ぶ。
     /// 読んでいる間に折りたたまれていたら、結果は捨てる。
@@ -424,6 +492,13 @@ impl VisibleRows {
                     .unwrap_or_else(|| vec![row])
             })
             .collect();
+        // 残っているのは、一覧から消えたもの。
+        self.reopen.extend(
+            open.into_values()
+                .flatten()
+                .filter(Row::is_open)
+                .filter_map(|row| row.path().map(Path::to_path_buf)),
+        );
         if let RowKind::Directory { state, .. } = &mut self.rows[ix].kind {
             *state = DirState::Expanded;
         }
@@ -1522,5 +1597,123 @@ mod tests {
 
         assert_eq!(chosen(&rows), ["a"]);
         assert_eq!(rows.selected(), Some(1));
+    }
+
+    // ---- 開いておくディレクトリ ----
+
+    fn dirs(paths: &[&str]) -> std::collections::BTreeSet<PathBuf> {
+        paths.iter().map(PathBuf::from).collect()
+    }
+
+    /// proj
+    ///   src
+    ///     sub
+    ///       x.txt
+    ///   b.txt
+    fn nested() -> VisibleRows {
+        let mut rows = VisibleRows::new(root());
+        load(&mut rows, 0, &[("src", true), ("b.txt", false)], 0);
+        load(&mut rows, 1, &[("sub", true)], 0);
+        load(&mut rows, 2, &[("x.txt", false)], 0);
+        rows
+    }
+
+    #[test]
+    fn wanted_dirs_are_the_open_and_loading_directories_below_the_root() {
+        let mut rows = VisibleRows::new(root());
+        load(&mut rows, 0, &[("a", true), ("b", true), ("c", true)], 0);
+        load(&mut rows, 1, &[], 0);
+        rows.expand(2).unwrap();
+
+        assert_eq!(rows.wanted_dirs(), dirs(&["/proj/a", "/proj/b"]));
+    }
+
+    #[test]
+    fn wanted_directories_are_opened_level_by_level_as_listings_arrive() {
+        let mut rows = VisibleRows::new(root());
+        rows.expand(0).unwrap();
+        rows.set_wanted_dirs(dirs(&["/proj/src", "/proj/src/sub"]));
+        assert_eq!(rows.take_reopenable(), Vec::<PathBuf>::new());
+        // 読む前のものも、覚えておく対象に含む。
+        assert_eq!(rows.wanted_dirs(), dirs(&["/proj/src", "/proj/src/sub"]));
+
+        reread(&mut rows, "/proj", &[("src", true)]);
+        assert_eq!(rows.take_reopenable(), [PathBuf::from("/proj/src")]);
+        assert_eq!(state(&rows, 1), DirState::Loading);
+
+        reread(&mut rows, "/proj/src", &[("sub", true)]);
+        assert_eq!(rows.take_reopenable(), [PathBuf::from("/proj/src/sub")]);
+        assert_eq!(rows.take_reopenable(), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn setting_wanted_dirs_closes_the_other_open_directories() {
+        let mut rows = nested();
+
+        rows.set_wanted_dirs(dirs(&[]));
+
+        assert_eq!(
+            outline(&rows),
+            labels(&[(0, "proj"), (1, "src"), (1, "b.txt")])
+        );
+        assert_eq!(rows.wanted_dirs(), dirs(&[]));
+    }
+
+    #[test]
+    fn a_directory_removed_while_open_reopens_with_its_descendants_when_it_returns() {
+        let mut rows = nested();
+
+        reread(&mut rows, "/proj", &[("b.txt", false)]);
+        assert_eq!(rows.wanted_dirs(), dirs(&["/proj/src", "/proj/src/sub"]));
+
+        reread(&mut rows, "/proj", &[("src", true), ("b.txt", false)]);
+        assert_eq!(rows.take_reopenable(), [PathBuf::from("/proj/src")]);
+        reread(&mut rows, "/proj/src", &[("sub", true)]);
+        assert_eq!(rows.take_reopenable(), [PathBuf::from("/proj/src/sub")]);
+    }
+
+    #[test]
+    fn descendants_stay_wanted_when_the_failed_listing_of_a_removed_directory_arrives_first() {
+        let mut rows = nested();
+
+        rows.apply_listing(Path::new("/proj/src"), Err(io::Error::other("gone")));
+        reread(&mut rows, "/proj", &[("b.txt", false)]);
+
+        assert_eq!(rows.wanted_dirs(), dirs(&["/proj/src", "/proj/src/sub"]));
+    }
+
+    #[test]
+    fn a_directory_the_user_collapsed_does_not_reopen_when_it_returns() {
+        let mut rows = nested();
+        rows.collapse(1);
+
+        reread(&mut rows, "/proj", &[("b.txt", false)]);
+        reread(&mut rows, "/proj", &[("src", true), ("b.txt", false)]);
+
+        assert_eq!(rows.take_reopenable(), Vec::<PathBuf>::new());
+        assert_eq!(rows.wanted_dirs(), dirs(&[]));
+    }
+
+    #[test]
+    fn collapsing_a_parent_forgets_the_missing_directories_inside_it() {
+        let mut rows = nested();
+        reread(&mut rows, "/proj/src", &[]);
+        assert_eq!(rows.wanted_dirs(), dirs(&["/proj/src", "/proj/src/sub"]));
+
+        rows.collapse(1);
+
+        assert_eq!(rows.wanted_dirs(), dirs(&[]));
+    }
+
+    #[test]
+    fn collapse_all_forgets_the_missing_directories() {
+        let mut rows = nested();
+        reread(&mut rows, "/proj", &[("b.txt", false)]);
+
+        rows.collapse_all();
+        reread(&mut rows, "/proj", &[("src", true), ("b.txt", false)]);
+
+        assert_eq!(rows.take_reopenable(), Vec::<PathBuf>::new());
+        assert_eq!(rows.wanted_dirs(), dirs(&[]));
     }
 }

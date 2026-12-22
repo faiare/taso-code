@@ -268,6 +268,7 @@ impl FileTree {
                 if this.rows.apply_listing(&dir, listing) {
                     cx.notify();
                 }
+                this.load_reopenable(cx);
                 if again {
                     this.load(Some(dir), cx);
                 }
@@ -276,6 +277,26 @@ impl FileTree {
             .ok();
         })
         .detach();
+    }
+
+    /// 開いているディレクトリ（ルートを除く）。開いたまま消えたものも含む。
+    pub fn wanted_dirs(&self) -> BTreeSet<PathBuf> {
+        self.rows.wanted_dirs()
+    }
+
+    /// `dirs` だけを開いた状態にする。まだ行に出ていないものは、親を読み終えてから順に開く。
+    pub fn restore_dirs(&mut self, dirs: BTreeSet<PathBuf>, cx: &mut Context<Self>) {
+        self.rows.set_wanted_dirs(dirs);
+        self.load_reopenable(cx);
+        cx.notify();
+    }
+
+    /// 開いておきたいディレクトリのうち、行に出たものを読む。
+    fn load_reopenable(&mut self, cx: &mut Context<Self>) {
+        for dir in self.rows.take_reopenable() {
+            self.load(Some(dir), cx);
+            cx.notify();
+        }
     }
 
     /// 外で起きた変更を、開いているディレクトリに反映する。

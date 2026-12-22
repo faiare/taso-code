@@ -74,7 +74,7 @@ impl RecentProjectsStore {
             writer: SerialWriter::new(file, WHAT),
         });
         cx.on_app_quit(|cx| {
-            let saving = cx.global_mut::<Self>().writer.take_pending();
+            let saving = cx.global::<Self>().writer.pending();
             async move {
                 if let Some(saving) = saving {
                     saving.await;

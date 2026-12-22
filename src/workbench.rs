@@ -10,6 +10,7 @@
 mod dock_sizes;
 mod layout;
 mod saved_panes;
+mod session;
 mod tool_window;
 
 use gpui_kit::assets::IconName;
@@ -49,6 +50,8 @@ use dock_sizes::DockSizes;
 use layout::{DockSide, ToolWindowLayout};
 pub use saved_panes::PaneStateStore;
 use saved_panes::SavedPanes;
+use session::CurrentSession;
+pub use session::SessionStore;
 use tool_window::ToolWindow;
 
 /// プロジェクトのウィンドウのキーの文脈。
@@ -66,6 +69,7 @@ pub struct Workbench {
     log_panes: LogPaneSizes,
     /// 最後に覚えた（開いたときは復元した）ペインの状態。変わったときだけ覚え直す。
     saved_panes: SavedPanes,
+    session: CurrentSession,
     file_tree: Entity<FileTree>,
     editor: Entity<EditorTabs>,
     terminal: Entity<TerminalTabs>,
@@ -151,7 +155,10 @@ impl Workbench {
             cx.defer_in(window, Self::start_language_servers);
         } else {
             // ダイアログは、ウィンドウのルート（gpui-component）ができてから開く。
-            cx.defer_in(window, |_, window, cx| Self::ask_trust(window, cx));
+            cx.defer_in(window, |this, window, cx| {
+                this.switch_session(None, window, cx);
+                Self::ask_trust(window, cx);
+            });
         }
         // ほかのアプリ（ターミナルなど）で Git を操作して戻ってきたら、読み直す。
         let activation = cx.observe_window_activation(window, |this, window, cx| {
@@ -190,6 +197,7 @@ impl Workbench {
             Self::show_notices(&editor, window, cx),
             Self::show_notices(&terminal, window, cx),
         );
+        let session = CurrentSession::new(&editor, &file_tree, cx);
         // ウィンドウの閉じるボタン。未保存の変更があれば、保存してから閉じる。
         let this = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
@@ -205,6 +213,7 @@ impl Workbench {
             sizes: panes.sizes.clone(),
             log_panes: panes.log_panes,
             saved_panes: panes,
+            session,
             file_tree,
             editor,
             terminal,
@@ -574,6 +583,7 @@ impl Workbench {
         TrustStore::revoke(&self.root, cx);
         self.trusted = false;
         self.git = GitIntegration::Restricted;
+        self.leave_branch(window, cx);
         self.file_tree.update(cx, |tree, cx| tree.set_git(None, cx));
         self.editor
             .update(cx, |editor, cx| editor.close_diffs(window, cx));
@@ -691,8 +701,12 @@ impl Workbench {
     /// `root` が Git のリポジトリかをバックグラウンドで確かめ、そうなら Git の状態とツールウィンドウを作る。
     fn discover_git(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |this, cx| {
-            let repository = cx
-                .background_spawn(async move { Repository::discover(&root) })
+            let (repository, branch) = cx
+                .background_spawn(async move {
+                    let repository = Repository::discover(&root);
+                    let branch = repository.as_ref().and_then(Repository::current_branch);
+                    (repository, branch)
+                })
                 .await;
             this.update_in(cx, |this, window, cx| {
                 // 確かめている間に信頼を取り消していたら、Git を使わない。
@@ -709,6 +723,8 @@ impl Workbench {
                 };
                 this.file_tree
                     .update(cx, |tree, cx| tree.set_git(state, cx));
+                // ログや変更の一覧を読み終えるのは待たない。
+                this.switch_session(branch, window, cx);
                 cx.notify();
             })
             .ok();
@@ -729,8 +745,11 @@ impl Workbench {
         });
         let state = cx.new(|cx| GitState::new(repository, cx));
         let log = cx.new(|cx| GitLog::new(state.clone(), log_panes, window, cx));
-        // タイトルバーのブランチを描き直す。
-        let redraw = cx.observe(&state, |_, _, cx| cx.notify());
+        // タイトルバーのブランチを描き直し、ブランチごとの状態に替える。
+        let redraw = cx.observe_in(&state, window, |this, state, window, cx| {
+            this.follow_branch(&state, window, cx);
+            cx.notify();
+        });
         let notices = Self::show_notices(&state, window, cx);
         let log_events = cx.subscribe_in(&log, window, {
             let state = state.clone();
@@ -1165,7 +1184,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        DockSide, PaneStateStore, Program, ToolWindow, TrustStore, Workbench, describe_offer,
+        DockSide, PaneStateStore, Program, SessionStore, ToolWindow, TrustStore, Workbench,
+        describe_offer,
     };
     use crate::lsp::{DownloadItem, DownloadOffer, Package};
 
@@ -1226,6 +1246,7 @@ mod tests {
         // 実際のユーザーデータには触れない。
         cx.update(|cx| TrustStore::init_with_file(None, cx));
         cx.update(|cx| PaneStateStore::init_with_file(None, cx));
+        cx.update(|cx| SessionStore::init_with_file(None, cx));
         if trusted {
             cx.update(|cx| TrustStore::trust(root.clone(), cx));
         }
@@ -1879,6 +1900,7 @@ mod tests {
         cx.update(|cx| TrustStore::init_with_file(None, cx));
         cx.update(|cx| crate::window_state::WindowStateStore::init_with_file(None, cx));
         cx.update(|cx| PaneStateStore::init_with_file(None, cx));
+        cx.update(|cx| SessionStore::init_with_file(None, cx));
         cx.update(|cx| crate::windows::init(Program::login_shell(), cx));
         // 信頼の確認ダイアログが開いていると、キーはダイアログが受ける。
         cx.update(|cx| TrustStore::trust(root.clone(), cx));

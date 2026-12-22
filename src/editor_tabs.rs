@@ -2,7 +2,9 @@
 //! ファイルの新旧の比較（`DiffView`）も、同じ並びのタブに出す。
 
 mod revision;
+mod saved_tabs;
 
+use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -34,6 +36,7 @@ use crate::tabs::Tabs;
 use crate::unsaved_dialog;
 use crate::{document, languages};
 use revision::Revision;
+pub use saved_tabs::{EditorView, SavedTab, SavedTabs};
 
 actions!(
     editor_tabs,
@@ -96,26 +99,38 @@ pub struct EditorTabs {
     tabs: Tabs<OpenTab>,
     /// 読み込み中のファイル。続けてクリックされても 2 つ開かない。
     loading: Vec<PathBuf>,
+    /// 次に作る `UnloadedFile` の番号。
+    next_unloaded: u64,
     focus_handle: FocusHandle,
 }
 
 enum OpenTab {
     File(OpenFile),
+    Unloaded(UnloadedFile),
     Diff(Entity<DiffView>),
 }
 
 impl OpenTab {
-    /// 編集しているファイル。比較のタブなら `None`。
+    /// 編集しているファイル。まだ読んでいないファイルと、比較のタブなら `None`。
     fn file(&self) -> Option<&OpenFile> {
         match self {
             Self::File(file) => Some(file),
-            Self::Diff(_) => None,
+            Self::Unloaded(_) | Self::Diff(_) => None,
         }
     }
 
     fn file_mut(&mut self) -> Option<&mut OpenFile> {
         match self {
             Self::File(file) => Some(file),
+            Self::Unloaded(_) | Self::Diff(_) => None,
+        }
+    }
+
+    /// ファイルのタブのパス。まだ読んでいないものも含む。
+    fn path(&self) -> Option<&Path> {
+        match self {
+            Self::File(file) => Some(&file.path),
+            Self::Unloaded(file) => Some(&file.path),
             Self::Diff(_) => None,
         }
     }
@@ -123,6 +138,19 @@ impl OpenTab {
     fn is_dirty(&self) -> bool {
         self.file().is_some_and(|file| file.revision.is_dirty())
     }
+}
+
+/// 前に開いていた状態から戻したが、まだ読んでいないファイル。初めて前面に出たときに読む
+/// （裏のタブの分まで、メモリと言語サーバーを使わないように）。
+struct UnloadedFile {
+    /// 読み終えたときに、どのタブの結果かを見分ける（待つ間に、パスも位置も変わりうる）。
+    id: u64,
+    path: PathBuf,
+    name: SharedString,
+    view: EditorView,
+    /// `view` より優先する、カーソルの置き場所。
+    placement: Option<Placement>,
+    loading: bool,
 }
 
 struct OpenFile {
@@ -154,6 +182,7 @@ impl EditorTabs {
         Self {
             tabs: Tabs::new(),
             loading: Vec::new(),
+            next_unloaded: 0,
             focus_handle: cx.focus_handle(),
         }
     }
@@ -171,12 +200,15 @@ impl EditorTabs {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(ix) = self
-            .tabs
-            .position(|tab| tab.file().is_some_and(|file| file.path == path))
-        {
-            self.activate(ix, window, cx);
-            self.place_cursor(ix, placement, window, cx);
+        if let Some(ix) = self.tabs.position(|tab| tab.path() == Some(&path)) {
+            if let Some(OpenTab::Unloaded(file)) = self.tabs.get_mut(ix) {
+                // カーソルは、読み終えてから置く。
+                file.placement = placement.or(file.placement.take());
+                self.activate(ix, window, cx);
+            } else {
+                self.activate(ix, window, cx);
+                self.place_cursor(ix, placement, window, cx);
+            }
             return;
         }
         if self.loading.contains(&path) {
@@ -192,6 +224,15 @@ impl EditorTabs {
                 .await;
             this.update_in(cx, |this, window, cx| {
                 this.loading.retain(|loading| *loading != path);
+                // 読んでいる間に、前の状態から戻したタブができていた。
+                if this
+                    .tabs
+                    .position(|tab| tab.path() == Some(&path))
+                    .is_some()
+                {
+                    this.open_at(path, placement, window, cx);
+                    return;
+                }
                 match loaded {
                     Ok(text) => {
                         let ix = this.insert(path, text, window, cx);
@@ -218,7 +259,7 @@ impl EditorTabs {
     ) {
         let open = self.tabs.position(|tab| match tab {
             OpenTab::Diff(view) => view.read(cx).comparison().is_same_target(&comparison),
-            OpenTab::File(_) => false,
+            OpenTab::File(_) | OpenTab::Unloaded(_) => false,
         });
         let ix = open.unwrap_or_else(|| {
             let view = cx.new(|cx| DiffView::new(comparison, git, window, cx));
@@ -229,8 +270,8 @@ impl EditorTabs {
 
     /// 比較のタブをすべて閉じる。
     pub fn close_diffs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        while let Some(ix) = self.tabs.position(|tab| matches!(tab, OpenTab::Diff(_))) {
-            self.close(ix, window, cx);
+        if self.remove_where(|tab| matches!(tab, OpenTab::Diff(_)), cx) {
+            self.show_active(true, window, cx);
         }
     }
 
@@ -282,6 +323,14 @@ impl EditorTabs {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> usize {
+        let file = Self::edit(path, text, window, cx);
+        let ix = self.tabs.insert(OpenTab::File(file));
+        self.activate(ix, window, cx);
+        ix
+    }
+
+    /// 読んだ中身 `text` を編集するエディタを作る。
+    fn edit(path: PathBuf, text: String, window: &mut Window, cx: &mut Context<Self>) -> OpenFile {
         let language = languages::language_for(&path);
         let tab_size = TabSize {
             tab_size: languages::indent_width(language),
@@ -317,7 +366,7 @@ impl EditorTabs {
             path: path.clone(),
             editor: state.clone(),
         });
-        let ix = self.tabs.insert(OpenTab::File(OpenFile {
+        OpenFile {
             name: display_name(&path).into(),
             path,
             state,
@@ -327,23 +376,193 @@ impl EditorTabs {
             auto_save_paused: false,
             auto_save: None,
             _changes: changes,
-        }));
-        self.activate(ix, window, cx);
-        ix
+        }
+    }
+
+    /// `ix` のファイルをまだ読んでいなければ読み、エディタに替える。
+    fn load_unloaded(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(OpenTab::Unloaded(file)) = self.tabs.get_mut(ix) else {
+            return;
+        };
+        if std::mem::replace(&mut file.loading, true) {
+            return;
+        }
+        let id = file.id;
+        let path = file.path.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let loaded = cx
+                .background_spawn(async move { document::load(&path) })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                this.finish_loading(id, loaded, window, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn finish_loading(
+        &mut self,
+        id: u64,
+        loaded: Result<String, LoadError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // 読んでいる間に閉じていれば、結果は要らない。
+        let Some(ix) = self
+            .tabs
+            .position(|tab| matches!(tab, OpenTab::Unloaded(file) if file.id == id))
+        else {
+            return;
+        };
+        let Some(OpenTab::Unloaded(unloaded)) = self.tabs.get_mut(ix) else {
+            return;
+        };
+        let path = unloaded.path.clone();
+        let view = unloaded.view;
+        let placement = unloaded.placement.take();
+        // 開いただけなら、フォーカスを奪わない。
+        let focused = self.focus_handle.is_focused(window);
+        match loaded {
+            Ok(text) => {
+                let file = Self::edit(path, text, window, cx);
+                file.state.update(cx, |state, cx| {
+                    let offset = state.text().position_to_offset(&view.cursor);
+                    state.set_selected_range(offset..offset, cx);
+                    state.set_scroll_offset(view.scroll_offset(), cx);
+                });
+                if let Some(tab) = self.tabs.get_mut(ix) {
+                    *tab = OpenTab::File(file);
+                }
+                let front = self.tabs.active() == Some(ix);
+                self.place_cursor(ix, placement, window, cx);
+                self.show_active(front && focused, window, cx);
+            }
+            Err(error) => {
+                cx.emit(
+                    Notice::error(error.to_string())
+                        .title(format!("{} を開けません", display_name(&path))),
+                );
+                self.remove(ix, cx);
+                self.show_active(focused, window, cx);
+            }
+        }
     }
 
     fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.tabs.activate(ix);
+        self.show_active(true, window, cx);
+    }
+
+    /// 前面のタブを見せる。まだ読んでいなければ読む。`focus` なら、フォーカスも移す。
+    fn show_active(&mut self, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
         match self.tabs.active_item() {
-            Some(OpenTab::File(file)) => {
+            Some(OpenTab::File(file)) if focus => {
                 file.state.update(cx, |state, cx| state.focus(window, cx));
             }
-            Some(OpenTab::Diff(view)) => {
+            Some(OpenTab::Diff(view)) if focus => {
                 view.update(cx, |view, cx| view.focus(window, cx));
             }
-            None => {}
+            // 読み終えたら、ここからエディタに移す。
+            Some(OpenTab::Unloaded(_)) | None if focus => self.focus_handle.focus(window, cx),
+            _ => {}
+        }
+        if let Some(ix) = self.tabs.active() {
+            self.load_unloaded(ix, window, cx);
         }
         cx.notify();
+    }
+
+    /// 開いているファイルのタブのパス。
+    pub fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.tabs.iter().filter_map(OpenTab::path)
+    }
+
+    /// 開いているファイルのタブを、後で `restore` で戻せる形にしたもの。
+    pub fn saved_tabs(&self, cx: &App) -> SavedTabs {
+        let tabs = self
+            .tabs
+            .iter()
+            .filter_map(|tab| {
+                let view = match tab {
+                    OpenTab::File(file) => EditorView::of(file.state.read(cx)),
+                    OpenTab::Unloaded(file) => file.view,
+                    OpenTab::Diff(_) => return None,
+                };
+                Some(SavedTab {
+                    path: tab.path()?.to_path_buf(),
+                    view,
+                })
+            })
+            .collect();
+        SavedTabs {
+            tabs,
+            active: self.active_path().map(Path::to_path_buf),
+        }
+    }
+
+    /// `saved` のファイルを、その順のタブに並べる。すでに開いているものは、そのまま使う。
+    ///
+    /// ほかのタブは後ろに残し、そのうち `stale` のファイルは閉じる（未保存の変更があれば残す）。
+    /// 前面のタブが `front` から変わっていれば、利用者が選んだものなので変えない。
+    pub fn restore(
+        &mut self,
+        saved: SavedTabs,
+        stale: &HashSet<PathBuf>,
+        front: Option<&Path>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focused = self.focus_handle.contains_focused(window, cx);
+        let keep_front =
+            self.tabs.active().is_some() && (saved.active.is_none() || self.active_path() != front);
+        let is_stale =
+            |tab: &OpenTab| !tab.is_dirty() && tab.path().is_some_and(|path| stale.contains(path));
+        let front_removed = self.tabs.active_item().is_some_and(is_stale);
+        self.remove_where(is_stale, cx);
+        let (tabs, active) = self.tabs.take();
+        let mut rest: Vec<(bool, OpenTab)> = tabs
+            .into_iter()
+            .enumerate()
+            .map(|(ix, tab)| (active == Some(ix), tab))
+            .collect();
+        let mut tabs = Vec::with_capacity(rest.len() + saved.tabs.len());
+        for SavedTab { path, view } in saved.tabs {
+            let open = rest
+                .iter()
+                .position(|(_, tab)| tab.path() == Some(path.as_path()));
+            tabs.push(open.map_or_else(
+                || {
+                    self.next_unloaded += 1;
+                    let file = UnloadedFile {
+                        id: self.next_unloaded,
+                        name: display_name(&path).into(),
+                        path,
+                        view,
+                        placement: None,
+                        loading: false,
+                    };
+                    (false, OpenTab::Unloaded(file))
+                },
+                |ix| rest.remove(ix),
+            ));
+        }
+        tabs.extend(rest);
+        // 前面のタブを閉じたときは、隣に移った前面を引き継がず、先頭を前面に出す。
+        let current = tabs.iter().position(|(front, _)| *front && !front_removed);
+        let wanted = saved
+            .active
+            .and_then(|path| tabs.iter().position(|(_, tab)| tab.path() == Some(&path)));
+        let active = if keep_front {
+            current.or(wanted)
+        } else {
+            wanted.or(current)
+        };
+        let changed = active.is_none() || active != current;
+        let tabs = tabs.into_iter().map(|(_, tab)| tab).collect();
+        self.tabs.replace(tabs, active.unwrap_or(0));
+        // 前面のタブが同じなら、その中のどこにフォーカスがあるかも変えない。
+        self.show_active(focused && changed, window, cx);
     }
 
     /// 前面のタブを `step` だけ右（負なら左）へ移す。端では反対の端へ回る。
@@ -456,28 +675,38 @@ impl EditorTabs {
         })
     }
 
-    /// 前面のタブで編集しているファイル。
+    /// 前面のタブのファイル。比較のタブなら `None`。
     pub fn active_path(&self) -> Option<&Path> {
-        Some(&self.tabs.active_item()?.file()?.path)
+        self.tabs.active_item()?.path()
     }
 
-    /// 前面のタブのエディタ。比較のタブなら `None`。
+    /// 前面のタブのエディタ。まだ読んでいないファイルと、比較のタブなら `None`。
     pub fn active_editor(&self) -> Option<&Entity<EditorState>> {
         Some(&self.tabs.active_item()?.file()?.state)
     }
 
     /// `from` が `to` に移った。`from` か、その中のファイルのタブを新しいパスに合わせる。
     pub fn path_renamed(&mut self, from: &Path, to: &Path, cx: &mut Context<Self>) {
-        for file in self.tabs.iter_mut().filter_map(OpenTab::file_mut) {
-            let Ok(relative) = file.path.strip_prefix(from) else {
+        for tab in self.tabs.iter_mut() {
+            let Some(relative) = tab.path().and_then(|path| path.strip_prefix(from).ok()) else {
                 continue;
             };
             // 空のパスをつなぐと、末尾に `/` が付いてしまう。
-            file.path = if relative.as_os_str().is_empty() {
+            let path = if relative.as_os_str().is_empty() {
                 to.to_path_buf()
             } else {
                 to.join(relative)
             };
+            let file = match tab {
+                OpenTab::File(file) => file,
+                OpenTab::Unloaded(file) => {
+                    file.name = display_name(&path).into();
+                    file.path = path;
+                    continue;
+                }
+                OpenTab::Diff(_) => continue,
+            };
+            file.path = path;
             file.name = display_name(&file.path).into();
             let language = languages::language_for(&file.path);
             file.state
@@ -493,10 +722,11 @@ impl EditorTabs {
     /// `path` がなくなった。そのファイルか、中のファイルのタブを閉じる。未保存の変更がある
     /// タブは、内容を失わないように残す。
     pub fn path_removed(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
-        while let Some(ix) = self.tabs.position(|tab| {
-            !tab.is_dirty() && tab.file().is_some_and(|file| file.path.starts_with(path))
-        }) {
-            self.close(ix, window, cx);
+        let removed = |tab: &OpenTab| {
+            !tab.is_dirty() && tab.path().is_some_and(|open| open.starts_with(path))
+        };
+        if self.remove_where(removed, cx) {
+            self.show_active(true, window, cx);
         }
     }
 
@@ -737,21 +967,37 @@ impl EditorTabs {
     }
 
     fn close(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.remove(ix, cx);
+        self.show_active(true, window, cx);
+    }
+
+    /// `ix` のタブを外す。続けて `show_active` を呼ぶこと。
+    fn remove(&mut self, ix: usize, cx: &mut Context<Self>) {
         if let Some(OpenTab::File(file)) = self.tabs.remove(ix) {
             cx.emit(EditorTabsEvent::Closed(file.state));
         }
-        if let Some(active) = self.tabs.active() {
-            self.activate(active, window, cx);
-        } else {
-            self.focus_handle.focus(window, cx);
-            cx.notify();
+    }
+
+    /// `predicate` を満たすタブをすべて外し、外したものがあったかを返す。
+    /// 続けて `show_active` を呼ぶこと。
+    fn remove_where(
+        &mut self,
+        predicate: impl Fn(&OpenTab) -> bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut removed = false;
+        while let Some(ix) = self.tabs.position(&predicate) {
+            self.remove(ix, cx);
+            removed = true;
         }
+        removed
     }
 
     fn render_tab(ix: usize, tab: &OpenTab, cx: &Context<Self>) -> Tab {
         let dirty = tab.is_dirty();
         let (label, key) = match tab {
             OpenTab::File(file) => (file.name.clone(), file.path.display().to_string()),
+            OpenTab::Unloaded(file) => (file.name.clone(), file.path.display().to_string()),
             OpenTab::Diff(view) => {
                 let view = view.read(cx);
                 let title = view.title();
@@ -864,6 +1110,8 @@ impl Render for EditorTabs {
                 })
                 .child(Editor::new(&file.state).bordered(false).size_full())
                 .into_any_element(),
+            // 読み終えるまでは、何も描かない。
+            OpenTab::Unloaded(_) => div().size_full().into_any_element(),
             OpenTab::Diff(view) => view.clone().into_any_element(),
         };
         content
@@ -896,6 +1144,7 @@ impl Render for EditorTabs {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
@@ -910,7 +1159,7 @@ mod tests {
     };
     use lsp_types::LocationLink;
 
-    use super::{AUTO_SAVE_DELAY, EditorTabs};
+    use super::{AUTO_SAVE_DELAY, EditorTabs, EditorView, SavedTab, SavedTabs};
     use crate::file_watcher::FileChanges;
     use crate::git::test_repo::{git, init};
     use crate::git::{Comparison, Repository, Revisions};
@@ -1789,5 +2038,330 @@ mod tests {
         cx.executor().advance_clock(DEFINITION_DELAY);
         cx.run_until_parked();
         assert_eq!(cursor_line(cx, &editor), 0);
+    }
+
+    // ---- 開いていたタブの保存と復元 ----
+
+    /// `dir` に `names` を、行が並ぶ中身で置く。
+    fn files(names: &[&str]) -> (tempfile::TempDir, Vec<PathBuf>) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = names
+            .iter()
+            .map(|name| {
+                let path = dir.path().join(name);
+                fs::write(&path, "one\ntwo\nthree\n").unwrap();
+                path
+            })
+            .collect();
+        (dir, paths)
+    }
+
+    fn saved(paths: &[&PathBuf], active: Option<&PathBuf>) -> SavedTabs {
+        SavedTabs {
+            tabs: paths
+                .iter()
+                .map(|path| SavedTab {
+                    path: (*path).clone(),
+                    view: EditorView::default(),
+                })
+                .collect(),
+            active: active.cloned(),
+        }
+    }
+
+    /// `Workbench` と同じく、切り替える直前の前面のタブを `front` に渡して戻す。
+    fn restore(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        tabs: &Entity<EditorTabs>,
+        saved: SavedTabs,
+        stale: &[&PathBuf],
+    ) {
+        let stale: HashSet<PathBuf> = stale.iter().map(|path| (*path).clone()).collect();
+        let front = active_path(cx, tabs);
+        cx.update_window(handle, |_, window, cx| {
+            tabs.update(cx, |tabs, cx| {
+                tabs.restore(saved, &stale, front.as_deref(), window, cx);
+            });
+        })
+        .unwrap();
+        render(cx, handle);
+    }
+
+    /// 前面のタブが読み終わるまで待つ。
+    fn wait_front_loaded(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        tabs: &Entity<EditorTabs>,
+    ) {
+        wait_until(cx, |cx| {
+            cx.read(|cx| tabs.read(cx).active_editor().is_some())
+        });
+        render(cx, handle);
+    }
+
+    fn all_paths(cx: &TestAppContext, tabs: &Entity<EditorTabs>) -> Vec<PathBuf> {
+        cx.read(|cx| tabs.read(cx).paths().map(Path::to_path_buf).collect())
+    }
+
+    fn saved_tabs(cx: &TestAppContext, tabs: &Entity<EditorTabs>) -> SavedTabs {
+        cx.read(|cx| tabs.read(cx).saved_tabs(cx))
+    }
+
+    #[gpui_kit::test]
+    async fn restored_tabs_keep_their_order_and_only_the_front_one_is_read(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, paths) = files(&["a", "b", "c"]);
+        let (handle, tabs) = setup(cx).await;
+        let wanted = saved(&[&paths[0], &paths[1], &paths[2]], Some(&paths[1]));
+
+        restore(cx, handle, &tabs, wanted.clone(), &[]);
+        wait_front_loaded(cx, handle, &tabs);
+
+        assert_eq!(all_paths(cx, &tabs), paths);
+        assert_eq!(active_path(cx, &tabs), Some(paths[1].clone()));
+        assert_eq!(open_paths(cx, &tabs), [paths[1].clone()]);
+        // まだ読んでいないタブも、そのまま覚え直せる。
+        assert_eq!(saved_tabs(cx, &tabs), wanted);
+        for path in &paths {
+            cx.update_window(handle, |_, window, _| {
+                assert!(window.try_find(close_button(path)).is_some());
+            })
+            .unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn a_restored_tab_is_read_when_it_comes_to_the_front(cx: &mut TestAppContext) {
+        let (_dir, paths) = files(&["a", "b"]);
+        let (handle, tabs) = setup(cx).await;
+        restore(cx, handle, &tabs, saved(&[&paths[0], &paths[1]], None), &[]);
+        wait_front_loaded(cx, handle, &tabs);
+        // 戻した後の中身が出るなら、戻したときには読んでいない。
+        fs::write(&paths[1], "changed later").unwrap();
+
+        cx.update_window(handle, |_, window, cx| {
+            tabs.update(cx, |tabs, cx| tabs.open(paths[1].clone(), window, cx));
+        })
+        .unwrap();
+        wait_front_loaded(cx, handle, &tabs);
+
+        assert_eq!(
+            active(cx, &tabs),
+            Some(("b".to_owned(), "changed later".to_owned()))
+        );
+        assert_eq!(all_paths(cx, &tabs), paths);
+    }
+
+    #[gpui_kit::test]
+    async fn restoring_does_not_take_the_focus(cx: &mut TestAppContext) {
+        let (_dir, paths) = files(&["a"]);
+        let (handle, tabs) = setup(cx).await;
+
+        restore(cx, handle, &tabs, saved(&[&paths[0]], Some(&paths[0])), &[]);
+        wait_front_loaded(cx, handle, &tabs);
+
+        cx.update_window(handle, |_, window, cx| {
+            assert!(!tabs.read(cx).focus_handle.contains_focused(window, cx));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn the_first_tab_comes_to_the_front_when_the_saved_front_file_is_gone_at_startup(
+        cx: &mut TestAppContext,
+    ) {
+        let (dir, paths) = files(&["a", "b"]);
+        let gone = dir.path().join("gone");
+        let (handle, tabs) = setup(cx).await;
+
+        restore(
+            cx,
+            handle,
+            &tabs,
+            saved(&[&paths[0], &paths[1]], Some(&gone)),
+            &[],
+        );
+
+        assert_eq!(active_path(cx, &tabs), Some(paths[0].clone()));
+    }
+
+    #[gpui_kit::test]
+    async fn the_first_tab_comes_to_the_front_when_the_front_file_is_gone_after_a_switch(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, paths) = files(&["a", "b", "gone"]);
+        let (handle, tabs) = setup(cx).await;
+        for path in &paths {
+            open_file(cx, handle, &tabs, path);
+        }
+        fs::remove_file(&paths[2]).unwrap();
+
+        // 覚えていないブランチへの切り替え: 直前の状態から、なくなったファイルを除いて渡される。
+        restore(
+            cx,
+            handle,
+            &tabs,
+            saved(&[&paths[0], &paths[1]], Some(&paths[2])),
+            &[&paths[2]],
+        );
+
+        assert_eq!(all_paths(cx, &tabs), paths[..2]);
+        assert_eq!(active_path(cx, &tabs), Some(paths[0].clone()));
+    }
+
+    #[gpui_kit::test]
+    async fn switching_closes_stale_tabs_but_keeps_unsaved_and_other_ones(cx: &mut TestAppContext) {
+        let (_dir, paths) = files(&["clean", "dirty", "other", "target"]);
+        let [clean, dirty, other, target] = [&paths[0], &paths[1], &paths[2], &paths[3]];
+        let (handle, tabs) = setup(cx).await;
+        open_file(cx, handle, &tabs, clean);
+        open_file(cx, handle, &tabs, other);
+        open_file(cx, handle, &tabs, dirty);
+        type_text(cx, handle, "X");
+
+        restore(
+            cx,
+            handle,
+            &tabs,
+            saved(&[target], Some(target)),
+            &[clean, dirty],
+        );
+        wait_front_loaded(cx, handle, &tabs);
+
+        // 戻したものを先頭に並べ、残すものは後ろ。
+        assert_eq!(
+            all_paths(cx, &tabs),
+            [target.clone(), other.clone(), dirty.clone()]
+        );
+        assert_eq!(active_path(cx, &tabs), Some(target.clone()));
+        assert_eq!(unsaved(cx, &tabs), 1);
+    }
+
+    #[gpui_kit::test]
+    async fn the_tab_the_user_chose_while_restoring_stays_in_front(cx: &mut TestAppContext) {
+        let (_dir, paths) = files(&["mine", "saved"]);
+        let (handle, tabs) = setup(cx).await;
+        open_file(cx, handle, &tabs, &paths[0]);
+
+        // 戻し始めたときは何も前面になかった（`front` が `None`）。
+        cx.update_window(handle, |_, window, cx| {
+            tabs.update(cx, |tabs, cx| {
+                tabs.restore(
+                    saved(&[&paths[1]], Some(&paths[1])),
+                    &HashSet::new(),
+                    None,
+                    window,
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+
+        assert_eq!(all_paths(cx, &tabs), [paths[1].clone(), paths[0].clone()]);
+        assert_eq!(active_path(cx, &tabs), Some(paths[0].clone()));
+    }
+
+    #[gpui_kit::test]
+    async fn the_cursor_is_restored(cx: &mut TestAppContext) {
+        let (_dir, paths) = files(&["a"]);
+        let (handle, tabs) = setup(cx).await;
+        let mut wanted = saved(&[&paths[0]], Some(&paths[0]));
+        wanted.tabs[0].view.cursor = Position::new(1, 2);
+
+        restore(cx, handle, &tabs, wanted.clone(), &[]);
+        wait_front_loaded(cx, handle, &tabs);
+
+        let editor = active_editor(cx, &tabs);
+        assert_eq!(
+            cx.read(|cx| editor.read(cx).cursor_position()),
+            Position::new(1, 2)
+        );
+        assert_eq!(saved_tabs(cx, &tabs), wanted);
+    }
+
+    /// 長いファイルを `view` で戻して、描いた後の位置を返す。
+    async fn restored_view(cx: &mut TestAppContext, view: EditorView) -> EditorView {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long.txt");
+        fs::write(&path, "line\n".repeat(300)).unwrap();
+        let (handle, tabs) = setup(cx).await;
+        let mut wanted = saved(&[&path], Some(&path));
+        wanted.tabs[0].view = view;
+
+        restore(cx, handle, &tabs, wanted, &[]);
+        wait_front_loaded(cx, handle, &tabs);
+        for _ in 0..3 {
+            cx.run_until_parked();
+            render(cx, handle);
+        }
+
+        saved_tabs(cx, &tabs).tabs[0].view
+    }
+
+    #[gpui_kit::test]
+    async fn the_scroll_position_is_restored(cx: &mut TestAppContext) {
+        let view = EditorView {
+            cursor: Position::new(100, 0),
+            scroll: (0., -1800.),
+        };
+        assert_eq!(restored_view(cx, view).await, view);
+    }
+
+    #[gpui_kit::test]
+    async fn a_scroll_position_away_from_the_cursor_is_restored(cx: &mut TestAppContext) {
+        let view = EditorView {
+            cursor: Position::new(0, 0),
+            scroll: (0., -1800.),
+        };
+        assert_eq!(restored_view(cx, view).await, view);
+    }
+
+    #[gpui_kit::test]
+    async fn comparisons_are_not_saved(cx: &mut TestAppContext) {
+        let (handle, tabs) = setup(cx).await;
+        let (dir, state, staged, _) = changed_repo(cx);
+        let path = dir.path().join("README.md");
+        open_file(cx, handle, &tabs, &path);
+        open_diff(cx, handle, &tabs, &state, &staged);
+
+        let saved = saved_tabs(cx, &tabs);
+
+        assert_eq!(
+            saved.tabs.iter().map(|tab| &tab.path).collect::<Vec<_>>(),
+            [&path]
+        );
+        assert_eq!(saved.active, None);
+    }
+
+    #[gpui_kit::test]
+    async fn renaming_and_removing_apply_to_tabs_that_are_not_read_yet(cx: &mut TestAppContext) {
+        let (dir, paths) = files(&["front", "renamed", "removed"]);
+        let (handle, tabs) = setup(cx).await;
+        restore(
+            cx,
+            handle,
+            &tabs,
+            saved(&[&paths[0], &paths[1], &paths[2]], Some(&paths[0])),
+            &[],
+        );
+        wait_front_loaded(cx, handle, &tabs);
+        let to = dir.path().join("new-name");
+        fs::rename(&paths[1], &to).unwrap();
+
+        cx.update_window(handle, |_, window, cx| {
+            tabs.update(cx, |tabs, cx| {
+                tabs.path_renamed(&paths[1], &to, cx);
+                tabs.path_removed(&paths[2], window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(all_paths(cx, &tabs), [paths[0].clone(), to.clone()]);
+        open_file(cx, handle, &tabs, &to);
+        wait_front_loaded(cx, handle, &tabs);
+        assert_eq!(active(cx, &tabs).unwrap().0, "new-name");
     }
 }

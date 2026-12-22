@@ -29,7 +29,7 @@ cargo fmt                   # 整形
 - ビルドには Zig 0.17 も要る。ターミナルの `libghostty-vt` が Ghostty の libghostty-vt をビルドして静的に組み込むため。crates.io の版は Zig 0.15 を求めるので、上流のコミットに `rev` で固定している。上げるときは、その版が求める Zig を確かめる。
 - GPUI は `gpui-kit` 経由でだけ使う（`gpui`・`gpui_platform` を直接依存に加えず、`gpui_kit::*` から import する）。`gpui-kit` は既定フィーチャーを切り、`gpui-pre`・`component`・`assets` だけを有効にしている。`x11`・`web-threads` は Linux・wasm 向けなので入れていない。
 - 起動時は `gpui_kit::application().with_assets(assets::Assets).with_quit_mode(QuitMode::Explicit)` の中で `app::init`（`src/app.rs`。部品・キーの割り当て・保存した状態を決まった順に用意する）を呼び、最後に `windows::open_welcome` か `windows::open_project` でウィンドウを開く。初期化を足すときは `main` でなく `app::init` に足す（E2E のテストも同じ手順を通すため）。アセットがないとアイコンが描かれない。
-- テストは `test-support` を足した `gpui-kit` の dev-dependency で書く。dev-dependency のバージョンとフィーチャーは、通常の依存と揃える。テストでは `RecentProjectsStore::init_with_file`・`TrustStore::init_with_file`・`WindowStateStore::init_with_file`・`PaneStateStore::init_with_file` を使い、利用者のデータディレクトリに書かない。プロジェクトのウィンドウを操作するテストは、開く前にそのディレクトリを信頼しておく（信頼の確認ダイアログがアクションを受けてしまう）。シェルを動かすテストは `/bin/sh` を起動し（利用者のシェルの設定を読まない）、PTY を読むスレッドから起こされるので、最初に `allow_parking` を呼ぶ。ファイルの見張りも別のスレッドから届くので、`file_watcher::init` を呼ばなければ動かない。見張りそのものを確かめるテストだけが、`allow_parking` とあわせて呼ぶ（ほかは `files_changed` に `FileChanges::of` を渡す）。ゴミ箱への移動は利用者のゴミ箱に入るので、テストで実行しない（作成・コピーの取り消しもゴミ箱に移す）。Git のテストは `git::test_repo` で一時ディレクトリにリポジトリを作る（利用者の Git の設定を読まない）。
+- テストは `test-support` を足した `gpui-kit` の dev-dependency で書く。dev-dependency のバージョンとフィーチャーは、通常の依存と揃える。テストでは `RecentProjectsStore::init_with_file`・`TrustStore::init_with_file`・`WindowStateStore::init_with_file`・`PaneStateStore::init_with_file`・`SessionStore::init_with_file` を使い、利用者のデータディレクトリに書かない。プロジェクトのウィンドウを操作するテストは、開く前にそのディレクトリを信頼しておく（信頼の確認ダイアログがアクションを受けてしまう）。シェルを動かすテストは `/bin/sh` を起動し（利用者のシェルの設定を読まない）、PTY を読むスレッドから起こされるので、最初に `allow_parking` を呼ぶ。ファイルの見張りも別のスレッドから届くので、`file_watcher::init` を呼ばなければ動かない。見張りそのものを確かめるテストだけが、`allow_parking` とあわせて呼ぶ（ほかは `files_changed` に `FileChanges::of` を渡す）。ゴミ箱への移動は利用者のゴミ箱に入るので、テストで実行しない（作成・コピーの取り消しもゴミ箱に移す）。Git のテストは `git::test_repo` で一時ディレクトリにリポジトリを作る（利用者の Git の設定を読まない）。
 - アプリ全体を通すシナリオ（E2E）は `src/e2e/` に置く（lib に分けず、同じテストのバイナリに入れる）。`e2e::start` が一時ディレクトリと `/bin/sh` で `app::init` を呼び、見張り・git・シェルは本物を動かす。操作はクリック・キー・文字入力で行い、結果は固定の時間でなく `wait_for` で待つ。ほかのテストで、別のスレッドやプロセスの結果を待つときは `test_wait::wait_until` を使う（回数で打ち切ると、負荷が高いときに失敗する）。部品の中で確かめられることは、その部品のテストに書く。
 - RSS と CPU の退行テストは `tests/perf/`（macOS だけ）。最適化したビルド（`perf` プロファイルとフィーチャー）のアプリを driver で操作し、外から測る。
   - CPU は時間でなく命令数で比べる。上限は `BUDGETS` で、実測の最大に CPU は 1〜2 割、RSS は 5% ほどを足した値。意図した変更で超えたときだけ、実測し直して上げる。
@@ -65,7 +65,7 @@ cargo fmt                   # 整形
   - ターミナル（`Terminal` の文脈）は、キーを割り当ての後の `key_down` で受けるので、割り当てのあるキーはシェルに届かない。シェルに渡すべきキー（Ctrl の組み合わせ・Esc など）を、ターミナルの中で効く文脈に割り当てない。
 - アプリのデータの置き場所は `app_data::file` で決める。`app_data::init` を呼ばなければ `None`（保存しない）になるので、既定の場所（`default_dir`）は `main` だけが渡す。
 - 最近開いたプロジェクト（`src/recent_projects.rs`）と信頼したプロジェクト（`src/trust.rs`）はグローバルに持ち、OS のアプリのデータディレクトリ（macOS は `~/Library/Application Support/taso-code/`）に 1 行 1 パスで保存する。読み書きと、バックグラウンドで順番に書く仕組みは `src/app_data.rs` が持つ。
-- プロジェクトごとに覚える状態（ウィンドウ・ペイン）は、`src/project_states.rs` の `ProjectStateStore`（グローバル）に `ProjectState` を実装した型で載せる。記録すると、少し待ってからアプリのデータディレクトリに保存する（1 行 1 プロジェクト）。
+- プロジェクトごとに覚える状態（ウィンドウ・ペイン・開いているファイル）は、`src/project_states.rs` の `ProjectStateStore`（グローバル）に `ProjectState` を実装した型で載せる。記録すると、少し待ってからアプリのデータディレクトリに保存する（1 行 1 プロジェクト）。
 - プロジェクトのウィンドウは、プロジェクトごとに閉じたときの状態（通常・最大化・フルスクリーンと大きさ・位置）で開き直す。
   - 状態（`src/window_state.rs` の `WindowStateStore`）は、ウィンドウの境界が変わるたびに記録する。位置はディスプレイを原点にした座標で持ち、ディスプレイは UUID で覚える（`DisplayId` は再起動で変わる）。
   - 開くときの置き場所は `windows/placement.rs` の純粋なロジックで決めて単体テストする。覚えたディスプレイがなければ前面のウィンドウのディスプレイ（なければメイン）に移し、どの場合も見える範囲（`visible_bounds`）に大きさと位置を詰める。覚えた状態がなければそのディスプレイの中央に置き、開いているウィンドウと左上が重なればずらす。最後のプロジェクトを閉じて戻るウェルカム画面は、そのプロジェクトのディスプレイに出す。
@@ -81,6 +81,10 @@ cargo fmt                   # 整形
 - ツールウィンドウの配置と開閉・ペインの大きさ・Git のツールウィンドウの中のペインの幅は、プロジェクトごとに覚える（`workbench/saved_panes.rs` の `PaneStateStore`）。`Workbench` が自分の `notify` を見て、変わっていれば記録するので、これらを変えたら必ず `cx.notify()` を呼ぶ。
   - ターミナルを開いた状態で閉じたプロジェクトは、開き直すとシェルを起動する（フォーカスは移さない）。制限モードでは、シェルがプロンプトの表示などで `git` を動かしうるので、ターミナルを閉じた状態で開く。
   - ツールウィンドウ・辺の `key` は保存に使うので変えない。
+- 開いているファイルのタブ（カーソルとスクロールを含む）と、ツリーで開いているディレクトリは、プロジェクトとブランチごとに覚える（`workbench/session.rs` の `SessionStore`）。開いたときと、ブランチが変わったとき（外での `git checkout` も含む）に、そのブランチの状態に替える。
+  - 覚えていないブランチでは、直前の状態を引き継ぐ。なくなったファイル・ディレクトリは黙って戻さず、未保存の変更があるタブは閉じない。ブランチを離れている間（リベース中など）は替えない。制限モードでは Git を呼べないので、ブランチなしの状態として覚える。
+  - ファイルはブランチの切り替えを知るより先に消えるので、外で消えただけのタブを閉じたり、開いたまま消えたディレクトリ（`VisibleRows` の `reopen`）を忘れたりしない（元のブランチの状態から失われる）。
+  - 戻したタブは、前面に出すまで読まない（`OpenTab::Unloaded`。メモリと言語サーバーを使わないため）。戻すときにフォーカスを奪わない。
 - プロジェクトのウィンドウは gpui-kit の `TitleBar` を使い、タイトルバーは `Workbench` が描く（`windows::open_project` で `TitleBar::title_bar_options()` を渡す）。
 - ペインの開閉とリサイズは自前の状態と単独の `resize_handle` で行う。`ResizablePanelGroup` の `visible(false)` は、最初の描画で隠れていたパネルの既定サイズを捨てるので使わない。
 - エディタは `src/editor_tabs.rs` の `EditorTabs`（中央のペイン）。gpui-component の `Editor`・`EditorState` を使い、ファイルツリーの `FileTreeEvent::Open` で開く。
