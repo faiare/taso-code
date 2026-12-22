@@ -96,6 +96,8 @@ cargo fmt                   # 整形
   - TypeScript には `--runExternalCode` を渡さない（プロジェクトのプラグインを動かさない）。
   - エディタは列を文字で、サーバーは UTF-16 など（`positionEncoding`）で数えるので、位置は `lsp/position.rs` で必ず変換する。エディタはスニペットを展開できないので、補完ではスニペットを求めない。
   - 送るパラメータの最上位の `null` は除く（`null` を拒むサーバーがある）。
+  - 応答を待っている要求は、待つ側が捨てるとサーバーに取りやめを知らせる（`client.rs` の `InFlight`）。要らなくなった要求の Future を持ち続けない。
+  - 定義へ移動は、⌘ クリックも `editor_tabs.rs` の `go_to_clicked_definition` でキーと同じアクションに渡す（部品に任せると、マウスを重ねて尋ねた答えが届く前のクリックは捨てられる）。定義の問い合わせは、同じ単語の間は `DocumentProvider` が使い回す。
 - ターミナルは `src/terminal_tabs.rs` の `TerminalTabs`（下パネル。タブごとに `src/terminal.rs` の `TerminalView`）。⌥F12（`ToggleTerminal`）で開いてフォーカスを移し、フォーカスがあれば閉じる。シェルが終わるとタブを閉じ、最後のタブが閉じるとパネルも閉じる。
   - PTY は `terminal/pty.rs` が rustix で開き、利用者のログインシェルを新しいセッションで起動する（アプリの `unsafe` は、ここの `pre_exec` と `resource_usage.rs` のメモリの読み取りだけ）。出力はバックグラウンドのスレッドで読み、解釈は main スレッドで行う（libghostty-vt の端末は `Send` でない）。
   - エミュレーションは `terminal/emulator.rs` が libghostty-vt を包む。描く内容（`Frame`）・キーやマウスの符号化・貼り付け・選択は、ここで GPUI に依存しない純粋なロジックとして単体テストする。描画は `terminal/element.rs`。
