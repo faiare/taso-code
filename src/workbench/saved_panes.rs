@@ -1,0 +1,136 @@
+//! プロジェクトごとに覚える、ツールウィンドウの配置と開閉、ペインの大きさ。
+
+use gpui_kit::{Pixels, px};
+
+use super::dock_sizes::DockSizes;
+use super::layout::{DockSide, ToolWindowLayout};
+use super::tool_window::ToolWindow;
+use crate::project_states::{ProjectState, ProjectStateStore};
+
+/// アプリ全体で 1 つの、プロジェクトごとのペインの状態。
+pub type PaneStateStore = ProjectStateStore<SavedPanes>;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedPanes {
+    pub layout: ToolWindowLayout,
+    pub sizes: DockSizes,
+}
+
+/// 開いているツールウィンドウに付ける印。
+const OPEN: &str = "open";
+
+/// 欄は「ツールウィンドウ・左の幅・右の幅・下の高さ」。
+///
+/// ツールウィンドウは `名前:辺` か `名前:辺:open` を、アイコンの並び順にカンマで区切る。
+impl ProjectState for SavedPanes {
+    const FILE_NAME: &'static str = "pane-states";
+    const WHAT: &'static str = "ペインの状態";
+    const FIELDS: usize = 4;
+
+    fn serialize(&self) -> String {
+        let tools: Vec<String> = self
+            .layout
+            .entries()
+            .map(|(tool, side)| {
+                let open = if self.layout.is_open(tool) {
+                    format!(":{OPEN}")
+                } else {
+                    String::new()
+                };
+                format!("{}:{}{open}", tool.key(), side.key())
+            })
+            .collect();
+        format!(
+            "{}\t{}\t{}\t{}",
+            tools.join(","),
+            self.sizes.get(DockSide::Left).as_f32(),
+            self.sizes.get(DockSide::Right).as_f32(),
+            self.sizes.get(DockSide::Bottom).as_f32(),
+        )
+    }
+
+    fn parse(fields: &[&str]) -> Option<Self> {
+        let &[tools, left, right, bottom] = fields else {
+            return None;
+        };
+        Some(Self {
+            // 知らない名前は飛ばす（ほかの版のアプリが書いたかもしれない）。
+            layout: ToolWindowLayout::restore(tools.split(',').filter_map(parse_tool)),
+            sizes: DockSizes::from_saved(
+                parse_size(left)?,
+                parse_size(right)?,
+                parse_size(bottom)?,
+            ),
+        })
+    }
+}
+
+fn parse_tool(text: &str) -> Option<(ToolWindow, DockSide, bool)> {
+    let mut parts = text.split(':');
+    let tool = ToolWindow::from_key(parts.next()?)?;
+    let side = DockSide::from_key(parts.next()?)?;
+    Some((tool, side, parts.next() == Some(OPEN)))
+}
+
+fn parse_size(text: &str) -> Option<Pixels> {
+    text.parse::<f32>()
+        .ok()
+        .filter(|size| size.is_finite() && *size > 0.)
+        .map(px)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(text: &str) -> Option<SavedPanes> {
+        SavedPanes::parse(&text.split('\t').collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn serialize_and_parse_round_trip() {
+        let mut layout = ToolWindowLayout::new(ToolWindow::DEFAULT_PLACEMENT);
+        layout.move_tool(ToolWindow::Problems, DockSide::Right, None);
+        layout.toggle(ToolWindow::Project);
+        layout.toggle(ToolWindow::Terminal);
+        let saved = SavedPanes {
+            layout,
+            sizes: DockSizes::from_saved(px(300.5), px(200.), px(400.)),
+        };
+
+        let text = saved.serialize();
+        assert_eq!(
+            text,
+            "project:left:open,notifications:right,problems:right,git:bottom,\
+             terminal:bottom:open\t300.5\t200\t400"
+        );
+        assert_eq!(parse(&text), Some(saved));
+    }
+
+    #[test]
+    fn parse_skips_unknown_tools_and_keeps_missing_ones_in_their_default_place() {
+        let saved =
+            parse("future:left:open,git:nowhere,project:right:open\t300\t200\t400").unwrap();
+        assert_eq!(
+            saved.layout.side_of(ToolWindow::Project),
+            Some(DockSide::Right)
+        );
+        assert_eq!(
+            saved.layout.side_of(ToolWindow::Git),
+            Some(DockSide::Bottom)
+        );
+        assert_eq!(saved.layout.open_tool(DockSide::Left), None);
+        assert_eq!(
+            saved.layout.open_tool(DockSide::Right),
+            Some(ToolWindow::Project)
+        );
+    }
+
+    #[test]
+    fn parse_rejects_broken_sizes() {
+        assert!(parse("project:left\t300\t200\t400").is_some());
+        assert_eq!(parse("project:left\t0\t200\t400"), None);
+        assert_eq!(parse("project:left\t300\tNaN\t400"), None);
+        assert_eq!(parse("project:left\t300\t200\t"), None);
+    }
+}

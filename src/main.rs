@@ -34,6 +34,7 @@ use gpui_kit::{App, QuitMode};
 use recent_projects::RecentProjectsStore;
 use trust::TrustStore;
 use window_state::WindowStateStore;
+use workbench::PaneStateStore;
 
 fn main() -> ExitCode {
     // 引数でディレクトリを渡されたら、ウェルカム画面を出さずにそれを開く。
@@ -56,6 +57,7 @@ fn main() -> ExitCode {
             RecentProjectsStore::init(cx);
             TrustStore::init(cx);
             WindowStateStore::init(cx);
+            PaneStateStore::init(cx);
             windows::init(cx);
             match root {
                 Some(root) => {

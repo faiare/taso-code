@@ -8,6 +8,7 @@
 
 mod dock_sizes;
 mod layout;
+mod saved_panes;
 mod tool_window;
 
 use gpui_kit::assets::IconName;
@@ -27,7 +28,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px,
 };
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::editor_tabs::{CloseTab, EditorTabs, EditorTabsEvent};
 use crate::file_tree::{FileTree, FileTreeEvent};
@@ -44,6 +45,8 @@ use crate::unsaved_dialog;
 use crate::windows::{CloseProject, CloseWindow, RevokeTrust, SelectOpenFile, ToggleTerminal};
 use dock_sizes::DockSizes;
 use layout::{DockSide, ToolWindowLayout};
+pub use saved_panes::PaneStateStore;
+use saved_panes::SavedPanes;
 use tool_window::ToolWindow;
 
 /// プロジェクトのウィンドウのキーの文脈。
@@ -57,6 +60,8 @@ pub struct Workbench {
     trusted: bool,
     layout: ToolWindowLayout,
     sizes: DockSizes,
+    /// 最後に覚えた（開いたときは復元した）ペインの状態。変わったときだけ覚え直す。
+    saved_panes: SavedPanes,
     file_tree: Entity<FileTree>,
     editor: Entity<EditorTabs>,
     terminal: Entity<TerminalTabs>,
@@ -65,7 +70,7 @@ pub struct Workbench {
     language_servers: Option<LanguageIntegration>,
     /// プロジェクトのディレクトリの見張り。
     _watcher: Entity<FileWatcher>,
-    _subscriptions: [Subscription; 5],
+    _subscriptions: [Subscription; 6],
 }
 
 struct LanguageIntegration {
@@ -93,9 +98,16 @@ enum GitIntegration {
 impl Workbench {
     /// `root` をプロジェクトのディレクトリとして開く。
     pub fn new(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut layout = ToolWindowLayout::new(ToolWindow::DEFAULT_PLACEMENT);
-        layout.toggle(ToolWindow::Project);
-        layout.toggle(ToolWindow::Git);
+        Self::with_shell(root, Program::login_shell(), window, cx)
+    }
+
+    /// [`new`](Self::new) の、ターミナルで動かすシェルを `shell` にしたもの。
+    fn with_shell(
+        root: PathBuf,
+        shell: Program,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         // ウィンドウのアクション（閉じるなど）は、フォーカスがこのビューの中にあるときに届く。
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
@@ -104,6 +116,18 @@ impl Workbench {
             |name| name.to_string_lossy().into_owned(),
         );
         let trusted = TrustStore::is_trusted(&root, cx);
+        let panes = Self::initial_panes(&root, trusted, window, cx);
+        if panes.layout.is_open(ToolWindow::Terminal) {
+            // 通知を出せるよう、ウィンドウのルートができてから起動する。
+            cx.defer_in(window, |this, window, cx| {
+                this.terminal
+                    .update(cx, |terminal, cx| terminal.focus_terminal(window, cx));
+                // 開いただけなので、フォーカスはウィンドウに残す。
+                this.focus_handle.focus(window, cx);
+            });
+        }
+        // 開閉・移動・リサイズはどれも描き直しを頼むので、ここでまとめて覚える。
+        let remember_panes = cx.observe_self(Self::remember_panes);
         if trusted {
             Self::discover_git(root.clone(), window, cx);
             cx.defer_in(window, Self::start_language_servers);
@@ -147,7 +171,7 @@ impl Workbench {
         let watcher = cx.new(|cx| FileWatcher::new(root.clone(), cx));
         let file_changes = cx.subscribe_in(&watcher, window, Self::files_changed);
         // ターミナルは、制限モードでも使える（利用者自身のシェルを動かすだけなので）。
-        let terminal = cx.new(|cx| TerminalTabs::new(Program::login_shell(), root.clone(), cx));
+        let terminal = cx.new(|cx| TerminalTabs::new(shell, root.clone(), cx));
         let terminal_events = cx.subscribe_in(
             &terminal,
             window,
@@ -170,8 +194,9 @@ impl Workbench {
             root,
             name: name.into(),
             trusted,
-            layout,
-            sizes: DockSizes::new(window.rem_size()),
+            layout: panes.layout.clone(),
+            sizes: panes.sizes.clone(),
+            saved_panes: panes,
             file_tree,
             editor,
             terminal,
@@ -188,8 +213,40 @@ impl Workbench {
                 editor_events,
                 terminal_events,
                 file_changes,
+                remember_panes,
             ],
         }
+    }
+
+    /// 開いたときのペインの状態。覚えていなければ既定。
+    fn initial_panes(root: &Path, trusted: bool, window: &Window, cx: &App) -> SavedPanes {
+        let Some(mut panes) = PaneStateStore::get(root, cx).cloned() else {
+            let mut layout = ToolWindowLayout::new(ToolWindow::DEFAULT_PLACEMENT);
+            layout.toggle(ToolWindow::Project);
+            layout.toggle(ToolWindow::Git);
+            return SavedPanes {
+                layout,
+                sizes: DockSizes::new(window.rem_size()),
+            };
+        };
+        // シェルはプロンプトの表示などでプロジェクトの `git` を動かすことがある。制限モードでは、
+        // 利用者が開くまで起動しない。
+        if !trusted && panes.layout.is_open(ToolWindow::Terminal) {
+            panes.layout.toggle(ToolWindow::Terminal);
+        }
+        panes
+    }
+
+    /// ペインの状態が変わっていれば、プロジェクトの状態として覚える。
+    fn remember_panes(&mut self, cx: &mut Context<Self>) {
+        if self.layout == self.saved_panes.layout && self.sizes == self.saved_panes.sizes {
+            return;
+        }
+        self.saved_panes = SavedPanes {
+            layout: self.layout.clone(),
+            sizes: self.sizes.clone(),
+        };
+        PaneStateStore::record(self.root.clone(), self.saved_panes.clone(), cx);
     }
 
     fn file_tree_event(
@@ -733,9 +790,16 @@ impl Workbench {
 
     /// `side` で開いているツールウィンドウを、境界をドラッグして大きさを変えられる枠に入れて描く。
     /// 閉じていれば `None`。
-    fn render_dock(&self, side: DockSide, cx: &Context<Self>) -> Option<AnyElement> {
+    fn render_dock(
+        &self,
+        side: DockSide,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
         let tool = self.layout.open_tool(side)?;
-        let extent = self.sizes.get(side);
+        let extent = self
+            .sizes
+            .shown(side, window.viewport_size(), window.rem_size());
         // 境界は中央のエディタに接する辺。
         let (axis, edge, handle_id) = match side {
             DockSide::Left => (Axis::Horizontal, HandleEdge::Trailing, "resize-left"),
@@ -834,9 +898,10 @@ impl Workbench {
     }
 
     /// 開いていれば `side` のペインの幅、閉じていれば 0。
-    fn open_width(&self, side: DockSide) -> Pixels {
+    fn open_width(&self, side: DockSide, window: &Window) -> Pixels {
         if self.layout.open_tool(side).is_some() {
-            self.sizes.get(side)
+            self.sizes
+                .shown(side, window.viewport_size(), window.rem_size())
         } else {
             px(0.)
         }
@@ -850,8 +915,8 @@ impl Workbench {
     ) {
         let side = event.drag(cx).0;
         let opposite = match side {
-            DockSide::Left => self.open_width(DockSide::Right),
-            DockSide::Right => self.open_width(DockSide::Left),
+            DockSide::Left => self.open_width(DockSide::Right, window),
+            DockSide::Right => self.open_width(DockSide::Left, window),
             DockSide::Bottom => px(0.),
         };
         self.sizes.resize_to(
@@ -870,7 +935,7 @@ impl Workbench {
 }
 
 impl Render for Workbench {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // ストリップに挟まれた領域。ペインの大きさはこの領域の端からポインタまでの距離で決まる。
         let dock_area = v_flex()
             .id("dock-area")
@@ -883,11 +948,11 @@ impl Render for Workbench {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .children(self.render_dock(DockSide::Left, cx))
+                    .children(self.render_dock(DockSide::Left, window, cx))
                     .child(self.render_editor())
-                    .children(self.render_dock(DockSide::Right, cx)),
+                    .children(self.render_dock(DockSide::Right, window, cx)),
             )
-            .children(self.render_dock(DockSide::Bottom, cx));
+            .children(self.render_dock(DockSide::Bottom, window, cx));
 
         let body = h_flex()
             .flex_1()
@@ -982,7 +1047,7 @@ mod tests {
 
     use std::path::PathBuf;
 
-    use super::{DockSide, ToolWindow, TrustStore, Workbench};
+    use super::{DockSide, PaneStateStore, Program, ToolWindow, TrustStore, Workbench};
 
     async fn open(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<Workbench>) {
         open_at(cx, PathBuf::from(env!("CARGO_MANIFEST_DIR"))).await
@@ -1004,9 +1069,24 @@ mod tests {
         cx.update(gpui_kit::init);
         // 実際のユーザーデータには触れない。
         cx.update(|cx| TrustStore::init_with_file(None, cx));
+        cx.update(|cx| PaneStateStore::init_with_file(None, cx));
         if trusted {
             cx.update(|cx| TrustStore::trust(root.clone(), cx));
         }
+        open_window(cx, root).await
+    }
+
+    /// 用意の済んだアプリで、`root` のウィンドウをもう 1 つ開く。
+    async fn open_window(
+        cx: &mut TestAppContext,
+        root: PathBuf,
+    ) -> (AnyWindowHandle, Entity<Workbench>) {
+        // 利用者のシェルの設定を読まない。
+        let shell = Program {
+            path: "/bin/sh".into(),
+            arg0: "sh".into(),
+            args: Vec::new(),
+        };
         let (handle, workbench) = cx
             .update(|cx| {
                 gpui_kit::open_window(
@@ -1018,7 +1098,7 @@ mod tests {
                         ..Default::default()
                     },
                     cx,
-                    |window, cx| cx.new(|cx| Workbench::new(root, window, cx)),
+                    |window, cx| cx.new(|cx| Workbench::with_shell(root, shell, window, cx)),
                 )
             })
             .await
@@ -1139,6 +1219,104 @@ mod tests {
         assert_eq!(editor_left, end.x);
         let width = cx.update(|cx| workbench.read(cx).sizes.get(DockSide::Left));
         assert!(width > px(380.), "width {width:?}");
+    }
+
+    fn drag(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        id: impl Into<gpui_kit::ElementId>,
+        by: gpui_kit::Point<gpui_kit::Pixels>,
+    ) {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let start = window.find(id).bounds().center();
+            window.pointer_down(start, MouseButton::Left, cx);
+            window.pointer_move(start + by * 0.5, Some(MouseButton::Left), cx);
+            window.pointer_move(start + by, Some(MouseButton::Left), cx);
+            window.pointer_up(start + by, MouseButton::Left, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    async fn reopening_a_project_restores_its_panes_but_not_those_of_others(
+        cx: &mut TestAppContext,
+    ) {
+        let (first, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (handle, workbench) = open_at(cx, first.path().to_path_buf()).await;
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.within("git").click("toggle", cx);
+            window.within("notifications").click("toggle", cx);
+            let from = button_center(window, ToolWindow::Problems);
+            let to = button_center(window, ToolWindow::Notifications);
+            window.drag(from, to, cx);
+        })
+        .unwrap();
+        drag(cx, handle, "resize-left", point(px(100.), px(0.)));
+        let (layout, sizes) = cx.read(|cx| {
+            let workbench = workbench.read(cx);
+            (workbench.layout.clone(), workbench.sizes.clone())
+        });
+        assert!(sizes.get(DockSide::Left) > px(380.));
+        cx.update_window(handle, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+
+        let (_, reopened) = open_window(cx, first.path().to_path_buf()).await;
+        cx.read(|cx| {
+            let reopened = reopened.read(cx);
+            assert_eq!(reopened.layout, layout);
+            assert_eq!(reopened.sizes, sizes);
+            assert_eq!(reopened.layout.open_tool(DockSide::Bottom), None);
+            assert_eq!(
+                reopened.layout.tools(DockSide::Right).collect::<Vec<_>>(),
+                [ToolWindow::Problems, ToolWindow::Notifications]
+            );
+        });
+
+        let (_, other) = open_window(cx, other.path().to_path_buf()).await;
+        cx.read(|cx| {
+            let layout = &other.read(cx).layout;
+            assert_eq!(layout.open_tool(DockSide::Right), None);
+            assert_eq!(layout.open_tool(DockSide::Bottom), Some(ToolWindow::Git));
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn an_open_terminal_is_restored_only_in_a_trusted_project(cx: &mut TestAppContext) {
+        // シェルの出力は PTY を読むスレッドから届く。
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let (handle, workbench) = open_at(cx, root.clone()).await;
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.within("terminal").click("toggle", cx);
+        })
+        .unwrap();
+        assert_eq!(terminal_state(cx, handle, &workbench), (true, true));
+        cx.update_window(handle, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+
+        // シェルを起動して開くが、フォーカスは奪わない。
+        let (handle, workbench) = open_window(cx, root.clone()).await;
+        assert_eq!(terminal_state(cx, handle, &workbench), (true, false));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            // シェルのタブが 1 つある。
+            let close = gpui_kit::ElementId::NamedInteger("close-terminal".into(), 0);
+            assert!(window.try_find(close).is_some());
+            window.remove_window();
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update(|cx| TrustStore::revoke(&root, cx));
+        let (handle, workbench) = open_window(cx, root).await;
+        assert_eq!(terminal_state(cx, handle, &workbench), (false, false));
     }
 
     #[gpui_kit::test]
@@ -1504,6 +1682,7 @@ mod tests {
         cx.update(|cx| crate::recent_projects::RecentProjectsStore::init_with_file(None, cx));
         cx.update(|cx| TrustStore::init_with_file(None, cx));
         cx.update(|cx| crate::window_state::WindowStateStore::init_with_file(None, cx));
+        cx.update(|cx| PaneStateStore::init_with_file(None, cx));
         cx.update(crate::windows::init);
         // 信頼の確認ダイアログが開いていると、キーはダイアログが受ける。
         cx.update(|cx| TrustStore::trust(root.clone(), cx));
