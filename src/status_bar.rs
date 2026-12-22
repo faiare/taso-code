@@ -43,10 +43,7 @@ impl StatusBar {
         let activation = cx.observe_window_activation(window, Self::sample_while_active);
         let mut this = Self {
             editor: None,
-            usage: Usage {
-                cpu_percent: None,
-                memory_mb: memory_mb(),
-            },
+            usage: Usage::default(),
             sampling: None,
             _subscriptions: [front_tab, activation],
         };
@@ -142,8 +139,8 @@ fn item(
         .child(label)
 }
 
-/// 出す単位に丸めた使用量。読めないものは `None`。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// 出す単位に丸めた使用量。まだ測っていないものと、読めないものは `None`。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Usage {
     cpu_percent: Option<u32>,
     memory_mb: Option<u64>,
