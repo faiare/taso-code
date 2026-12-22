@@ -31,3 +31,9 @@ To build the macOS app, run `./macos/bundle.sh`. The app is written to `target/r
 Taso stands for "Taso Ain't Slow, Okay?", and yes, the T stands for Taso.
 
 It also means "level" or "layer" in Finnish. In old Japanese, *taso* (誰そ) means "who is it?", which is a fair question to ask of most code, even your own.
+
+## License
+
+Licensed under either the [Apache License 2.0](LICENSE-APACHE) or the [MIT license](LICENSE-MIT), at your option.
+
+Unless you say otherwise, any contribution you submit for inclusion in this project will be dual-licensed as above, without any additional terms.
