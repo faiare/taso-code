@@ -1057,4 +1057,67 @@ mod tests {
             [Path::new("/proj"), Path::new("/proj/a")]
         );
     }
+
+    #[test]
+    fn select_first_and_last_skip_notice_rows() {
+        let mut rows = VisibleRows::new(root());
+        load(&mut rows, 0, &[("a", false), ("b", false)], 3);
+
+        rows.select_last();
+        assert_eq!(rows.selected(), Some(2));
+        rows.select_first();
+        assert_eq!(rows.selected(), Some(0));
+    }
+
+    #[test]
+    fn select_by_prefix_searches_downwards_wraps_and_ignores_case() {
+        let mut rows = VisibleRows::new(root());
+        // proj, Alpha, alps, beta, お知らせ（一覧は名前順に並ぶ）
+        let entries = [("Alpha", false), ("alps", false), ("beta", false)];
+        load(&mut rows, 0, &entries, 1);
+
+        rows.select_by_prefix("AL", 0);
+        assert_eq!(rows.selected(), Some(1));
+        rows.select_by_prefix("al", 2);
+        assert_eq!(rows.selected(), Some(2));
+        rows.select_by_prefix("al", 3);
+        assert_eq!(rows.selected(), Some(1));
+        rows.select_by_prefix("be", 0);
+        assert_eq!(rows.selected(), Some(3));
+        // 範囲を超えた開始位置でも、先頭から探す。
+        rows.select_by_prefix("p", 99);
+        assert_eq!(rows.selected(), Some(0));
+        // 見つからなければ、選択はそのまま。お知らせの行は名前で選べない。
+        for prefix in ["zzz", "ほか"] {
+            rows.select_by_prefix(prefix, 0);
+            assert_eq!(rows.selected(), Some(0), "{prefix}");
+        }
+    }
+
+    #[test]
+    fn collapse_all_leaves_the_root_open_and_moves_the_selection_up() {
+        let mut rows = VisibleRows::new(root());
+        load(&mut rows, 0, &[("a", true), ("b", true), ("c", false)], 0);
+        load(&mut rows, 2, &[("y", false)], 0);
+        load(&mut rows, 1, &[("x", true)], 0);
+        load(&mut rows, 2, &[("deep", false)], 0);
+        // a/x/deep を選んでおく。
+        rows.select(3);
+
+        rows.collapse_all();
+
+        assert_eq!(
+            outline(&rows),
+            [
+                (0, "proj".into()),
+                (1, "a".into()),
+                (1, "b".into()),
+                (1, "c".into())
+            ]
+        );
+        assert_eq!(state(&rows, 0), DirState::Expanded);
+        assert_eq!(state(&rows, 1), DirState::Collapsed);
+        assert_eq!(state(&rows, 2), DirState::Collapsed);
+        assert_eq!(rows.selected(), Some(1));
+    }
 }

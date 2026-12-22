@@ -1070,4 +1070,314 @@ mod tests {
 
         assert_eq!(entries(cx, &tree), ["alpha"]);
     }
+
+    // ---- 見せる・名前で選ぶ・右クリックとファイルの操作 ----
+
+    /// 条件が満たされるまで、短い間隔で確かめる（ディスクの操作はバックグラウンドで行う）。
+    fn wait_for(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        mut done: impl FnMut(&mut TestAppContext) -> bool,
+    ) {
+        cx.executor().allow_parking();
+        for _ in 0..200 {
+            cx.run_until_parked();
+            render(cx, handle);
+            if done(cx) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("condition was not met");
+    }
+
+    fn selected_path(cx: &TestAppContext, tree: &Entity<FileTree>) -> Option<PathBuf> {
+        cx.read(|cx| tree.read(cx).selected_path().map(Path::to_path_buf))
+    }
+
+    /// 開いた直後の、描き終えたツリー。
+    async fn open_loaded(
+        cx: &mut TestAppContext,
+        root: &Path,
+    ) -> (AnyWindowHandle, Entity<FileTree>) {
+        let (handle, tree) = open(cx, root).await;
+        cx.run_until_parked();
+        render(cx, handle);
+        (handle, tree)
+    }
+
+    fn right_click(cx: &mut TestAppContext, handle: AnyWindowHandle, path: &Path) {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.right_click(row_id(path), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        render(cx, handle);
+    }
+
+    /// 開いているメニューの、`label` の項目の ID。
+    fn menu_item(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        label: &str,
+    ) -> Option<ElementId> {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            (0..40_usize).map(ElementId::from).find(|id| {
+                window
+                    .try_find(id.clone())
+                    .is_some_and(|item| item.label() == Some(label))
+            })
+        })
+        .unwrap()
+    }
+
+    /// `path` の行を右クリックして、メニューの `label` を選ぶ。
+    fn choose(cx: &mut TestAppContext, handle: AnyWindowHandle, path: &Path, label: &str) {
+        right_click(cx, handle, path);
+        let item = menu_item(cx, handle, label).unwrap_or_else(|| panic!("no item {label}"));
+        click(cx, handle, item);
+    }
+
+    fn enter_name(cx: &mut TestAppContext, handle: AnyWindowHandle, name: &str) {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.input(name, cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        render(cx, handle);
+    }
+
+    fn has_dialog(cx: &mut TestAppContext, handle: AnyWindowHandle) -> bool {
+        use gpui_kit::component::WindowExt as _;
+        cx.update_window(handle, |_, window, cx| window.has_active_dialog(cx))
+            .unwrap()
+    }
+
+    /// ツリーが出したイベントを、文字にして集める。
+    fn record_events(
+        cx: &mut TestAppContext,
+        tree: &Entity<FileTree>,
+    ) -> Rc<RefCell<Vec<(&'static str, PathBuf)>>> {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let sink = events.clone();
+        cx.update(|cx| {
+            cx.subscribe(tree, move |_, event: &FileTreeEvent, _| {
+                sink.borrow_mut().push(match event {
+                    FileTreeEvent::Open(path) => ("open", path.clone()),
+                    FileTreeEvent::Renamed { from, to } => {
+                        assert_eq!(from.parent(), to.parent());
+                        ("renamed", to.clone())
+                    }
+                    FileTreeEvent::Removed(path) => ("removed", path.clone()),
+                    FileTreeEvent::OpenTerminal(path) => ("terminal", path.clone()),
+                    FileTreeEvent::Compare(_) => ("compare", PathBuf::new()),
+                });
+            })
+            .detach();
+        });
+        events
+    }
+
+    #[gpui_kit::test]
+    async fn reveal_opens_closed_directories_and_selects_the_path(cx: &mut TestAppContext) {
+        let dir = project();
+        fs::create_dir(dir.path().join("alpha/nested")).unwrap();
+        let target = dir.path().join("alpha/nested/leaf.txt");
+        fs::write(&target, "").unwrap();
+        let (handle, tree) = open_loaded(cx, dir.path()).await;
+
+        cx.update(|cx| tree.update(cx, |tree, cx| tree.reveal(target.clone(), cx)));
+        cx.run_until_parked();
+        render(cx, handle);
+
+        assert_eq!(selected_path(cx, &tree), Some(target));
+        assert_eq!(
+            entries(cx, &tree),
+            ["alpha", "nested", "leaf.txt", "inner.txt", "beta.txt"]
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn reveal_does_nothing_for_a_missing_path_or_one_outside_the_root(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = project();
+        let (_handle, tree) = open_loaded(cx, dir.path()).await;
+
+        for path in [
+            PathBuf::from("/elsewhere/a.txt"),
+            dir.path().join("missing"),
+        ] {
+            cx.update(|cx| tree.update(cx, |tree, cx| tree.reveal(path.clone(), cx)));
+            cx.run_until_parked();
+
+            assert_eq!(selected(cx, &tree), None, "{path:?}");
+            assert_eq!(entries(cx, &tree), ["alpha", "beta.txt"], "{path:?}");
+            cx.read(|cx| assert!(tree.read(cx).revealing.is_none(), "{path:?}"));
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn typing_selects_the_row_whose_name_starts_with_the_text(cx: &mut TestAppContext) {
+        let dir = project();
+        fs::write(dir.path().join("bingo.txt"), "").unwrap();
+        let (handle, tree) = open_loaded(cx, dir.path()).await;
+        click(cx, handle, row_id(&dir.path().join("alpha")));
+
+        press(cx, handle, "b");
+        assert_eq!(selected_path(cx, &tree), Some(dir.path().join("beta.txt")));
+        // 続けて打つと、いまの行も含めて絞り込む。
+        press(cx, handle, "i");
+        assert_eq!(selected_path(cx, &tree), Some(dir.path().join("bingo.txt")));
+    }
+
+    #[gpui_kit::test]
+    async fn right_clicking_a_row_selects_it_and_shows_its_menu(cx: &mut TestAppContext) {
+        let dir = project();
+        let (handle, tree) = open_loaded(cx, dir.path()).await;
+
+        right_click(cx, handle, &dir.path().join("beta.txt"));
+
+        assert_eq!(selected_path(cx, &tree), Some(dir.path().join("beta.txt")));
+        for label in ["開く", "新しいファイル…", "名前を変更…", "ゴミ箱に移す…"]
+        {
+            assert!(menu_item(cx, handle, label).is_some(), "{label}");
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn the_menu_of_the_root_offers_nothing_that_would_move_it(cx: &mut TestAppContext) {
+        let dir = project();
+        let (handle, _tree) = open_loaded(cx, dir.path()).await;
+
+        right_click(cx, handle, dir.path());
+
+        assert!(menu_item(cx, handle, "新しいファイル…").is_some());
+        for label in ["開く", "切り取り", "複製", "名前を変更…", "ゴミ箱に移す…"]
+        {
+            assert!(menu_item(cx, handle, label).is_none(), "{label}");
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn a_new_file_from_the_menu_is_created_selected_and_opened(cx: &mut TestAppContext) {
+        let dir = project();
+        let (handle, tree) = open_loaded(cx, dir.path()).await;
+        let events = record_events(cx, &tree);
+        let created = dir.path().join("alpha/sub/new.txt");
+
+        choose(cx, handle, &dir.path().join("alpha"), "新しいファイル…");
+        enter_name(cx, handle, "sub/new.txt");
+        wait_for(cx, handle, |cx| {
+            selected_path(cx, &tree).as_ref() == Some(&created)
+        });
+
+        assert!(created.is_file());
+        assert!(!has_dialog(cx, handle));
+        assert!(entries(cx, &tree).contains(&"new.txt".to_owned()));
+        assert_eq!(*events.borrow(), [("open", created)]);
+    }
+
+    #[gpui_kit::test]
+    async fn renaming_from_the_menu_keeps_the_extension_and_reports_it(cx: &mut TestAppContext) {
+        let dir = project();
+        let (handle, tree) = open_loaded(cx, dir.path()).await;
+        let events = record_events(cx, &tree);
+        let from = dir.path().join("beta.txt");
+        let to = dir.path().join("gamma.txt");
+
+        choose(cx, handle, &from, "名前を変更…");
+        // 拡張子の前までが選ばれているので、打つと名前だけが入れ替わる。
+        enter_name(cx, handle, "gamma");
+        wait_for(cx, handle, |cx| {
+            selected_path(cx, &tree).as_ref() == Some(&to)
+        });
+
+        assert!(to.is_file());
+        assert!(!from.exists());
+        assert_eq!(entries(cx, &tree), ["alpha", "gamma.txt"]);
+        assert_eq!(*events.borrow(), [("renamed", to)]);
+    }
+
+    #[gpui_kit::test]
+    async fn an_existing_name_keeps_the_dialog_open_and_changes_nothing(cx: &mut TestAppContext) {
+        let dir = project();
+        fs::write(dir.path().join("beta.txt"), "beta").unwrap();
+        let (handle, tree) = open_loaded(cx, dir.path()).await;
+        let events = record_events(cx, &tree);
+
+        choose(cx, handle, &dir.path().join("beta.txt"), "新しいファイル…");
+        enter_name(cx, handle, "beta.txt");
+
+        assert!(has_dialog(cx, handle));
+        assert_eq!(
+            fs::read_to_string(dir.path().join("beta.txt")).unwrap(),
+            "beta"
+        );
+        assert!(events.borrow().is_empty());
+    }
+
+    #[gpui_kit::test]
+    async fn copy_and_paste_puts_a_copy_in_the_selected_directory(cx: &mut TestAppContext) {
+        let dir = project();
+        let (handle, tree) = open_loaded(cx, dir.path()).await;
+        let copy = dir.path().join("alpha/beta.txt");
+
+        choose(cx, handle, &dir.path().join("beta.txt"), "コピー");
+        choose(cx, handle, &dir.path().join("alpha"), "貼り付け");
+        wait_for(cx, handle, |cx| {
+            selected_path(cx, &tree).as_ref() == Some(&copy)
+        });
+
+        assert!(copy.is_file());
+        assert!(dir.path().join("beta.txt").is_file());
+    }
+
+    #[gpui_kit::test]
+    async fn cut_and_paste_moves_the_file(cx: &mut TestAppContext) {
+        let dir = project();
+        let (handle, tree) = open_loaded(cx, dir.path()).await;
+        let from = dir.path().join("beta.txt");
+        let to = dir.path().join("alpha/beta.txt");
+
+        choose(cx, handle, &from, "切り取り");
+        choose(cx, handle, &dir.path().join("alpha"), "貼り付け");
+        wait_for(cx, handle, |cx| {
+            selected_path(cx, &tree).as_ref() == Some(&to)
+        });
+
+        assert!(to.is_file());
+        assert!(!from.exists());
+    }
+
+    const PASTE_KEY: &str = if cfg!(target_os = "macos") {
+        "cmd-v"
+    } else {
+        "ctrl-v"
+    };
+
+    #[gpui_kit::test]
+    async fn a_failed_move_leaves_the_clipboard_on_the_cut_file(cx: &mut TestAppContext) {
+        let dir = project();
+        fs::write(dir.path().join("beta.txt"), "cut me").unwrap();
+        fs::write(dir.path().join("alpha/beta.txt"), "other").unwrap();
+        fs::create_dir(dir.path().join("gamma")).unwrap();
+        let (handle, tree) = open_loaded(cx, dir.path()).await;
+
+        choose(cx, handle, &dir.path().join("beta.txt"), "切り取り");
+        // 同じ名前があるので、移せない。
+        choose(cx, handle, &dir.path().join("alpha"), "貼り付け");
+        // 失敗の通知が行に重なるので、ここからはメニューを使わない。
+        let gamma = dir.path().join("gamma");
+        cx.update(|cx| tree.update(cx, |tree, cx| tree.reveal(gamma.clone(), cx)));
+        press(cx, handle, PASTE_KEY);
+        let pasted = gamma.join("beta.txt");
+        wait_for(cx, handle, |_| pasted.exists());
+
+        assert_eq!(fs::read_to_string(pasted).unwrap(), "cut me");
+    }
 }

@@ -201,3 +201,139 @@ fn ancestors(path: &str) -> impl Iterator<Item = &str> {
 fn parent(path: &str) -> Option<&str> {
     path.rsplit_once('/').map(|(dir, _)| dir)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Stage, TreeStatus};
+    use crate::git::status::parse_status;
+
+    /// `status --porcelain=v1 -z` の記録を並べたものから作る。
+    fn tree(records: &[&str]) -> TreeStatus {
+        let output = records.join("\0") + "\0";
+        TreeStatus::new(&parse_status(&output))
+    }
+
+    fn stage(tree: &TreeStatus, path: &str) -> Option<Stage> {
+        tree.get(path).map(super::PathStatus::stage)
+    }
+
+    #[test]
+    fn each_record_becomes_the_stage_of_its_file() {
+        let tree = tree(&[
+            "M  staged",
+            "MM partial",
+            " M unstaged",
+            "?? untracked",
+            "UU conflict",
+            "!! ignored",
+        ]);
+
+        for (path, expected) in [
+            ("staged", Stage::Staged),
+            ("partial", Stage::Partial),
+            ("unstaged", Stage::Unstaged),
+            ("untracked", Stage::Untracked),
+            ("conflict", Stage::Conflicted),
+            ("ignored", Stage::Ignored),
+        ] {
+            assert_eq!(stage(&tree, path), Some(expected), "{path}");
+        }
+        assert_eq!(stage(&tree, "clean"), None);
+    }
+
+    #[test]
+    fn a_file_added_and_then_edited_stays_an_addition() {
+        let status = tree(&["AM a.rs"]).get("a.rs").unwrap();
+
+        assert_eq!(status.stage(), Stage::Partial);
+        assert_eq!(status.badge(), "A ◐");
+        assert_eq!(status.description(), "追加・一部だけステージ済み");
+    }
+
+    #[test]
+    fn badges_and_descriptions_name_the_kind_only_where_it_adds_information() {
+        for (record, badge, description) in [
+            ("M  f", "M ●", "変更・ステージ済み"),
+            (" D f", "D ○", "削除・未ステージ"),
+            ("R  f\0old", "R ●", "名前の変更・ステージ済み"),
+            ("?? f", "?", "追跡していません"),
+            ("UU f", "!", "競合しています"),
+            ("!! f", "", "無視しています"),
+        ] {
+            let status = tree(&[record]).get("f").unwrap();
+
+            assert_eq!(status.badge(), badge, "{record:?}");
+            assert_eq!(status.description(), description, "{record:?}");
+        }
+    }
+
+    #[test]
+    fn a_directory_combines_the_stages_inside_it() {
+        for (records, expected) in [
+            (&["M  d/a", "A  d/b"][..], Stage::Staged),
+            (&[" M d/a", " D d/b"][..], Stage::Unstaged),
+            (&["?? d/a", "?? d/b"][..], Stage::Untracked),
+            (&["?? d/a", " M d/b"][..], Stage::Unstaged),
+            (&["M  d/a", " M d/b"][..], Stage::Partial),
+            (&["M  d/a", "?? d/b"][..], Stage::Partial),
+            (&["UU d/a", "M  d/b", "?? d/c"][..], Stage::Conflicted),
+        ] {
+            let status = tree(records).get("d").unwrap();
+
+            assert_eq!(status.stage(), expected, "{records:?}");
+            // ディレクトリには変更の種類がない。
+            assert_eq!(status.badge(), expected.mark(), "{records:?}");
+            assert_eq!(status.description(), expected.label(), "{records:?}");
+        }
+    }
+
+    #[test]
+    fn every_ancestor_carries_the_status_but_not_siblings() {
+        let tree = tree(&[" M a/b/c.rs"]);
+
+        assert_eq!(stage(&tree, "a"), Some(Stage::Unstaged));
+        assert_eq!(stage(&tree, "a/b"), Some(Stage::Unstaged));
+        assert_eq!(stage(&tree, "a/other"), None);
+        assert_eq!(stage(&tree, "a/b/c"), None);
+    }
+
+    #[test]
+    fn everything_inside_an_ignored_directory_is_ignored() {
+        let tree = tree(&["!! target/"]);
+
+        for path in ["target", "target/debug", "target/debug/app"] {
+            assert!(tree.is_ignored(path), "{path}");
+        }
+        assert!(!tree.is_ignored("targets"));
+        assert!(!tree.is_ignored("src/target"));
+    }
+
+    #[test]
+    fn everything_inside_a_nested_repository_is_untracked() {
+        let tree = tree(&["?? vendor/lib/"]);
+
+        for path in ["vendor", "vendor/lib", "vendor/lib/src/a.rs"] {
+            assert_eq!(stage(&tree, path), Some(Stage::Untracked), "{path}");
+        }
+        assert_eq!(stage(&tree, "vendor/other"), None);
+    }
+
+    #[test]
+    fn japanese_names_match_in_composed_and_decomposed_forms() {
+        // 「が」の合成した形と、分解した形。
+        let (composed, decomposed) = ("\u{304c}", "\u{304b}\u{3099}");
+        for (listed, asked) in [(composed, decomposed), (decomposed, composed)] {
+            let tree = tree(&[
+                &format!(" M {listed}/{listed}.txt"),
+                &format!("!! {listed}.log"),
+            ]);
+
+            assert_eq!(stage(&tree, asked), Some(Stage::Unstaged));
+            assert_eq!(
+                stage(&tree, &format!("{asked}/{asked}.txt")),
+                Some(Stage::Unstaged)
+            );
+            assert!(tree.is_ignored(&format!("{asked}.log")));
+        }
+    }
+}

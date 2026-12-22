@@ -295,4 +295,30 @@ mod tests {
             Some("feature/x をマージしました")
         );
     }
+
+    #[test]
+    fn file_operations_read_the_path_literally_and_after_the_separator() {
+        // オプションにも、パターンにも見える名前。
+        let path = "-*[a]?".to_owned();
+        for (operation, command) in [
+            (Operation::Stage { path: path.clone() }, &["add"][..]),
+            (
+                Operation::Unstage {
+                    paths: vec![path.clone(), ":(top)".into()],
+                },
+                &["reset", "--quiet"][..],
+            ),
+            (
+                Operation::Discard { path: path.clone() },
+                &["restore", "--worktree"][..],
+            ),
+        ] {
+            let args = operation.args();
+            let separator = args.iter().position(|arg| arg == "--").unwrap();
+
+            assert_eq!(args[0], "--literal-pathspecs", "{args:?}");
+            assert_eq!(args[1..separator], *command, "{args:?}");
+            assert_eq!(args[separator + 1], path, "{args:?}");
+        }
+    }
 }

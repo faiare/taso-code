@@ -142,6 +142,14 @@ impl FileTree {
         match operation {
             FileOperation::Rename { from, to } => {
                 self.reload_around(from, cx);
+                // 切り取ったものを移し終えたら、次の貼り付けは移した先からのコピーにする。
+                let moved_cut = cx
+                    .read_from_clipboard()
+                    .and_then(|item| clipped(&item))
+                    .is_some_and(|clipped| clipped.cut && clipped.paths == [from.clone()]);
+                if moved_cut {
+                    cx.write_to_clipboard(clip(to, false));
+                }
                 cx.emit(FileTreeEvent::Renamed {
                     from: from.clone(),
                     to: to.clone(),
@@ -197,8 +205,11 @@ impl FileTree {
                 checkbox: None,
             },
             move |name, _, window, cx| {
-                let path = file_ops::check_name(&dir, name, true, None)?;
-                this.update(cx, |_, cx| Self::perform(operation(path), window, cx))
+                let operation = operation(file_ops::check_name(&dir, name, true, None)?);
+                if name.ends_with('/') && matches!(operation, FileOperation::CreateFile(_)) {
+                    return Err("ファイルの名前は「/」で終われません".into());
+                }
+                this.update(cx, |_, cx| Self::perform(operation, window, cx))
                     .ok();
                 Ok(())
             },
@@ -283,8 +294,6 @@ impl FileTree {
             if !cut {
                 Self::perform(FileOperation::CopyInto { from, into }, window, cx);
             } else if let Some(to) = moved_path(&from, &into) {
-                // 移した後にもう一度貼り付けたら、移した先からコピーする。
-                cx.write_to_clipboard(clip(&to, false));
                 Self::perform(FileOperation::Rename { from, to }, window, cx);
             }
         }

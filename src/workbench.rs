@@ -1705,4 +1705,91 @@ mod tests {
         });
         assert!(welcome_open.unwrap());
     }
+
+    // ---- ファイルツリーの Git の状態と、開いているファイルの表示 ----
+
+    fn tree_row_id(path: &std::path::Path) -> gpui_kit::ElementId {
+        gpui_kit::ElementId::Name(path.to_string_lossy().into_owned().into())
+    }
+
+    /// `path` の行の、読み上げ用の名前と選択の有無が `done` を満たすまで待つ。
+    fn wait_for_row(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        path: &std::path::Path,
+        done: impl Fn(&str, Option<bool>) -> bool,
+    ) {
+        cx.executor().allow_parking();
+        for _ in 0..200 {
+            cx.run_until_parked();
+            let found = cx
+                .update_window(handle, |_, window, cx| {
+                    window.render_frame(cx);
+                    window
+                        .try_find(tree_row_id(path))
+                        .is_some_and(|row| done(row.label().unwrap_or_default(), row.selected()))
+                })
+                .unwrap();
+            if found {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("row {path:?} did not reach the expected state");
+    }
+
+    #[gpui_kit::test]
+    async fn the_tree_shows_git_status_until_trust_is_revoked(cx: &mut TestAppContext) {
+        let repo = crate::git::test_repo::init();
+        let readme = repo.path().join("README.md");
+        std::fs::write(&readme, "changed\n").unwrap();
+        let (handle, _workbench) = open_at(cx, repo.path().to_path_buf()).await;
+
+        wait_for_row(cx, handle, &readme, |label, _| {
+            label == "README.md、変更・未ステージ"
+        });
+
+        cx.update_window(handle, |_, window, cx| {
+            window.dispatch_action(Box::new(crate::windows::RevokeTrust), cx);
+        })
+        .unwrap();
+
+        wait_for_row(cx, handle, &readme, |label, _| label == "README.md");
+    }
+
+    #[gpui_kit::test]
+    async fn select_open_file_reveals_the_front_file_in_the_tree(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let path = dir.path().join("sub/deep.txt");
+        std::fs::write(&path, "x").unwrap();
+        let (handle, workbench) = open_at(cx, dir.path().to_path_buf()).await;
+        cx.update_window(handle, |_, window, cx| {
+            let editor = workbench.read(cx).editor.clone();
+            editor.update(cx, |editor, cx| editor.open(path.clone(), window, cx));
+        })
+        .unwrap();
+        cx.executor().allow_parking();
+        for _ in 0..200 {
+            cx.run_until_parked();
+            if cx.read(|cx| workbench.read(cx).editor.read(cx).active_path().is_some()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // ツリーを閉じていても、開いて見せる。
+        cx.update(|cx| {
+            workbench.update(cx, |workbench, _| {
+                workbench.layout.toggle(ToolWindow::Project);
+            });
+        });
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.dispatch_action(Box::new(crate::windows::SelectOpenFile), cx);
+        })
+        .unwrap();
+
+        wait_for_row(cx, handle, &path, |_, selected| selected == Some(true));
+    }
 }

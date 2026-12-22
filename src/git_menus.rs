@@ -434,8 +434,15 @@ pub fn file_items(
     }
     if matches!(progress, Stage::Staged | Stage::Partial) {
         let mut paths = vec![path.to_owned()];
-        // 名前の変更は、元のパスの削除も一緒に取り消す。
-        paths.extend(staged.and_then(|file| file.old_path()).map(str::to_owned));
+        // 名前の変更は、元のパスの削除も一緒に取り消す。ディレクトリなら、中のファイルの分も。
+        let inside = format!("{path}/");
+        paths.extend(
+            changes
+                .staged()
+                .iter()
+                .filter(|file| file.path() == path || file.path().starts_with(&inside))
+                .filter_map(|file| file.old_path().map(str::to_owned)),
+        );
         menu = menu.item(target.run("アンステージ", Operation::Unstage { paths }));
     }
     if matches!(progress, Stage::Unstaged | Stage::Partial) {

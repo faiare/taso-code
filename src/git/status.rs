@@ -199,4 +199,28 @@ mod tests {
             assert_eq!(entries(changes.unstaged()), [], "{output:?}");
         }
     }
+
+    #[test]
+    fn ignored_paths_are_listed_as_git_wrote_them() {
+        let changes = parse_status("!! target/\0!! a.log\0 M b.rs\0");
+
+        assert_eq!(changes.ignored(), ["target/", "a.log"]);
+    }
+
+    #[test]
+    fn a_path_finds_its_staged_and_unstaged_changes_in_either_unicode_form() {
+        // 「が」は合成した形で出力され、分解した形で尋ねられる（macOS のディレクトリの一覧）。
+        let changes = parse_status("MD \u{304c}.txt\0?? new\0");
+        let path = "\u{304b}\u{3099}.txt";
+        let kind = |file: Option<&ChangedFile>| file.map(ChangedFile::kind);
+
+        assert_eq!(kind(changes.staged_file(path)), Some(ChangeKind::Modified));
+        assert_eq!(kind(changes.unstaged_file(path)), Some(ChangeKind::Deleted));
+        assert_eq!(kind(changes.staged_file("new")), None);
+        assert_eq!(
+            kind(changes.unstaged_file("new")),
+            Some(ChangeKind::Untracked)
+        );
+        assert_eq!(kind(changes.unstaged_file("missing")), None);
+    }
 }

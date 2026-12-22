@@ -293,8 +293,9 @@ mod tests {
     use gpui_kit::{AppContext as _, Entity, TestAppContext};
 
     use super::{GitEvent, GitState, failure_title};
+    use crate::file_watcher::FileChanges;
     use crate::git::test_repo::{commit, init};
-    use crate::git::{Head, Operation, Repository};
+    use crate::git::{Head, Operation, Repository, Stage};
 
     fn open(cx: &mut TestAppContext, dir: &std::path::Path) -> Entity<GitState> {
         let repository = Repository::discover(dir).unwrap();
@@ -379,5 +380,42 @@ mod tests {
     #[test]
     fn failure_titles_read_naturally() {
         assert_eq!(failure_title(&Operation::Pull), "プルできませんでした");
+    }
+
+    /// `files_changed` を呼び、読み直しを始めたかを返して、終わらせる。
+    fn change(cx: &mut TestAppContext, state: &Entity<GitState>, path: &std::path::Path) -> bool {
+        let changes = FileChanges::of([path.to_path_buf()]);
+        let reading = state.update(cx, |state, cx| {
+            state.files_changed(&changes, cx);
+            state.is_loading()
+        });
+        cx.run_until_parked();
+        reading
+    }
+
+    #[gpui_kit::test]
+    fn changed_files_update_the_status_but_ignored_ones_read_nothing(cx: &mut TestAppContext) {
+        let dir = init();
+        std::fs::write(dir.path().join(".gitignore"), "*.log\n").unwrap();
+        std::fs::write(dir.path().join("a.log"), "").unwrap();
+        let state = open(cx, dir.path());
+        let stage_of = |cx: &mut TestAppContext, path: &str| {
+            cx.read(|cx| {
+                let status = state.read(cx).loaded().tree_status().get(path);
+                status.map(crate::git::PathStatus::stage)
+            })
+        };
+        assert_eq!(stage_of(cx, "README.md"), None);
+
+        assert!(!change(cx, &state, &dir.path().join("a.log")));
+
+        std::fs::write(dir.path().join("README.md"), "changed\n").unwrap();
+        assert!(change(cx, &state, &dir.path().join("README.md")));
+        assert_eq!(stage_of(cx, "README.md"), Some(Stage::Unstaged));
+
+        crate::git::test_repo::git(dir.path(), &["add", "README.md"]);
+        assert!(change(cx, &state, &dir.path().join(".git/index")));
+        assert_eq!(stage_of(cx, "README.md"), Some(Stage::Staged));
+        cx.read(|cx| assert_eq!(state.read(cx).loaded().snapshot().commits().len(), 1));
     }
 }

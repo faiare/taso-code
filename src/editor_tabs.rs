@@ -1290,4 +1290,102 @@ mod tests {
         );
         assert_eq!(unsaved(cx, &tabs), 0);
     }
+
+    // ---- ファイルツリーでの名前の変更と削除 ----
+
+    fn open_paths(cx: &TestAppContext, tabs: &Entity<EditorTabs>) -> Vec<PathBuf> {
+        cx.read(|cx| {
+            let tabs = tabs.read(cx);
+            tabs.editors().map(|(path, _)| path.to_path_buf()).collect()
+        })
+    }
+
+    fn active_path(cx: &TestAppContext, tabs: &Entity<EditorTabs>) -> Option<PathBuf> {
+        cx.read(|cx| tabs.read(cx).active_path().map(Path::to_path_buf))
+    }
+
+    /// `dir/a.txt`・`dir/b.txt`・`keep.txt` をこの順に開く。
+    async fn three_files(
+        cx: &mut TestAppContext,
+    ) -> (tempfile::TempDir, AnyWindowHandle, Entity<EditorTabs>) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("dir")).unwrap();
+        let (handle, tabs) = setup(cx).await;
+        for (count, name) in ["dir/a.txt", "dir/b.txt", "keep.txt"].iter().enumerate() {
+            let path = dir.path().join(name);
+            fs::write(&path, "x").unwrap();
+            open_file(cx, handle, &tabs, &path, count + 1);
+        }
+        (dir, handle, tabs)
+    }
+
+    #[gpui_kit::test]
+    async fn the_active_path_is_that_of_the_front_file(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.txt");
+        fs::write(&path, "hello").unwrap();
+        let (handle, tabs) = setup(cx).await;
+        assert_eq!(active_path(cx, &tabs), None);
+
+        open_file(cx, handle, &tabs, &path, 1);
+
+        assert_eq!(active_path(cx, &tabs), Some(path));
+    }
+
+    #[gpui_kit::test]
+    async fn renaming_a_file_moves_its_tab_to_the_new_path(cx: &mut TestAppContext) {
+        let (dir, _handle, tabs) = three_files(cx).await;
+        let from = dir.path().join("keep.txt");
+        let to = dir.path().join("renamed.rs");
+
+        cx.update(|cx| tabs.update(cx, |tabs, cx| tabs.path_renamed(&from, &to, cx)));
+
+        assert_eq!(active_path(cx, &tabs), Some(to));
+        assert_eq!(active(cx, &tabs).unwrap().0, "renamed.rs");
+        assert_eq!(open_paths(cx, &tabs)[0], dir.path().join("dir/a.txt"));
+    }
+
+    #[gpui_kit::test]
+    async fn renaming_a_directory_moves_the_tabs_inside_it(cx: &mut TestAppContext) {
+        let (dir, _handle, tabs) = three_files(cx).await;
+        let root = dir.path().to_path_buf();
+
+        cx.update(|cx| {
+            tabs.update(cx, |tabs, cx| {
+                tabs.path_renamed(&root.join("dir"), &root.join("moved"), cx);
+            });
+        });
+
+        assert_eq!(
+            open_paths(cx, &tabs),
+            [
+                root.join("moved/a.txt"),
+                root.join("moved/b.txt"),
+                root.join("keep.txt")
+            ]
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn removing_a_directory_closes_its_tabs_but_keeps_unsaved_ones(cx: &mut TestAppContext) {
+        let (dir, handle, tabs) = three_files(cx).await;
+        let root = dir.path().to_path_buf();
+        // `dir/b.txt` を前面に出して、未保存にする。
+        open_file(cx, handle, &tabs, &root.join("dir/b.txt"), 3);
+        type_text(cx, handle, "Y");
+        assert_eq!(unsaved(cx, &tabs), 1);
+
+        cx.update_window(handle, |_, window, cx| {
+            tabs.update(cx, |tabs, cx| {
+                tabs.path_removed(&root.join("dir"), window, cx);
+            });
+        })
+        .unwrap();
+
+        assert_eq!(
+            open_paths(cx, &tabs),
+            [root.join("dir/b.txt"), root.join("keep.txt")]
+        );
+        assert_eq!(unsaved(cx, &tabs), 1);
+    }
 }

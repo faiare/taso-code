@@ -25,3 +25,95 @@ pub fn status_color(stage: Stage, dark: bool) -> Hsla {
     };
     rgb(if dark { on_dark } else { on_light }).into()
 }
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode};
+    use gpui_kit::{Hsla, Rgba, TestAppContext};
+
+    use super::status_color;
+    use crate::git::Stage;
+
+    const STAGES: [Stage; 6] = [
+        Stage::Staged,
+        Stage::Partial,
+        Stage::Unstaged,
+        Stage::Untracked,
+        Stage::Conflicted,
+        Stage::Ignored,
+    ];
+
+    /// `under` の上に `over` を重ねた色。
+    fn blend(under: Rgba, over: Hsla) -> Rgba {
+        let over = Rgba::from(over);
+        let mix = |under: f32, over_channel: f32| under + (over_channel - under) * over.a;
+        Rgba {
+            r: mix(under.r, over.r),
+            g: mix(under.g, over.g),
+            b: mix(under.b, over.b),
+            a: 1.,
+        }
+    }
+
+    /// WCAG の相対輝度。
+    fn luminance(color: Rgba) -> f32 {
+        let linear = |channel: f32| {
+            if channel <= 0.040_45 {
+                channel / 12.92
+            } else {
+                ((channel + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
+    }
+
+    fn contrast(a: Rgba, b: Rgba) -> f32 {
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[gpui_kit::test]
+    fn every_status_color_reaches_wcag_aa_on_every_row_background(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let mut failures = Vec::new();
+        for (mode, dark) in [(ThemeMode::Light, false), (ThemeMode::Dark, true)] {
+            cx.update(|cx| {
+                Theme::change(mode, None, cx);
+                let theme = cx.theme();
+                assert_eq!(theme.is_dark(), dark);
+                let base = blend(Rgba::default(), theme.background);
+                assert!((theme.background.a - 1.).abs() < f32::EPSILON);
+                for (row, background) in [
+                    ("normal", base),
+                    ("hover", blend(base, theme.list_hover)),
+                    ("selected", blend(base, theme.list_active)),
+                ] {
+                    for stage in STAGES {
+                        let ratio =
+                            contrast(blend(background, status_color(stage, dark)), background);
+                        if ratio < 4.5 {
+                            failures.push(format!("{mode:?} {row} {stage:?}: {ratio:.2}"));
+                        }
+                    }
+                }
+            });
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn statuses_are_told_apart_by_color_and_by_mark() {
+        for dark in [false, true] {
+            for (ix, a) in STAGES.iter().enumerate() {
+                for b in &STAGES[ix + 1..] {
+                    assert_ne!(
+                        status_color(*a, dark),
+                        status_color(*b, dark),
+                        "{a:?} {b:?} dark={dark}"
+                    );
+                    assert_ne!(a.mark(), b.mark(), "{a:?} {b:?}");
+                }
+            }
+        }
+    }
+}

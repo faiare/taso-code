@@ -220,12 +220,14 @@ fn copy(from: &Path, to: &Path) -> io::Result<()> {
         std::os::unix::fs::symlink(fs::read_link(from)?, to)
     } else if metadata.is_dir() {
         fs::create_dir(to)?;
-        for entry in fs::read_dir(from)? {
-            let entry = entry?;
-            copy(&entry.path(), &to.join(entry.file_name()))?;
-        }
         // 書き込めないディレクトリもあるので、権限は中身の後に合わせる。
-        fs::set_permissions(to, metadata.permissions())
+        let copied =
+            copy_contents(from, to).and_then(|()| fs::set_permissions(to, metadata.permissions()));
+        if copied.is_err() {
+            // いま作ったばかりのディレクトリなので、途中までのコピーごと消してよい。
+            fs::remove_dir_all(to).ok();
+        }
+        copied
     } else if metadata.is_file() {
         fs::copy(from, to).map(drop)
     } else {
@@ -235,6 +237,14 @@ fn copy(from: &Path, to: &Path) -> io::Result<()> {
             format!("{} は通常のファイルではありません", display_name(from)),
         ))
     }
+}
+
+fn copy_contents(from: &Path, to: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        copy(&entry.path(), &to.join(entry.file_name()))?;
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -261,4 +271,269 @@ fn trash(path: &Path) -> io::Result<()> {
     Err(io::Error::other(
         String::from_utf8_lossy(&output.stderr).trim().to_owned(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::path::{Path, PathBuf};
+
+    use super::{FileOperation, check_name};
+
+    /// ```text
+    /// root
+    ///   dir/
+    ///     sub/
+    ///       deep.txt
+    ///   a.txt
+    /// ```
+    fn project() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("dir/sub")).unwrap();
+        fs::write(dir.path().join("dir/sub/deep.txt"), "deep").unwrap();
+        fs::write(dir.path().join("a.txt"), "a").unwrap();
+        dir
+    }
+
+    fn read(path: &Path) -> String {
+        fs::read_to_string(path).unwrap()
+    }
+
+    fn copy_into(from: PathBuf, into: PathBuf) -> std::io::Result<PathBuf> {
+        FileOperation::CopyInto { from, into }
+            .run()
+            .map(Option::unwrap)
+    }
+
+    fn rename(from: PathBuf, to: PathBuf) -> std::io::Result<Option<PathBuf>> {
+        FileOperation::Rename { from, to }.run()
+    }
+
+    #[test]
+    fn check_name_accepts_a_new_name_and_trims_it() {
+        let dir = project();
+        let root = dir.path();
+
+        for nested in [false, true] {
+            assert_eq!(
+                check_name(root, "  new.txt ", nested, None),
+                Ok(root.join("new.txt"))
+            );
+        }
+        assert_eq!(
+            check_name(root, "x/y/z.txt", true, None),
+            Ok(root.join("x/y/z.txt"))
+        );
+    }
+
+    #[test]
+    fn check_name_refuses_names_that_are_empty_or_point_elsewhere() {
+        let dir = project();
+
+        for nested in [false, true] {
+            for name in [
+                "",
+                "  ",
+                ".",
+                "..",
+                "../a",
+                "/etc/passwd",
+                "a/../../b",
+                "a//b",
+                "./a",
+                "a/.",
+                "a\0b",
+            ] {
+                assert!(
+                    check_name(dir.path(), name, nested, None).is_err(),
+                    "{name:?} nested={nested}"
+                );
+            }
+        }
+        // 途中のディレクトリを書けないときは、`/` を使えない。
+        assert!(check_name(dir.path(), "x/y", false, None).is_err());
+    }
+
+    #[test]
+    fn check_name_refuses_existing_entries_including_broken_links() {
+        let dir = project();
+        symlink("nowhere", dir.path().join("broken")).unwrap();
+
+        for name in ["a.txt", "dir", "broken"] {
+            assert!(check_name(dir.path(), name, false, None).is_err(), "{name}");
+        }
+        assert!(check_name(dir.path(), "dir/sub/deep.txt", true, None).is_err());
+        // ほかのファイルの名前には変えられない。
+        let current = dir.path().join("dir");
+        assert!(check_name(dir.path(), "a.txt", false, Some(&current)).is_err());
+    }
+
+    #[test]
+    fn a_rename_may_keep_the_name_or_change_only_its_case() {
+        let dir = project();
+        let current = dir.path().join("a.txt");
+
+        assert_eq!(
+            check_name(dir.path(), "a.txt", false, Some(&current)),
+            Ok(current.clone())
+        );
+        let upper = check_name(dir.path(), "A.TXT", false, Some(&current)).unwrap();
+        rename(current, upper).unwrap();
+
+        let names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(names.iter().any(|name| name == "A.TXT"), "{names:?}");
+        assert!(!names.iter().any(|name| name == "a.txt"), "{names:?}");
+    }
+
+    #[test]
+    fn creating_makes_parent_directories_and_never_overwrites() {
+        let dir = project();
+        let file = dir.path().join("x/y/new.txt");
+        let folder = dir.path().join("p/q");
+
+        assert_eq!(
+            FileOperation::CreateFile(file.clone()).run().unwrap(),
+            Some(file.clone())
+        );
+        assert_eq!(
+            FileOperation::CreateDirectory(folder.clone())
+                .run()
+                .unwrap(),
+            Some(folder.clone())
+        );
+
+        assert_eq!(read(&file), "");
+        assert!(folder.is_dir());
+        let existing = dir.path().join("a.txt");
+        assert!(FileOperation::CreateFile(existing.clone()).run().is_err());
+        assert!(FileOperation::CreateDirectory(folder).run().is_err());
+        assert_eq!(read(&existing), "a");
+    }
+
+    #[test]
+    fn renaming_moves_but_never_replaces_an_entry() {
+        let dir = project();
+        let a = dir.path().join("a.txt");
+        fs::write(dir.path().join("b.txt"), "b").unwrap();
+        fs::create_dir(dir.path().join("empty")).unwrap();
+        symlink("nowhere", dir.path().join("broken")).unwrap();
+
+        for target in ["b.txt", "broken"] {
+            assert!(
+                rename(a.clone(), dir.path().join(target)).is_err(),
+                "{target}"
+            );
+        }
+        // `rename(2)` なら、空のディレクトリを置き換えてしまう。
+        assert!(rename(dir.path().join("dir"), dir.path().join("empty")).is_err());
+        assert_eq!(read(&a), "a");
+        assert_eq!(read(&dir.path().join("b.txt")), "b");
+
+        let moved = dir.path().join("dir/moved.txt");
+        assert_eq!(
+            rename(a.clone(), moved.clone()).unwrap(),
+            Some(moved.clone())
+        );
+        assert!(!a.exists());
+        assert_eq!(read(&moved), "a");
+    }
+
+    #[test]
+    fn a_broken_link_can_be_renamed() {
+        let dir = project();
+        let from = dir.path().join("broken");
+        let to = dir.path().join("renamed");
+        symlink("nowhere", &from).unwrap();
+
+        rename(from.clone(), to.clone()).unwrap();
+
+        assert!(fs::symlink_metadata(&from).is_err());
+        assert_eq!(fs::read_link(&to).unwrap(), Path::new("nowhere"));
+    }
+
+    #[test]
+    fn a_directory_cannot_be_moved_or_copied_into_itself() {
+        let dir = project();
+        let source = dir.path().join("dir");
+        symlink("dir/sub", dir.path().join("shortcut")).unwrap();
+
+        for into in [
+            source.clone(),
+            source.join("sub"),
+            dir.path().join("shortcut"),
+        ] {
+            assert!(copy_into(source.clone(), into.clone()).is_err(), "{into:?}");
+            assert!(
+                rename(source.clone(), into.join("dir")).is_err(),
+                "{into:?}"
+            );
+        }
+        assert_eq!(fs::read_dir(source.join("sub")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn copies_get_numbered_names_that_keep_the_extension_of_files() {
+        let dir = project();
+        let root = dir.path().to_path_buf();
+        fs::create_dir(root.join("v1.0")).unwrap();
+        fs::write(root.join(".env"), "").unwrap();
+
+        for (source, expected) in [
+            ("a.txt", "a copy.txt"),
+            ("a.txt", "a copy 2.txt"),
+            ("a.txt", "a copy 3.txt"),
+            ("v1.0", "v1.0 copy"),
+            (".env", ".env copy"),
+        ] {
+            let copy = copy_into(root.join(source), root.clone()).unwrap();
+            assert_eq!(copy, root.join(expected));
+        }
+        // 同じ名前がなければ、そのまま。
+        let copy = copy_into(root.join("a.txt"), root.join("dir")).unwrap();
+        assert_eq!(copy, root.join("dir/a.txt"));
+        assert_eq!(read(&copy), "a");
+    }
+
+    #[test]
+    fn copying_a_directory_copies_its_tree_and_keeps_links_as_links() {
+        let dir = project();
+        let source = dir.path().join("dir");
+        symlink("sub/deep.txt", source.join("link")).unwrap();
+        symlink("..", source.join("cycle")).unwrap();
+
+        let copy = copy_into(source.clone(), dir.path().to_path_buf()).unwrap();
+
+        assert_eq!(read(&copy.join("sub/deep.txt")), "deep");
+        assert_eq!(
+            fs::read_link(copy.join("link")).unwrap(),
+            Path::new("sub/deep.txt")
+        );
+        assert_eq!(fs::read_link(copy.join("cycle")).unwrap(), Path::new(".."));
+        // 元はそのまま残る。
+        assert_eq!(read(&source.join("sub/deep.txt")), "deep");
+    }
+
+    #[test]
+    fn a_directory_copy_that_fails_midway_leaves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("a");
+        let into = dir.path().join("into");
+        fs::create_dir_all(from.join("inner")).unwrap();
+        fs::create_dir(&into).unwrap();
+        // ソケットは通常のファイルではないので、コピーできない。
+        let _socket = std::os::unix::net::UnixListener::bind(from.join("inner/s")).unwrap();
+
+        let result = FileOperation::CopyInto {
+            from,
+            into: into.clone(),
+        }
+        .run();
+
+        assert!(result.is_err());
+        assert_eq!(fs::read_dir(&into).unwrap().count(), 0);
+    }
 }
