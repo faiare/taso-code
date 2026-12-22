@@ -1,6 +1,7 @@
 //! コミットしていない変更。`git status` の出力から読む。
 
 use super::log::{ChangeKind, ChangedFile};
+use super::tree_status::compose;
 
 /// コミットしていない変更。同じファイルが両方に入ることもある。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -22,11 +23,26 @@ impl WorkingChanges {
         &self.unstaged
     }
 
+    /// `path` のステージ済みの変更。
+    pub fn staged_file(&self, path: &str) -> Option<&ChangedFile> {
+        find(&self.staged, path)
+    }
+
+    /// `path` のステージしていない変更。
+    pub fn unstaged_file(&self, path: &str) -> Option<&ChangedFile> {
+        find(&self.unstaged, path)
+    }
+
     /// 無視しているパス。リポジトリの最上位からの相対パスで、ディレクトリなら `/` で終わる。
     /// 無視しているディレクトリの中身は出ない。
     pub fn ignored(&self) -> &[String] {
         &self.ignored
     }
+}
+
+fn find<'a>(files: &'a [ChangedFile], path: &str) -> Option<&'a ChangedFile> {
+    let path = compose(path);
+    files.iter().find(|file| compose(file.path()) == path)
 }
 
 /// `status --porcelain=v1 -z` の出力を読む。

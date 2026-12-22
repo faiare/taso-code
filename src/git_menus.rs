@@ -7,7 +7,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::{App, ClipboardItem, Context, Entity, Window};
 
-use crate::git::{Operation, Ref, RefKind, ResetMode, Snapshot};
+use crate::git::{Comparison, Operation, Ref, RefKind, ResetMode, Revisions, Snapshot, Stage};
 use crate::git_dialogs;
 use crate::git_state::GitState;
 
@@ -385,6 +385,83 @@ pub fn commit_menu(
                 move |menu, _, _| ref_actions(menu, &target, &r, loaded.snapshot()),
             );
         }
+    }
+    menu
+}
+
+/// ファイルツリーの右クリックメニューに足す、`path`（リポジトリの最上位からの相対パス）の操作。
+/// 変更がなければ何も足さない。`compare` は、選んだ比較を開く。
+pub fn file_items(
+    menu: PopupMenu,
+    state: &Entity<GitState>,
+    path: &str,
+    is_dir: bool,
+    compare: impl Fn(Comparison, &mut App) + Clone + 'static,
+    cx: &App,
+) -> PopupMenu {
+    let target = Target::new(state, cx);
+    let loaded = state.read(cx).loaded().clone();
+    let Some(status) = loaded.tree_status().get(path) else {
+        return menu;
+    };
+    let progress = status.stage();
+    if progress == Stage::Ignored {
+        return menu;
+    }
+    let changes = loaded.snapshot().changes();
+    let (staged, unstaged) = (changes.staged_file(path), changes.unstaged_file(path));
+    let mut menu = menu;
+    for (label, revisions, file) in [
+        ("作業ツリーの変更を比較", Revisions::Unstaged, unstaged),
+        ("ステージ済みの変更を比較", Revisions::Staged, staged),
+    ] {
+        if let Some(file) = file {
+            let comparison = Comparison::new(revisions, file.clone());
+            let compare = compare.clone();
+            menu = menu.item(
+                PopupMenuItem::new(label).on_click(move |_, _, cx| compare(comparison.clone(), cx)),
+            );
+        }
+    }
+    if progress != Stage::Staged {
+        let label = if progress == Stage::Conflicted {
+            "解決済みとしてステージ"
+        } else {
+            "ステージ"
+        };
+        let path = path.to_owned();
+        menu = menu.item(target.run(label, Operation::Stage { path }));
+    }
+    if matches!(progress, Stage::Staged | Stage::Partial) {
+        let mut paths = vec![path.to_owned()];
+        // 名前の変更は、元のパスの削除も一緒に取り消す。
+        paths.extend(staged.and_then(|file| file.old_path()).map(str::to_owned));
+        menu = menu.item(target.run("アンステージ", Operation::Unstage { paths }));
+    }
+    if matches!(progress, Stage::Unstaged | Stage::Partial) {
+        let path = path.to_owned();
+        menu = menu.item(
+            target
+                .open("変更を破棄…", move |state, window, cx| {
+                    git_dialogs::confirm(
+                        state,
+                        format!("「{path}」の変更を破棄しますか？"),
+                        "ステージしていない変更は失われ、元に戻せません。ステージ済みの変更と、\
+                         追跡していないファイルは残ります。",
+                        "破棄",
+                        Operation::Discard { path: path.clone() },
+                        window,
+                        cx,
+                    );
+                })
+                .danger(),
+        );
+    }
+    if progress == Stage::Untracked {
+        let path = path.to_owned();
+        menu = menu.item(target.open(".gitignore に追加", move |state, _, cx| {
+            state.update(cx, |state, cx| state.ignore(path.clone(), is_dir, cx));
+        }));
     }
     menu
 }

@@ -17,13 +17,13 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::resizable::{HandleEdge, resize_handle};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Placement, Selectable as _, Sizable as _, StyledExt as _, TitleBar,
-    WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, Placement, Selectable as _, Sizable as _,
+    StyledExt as _, TitleBar, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
     AnyElement, App, AppContext as _, Axis, Context, DragMoveEvent, Empty, Entity, FocusHandle,
-    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
+    Focusable as _, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
     prelude::FluentBuilder as _, px,
 };
 
@@ -41,7 +41,7 @@ use crate::terminal::Program;
 use crate::terminal_tabs::{TerminalTabs, TerminalTabsEvent};
 use crate::trust::TrustStore;
 use crate::unsaved_dialog;
-use crate::windows::{CloseProject, CloseWindow, RevokeTrust, ToggleTerminal};
+use crate::windows::{CloseProject, CloseWindow, RevokeTrust, SelectOpenFile, ToggleTerminal};
 use dock_sizes::DockSizes;
 use layout::{DockSide, ToolWindowLayout};
 use tool_window::ToolWindow;
@@ -121,15 +121,7 @@ impl Workbench {
         });
         let file_tree = cx.new(|cx| FileTree::new(root.clone(), cx));
         let editor = cx.new(EditorTabs::new);
-        let open_file = cx.subscribe_in(
-            &file_tree,
-            window,
-            |this, _, event: &FileTreeEvent, window, cx| match event {
-                FileTreeEvent::Open(path) => this
-                    .editor
-                    .update(cx, |editor, cx| editor.open(path.clone(), window, cx)),
-            },
-        );
+        let open_file = cx.subscribe_in(&file_tree, window, Self::file_tree_event);
         let editor_events = cx.subscribe(&editor, |this, _, event: &EditorTabsEvent, cx| {
             // 保存すると、コミットしていない変更が変わる。
             if let (EditorTabsEvent::Saved(_), GitIntegration::Repository { state, .. }) =
@@ -146,6 +138,9 @@ impl Workbench {
                 }
                 EditorTabsEvent::Saved(editor) => servers.saved(editor),
                 EditorTabsEvent::Closed(editor) => servers.close_document(editor),
+                EditorTabsEvent::Renamed { path, editor } => {
+                    servers.rename_document(path.clone(), editor, cx);
+                }
             });
         });
         // 見張るだけならプロジェクトの中身を実行しないので、制限モードでも使う。
@@ -195,6 +190,93 @@ impl Workbench {
                 file_changes,
             ],
         }
+    }
+
+    fn file_tree_event(
+        &mut self,
+        _: &Entity<FileTree>,
+        event: &FileTreeEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            FileTreeEvent::Open(path) => self
+                .editor
+                .update(cx, |editor, cx| editor.open(path.clone(), window, cx)),
+            FileTreeEvent::Renamed { from, to } => self
+                .editor
+                .update(cx, |editor, cx| editor.path_renamed(from, to, cx)),
+            FileTreeEvent::Removed(path) => self
+                .editor
+                .update(cx, |editor, cx| editor.path_removed(path, window, cx)),
+            FileTreeEvent::OpenTerminal(dir) => {
+                if !self.layout.is_open(ToolWindow::Terminal) {
+                    self.layout.toggle(ToolWindow::Terminal);
+                }
+                self.terminal
+                    .update(cx, |terminal, cx| terminal.new_tab(dir, window, cx));
+                cx.notify();
+            }
+            FileTreeEvent::Compare(comparison) => {
+                if let GitIntegration::Repository { state, .. } = &self.git {
+                    self.editor.update(cx, |editor, cx| {
+                        editor.open_diff(comparison.clone(), state, window, cx);
+                    });
+                }
+            }
+        }
+    }
+
+    /// 前面のタブのファイルを、ファイルツリーで選んで見せる。
+    fn select_open_file(
+        &mut self,
+        _: &SelectOpenFile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self.editor.read(cx).active_path().map(PathBuf::from) else {
+            return;
+        };
+        if !self.layout.is_open(ToolWindow::Project) {
+            self.layout.toggle(ToolWindow::Project);
+        }
+        self.file_tree.update(cx, |tree, cx| tree.reveal(path, cx));
+        self.file_tree.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    /// ツールウィンドウの見出しの右に並べるボタン。
+    fn render_tool_actions(&self, tool: ToolWindow, cx: &Context<Self>) -> Option<AnyElement> {
+        if tool != ToolWindow::Project {
+            return None;
+        }
+        let no_file = self.editor.read(cx).active_path().is_none();
+        Some(
+            h_flex()
+                .gap_1()
+                .child(
+                    Button::new("select-open-file")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::LocateFixed)
+                        .tooltip("開いているファイルをツリーで表示")
+                        .disabled(no_file)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.select_open_file(&SelectOpenFile, window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("collapse-all")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::ChevronsDownUp)
+                        .tooltip("すべて折りたたむ")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.file_tree.update(cx, FileTree::collapse_all);
+                        })),
+                )
+                .into_any_element(),
+        )
     }
 
     fn files_changed(
@@ -666,7 +748,9 @@ impl Workbench {
                         .px_3()
                         .text_sm()
                         .font_semibold()
-                        .child(tool.title()),
+                        .justify_between()
+                        .child(tool.title())
+                        .children(self.render_tool_actions(tool, cx)),
                 )
                 .child(
                     div()
@@ -844,6 +928,7 @@ impl Render for Workbench {
             .text_color(cx.theme().foreground)
             .on_action(cx.listener(Self::revoke_trust))
             .on_action(cx.listener(Self::toggle_terminal))
+            .on_action(cx.listener(Self::select_open_file))
             .child(self.render_title_bar(cx))
             .children(self.render_restricted_banner(cx))
             .child(body)

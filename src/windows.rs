@@ -44,7 +44,9 @@ actions!(
         RevokeTrust,
         /// ターミナルを開いてフォーカスを移す。フォーカスがターミナルにあれば閉じる。
         /// プロジェクトのウィンドウが受ける。
-        ToggleTerminal
+        ToggleTerminal,
+        /// 前面のタブのファイルを、ファイルツリーで選んで見せる。プロジェクトのウィンドウが受ける。
+        SelectOpenFile
     ]
 );
 
@@ -92,6 +94,7 @@ pub fn init(cx: &mut App) {
         // プロジェクトのウィンドウでは、前面のタブを閉じる。タブがなければウィンドウを閉じる。
         KeyBinding::new(close, CloseTab, Some(workbench::CONTEXT)),
         // JetBrains 系 IDE と同じキー。
+        KeyBinding::new("alt-f1", SelectOpenFile, Some(workbench::CONTEXT)),
         KeyBinding::new("alt-f12", ToggleTerminal, Some(workbench::CONTEXT)),
         KeyBinding::new(quit, Quit, None),
     ]);
@@ -107,7 +110,10 @@ pub fn init(cx: &mut App) {
             MenuItem::separator(),
             MenuItem::action("このプロジェクトの信頼を取り消す", RevokeTrust),
         ]),
-        Menu::new("表示").items([MenuItem::action("ターミナル", ToggleTerminal)]),
+        Menu::new("表示").items([
+            MenuItem::action("開いているファイルをツリーで表示", SelectOpenFile),
+            MenuItem::action("ターミナル", ToggleTerminal),
+        ]),
     ]);
 
     // Dock などから終了したときも、閉じていくウィンドウに反応しない。

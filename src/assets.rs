@@ -28,6 +28,9 @@ gpui_kit::assets::icon_assets!(
         FileType,
         FileVideoCamera,
         ShieldAlert,
+        // プロジェクトのツールウィンドウ。
+        ChevronsDownUp,
+        LocateFixed,
     ]
 );
 

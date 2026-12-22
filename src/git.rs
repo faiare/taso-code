@@ -16,7 +16,7 @@ mod tree_status;
 
 use std::ffi::OsStr;
 use std::fmt;
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -358,6 +358,30 @@ impl Repository {
         self.run(operation.args())
     }
 
+    /// `path`（最上位からの相対パス）を無視するよう、最上位の `.gitignore` に書き足す。
+    pub fn ignore(&self, path: &str, is_dir: bool) -> Result<()> {
+        let pattern = ignore_pattern(path, is_dir)
+            .ok_or_else(|| GitError::new("改行を含む名前は .gitignore に書けません"))?;
+        let file = self.workdir.join(".gitignore");
+        let failed = |error: std::io::Error| GitError::new(error.to_string());
+        let current = match std::fs::read(&file) {
+            Ok(current) => current,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(failed(error)),
+        };
+        // 最後の行が改行で終わっていなければ、その行につながらないようにする。
+        let separator = match current.last() {
+            None | Some(b'\n') => "",
+            Some(_) => "\n",
+        };
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&file)
+            .and_then(|mut file| file.write_all(format!("{separator}{pattern}\n").as_bytes()))
+            .map_err(failed)
+    }
+
     /// `git` を実行して標準出力を返す。失敗したら標準エラーの文をエラーにする。
     fn run<I, S>(&self, args: I) -> Result<String>
     where
@@ -375,6 +399,25 @@ impl Repository {
     {
         self.run(args).ok()
     }
+}
+
+/// `path` だけに一致する `.gitignore` の行。書けない名前なら `None`。
+fn ignore_pattern(path: &str, is_dir: bool) -> Option<String> {
+    if path.contains(['\n', '\r']) {
+        return None;
+    }
+    let mut pattern = String::from("/");
+    for character in path.chars() {
+        // 末尾の空白は読み飛ばされ、ほかはパターンとして読まれる。
+        if matches!(character, '*' | '?' | '[' | '\\' | ' ') {
+            pattern.push('\\');
+        }
+        pattern.push(character);
+    }
+    if is_dir {
+        pattern.push('/');
+    }
+    Some(pattern)
 }
 
 /// `.git` の中の `path` が変わったときに読み直すべき範囲。オブジェクトやロックのように、

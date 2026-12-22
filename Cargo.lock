@@ -4045,6 +4045,7 @@ dependencies = [
  "libghostty-vt",
  "lsp-types",
  "notify",
+ "objc2-foundation 0.3.2",
  "rustix",
  "serde",
  "serde_json",

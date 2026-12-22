@@ -4,30 +4,36 @@
 //! 描くのは画面に入っている行だけなので、`node_modules` のような巨大なディレクトリを
 //! 開いても、読み込み・描画・メモリが開いた分にしか比例しない。
 
+mod actions;
 mod file_icon;
 mod listing;
+mod menu;
 mod rows;
 mod status_color;
 
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::list::ListItem;
+use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex};
 use gpui_kit::{
-    App, AppContext as _, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render, Role,
-    ScrollStrategy, SharedString, StatefulInteractiveElement, Styled as _, Subscription,
-    UniformListScrollHandle, Window, actions, div, prelude::FluentBuilder as _, px, uniform_list,
+    App, AppContext as _, Context, ElementId, Entity, EventEmitter, ExternalPaths, FocusHandle,
+    Focusable, InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent, MouseButton,
+    MouseDownEvent, ParentElement as _, Render, Role, ScrollStrategy, SharedString,
+    StatefulInteractiveElement, Styled as _, Subscription, UniformListScrollHandle, Window,
+    actions, div, prelude::FluentBuilder as _, px, uniform_list,
 };
 
 use crate::file_watcher::FileChanges;
-use crate::git::PathStatus;
+use crate::git::{Comparison, PathStatus};
 use crate::git_state::GitState;
+use actions::{Copy, CopyPath, Cut, Duplicate, MoveToTrash, NewFile, Paste, Rename};
 use file_icon::{directory_icon, file_icon};
 use listing::read_listing;
 use rows::{DirState, Row, RowKind, VisibleRows};
@@ -40,7 +46,9 @@ actions!(
         SelectNext,
         ExpandOrDescend,
         CollapseOrAscend,
-        ToggleSelected
+        ToggleSelected,
+        SelectFirst,
+        SelectLast
     ]
 );
 
@@ -49,8 +57,20 @@ const CONTEXT: &str = "FileTree";
 /// 1 つのディレクトリの直下から読むエントリの上限。超えた分は件数だけを出す。
 const ENTRY_LIMIT: usize = 5_000;
 
+/// 名前を続けて打っているとみなす間隔。
+const TYPE_AHEAD: Duration = Duration::from_secs(1);
+
 /// 1 段深くなるごとの字下げ。
 const INDENT: f32 = 14.;
+
+/// macOS では `mac`、ほかの OS では `other` のキー。
+fn secondary(mac: &'static str, other: &'static str) -> &'static str {
+    if cfg!(target_os = "macos") {
+        mac
+    } else {
+        other
+    }
+}
 
 pub fn init(cx: &mut App) {
     cx.bind_keys([
@@ -59,20 +79,54 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("right", ExpandOrDescend, Some(CONTEXT)),
         KeyBinding::new("left", CollapseOrAscend, Some(CONTEXT)),
         KeyBinding::new("enter", ToggleSelected, Some(CONTEXT)),
+        KeyBinding::new("home", SelectFirst, Some(CONTEXT)),
+        KeyBinding::new("end", SelectLast, Some(CONTEXT)),
+        // JetBrains 系 IDE と同じキー。
+        KeyBinding::new("shift-f6", Rename, Some(CONTEXT)),
+        KeyBinding::new("f2", Rename, Some(CONTEXT)),
+        KeyBinding::new("delete", MoveToTrash, Some(CONTEXT)),
     ]);
+    cx.bind_keys([
+        KeyBinding::new(secondary("cmd-n", "ctrl-n"), NewFile, Some(CONTEXT)),
+        KeyBinding::new(secondary("cmd-x", "ctrl-x"), Cut, Some(CONTEXT)),
+        KeyBinding::new(secondary("cmd-c", "ctrl-c"), Copy, Some(CONTEXT)),
+        KeyBinding::new(secondary("cmd-v", "ctrl-v"), Paste, Some(CONTEXT)),
+        KeyBinding::new(secondary("cmd-d", "ctrl-d"), Duplicate, Some(CONTEXT)),
+        KeyBinding::new(
+            secondary("cmd-shift-c", "ctrl-shift-c"),
+            CopyPath,
+            Some(CONTEXT),
+        ),
+    ]);
+    if cfg!(target_os = "macos") {
+        cx.bind_keys([KeyBinding::new("cmd-backspace", MoveToTrash, Some(CONTEXT))]);
+    }
 }
 
-/// ファイルの行をクリックするか、選んで Enter を押したときに出す。
 pub enum FileTreeEvent {
+    /// ファイルの行をクリックしたか、選んで Enter を押したか、ファイルを作った。
     Open(PathBuf),
+    /// 名前を変えたか、移した。ディレクトリなら、中のファイルのパスも変わっている。
+    Renamed { from: PathBuf, to: PathBuf },
+    /// ゴミ箱に移した。
+    Removed(PathBuf),
+    /// ディレクトリをターミナルで開く。
+    OpenTerminal(PathBuf),
+    /// ファイルの新旧の比較を開く。
+    Compare(Comparison),
 }
 
 impl EventEmitter<FileTreeEvent> for FileTree {}
 
 pub struct FileTree {
+    root: PathBuf,
     rows: VisibleRows,
     /// 読んでいるディレクトリ。値は、読んでいる間にもう一度読むよう頼まれたか。
     loading: HashMap<PathBuf, bool>,
+    /// 読み終わったら選んで見せるパス。途中のディレクトリは順に開く。
+    revealing: Option<PathBuf>,
+    /// 続けて打った文字と、最後に打った時刻。名前で行を選ぶ。
+    typed: (String, Instant),
     /// 信頼した Git のリポジトリでだけ持つ。行に状態を出す。
     git: Option<GitLink>,
     focus_handle: FocusHandle,
@@ -85,13 +139,49 @@ struct GitLink {
 }
 
 impl FileTree {
+    /// 行をドラッグできるようにし、ドロップされたものをその行のディレクトリに入れる。
+    fn draggable(
+        item: ListItem,
+        row: &Row,
+        name: SharedString,
+        cx: &mut Context<Self>,
+    ) -> ListItem {
+        let Some(path) = row.path().map(Path::to_path_buf) else {
+            return item;
+        };
+        let into = if row.dir_state().is_some() {
+            Some(path.clone())
+        } else {
+            path.parent().map(Path::to_path_buf)
+        };
+        // ルートは動かせない。
+        let item = item.when(row.depth() > 0, |item| {
+            item.on_drag(DraggedEntry { path, name }, |dragged, _, _, cx| {
+                cx.new(|_| dragged.clone())
+            })
+        });
+        let Some(into) = into else { return item };
+        let external_into = into.clone();
+        item.drag_over::<DraggedEntry>(|style, _, _, cx| style.bg(cx.theme().drop_target))
+            .drag_over::<ExternalPaths>(|style, _, _, cx| style.bg(cx.theme().drop_target))
+            .on_drop(cx.listener(move |_, dragged: &DraggedEntry, window, cx| {
+                Self::drop_entry(&dragged.path, &into, window, cx);
+            }))
+            .on_drop(cx.listener(move |_, paths: &ExternalPaths, window, cx| {
+                Self::drop_external(paths, &external_into, window, cx);
+            }))
+    }
+
     /// `root` を展開した状態で始める。
     pub fn new(root: PathBuf, cx: &mut Context<Self>) -> Self {
-        let mut rows = VisibleRows::new(root);
+        let mut rows = VisibleRows::new(root.clone());
         let root_dir = rows.expand(0);
         let mut this = Self {
+            root,
             rows,
             loading: HashMap::new(),
+            revealing: None,
+            typed: (String::new(), Instant::now()),
             git: None,
             focus_handle: cx.focus_handle(),
             scroll_handle: UniformListScrollHandle::default(),
@@ -142,6 +232,7 @@ impl FileTree {
                 if again {
                     this.load(Some(dir), cx);
                 }
+                this.continue_revealing(cx);
             })
             .ok();
         })
@@ -165,6 +256,93 @@ impl FileTree {
         for dir in dirs {
             self.load(Some(dir), cx);
         }
+    }
+
+    /// `path` を行に出し、選んで見せる。途中のディレクトリは開く。プロジェクトの外なら何もしない。
+    pub fn reveal(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.revealing = path.starts_with(&self.root).then_some(path);
+        self.continue_revealing(cx);
+    }
+
+    /// 読み込みを待たずに進める所まで進む。
+    fn continue_revealing(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.revealing.clone() else {
+            return;
+        };
+        if let Some(ix) = self.rows.position(&target) {
+            self.revealing = None;
+            self.rows.select(ix);
+            self.reveal_selected(cx);
+            return;
+        }
+        // 行に出ている、最も近い親から開いていく。
+        let Some((ix, dir)) = target
+            .ancestors()
+            .skip(1)
+            .find_map(|dir| Some((self.rows.position(dir)?, dir)))
+        else {
+            self.revealing = None;
+            return;
+        };
+        if self.rows.row(ix).and_then(Row::dir_state) == Some(DirState::Collapsed) {
+            let dir = self.rows.expand(ix);
+            self.load(dir, cx);
+            cx.notify();
+        } else if !self.loading.contains_key(dir) {
+            // 読み終えたのに見つからない（消えたか、上限を超えて出していない）。
+            self.revealing = None;
+        }
+    }
+
+    /// `path` が現れる（消える）ディレクトリを読み直す。
+    fn reload_around(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let open = self.open_dirs(|dir| path.starts_with(dir) && dir != path);
+        // 最も深いもの。その下のディレクトリが新しくできたのなら、これの一覧に現れる。
+        self.load(open.into_iter().next_back(), cx);
+    }
+
+    /// ルートの直下だけが見える状態にする。
+    pub fn collapse_all(&mut self, cx: &mut Context<Self>) {
+        self.revealing = None;
+        self.rows.collapse_all();
+        self.reveal_selected(cx);
+    }
+
+    /// 文字のキーで、打った名前で始まる行を選ぶ。
+    fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        let modifiers = keystroke.modifiers;
+        if modifiers.platform || modifiers.control || modifiers.alt || modifiers.function {
+            return;
+        }
+        let Some(text) = keystroke
+            .key_char
+            .as_ref()
+            .filter(|text| !text.is_empty() && !text.contains(char::is_control))
+        else {
+            return;
+        };
+        let now = Instant::now();
+        if now.duration_since(self.typed.1) > TYPE_AHEAD {
+            self.typed.0.clear();
+        }
+        // 続けて打っている間は、いまの行も候補に残す。打ち始めは次の行から探す。
+        let from = self
+            .rows
+            .selected()
+            .map_or(0, |ix| if self.typed.0.is_empty() { ix + 1 } else { ix });
+        self.typed.0.push_str(text);
+        self.typed.1 = now;
+        self.rows.select_by_prefix(&self.typed.0, from);
+        self.reveal_selected(cx);
+        cx.stop_propagation();
+    }
+
+    /// 右クリックした行を選び、フォーカスを受け取る。メニューは選んでいる行に効く。
+    fn right_click(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_handle.focus(window, cx);
+        self.rows.select(ix);
+        cx.notify();
     }
 
     /// 開いているディレクトリをすべて読み直す。
@@ -208,6 +386,16 @@ impl FileTree {
 
     fn select_next(&mut self, _: &SelectNext, _: &mut Window, cx: &mut Context<Self>) {
         self.rows.select_next();
+        self.reveal_selected(cx);
+    }
+
+    fn select_first(&mut self, _: &SelectFirst, _: &mut Window, cx: &mut Context<Self>) {
+        self.rows.select_first();
+        self.reveal_selected(cx);
+    }
+
+    fn select_last(&mut self, _: &SelectLast, _: &mut Window, cx: &mut Context<Self>) {
+        self.rows.select_last();
         self.reveal_selected(cx);
     }
 
@@ -317,11 +505,18 @@ impl FileTree {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .child(label),
+                            .child(label.clone()),
                     )
                     .children(badge),
             )
-            .on_click(cx.listener(move |this, _, window, cx| this.click_row(ix, window, cx)));
+            .on_click(cx.listener(move |this, _, window, cx| this.click_row(ix, window, cx)))
+            // メニューは押したときに開くので、それより先に（キャプチャで）選んでおく。
+            .capture_any_mouse_down(cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                if event.button == MouseButton::Right {
+                    this.right_click(ix, window, cx);
+                }
+            }));
+        let item = Self::draggable(item, row, label, cx);
         match expanded {
             Some(expanded) => item.aria_expanded(expanded),
             None => item,
@@ -362,6 +557,28 @@ fn describe(row: &Row) -> (SharedString, Option<bool>, Option<AssetIcon>, Shared
     }
 }
 
+/// ドラッグしている行。ドラッグ中はポインタに付いて名前を描く。
+#[derive(Clone)]
+struct DraggedEntry {
+    path: PathBuf,
+    name: SharedString,
+}
+
+impl Render for DraggedEntry {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().border)
+            .text_sm()
+            .text_color(cx.theme().popover_foreground)
+            .child(self.name.clone())
+    }
+}
+
 impl Focusable for FileTree {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
@@ -381,6 +598,30 @@ impl Render for FileTree {
             .on_action(cx.listener(Self::expand_or_descend))
             .on_action(cx.listener(Self::collapse_or_ascend))
             .on_action(cx.listener(Self::toggle_selected))
+            .on_action(cx.listener(Self::select_first))
+            .on_action(cx.listener(Self::select_last))
+            .on_action(cx.listener(Self::new_file))
+            .on_action(cx.listener(Self::new_directory))
+            .on_action(cx.listener(Self::rename))
+            .on_action(cx.listener(Self::duplicate))
+            .on_action(cx.listener(Self::cut))
+            .on_action(cx.listener(Self::copy))
+            .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(Self::move_to_trash))
+            .on_action(cx.listener(Self::copy_path))
+            .on_action(cx.listener(Self::copy_relative_path))
+            .on_action(cx.listener(Self::reveal_in_file_manager))
+            .on_action(cx.listener(Self::open_with_system))
+            .on_action(cx.listener(Self::open_in_terminal))
+            .on_action(cx.listener(Self::reload_action))
+            .on_action(cx.listener(Self::collapse_all_action))
+            .on_key_down(cx.listener(Self::key_down))
+            // 行のない所を右クリックしたら、ルートのメニューを出す。行の上なら、行が選び直す。
+            .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                if event.button == MouseButton::Right {
+                    this.right_click(0, window, cx);
+                }
+            }))
             .child(
                 uniform_list(
                     "file-tree-rows",
@@ -392,6 +633,10 @@ impl Render for FileTree {
                 .track_scroll(&self.scroll_handle),
             )
             .vertical_scrollbar(&self.scroll_handle)
+            .context_menu({
+                let tree = cx.entity();
+                move |menu, window, cx| menu::build(menu, &tree, window, cx)
+            })
     }
 }
 
@@ -649,8 +894,9 @@ mod tests {
         let sink = opened.clone();
         let subscription = cx.update(|cx| {
             cx.subscribe(tree, move |_, event: &FileTreeEvent, _| {
-                let FileTreeEvent::Open(path) = event;
-                sink.borrow_mut().push(path.clone());
+                if let FileTreeEvent::Open(path) = event {
+                    sink.borrow_mut().push(path.clone());
+                }
             })
         });
         // テストの間、購読を保つ。

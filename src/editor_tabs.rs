@@ -23,6 +23,7 @@ use gpui_kit::{
 
 use crate::diff_view::DiffView;
 use crate::document;
+use crate::file_ops::display_name;
 use crate::file_watcher::FileChanges;
 use crate::git::Comparison;
 use crate::git_state::GitState;
@@ -71,6 +72,11 @@ pub enum EditorTabsEvent {
     },
     Saved(Entity<EditorState>),
     Closed(Entity<EditorState>),
+    /// 開いたまま、ファイルのパスが変わった。
+    Renamed {
+        path: PathBuf,
+        editor: Entity<EditorState>,
+    },
 }
 
 impl EventEmitter<EditorTabsEvent> for EditorTabs {}
@@ -364,6 +370,45 @@ impl EditorTabs {
         })
     }
 
+    /// 前面のタブで編集しているファイル。
+    pub fn active_path(&self) -> Option<&Path> {
+        Some(&self.tabs.active_item()?.file()?.path)
+    }
+
+    /// `from` が `to` に移った。`from` か、その中のファイルのタブを新しいパスに合わせる。
+    pub fn path_renamed(&mut self, from: &Path, to: &Path, cx: &mut Context<Self>) {
+        for file in self.tabs.iter_mut().filter_map(OpenTab::file_mut) {
+            let Ok(relative) = file.path.strip_prefix(from) else {
+                continue;
+            };
+            // 空のパスをつなぐと、末尾に `/` が付いてしまう。
+            file.path = if relative.as_os_str().is_empty() {
+                to.to_path_buf()
+            } else {
+                to.join(relative)
+            };
+            file.name = display_name(&file.path).into();
+            let language = document::language_for(&file.path);
+            file.state
+                .update(cx, |state, cx| state.set_highlighter(language, cx));
+            cx.emit(EditorTabsEvent::Renamed {
+                path: file.path.clone(),
+                editor: file.state.clone(),
+            });
+        }
+        cx.notify();
+    }
+
+    /// `path` がなくなった。そのファイルか、中のファイルのタブを閉じる。未保存の変更がある
+    /// タブは、内容を失わないように残す。
+    pub fn path_removed(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        while let Some(ix) = self.tabs.position(|tab| {
+            !tab.is_dirty() && tab.file().is_some_and(|file| file.path.starts_with(path))
+        }) {
+            self.close(ix, window, cx);
+        }
+    }
+
     /// 開いているファイルが外で変えられていたら読み直す。未保存の変更があるファイルは、
     /// 書き換えずに知らせる。
     pub fn files_changed(
@@ -622,13 +667,6 @@ fn fingerprint(text: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     text.hash(&mut hasher);
     hasher.finish()
-}
-
-fn display_name(path: &Path) -> String {
-    path.file_name().map_or_else(
-        || path.display().to_string(),
-        |name| name.to_string_lossy().into_owned(),
-    )
 }
 
 impl Focusable for EditorTabs {

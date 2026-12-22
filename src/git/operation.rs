@@ -77,6 +77,18 @@ pub enum Operation {
         rev: String,
         mode: ResetMode,
     },
+    /// ファイルか、ディレクトリの中の変更をステージする。競合は解決済みになる。
+    Stage {
+        path: String,
+    },
+    /// ステージを取り消す。変更は作業ツリーに残る。名前の変更なら、元のパスも渡す。
+    Unstage {
+        paths: Vec<String>,
+    },
+    /// 作業ツリーの変更を捨てて、インデックスの中身に戻す。
+    Discard {
+        path: String,
+    },
 }
 
 impl Operation {
@@ -140,6 +152,16 @@ impl Operation {
                 rev,
                 "--",
             ],
+            // パスに含まれる `*` などを、パターンとして読ませない。
+            Self::Stage { path } => vec!["--literal-pathspecs", "add", "--", path],
+            Self::Unstage { paths } => {
+                let mut args = vec!["--literal-pathspecs", "reset", "--quiet", "--"];
+                args.extend(paths.iter().map(String::as_str));
+                args
+            }
+            Self::Discard { path } => {
+                vec!["--literal-pathspecs", "restore", "--worktree", "--", path]
+            }
         };
         args.into_iter().map(str::to_owned).collect()
     }
@@ -169,12 +191,18 @@ impl Operation {
             Self::CherryPick { rev } => format!("{} をチェリーピックしています…", short_rev(rev)),
             Self::Revert { rev } => format!("{} を元に戻しています…", short_rev(rev)),
             Self::Reset { rev, .. } => format!("{} にリセットしています…", short_rev(rev)),
+            Self::Stage { path } => format!("{path} をステージしています…"),
+            Self::Unstage { paths } => {
+                let path = paths.first().map_or("", String::as_str);
+                format!("{path} をアンステージしています…")
+            }
+            Self::Discard { path } => format!("{path} の変更を破棄しています…"),
         }
     }
 
-    /// 成功したときに出す説明。
-    pub fn success_label(&self) -> String {
-        match self {
+    /// 成功したときに出す説明。結果がファイルツリーなどにすぐ現れる操作なら `None`。
+    pub fn success_label(&self) -> Option<String> {
+        let label = match self {
             Self::Checkout { branch } => format!("{branch} をチェックアウトしました"),
             Self::CheckoutRemote { local, .. } => format!("{local} をチェックアウトしました"),
             Self::CheckoutRevision { rev } => {
@@ -193,7 +221,10 @@ impl Operation {
             Self::CherryPick { rev } => format!("{} をチェリーピックしました", short_rev(rev)),
             Self::Revert { rev } => format!("{} を元に戻すコミットを作りました", short_rev(rev)),
             Self::Reset { rev, .. } => format!("{} にリセットしました", short_rev(rev)),
-        }
+            Self::Discard { path } => format!("{path} の変更を破棄しました"),
+            Self::Stage { .. } | Self::Unstage { .. } => return None,
+        };
+        Some(label)
     }
 }
 
@@ -259,6 +290,9 @@ mod tests {
         let op = Operation::Merge {
             rev: "feature/x".into(),
         };
-        assert_eq!(op.success_label(), "feature/x をマージしました");
+        assert_eq!(
+            op.success_label().as_deref(),
+            Some("feature/x をマージしました")
+        );
     }
 }

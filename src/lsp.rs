@@ -228,6 +228,21 @@ impl LanguageServers {
         }
     }
 
+    /// 開いているファイルのパスが変わった。新しいパスの言語のサーバーに見せ直す。
+    pub fn rename_document(
+        &mut self,
+        path: PathBuf,
+        editor: &Entity<EditorState>,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_document(editor);
+        editor.update(cx, |editor, cx| {
+            clear_language_features(editor);
+            cx.notify();
+        });
+        self.open_document(path, editor.clone(), cx);
+    }
+
     /// エディタから補完などの受け口と診断を外す。信頼を取り消したときに呼ぶ。
     pub fn detach_editors(&mut self, cx: &mut Context<Self>) {
         for document in self.documents.drain(..) {

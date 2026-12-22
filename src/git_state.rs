@@ -218,19 +218,44 @@ impl GitState {
                 .await;
             this.update(cx, |this, cx| {
                 this.running = None;
-                cx.emit(match result {
-                    Ok(_) => GitEvent::Succeeded(operation.success_label()),
-                    Err(error) => GitEvent::Failed {
+                match result {
+                    Ok(_) => {
+                        if let Some(label) = operation.success_label() {
+                            cx.emit(GitEvent::Succeeded(label));
+                        }
+                    }
+                    Err(error) => cx.emit(GitEvent::Failed {
                         title: failure_title(&operation),
                         message: error.to_string(),
-                    },
-                });
+                    }),
+                }
                 this.refresh(cx);
             })
             .ok();
         })
         .detach();
         cx.notify();
+    }
+
+    /// `path` を無視するよう、リポジトリの最上位の `.gitignore` に書き足す。
+    pub fn ignore(&mut self, path: String, is_dir: bool, cx: &mut Context<Self>) {
+        let repository = self.repository.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { repository.ignore(&path, is_dir) })
+                .await;
+            this.update(cx, |this, cx| {
+                if let Err(error) = result {
+                    cx.emit(GitEvent::Failed {
+                        title: ".gitignore に書き足せませんでした".to_owned(),
+                        message: error.to_string(),
+                    });
+                }
+                this.reload(Reload::Changes, cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// コミット `oid` の詳細をバックグラウンドで読む。

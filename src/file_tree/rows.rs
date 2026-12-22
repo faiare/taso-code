@@ -154,6 +154,42 @@ impl VisibleRows {
         }
     }
 
+    /// 最初の行（ルート）を選ぶ。
+    pub fn select_first(&mut self) {
+        self.select(0);
+    }
+
+    /// 最後の選べる行を選ぶ。
+    pub fn select_last(&mut self) {
+        self.selected = self.rows.iter().rposition(Row::is_selectable);
+    }
+
+    /// 名前が `prefix` で始まる行を、`from` の行から下へ（末尾まで行ったら先頭から）探して選ぶ。
+    /// 大文字・小文字は区別しない。
+    pub fn select_by_prefix(&mut self, prefix: &str, from: usize) {
+        let prefix = prefix.to_lowercase();
+        let found = (from..self.rows.len())
+            .chain(0..from.min(self.rows.len()))
+            .find(|ix| match &self.rows[*ix].kind {
+                RowKind::Directory { name, .. } | RowKind::File { name, .. } => {
+                    name.to_lowercase().starts_with(&prefix)
+                }
+                RowKind::Omitted { .. } | RowKind::Unreadable { .. } => false,
+            });
+        if found.is_some() {
+            self.selected = found;
+        }
+    }
+
+    /// ルートの直下より深い行をすべて閉じる。
+    pub fn collapse_all(&mut self) {
+        let mut ix = 1;
+        while ix < self.rows.len() {
+            self.collapse(ix);
+            ix += 1;
+        }
+    }
+
     /// `ix` が折りたたんだディレクトリなら読み込み中にし、直下を読むべきパスを返す。
     pub fn expand(&mut self, ix: usize) -> Option<PathBuf> {
         let row = self.rows.get_mut(ix)?;
