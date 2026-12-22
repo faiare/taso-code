@@ -27,6 +27,7 @@ use gpui_kit::{
 
 use crate::diff_view::DiffView;
 use crate::document::{LoadError, SaveOverError};
+use crate::editor_scroll::center_cursor;
 use crate::file_ops::display_name;
 use crate::file_watcher::FileChanges;
 use crate::git::Comparison;
@@ -166,6 +167,8 @@ struct OpenFile {
     auto_save_paused: bool,
     /// 編集が止まるのを待っている自動保存。次の編集で置き換える。
     auto_save: Option<Task<()>>,
+    /// カーソルの行を中央に寄せるために、最初に描かれるのを待っている購読。
+    centering: Option<Subscription>,
     _changes: Subscription,
 }
 
@@ -292,6 +295,7 @@ impl EditorTabs {
             .position(|tab| tab.file().is_some_and(|file| file.state == *state))
     }
 
+    /// `placement` の位置にカーソルを置き、その行を中央に寄せる。
     fn place_cursor(
         &mut self,
         ix: usize,
@@ -299,12 +303,26 @@ impl EditorTabs {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (Some(placement), Some(file)) = (placement, self.file(ix)) else {
+        let Some(placement) = placement else {
             return;
         };
-        file.state.update(cx, |state, cx| {
+        let Some(file) = self.tabs.get_mut(ix).and_then(OpenTab::file_mut) else {
+            return;
+        };
+        let centered = file.state.update(cx, |state, cx| {
             let position = placement(state.text());
             state.set_cursor_position(position, window, cx);
+            center_cursor(state, cx)
+        });
+        // 開いたばかりのエディタは、一度描かれて大きさが決まってから寄せる。
+        file.centering = (!centered).then(|| {
+            cx.observe(&file.state, |this, state, cx| {
+                if state.update(cx, center_cursor)
+                    && let Some(file) = this.file_of(&state)
+                {
+                    file.centering = None;
+                }
+            })
         });
     }
 
@@ -375,6 +393,7 @@ impl EditorTabs {
             disk: Arc::default(),
             auto_save_paused: false,
             auto_save: None,
+            centering: None,
             _changes: changes,
         }
     }
@@ -429,7 +448,10 @@ impl EditorTabs {
                 file.state.update(cx, |state, cx| {
                     let offset = state.text().position_to_offset(&view.cursor);
                     state.set_selected_range(offset..offset, cx);
-                    state.set_scroll_offset(view.scroll_offset(), cx);
+                    // 置き場所の指定があれば、前の位置には戻さず、そこを見せる。
+                    if placement.is_none() {
+                        state.set_scroll_offset(view.scroll_offset(), cx);
+                    }
                 });
                 if let Some(tab) = self.tabs.get_mut(ix) {
                     *tab = OpenTab::File(file);
@@ -1160,6 +1182,7 @@ mod tests {
     use lsp_types::LocationLink;
 
     use super::{AUTO_SAVE_DELAY, EditorTabs, EditorView, SavedTab, SavedTabs};
+    use crate::editor_scroll::tests::assert_centered;
     use crate::file_watcher::FileChanges;
     use crate::git::test_repo::{git, init};
     use crate::git::{Comparison, Repository, Revisions};
@@ -2363,5 +2386,151 @@ mod tests {
         open_file(cx, handle, &tabs, &to);
         wait_front_loaded(cx, handle, &tabs);
         assert_eq!(active(cx, &tabs).unwrap().0, "new-name");
+    }
+
+    // ---- 指定した位置を開いたときのスクロール ----
+
+    /// 1 画面に収まらない、300 行のファイル。
+    fn long_file() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long.txt");
+        fs::write(&path, "line\n".repeat(300)).unwrap();
+        (dir, path)
+    }
+
+    /// 読み込みと描画の後に寄せる処理まで、進めて描く。
+    fn settle(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+        for _ in 0..3 {
+            cx.run_until_parked();
+            render(cx, handle);
+        }
+    }
+
+    /// `path` の `line`（0 始まり）を指定して開き、そのエディタを返す。
+    fn open_at_line(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        tabs: &Entity<EditorTabs>,
+        path: &Path,
+        line: u32,
+    ) -> Entity<EditorState> {
+        cx.update_window(handle, |_, window, cx| {
+            tabs.update(cx, |tabs, cx| {
+                let placement = Box::new(move |_: &Rope| Position::new(line, 0));
+                tabs.open_at(path.to_path_buf(), Some(placement), window, cx);
+            });
+        })
+        .unwrap();
+        wait_until(cx, |cx| {
+            cx.read(|cx| {
+                let tabs = tabs.read(cx);
+                tabs.loading.is_empty()
+                    && tabs.active_path() == Some(path)
+                    && tabs.active_editor().is_some()
+            })
+        });
+        settle(cx, handle);
+        let editor = active_editor(cx, tabs);
+        assert_eq!(cursor_line(cx, &editor), line);
+        editor
+    }
+
+    fn scroll_y(cx: &TestAppContext, editor: &Entity<EditorState>) -> gpui_kit::Pixels {
+        cx.read_entity(editor, |editor, _| editor.scroll_offset().y)
+    }
+
+    /// 利用者がスクロールしたときと同じく、縦の位置を `y` にして描く。
+    fn scroll_to_y(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        editor: &Entity<EditorState>,
+        y: gpui_kit::Pixels,
+    ) {
+        cx.update_entity(editor, |editor, cx| {
+            editor.set_scroll_offset(point(px(0.), y), cx);
+        });
+        settle(cx, handle);
+    }
+
+    #[gpui_kit::test]
+    async fn opening_a_new_file_at_a_line_centers_that_line(cx: &mut TestAppContext) {
+        let (_dir, path) = long_file();
+        let (handle, tabs) = setup(cx).await;
+
+        let editor = open_at_line(cx, handle, &tabs, &path, 150);
+
+        assert_centered(cx, &editor);
+    }
+
+    #[gpui_kit::test]
+    async fn going_to_a_line_of_an_open_file_centers_that_line(cx: &mut TestAppContext) {
+        let (_dir, path) = long_file();
+        let (handle, tabs) = setup(cx).await;
+        open_file(cx, handle, &tabs, &path);
+
+        let editor = open_at_line(cx, handle, &tabs, &path, 150);
+
+        assert_centered(cx, &editor);
+    }
+
+    #[gpui_kit::test]
+    async fn the_requested_line_of_a_restored_tab_wins_over_its_saved_scroll_position(
+        cx: &mut TestAppContext,
+    ) {
+        let (dir, path) = long_file();
+        let front = dir.path().join("front.txt");
+        fs::write(&front, "front").unwrap();
+        let (handle, tabs) = setup(cx).await;
+        let mut wanted = saved(&[&front, &path], Some(&front));
+        wanted.tabs[1].view = EditorView {
+            cursor: Position::new(250, 0),
+            scroll: (0., -4500.),
+        };
+        restore(cx, handle, &tabs, wanted, &[]);
+        wait_front_loaded(cx, handle, &tabs);
+        assert_eq!(open_paths(cx, &tabs), [front]);
+
+        let editor = open_at_line(cx, handle, &tabs, &path, 150);
+
+        assert_centered(cx, &editor);
+    }
+
+    #[gpui_kit::test]
+    async fn going_to_a_line_near_the_top_scrolls_to_the_very_top(cx: &mut TestAppContext) {
+        let (_dir, path) = long_file();
+        let (handle, tabs) = setup(cx).await;
+        open_file(cx, handle, &tabs, &path);
+        let editor = active_editor(cx, &tabs);
+        scroll_to_y(cx, handle, &editor, px(-1800.));
+        assert!(scroll_y(cx, &editor) < px(0.));
+
+        open_at_line(cx, handle, &tabs, &path, 1);
+
+        assert_eq!(scroll_y(cx, &editor), px(0.));
+    }
+
+    /// 部品は末尾より下へもスクロールできるので、最後の行も中央まで寄せられる。
+    #[gpui_kit::test]
+    async fn going_to_the_last_line_centers_it_too(cx: &mut TestAppContext) {
+        let (_dir, path) = long_file();
+        let (handle, tabs) = setup(cx).await;
+
+        let editor = open_at_line(cx, handle, &tabs, &path, 299);
+
+        assert_centered(cx, &editor);
+    }
+
+    #[gpui_kit::test]
+    async fn scrolling_after_opening_at_a_line_is_not_pulled_back_to_the_cursor(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, path) = long_file();
+        let (handle, tabs) = setup(cx).await;
+        let editor = open_at_line(cx, handle, &tabs, &path, 150);
+        assert_centered(cx, &editor);
+
+        scroll_to_y(cx, handle, &editor, px(0.));
+
+        assert_eq!(scroll_y(cx, &editor), px(0.));
     }
 }
