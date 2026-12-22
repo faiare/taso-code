@@ -1,10 +1,11 @@
-//! プロジェクトごとに覚える、ツールウィンドウの配置と開閉、ペインの大きさ。
+//! プロジェクトごとに覚える、ツールウィンドウの配置と開閉、ペインの大きさ（Git のツールウィンドウの中を含む）。
 
 use gpui_kit::{Pixels, px};
 
 use super::dock_sizes::DockSizes;
 use super::layout::{DockSide, ToolWindowLayout};
 use super::tool_window::ToolWindow;
+use crate::git_log::LogPaneSizes;
 use crate::project_states::{ProjectState, ProjectStateStore};
 
 /// アプリ全体で 1 つの、プロジェクトごとのペインの状態。
@@ -14,18 +15,19 @@ pub type PaneStateStore = ProjectStateStore<SavedPanes>;
 pub struct SavedPanes {
     pub layout: ToolWindowLayout,
     pub sizes: DockSizes,
+    pub log_panes: LogPaneSizes,
 }
 
 /// 開いているツールウィンドウに付ける印。
 const OPEN: &str = "open";
 
-/// 欄は「ツールウィンドウ・左の幅・右の幅・下の高さ」。
+/// 欄は「ツールウィンドウ・左の幅・右の幅・下の高さ・Git のブランチの幅・Git の詳細の幅」。
 ///
 /// ツールウィンドウは `名前:辺` か `名前:辺:open` を、アイコンの並び順にカンマで区切る。
 impl ProjectState for SavedPanes {
     const FILE_NAME: &'static str = "pane-states";
     const WHAT: &'static str = "ペインの状態";
-    const FIELDS: usize = 4;
+    const FIELDS: usize = 6;
 
     fn serialize(&self) -> String {
         let tools: Vec<String> = self
@@ -41,16 +43,18 @@ impl ProjectState for SavedPanes {
             })
             .collect();
         format!(
-            "{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}",
             tools.join(","),
             self.sizes.get(DockSide::Left).as_f32(),
             self.sizes.get(DockSide::Right).as_f32(),
             self.sizes.get(DockSide::Bottom).as_f32(),
+            self.log_panes.branches.as_f32(),
+            self.log_panes.details.as_f32(),
         )
     }
 
     fn parse(fields: &[&str]) -> Option<Self> {
-        let &[tools, left, right, bottom] = fields else {
+        let &[tools, left, right, bottom, branches, details] = fields else {
             return None;
         };
         Some(Self {
@@ -61,6 +65,10 @@ impl ProjectState for SavedPanes {
                 parse_size(right)?,
                 parse_size(bottom)?,
             ),
+            log_panes: LogPaneSizes {
+                branches: parse_size(branches)?,
+                details: parse_size(details)?,
+            },
         })
     }
 }
@@ -96,13 +104,17 @@ mod tests {
         let saved = SavedPanes {
             layout,
             sizes: DockSizes::from_saved(px(300.5), px(200.), px(400.)),
+            log_panes: LogPaneSizes {
+                branches: px(150.),
+                details: px(350.5),
+            },
         };
 
         let text = saved.serialize();
         assert_eq!(
             text,
             "project:left:open,notifications:right,problems:right,git:bottom,\
-             terminal:bottom:open\t300.5\t200\t400"
+             terminal:bottom:open\t300.5\t200\t400\t150\t350.5"
         );
         assert_eq!(parse(&text), Some(saved));
     }
@@ -110,7 +122,8 @@ mod tests {
     #[test]
     fn parse_skips_unknown_tools_and_keeps_missing_ones_in_their_default_place() {
         let saved =
-            parse("future:left:open,git:nowhere,project:right:open\t300\t200\t400").unwrap();
+            parse("future:left:open,git:nowhere,project:right:open\t300\t200\t400\t150\t350")
+                .unwrap();
         assert_eq!(
             saved.layout.side_of(ToolWindow::Project),
             Some(DockSide::Right)
@@ -128,9 +141,9 @@ mod tests {
 
     #[test]
     fn parse_rejects_broken_sizes() {
-        assert!(parse("project:left\t300\t200\t400").is_some());
-        assert_eq!(parse("project:left\t0\t200\t400"), None);
-        assert_eq!(parse("project:left\t300\tNaN\t400"), None);
-        assert_eq!(parse("project:left\t300\t200\t"), None);
+        assert!(parse("project:left\t300\t200\t400\t150\t350").is_some());
+        assert_eq!(parse("project:left\t0\t200\t400\t150\t350"), None);
+        assert_eq!(parse("project:left\t300\tNaN\t400\t150\t350"), None);
+        assert_eq!(parse("project:left\t300\t200\t400\t150\t"), None);
     }
 }

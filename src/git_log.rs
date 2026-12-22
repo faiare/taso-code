@@ -19,14 +19,16 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
-use gpui_kit::component::resizable::{h_resizable, resizable_panel};
+use gpui_kit::component::resizable::{
+    ResizablePanel, ResizableState, h_resizable, resizable_panel,
+};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tree::{TreeEntry, TreeEvent, TreeState, tree};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClickEvent, Context, ElementId, Entity, EventEmitter,
     FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyBinding, MouseButton,
-    ParentElement as _, Render, Role, ScrollStrategy, SharedString,
+    ParentElement as _, Pixels, Render, Role, ScrollStrategy, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, UniformListScrollHandle,
     Window, actions, div, prelude::FluentBuilder as _, px, uniform_list,
 };
@@ -57,9 +59,30 @@ pub fn init(cx: &mut App) {
 pub enum GitLogEvent {
     /// 変更の一覧で選んだファイルの新旧を比べる。
     Compare(Comparison),
+    /// 左右のペインの幅を変えた。
+    PanesResized(LogPaneSizes),
 }
 
 impl EventEmitter<GitLogEvent> for GitLog {}
+
+/// 左右のペインの幅。残りを中央のログが使う。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LogPaneSizes {
+    pub branches: Pixels,
+    pub details: Pixels,
+}
+
+impl Default for LogPaneSizes {
+    fn default() -> Self {
+        Self {
+            branches: px(200.),
+            details: px(300.),
+        }
+    }
+}
+
+/// 左右のペインを広げても、中央のログにはこれだけ残す。
+const MIN_LOG_WIDTH: Pixels = px(100.);
 
 /// 右に出すもの。
 enum Details {
@@ -102,6 +125,8 @@ impl History {
 
 pub struct GitLog {
     state: Entity<GitState>,
+    pane_sizes: LogPaneSizes,
+    panes: Entity<ResizableState>,
     /// 最後に行とツリーを作ったときの読み込み結果。変わったら作り直す。
     shown: Option<Arc<Loaded>>,
     branch_tree: Entity<TreeState>,
@@ -127,7 +152,12 @@ pub struct GitLog {
 }
 
 impl GitLog {
-    pub fn new(state: Entity<GitState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        state: Entity<GitState>,
+        pane_sizes: LogPaneSizes,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let branch_tree = cx.new(|cx| TreeState::new(cx));
         let branch_filter =
             cx.new(|cx| InputState::new(window, cx).placeholder("ブランチまたはタグ"));
@@ -168,6 +198,8 @@ impl GitLog {
         ];
         let mut this = Self {
             state,
+            pane_sizes,
+            panes: cx.new(|_| ResizableState::default()),
             shown: None,
             branch_tree,
             branch_filter,
@@ -988,6 +1020,12 @@ impl Focusable for GitLog {
 impl Render for GitLog {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let border = cx.theme().border;
+        let LogPaneSizes { branches, details } = self.pane_sizes;
+        // 左右のペインは、ウィンドウの大きさが変わっても利用者の決めた幅のままにする。
+        // 収まらないときだけ、部品に縮めさせる。
+        let available = self.panes.read(cx).container_size();
+        let fits = available == px(0.) || branches + details + MIN_LOG_WIDTH <= available;
+        let this = cx.entity().downgrade();
         div()
             .id("git-log-window")
             .key_context(CONTEXT)
@@ -998,9 +1036,22 @@ impl Render for GitLog {
             .size_full()
             .child(
                 h_resizable("git-log-panes")
+                    .with_state(&self.panes)
+                    .on_resize(move |panes, _, cx| {
+                        let &[branches, _, details] = panes.read(cx).sizes().as_slice() else {
+                            return;
+                        };
+                        this.update(cx, |this, cx| {
+                            this.pane_sizes = LogPaneSizes { branches, details };
+                            cx.emit(GitLogEvent::PanesResized(this.pane_sizes));
+                            cx.notify();
+                        })
+                        .ok();
+                    })
                     .child(
                         resizable_panel()
-                            .size(px(200.))
+                            .size(branches)
+                            .when(fits, ResizablePanel::fixed)
                             .size_range(px(120.)..px(480.))
                             .child(
                                 div()
@@ -1010,10 +1061,15 @@ impl Render for GitLog {
                                     .child(self.render_branches(cx)),
                             ),
                     )
-                    .child(resizable_panel().child(self.render_log(cx)))
                     .child(
                         resizable_panel()
-                            .size(px(300.))
+                            .size_range(MIN_LOG_WIDTH..Pixels::MAX)
+                            .child(self.render_log(cx)),
+                    )
+                    .child(
+                        resizable_panel()
+                            .size(details)
+                            .when(fits, ResizablePanel::fixed)
                             .size_range(px(200.)..px(720.))
                             .child(
                                 div()
@@ -1241,7 +1297,7 @@ mod tests {
         WindowBounds, WindowOptions, point, px, size,
     };
 
-    use super::{GitLog, GitLogEvent};
+    use super::{GitLog, GitLogEvent, LogPaneSizes};
     use crate::git::test_repo::{commit, git, init};
     use crate::git::{ChangeKind, Comparison, HistoryTarget, Repository, Revisions};
     use crate::git_state::GitState;
@@ -1267,7 +1323,7 @@ mod tests {
                     cx,
                     |window, cx| {
                         let state = cx.new(|cx| GitState::new(repository, cx));
-                        cx.new(|cx| GitLog::new(state, window, cx))
+                        cx.new(|cx| GitLog::new(state, LogPaneSizes::default(), window, cx))
                     },
                 )
             })
@@ -1416,6 +1472,7 @@ mod tests {
             let events = events.clone();
             cx.subscribe(log, move |_, event: &GitLogEvent, _| match event {
                 GitLogEvent::Compare(comparison) => events.borrow_mut().push(comparison.clone()),
+                GitLogEvent::PanesResized(_) => {}
             })
             .detach();
         });

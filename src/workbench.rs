@@ -34,7 +34,7 @@ use crate::editor_tabs::{CloseTab, EditorTabs, EditorTabsEvent};
 use crate::file_tree::{FileTree, FileTreeEvent};
 use crate::file_watcher::{FileChanges, FileWatcher};
 use crate::git::{Head, Repository};
-use crate::git_log::{GitLog, GitLogEvent};
+use crate::git_log::{GitLog, GitLogEvent, LogPaneSizes};
 use crate::git_menus;
 use crate::git_state::{GitEvent, GitState};
 use crate::lsp::{self, DownloadOffer, LanguageServers, LanguageServersEvent};
@@ -60,6 +60,8 @@ pub struct Workbench {
     trusted: bool,
     layout: ToolWindowLayout,
     sizes: DockSizes,
+    /// Git のツールウィンドウの中のペインの幅。
+    log_panes: LogPaneSizes,
     /// 最後に覚えた（開いたときは復元した）ペインの状態。変わったときだけ覚え直す。
     saved_panes: SavedPanes,
     file_tree: Entity<FileTree>,
@@ -196,6 +198,7 @@ impl Workbench {
             trusted,
             layout: panes.layout.clone(),
             sizes: panes.sizes.clone(),
+            log_panes: panes.log_panes,
             saved_panes: panes,
             file_tree,
             editor,
@@ -227,6 +230,7 @@ impl Workbench {
             return SavedPanes {
                 layout,
                 sizes: DockSizes::new(window.rem_size()),
+                log_panes: LogPaneSizes::default(),
             };
         };
         // シェルはプロンプトの表示などでプロジェクトの `git` を動かすことがある。制限モードでは、
@@ -239,12 +243,16 @@ impl Workbench {
 
     /// ペインの状態が変わっていれば、プロジェクトの状態として覚える。
     fn remember_panes(&mut self, cx: &mut Context<Self>) {
-        if self.layout == self.saved_panes.layout && self.sizes == self.saved_panes.sizes {
+        if self.layout == self.saved_panes.layout
+            && self.sizes == self.saved_panes.sizes
+            && self.log_panes == self.saved_panes.log_panes
+        {
             return;
         }
         self.saved_panes = SavedPanes {
             layout: self.layout.clone(),
             sizes: self.sizes.clone(),
+            log_panes: self.log_panes,
         };
         PaneStateStore::record(self.root.clone(), self.saved_panes.clone(), cx);
     }
@@ -604,7 +612,7 @@ impl Workbench {
                     return;
                 }
                 this.git = match repository {
-                    Some(repository) => Self::attach_git(repository, window, cx),
+                    Some(repository) => Self::attach_git(repository, this.log_panes, window, cx),
                     None => GitIntegration::None,
                 };
                 let state = match &this.git {
@@ -622,6 +630,7 @@ impl Workbench {
 
     fn attach_git(
         repository: Repository,
+        log_panes: LogPaneSizes,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> GitIntegration {
@@ -631,7 +640,7 @@ impl Workbench {
             (watcher, changes)
         });
         let state = cx.new(|cx| GitState::new(repository, cx));
-        let log = cx.new(|cx| GitLog::new(state.clone(), window, cx));
+        let log = cx.new(|cx| GitLog::new(state.clone(), log_panes, window, cx));
         // タイトルバーのブランチを描き直す。
         let redraw = cx.observe(&state, |_, _, cx| cx.notify());
         let notify = cx.subscribe_in(&state, window, |_, _, event: &GitEvent, window, cx| {
@@ -643,19 +652,23 @@ impl Workbench {
             };
             window.push_notification(notification, cx);
         });
-        let compare = cx.subscribe_in(&log, window, {
+        let log_events = cx.subscribe_in(&log, window, {
             let state = state.clone();
             move |this, _, event: &GitLogEvent, window, cx| match event {
                 GitLogEvent::Compare(comparison) => this.editor.update(cx, |editor, cx| {
                     editor.open_diff(comparison.clone(), &state, window, cx);
                 }),
+                GitLogEvent::PanesResized(sizes) => {
+                    this.log_panes = *sizes;
+                    cx.notify();
+                }
             }
         });
         GitIntegration::Repository {
             state,
             log,
             _outside_watcher: outside_watcher,
-            _subscriptions: [redraw, notify, compare],
+            _subscriptions: [redraw, notify, log_events],
         }
     }
 
@@ -1282,6 +1295,67 @@ mod tests {
             assert_eq!(layout.open_tool(DockSide::Right), None);
             assert_eq!(layout.open_tool(DockSide::Bottom), Some(ToolWindow::Git));
         });
+    }
+
+    #[gpui_kit::test]
+    async fn reopening_a_project_restores_the_panes_in_the_git_tool_window(
+        cx: &mut TestAppContext,
+    ) {
+        // Git のログの、`ix` 番目の境界の位置。
+        fn border(
+            cx: &mut TestAppContext,
+            handle: AnyWindowHandle,
+            ix: u64,
+        ) -> Option<gpui_kit::Pixels> {
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.render_frame(cx);
+                window
+                    .try_find(border_id(ix))
+                    .map(|handle| handle.bounds().center().x)
+            })
+            .unwrap()
+        }
+        fn border_id(ix: u64) -> gpui_kit::ElementId {
+            gpui_kit::ElementId::NamedInteger("resizable-handle".into(), ix)
+        }
+
+        let repo = crate::git::test_repo::init();
+        let root = repo.path().to_path_buf();
+        let (handle, workbench) = open_at(cx, root.clone()).await;
+        wait_until(cx, handle, |cx, handle| border(cx, handle, 0).is_some());
+        let before = [border(cx, handle, 0), border(cx, handle, 1)].map(Option::unwrap);
+
+        drag(cx, handle, border_id(0), point(px(60.), px(0.)));
+        drag(cx, handle, border_id(1), point(px(-80.), px(0.)));
+        let after = [border(cx, handle, 0), border(cx, handle, 1)].map(Option::unwrap);
+        // 部品は、つかんだ位置に境界の端を合わせるので、1px 未満ずれる。
+        assert!((after[0] - before[0] - px(60.)).abs() < px(1.), "{after:?}");
+        assert!((after[1] - before[1] + px(80.)).abs() < px(1.), "{after:?}");
+        let sizes = cx.read(|cx| workbench.read(cx).log_panes);
+
+        // 閉じて開き直しても、ツールウィンドウを閉じて開き直しても、同じ幅で描く。
+        cx.update_window(handle, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        let (handle, workbench) = open_window(cx, root).await;
+        assert_eq!(cx.read(|cx| workbench.read(cx).log_panes), sizes);
+        wait_until(cx, handle, |cx, handle| border(cx, handle, 0).is_some());
+        assert_eq!(
+            [border(cx, handle, 0), border(cx, handle, 1)].map(Option::unwrap),
+            after
+        );
+        for _ in 0..2 {
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.within("git").click("toggle", cx);
+            })
+            .unwrap();
+        }
+        assert_eq!(
+            [border(cx, handle, 0), border(cx, handle, 1)].map(Option::unwrap),
+            after
+        );
     }
 
     #[gpui_kit::test]
