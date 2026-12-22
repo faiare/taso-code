@@ -9,13 +9,13 @@ use std::future::Future;
 use std::io::{BufReader, Read as _};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
 use anyhow::{Result, anyhow};
 use futures::channel::{mpsc as async_mpsc, oneshot};
-use lsp_types::notification::Notification;
+use lsp_types::notification::{Cancel, Notification};
 use lsp_types::request::Request;
 use serde_json::{Value, json};
 
@@ -45,7 +45,36 @@ pub struct LanguageServer {
     outgoing: mpsc::Sender<Vec<u8>>,
     pending: Pending,
     next_id: AtomicI64,
+    /// 知らせを送った回数。
+    notified: AtomicU64,
     child: Mutex<Child>,
+}
+
+/// 送った要求。応答が届く前に捨てると、サーバーに取りやめを知らせる。
+struct InFlight {
+    id: i64,
+    pending: Pending,
+    outgoing: mpsc::Sender<Vec<u8>>,
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        // 応答が届いていれば、すでに `pending` から除かれている。
+        let waiting = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.id);
+        if waiting.is_some()
+            && let Ok(body) = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "method": Cancel::METHOD,
+                "params": {"id": self.id},
+            }))
+        {
+            self.outgoing.send(body).ok();
+        }
+    }
 }
 
 impl LanguageServer {
@@ -150,11 +179,12 @@ impl LanguageServer {
             outgoing,
             pending,
             next_id: AtomicI64::new(1),
+            notified: AtomicU64::new(0),
             child: Mutex::new(child),
         })
     }
 
-    /// 要求を送る。返ったら、その結果になる。
+    /// 要求を送る。返ったら、その結果になる。返る前に捨てると、要求を取りやめる。
     pub fn request<R: Request>(
         &self,
         params: &R::Params,
@@ -177,7 +207,13 @@ impl LanguageServer {
                 .send(body)
                 .map_err(|_| anyhow!("言語サーバーが終了しました"))
         });
+        let in_flight = InFlight {
+            id,
+            pending: self.pending.clone(),
+            outgoing: self.outgoing.clone(),
+        };
         async move {
+            let _in_flight = in_flight;
             sent?;
             let value = receiver
                 .await
@@ -188,6 +224,7 @@ impl LanguageServer {
 
     /// 知らせを送る。
     pub fn notify<N: Notification>(&self, params: &N::Params) {
+        self.notified.fetch_add(1, Ordering::Relaxed);
         if let Ok(body) = serde_json::to_vec(&json!({
             "jsonrpc": "2.0",
             "method": N::METHOD,
@@ -195,6 +232,12 @@ impl LanguageServer {
         })) {
             self.outgoing.send(body).ok();
         }
+    }
+
+    /// 知らせを送った回数。変わっていれば、ファイルの中身が変わって、前の応答が
+    /// 古くなっているかもしれない。
+    pub fn notified(&self) -> u64 {
+        self.notified.load(Ordering::Relaxed)
     }
 }
 
