@@ -117,6 +117,7 @@ cargo fmt                   # 整形
   - エディタは列を文字で、サーバーは UTF-16 など（`positionEncoding`）で数えるので、位置は `lsp/position.rs` で必ず変換する。エディタはスニペットを展開できないので、補完ではスニペットを求めない。
   - 送るパラメータの最上位の `null` は除く（`null` を拒むサーバーがある）。
   - 応答を待っている要求は、待つ側が捨てるとサーバーに取りやめを知らせる（`client.rs` の `InFlight`）。要らなくなった要求の Future を持ち続けない。
+  - 定義へ移動した先の行は、中央に寄せる（`editor_scroll::center_cursor`。部品は、ぎりぎり見えるところまでしかスクロールしない）。同じファイルの中の移動は部品が、ほかのファイルへの移動は `EditorTabs::open_at` が行うので、両方から呼ぶ。
   - 定義へ移動は、⌘ クリックも `editor_tabs.rs` の `go_to_clicked_definition` でキーと同じアクションに渡す（部品に任せると、マウスを重ねて尋ねた答えが届く前のクリックは捨てられる）。定義の問い合わせは、同じ単語の間は `DocumentProvider` が使い回す。
 - ターミナルは `src/terminal_tabs.rs` の `TerminalTabs`（下パネル。タブごとに `src/terminal.rs` の `TerminalView`）。⌥F12（`ToggleTerminal`）で開いてフォーカスを移し、フォーカスがあれば閉じる。シェルが終わるとタブを閉じ、最後のタブが閉じるとパネルも閉じる。
   - PTY は `terminal/pty.rs` が rustix で開き、利用者のログインシェルを新しいセッションで起動する（アプリの `unsafe` は、ここの `pre_exec` と `resource_usage.rs` のメモリの読み取りだけ）。アプリがシグナルを無視する状態で起動されても Ctrl+C が効くよう、シェルのシグナルの扱いは既定に戻す。出力はバックグラウンドのスレッドで読み、解釈は main スレッドで行う（libghostty-vt の端末は `Send` でない）。

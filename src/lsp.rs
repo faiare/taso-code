@@ -47,6 +47,7 @@ use lsp_types::{
 
 use serde_json::Value;
 
+use crate::editor_scroll::center_cursor;
 use crate::file_watcher::FileChanges;
 use crate::languages;
 use crate::notifications::Notice;
@@ -815,10 +816,16 @@ impl LanguageServers {
         let open_location = {
             let this = cx.entity().downgrade();
             let own_uri = document.uri.clone();
+            let editor = document.editor.downgrade();
             let provider = provider.clone();
             Rc::new(
-                move |params: &lsp_types::ShowDocumentParams, _: &mut Window, cx: &mut App| {
+                move |params: &lsp_types::ShowDocumentParams, window: &mut Window, cx: &mut App| {
                     if params.uri == own_uri {
+                        // 移動は部品に任せ、終わってから中央に寄せる（いまはエディタの更新の中）。
+                        let editor = editor.clone();
+                        window.defer(cx, move |_, cx| {
+                            editor.update(cx, center_cursor).ok();
+                        });
                         return false;
                     }
                     let Some(path) = uri::to_path(&params.uri) else {
@@ -1388,24 +1395,29 @@ pub(crate) mod tests {
     }
 
     pub(super) async fn open_window(cx: &mut TestAppContext) -> AnyWindowHandle {
+        open_tabs_window(cx).await.0
+    }
+
+    /// ウィンドウと、その中に描いている `EditorTabs`。
+    pub(super) async fn open_tabs_window(
+        cx: &mut TestAppContext,
+    ) -> (AnyWindowHandle, Entity<EditorTabs>) {
         cx.update(gpui_kit::init);
-        let (handle, _) = cx
-            .update(|cx| {
-                gpui_kit::open_window(
-                    WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                            point(px(0.), px(0.)),
-                            size(px(600.), px(400.)),
-                        ))),
-                        ..Default::default()
-                    },
-                    cx,
-                    |_, cx| cx.new(EditorTabs::new),
-                )
-            })
-            .await
-            .expect("open test window");
-        handle
+        cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(600.), px(400.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |_, cx| cx.new(EditorTabs::new),
+            )
+        })
+        .await
+        .expect("open test window")
     }
 
     pub(super) fn new_editor(

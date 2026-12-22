@@ -9,13 +9,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use gpui_kit::component::input::EditorState;
+use gpui_kit::component::input::{EditorState, GoToDefinition};
+use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, Subscription, TestAppContext};
 use lsp_types::{CompletionContext, CompletionResponse, CompletionTriggerKind, Position};
 use serde_json::{Value, json};
 
-use super::tests::{logged, new_editor, open_window, wait_until};
+use super::tests::{logged, new_editor, open_tabs_window, open_window, wait_until};
 use super::{Encoding, LanguageServers, LanguageServersEvent, Package, ServerKind, download, uri};
+use crate::editor_scroll::tests::assert_centered;
 use crate::file_watcher::FileChanges;
 use crate::notifications::Notice;
 
@@ -605,6 +607,56 @@ async fn a_definition_answered_by_laravel_lsp_is_opened_with_its_encoding(cx: &m
         "{:?}",
         session.events.borrow()
     );
+}
+
+#[gpui_kit::test]
+async fn going_to_a_definition_in_the_same_file_centers_its_line(cx: &mut TestAppContext) {
+    let fixture = Fixture::empty();
+    let path = fixture.root.join("long.php");
+    fs::write(&path, format!("<?php\n{}", "$a;\n".repeat(300))).unwrap();
+    fixture.add_php(&json!({"results": {"textDocument/definition": {
+        "uri": uri::from_path(&path).unwrap().as_str(),
+        "range": {
+            "start": {"line": 150, "character": 0},
+            "end": {"line": 150, "character": 2}
+        }
+    }}}));
+    fixture.install_phpactor();
+    // 寄せるには描いたエディタが要るので、ウィンドウの `EditorTabs` でファイルを開く。
+    let (window, tabs) = open_tabs_window(cx).await;
+    let session = fixture.start(cx);
+    cx.update_window(window, |_, window, cx| {
+        tabs.update(cx, |tabs, cx| tabs.open(path.clone(), window, cx));
+    })
+    .unwrap();
+    wait_until(cx, |cx| {
+        cx.read(|cx| tabs.read(cx).active_editor().is_some())
+    });
+    let editor = cx.read(|cx| tabs.read(cx).active_editor().unwrap().clone());
+    cx.update(|cx| {
+        session.servers.update(cx, |servers, cx| {
+            servers.open_document(path.clone(), editor.clone(), cx);
+        });
+    });
+    wait_until(cx, |cx| {
+        cx.read(|cx| editor.read(cx).lsp().definition_provider.is_some())
+    });
+    cx.executor().allow_parking();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.dispatch_action(Box::new(GoToDefinition), cx);
+    })
+    .unwrap();
+    wait_until(cx, |cx| {
+        cx.read(|cx| editor.read(cx).cursor_position().line == 150)
+    });
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+
+    assert_centered(cx, &editor);
+    // ほかのファイルを開く扱いにはしない。
+    assert_eq!(session.count(|seen| matches!(seen, Seen::Open(..))), 0);
 }
 
 #[gpui_kit::test]
