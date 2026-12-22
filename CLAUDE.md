@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## プロジェクトの現状と目標
 
-- 現状: `gpui-kit`（GPUI と UI コンポーネント集 `gpui-component` をまとめたクレート）で作った、JetBrains 系 IDE に倣う画面がある。起動するとウェルカム画面（プロジェクトを開く・Git でクローンする入口と最近のプロジェクト）が出て、プロジェクトを開くと画面の骨組み（タイトルバー、左右のアイコンストリップ、左・中央・右のペイン、下パネル）のウィンドウになる。ツールウィンドウのうち中身があるのはプロジェクトのファイルツリーと Git（ブランチのツリー・グラフ付きのログ・コミットの詳細）で、ほかはサンプル。タイトルバーには現在のブランチと、そのメニュー（プル・プッシュ・ブランチの操作など）を出す。中央のペインはタブで開くエディタ（ハイライト・保存、言語サーバーによる診断・補完・ホバー・定義へ移動）。下パネルのターミナルもタブで開く。言語サーバーは rust-analyzer、TypeScript 7 の `tsc --lsp`、vtsls（TypeScript 6 以前）、HTML・CSS・JSON（vscode-langservers-extracted）、Phpactor。信頼していないプロジェクトは制限モードで開く。Rust edition 2024。
+- 現状: `gpui-kit`（GPUI と UI コンポーネント集 `gpui-component` をまとめたクレート）で作った、JetBrains 系 IDE に倣う画面がある。起動するとウェルカム画面（プロジェクトを開く・Git でクローンする入口と最近のプロジェクト）が出て、プロジェクトを開くと画面の骨組み（タイトルバー、左右のアイコンストリップ、左・中央・右のペイン、下パネル）のウィンドウになる。ツールウィンドウのうち中身があるのはプロジェクトのファイルツリーと Git（ブランチのツリー・グラフ付きのログ・コミットの詳細・コミットしていない変更の一覧）で、ほかはサンプル。タイトルバーには現在のブランチと、そのメニュー（プル・プッシュ・ブランチの操作など）を出す。中央のペインはタブで開くエディタ（ハイライト・保存、言語サーバーによる診断・補完・ホバー・定義へ移動）と、ファイルの新旧の比較。下パネルのターミナルもタブで開く。言語サーバーは rust-analyzer、TypeScript 7 の `tsc --lsp`、vtsls（TypeScript 6 以前）、HTML・CSS・JSON（vscode-langservers-extracted）、Phpactor。信頼していないプロジェクトは制限モードで開く。Rust edition 2024。
 - 目標: GPUI ベースの超軽量 IDE。予定している主要機能は次の 3 つ。
   - ファイルツリー
   - Git ツリー（変更ファイル・ステータスの表示）
@@ -27,7 +27,7 @@ cargo fmt                   # 整形
 - macOS でビルドするには、Xcode 本体と Metal Toolchain（`xcodebuild -downloadComponent MetalToolchain`）が要る。GPUI がビルド時に Metal のシェーダーをコンパイルするため。
 - ビルドには Zig 0.17 も要る。ターミナルの `libghostty-vt` が Ghostty の libghostty-vt をビルドして静的に組み込むため。crates.io の版は Zig 0.15 を求めるので、上流のコミットに `rev` で固定している。上げるときは、その版が求める Zig を確かめる。
 - GPUI は `gpui-kit` 経由でだけ使う（`gpui`・`gpui_platform` を直接依存に加えず、`gpui_kit::*` から import する）。`gpui-kit` は既定フィーチャーを切り、`gpui-pre`・`component`・`assets` だけを有効にしている。`x11`・`web-threads` は Linux・wasm 向けなので入れていない。
-- 起動時は `gpui_kit::application().with_assets(assets::Assets).with_quit_mode(QuitMode::Explicit)` → `gpui_kit::init` → `file_tree::init` → `editor_tabs::init` → `terminal::init` → `terminal_tabs::init` → `git_log::init` → `RecentProjectsStore::init` → `TrustStore::init` → `WindowStateStore::init` → `windows::init` の順に呼び、最後に `windows::open_welcome` か `windows::open_project` でウィンドウを開く。アセットがないとアイコンが描かれない。
+- 起動時は `gpui_kit::application().with_assets(assets::Assets).with_quit_mode(QuitMode::Explicit)` → `gpui_kit::init` → `set_locale("ja")`（部品の文言を日本語にする） → `file_tree::init` → `editor_tabs::init` → `terminal::init` → `terminal_tabs::init` → `git_log::init` → `RecentProjectsStore::init` → `TrustStore::init` → `WindowStateStore::init` → `windows::init` の順に呼び、最後に `windows::open_welcome` か `windows::open_project` でウィンドウを開く。アセットがないとアイコンが描かれない。
 - テストは `test-support` を足した `gpui-kit` の dev-dependency で書く。dev-dependency のバージョンとフィーチャーは、通常の依存と揃える。テストでは `RecentProjectsStore::init_with_file`・`TrustStore::init_with_file`・`WindowStateStore::init_with_file` を使い、利用者のデータディレクトリに書かない。プロジェクトのウィンドウを操作するテストは、開く前にそのディレクトリを信頼しておく（信頼の確認ダイアログがアクションを受けてしまう）。シェルを動かすテストは `/bin/sh` を起動し（利用者のシェルの設定を読まない）、PTY を読むスレッドから起こされるので、最初に `allow_parking` を呼ぶ。Git のテストは `git::test_repo` で一時ディレクトリにリポジトリを作る（利用者の Git の設定を読まない）。
 - 起動中のアプリを操作・撮影するときは、`driver` フィーチャーを付けて gpui-kit の driver を使う（`GPUI_KIT_DRIVER=stdin cargo run --features driver < 手順のファイル`）。driver の `drag` コマンドではペインの境界がつかめないので、境界は `move`・`down`・`move`・`up` に分けて動かす。
 - release のビルドは `strip`・fat LTO にしている（バイナリの大きさのため）。
@@ -96,6 +96,10 @@ cargo fmt                   # 整形
   - 利用者が入れた名前・リビジョンは `--` の後か、オプションと取り違えない位置に置く。`GIT_TERMINAL_PROMPT=0`・`GIT_EDITOR=true` で、端末の入力やエディタを待って止まらないようにする。
   - プロジェクトごとの状態は `src/git_state.rs` の `GitState`（エンティティ）が持つ。読み込み・操作はこれを通し、操作は同時に 1 つだけ。結果は `GitEvent` で知らせ、`Workbench` が通知に出す。ウィンドウが前面に戻るたびに読み直す。
   - ログは一度に `LOG_PAGE` 件だけ読み、続きは「さらに読み込む」で足す。
+  - コミットしていない変更（`git/status.rs`）はログと一緒に読む。ファイルを保存したときも読み直す。
+  - 新旧の比較は `src/diff_view.rs` の `DiffView`（gpui-component の `Diff` を使う。読むだけ）。`EditorTabs` のタブに、編集中のファイルと並べて出す。何と何を比べるかと `git` の引数は `git/comparison.rs` で決める。
+    - パッチはファイル全体を含めて取り（畳んだ行を開けるように）、`MAX_PATCH_BYTES` を超えたら読むのをやめる。差分の書式に効く利用者の設定（外部の差分ツール・接頭辞など）は、引数で打ち消す。
+    - コミットしていない変更の比較は、`GitState` を読み直すたびに追従する。信頼を取り消したら比較のタブを閉じる。
   - タイトルバーのメニューと、Git のツールウィンドウ（`src/git_log.rs`）の右クリックメニューは `src/git_menus.rs` の項目を共有する。名前の入力と取り消しにくい操作の確認は `src/git_dialogs.rs` のダイアログで行う。
 - アイコンは `src/assets.rs` の `Assets` に入っているものだけを使う。gpui-kit の既定のアイコンに、`icon_assets!` で選んだ Lucide のアイコンを足している（既定にないアイコンの名前は `gpui_kit::assets::IconName` にある）。ほかのアイコンを使うときは、そのリストに足す（1 つごとにバイナリが増える）。全アイコンを埋め込む `AllAssets` は使わない。
 
