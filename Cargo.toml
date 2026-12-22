@@ -43,13 +43,29 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 [dev-dependencies]
 gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-pre", "component", "assets", "test-support", "tree-sitter-rust", "tree-sitter-typescript", "tree-sitter-tsx", "tree-sitter-javascript", "tree-sitter-html", "tree-sitter-css", "tree-sitter-php", "tree-sitter-toml", "tree-sitter-markdown", "tree-sitter-yaml"] }
 tempfile = "3"
+# 退行テストで、起動したアプリのメモリと CPU を OS に尋ねる（すでに入っているもの）。
+libc = "0.2"
+
+# 起動したアプリの RSS と CPU の退行テスト。`cargo perf`（.cargo/config.toml）で実行する。
+# 最適化したビルドで測るので、ふだんの `cargo test` では動かさない。
+[[test]]
+name = "perf"
+required-features = ["perf"]
 
 [features]
 # gpui-kit の driver で起動中のアプリを操作・撮影する（デバッグビルド用）。
 driver = ["gpui-kit/driver"]
+# 退行テスト用。最適化したビルドでも driver を使えるようにする。配布するビルドには付けない。
+perf = ["driver", "gpui-kit/driver-in-release"]
 
 # 配布するバイナリを小さくする（記号を落とし、クレートをまたいで最適化する）。
 # release のビルドは遅くなるが、ふだんの debug ビルドには影響しない。
 [profile.release]
 strip = true
 lto = true
+
+# 退行テスト用。最適化は release と同じ段階で、作り直しに時間のかかる LTO だけを省く。
+[profile.perf]
+inherits = "release"
+lto = false
+incremental = true
