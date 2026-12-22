@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# 同じ PR に続けてプッシュしたら、古い実行を止める。main では、コミットごとの結果を残す。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: fmt / clippy / test
+    # アプリは macOS だけに対応している。macOS 27 のランナーのラベルは、macos-27 でなく xcode-27。
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Rust は、ランナーに入っている stable を使う。
+      - name: Show tool versions
+        run: |
+          rustc --version
+          cargo clippy --version
+          xcodebuild -version
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      # GPUI がビルド時に Metal のシェーダーをコンパイルする。
+      - name: Install the Metal Toolchain
+        run: |
+          xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
+          xcrun metal --version
+
+      # libghostty-vt のビルドに使う。Zig のキャッシュは target の中にできるので、rust-cache に任せる。
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+          use-cache: false
+
+      # キャッシュの容量を PR ごとの保存で使い切らないよう、保存は main だけで行う。
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
+      - name: Test
+        run: cargo test --locked
