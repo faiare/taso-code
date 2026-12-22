@@ -38,12 +38,6 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      # GPUI がビルド時に Metal のシェーダーをコンパイルする。
-      - name: Install the Metal Toolchain
-        run: |
-          xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
-          xcrun metal --version
-
       # libghostty-vt のビルドに使う。Zig のキャッシュは target の中にできるので、rust-cache に任せる。
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
