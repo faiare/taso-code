@@ -236,6 +236,17 @@ impl ChangedFile {
     pub fn old_path(&self) -> Option<&str> {
         self.old_path.as_deref()
     }
+
+    /// パスを、親のディレクトリと名前に分けたもの。入れ子のリポジトリは `/` で終わるパスで
+    /// 出てくるので、その `/` は名前に含める。
+    pub fn dir_and_name(&self) -> (&str, &str) {
+        let end = self.path.trim_end_matches('/').len();
+        self.path[..end]
+            .rfind('/')
+            .map_or(("", self.path.as_str()), |ix| {
+                (&self.path[..ix], &self.path[ix + 1..])
+            })
+    }
 }
 
 /// `diff-tree -z --name-status` の出力を読む。
@@ -287,7 +298,9 @@ pub fn relative_time(now: i64, timestamp: i64, date: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ChangeKind, parse_details, parse_log, parse_name_status, relative_time};
+    use super::{
+        ChangeKind, ChangedFile, parse_details, parse_log, parse_name_status, relative_time,
+    };
 
     #[test]
     fn parses_log_records() {
@@ -338,5 +351,20 @@ mod tests {
         assert_eq!(relative_time(1_000 + 3 * 3_600, 1_000, date), "3 時間前");
         assert_eq!(relative_time(1_000 + 2 * 86_400, 1_000, date), "2 日前");
         assert_eq!(relative_time(1_000 + 8 * 86_400, 1_000, date), "2026/01/02");
+    }
+
+    #[test]
+    fn splits_a_path_into_its_directory_and_name() {
+        for (path, expected) in [
+            ("a.txt", ("", "a.txt")),
+            ("src/a.txt", ("src", "a.txt")),
+            // 入れ子のリポジトリは `/` で終わる。
+            ("nested/", ("", "nested/")),
+            ("a/nested/", ("a", "nested/")),
+        ] {
+            let file = ChangedFile::new(ChangeKind::Untracked, path, None);
+
+            assert_eq!(file.dir_and_name(), expected, "{path}");
+        }
     }
 }

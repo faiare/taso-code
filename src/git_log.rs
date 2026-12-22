@@ -838,7 +838,7 @@ fn render_changed_file(
     let clicked = comparison.clone();
     let from_menu = comparison.clone();
     let this = cx.entity().downgrade();
-    let (dir, name) = file.path().rsplit_once('/').unwrap_or(("", file.path()));
+    let (dir, name) = file.dir_and_name();
     ListItem::new(ElementId::Name(id.clone()))
         .h(px(ROW_HEIGHT))
         .w_full()
@@ -1022,15 +1022,18 @@ fn message(text: impl Into<SharedString>, color: gpui_kit::Hsla) -> impl IntoEle
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
     use gpui_kit::{
-        AnyWindowHandle, AppContext as _, Bounds, Entity, TestAppContext, WindowBounds,
-        WindowOptions, point, px, size,
+        AnyWindowHandle, AppContext as _, Bounds, ElementId, Entity, MouseButton, TestAppContext,
+        WindowBounds, WindowOptions, point, px, size,
     };
 
-    use super::GitLog;
-    use crate::git::Repository;
-    use crate::git::test_repo::{commit, init};
+    use super::{GitLog, GitLogEvent};
+    use crate::git::test_repo::{commit, git, init};
+    use crate::git::{ChangeKind, Comparison, Repository, Revisions};
     use crate::git_state::GitState;
 
     /// `dir` のリポジトリを読み込んだ `GitLog` のウィンドウを開く。
@@ -1184,5 +1187,143 @@ mod tests {
         cx.update_window(handle, |_, window, cx| window.press("up", cx))
             .unwrap();
         assert_eq!(selected(cx, &log), Some(second));
+    }
+
+    /// `README.md` をステージした後にさらに書き換えた、追跡していないファイルもあるリポジトリ。
+    fn changed_repo() -> tempfile::TempDir {
+        let dir = init();
+        std::fs::write(dir.path().join("README.md"), "staged\n").unwrap();
+        git(dir.path(), &["add", "README.md"]);
+        std::fs::write(dir.path().join("README.md"), "work\n").unwrap();
+        std::fs::write(dir.path().join("new.txt"), "new\n").unwrap();
+        dir
+    }
+
+    /// `log` が出した比較を集める。
+    fn comparisons(cx: &mut TestAppContext, log: &Entity<GitLog>) -> Rc<RefCell<Vec<Comparison>>> {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        cx.update(|cx| {
+            let events = events.clone();
+            cx.subscribe(log, move |_, event: &GitLogEvent, _| match event {
+                GitLogEvent::Compare(comparison) => events.borrow_mut().push(comparison.clone()),
+            })
+            .detach();
+        });
+        events
+    }
+
+    fn click(cx: &mut TestAppContext, handle: AnyWindowHandle, id: &str) {
+        let id = ElementId::Name(id.to_owned().into());
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn has(cx: &mut TestAppContext, handle: AnyWindowHandle, id: &str) -> bool {
+        let id = ElementId::Name(id.to_owned().into());
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find(id).is_some()
+        })
+        .unwrap()
+    }
+
+    fn target(comparison: &Comparison) -> (&Revisions, ChangeKind, &str) {
+        (
+            comparison.revisions(),
+            comparison.file().kind(),
+            comparison.file().path(),
+        )
+    }
+
+    #[gpui_kit::test]
+    async fn uncommitted_changes_are_listed_at_first(cx: &mut TestAppContext) {
+        let dir = changed_repo();
+        let (handle, log) = open(cx, dir.path()).await;
+
+        assert_eq!(selected(cx, &log), None);
+        assert!(has(cx, handle, "change:staged:README.md"));
+        assert!(has(cx, handle, "change:unstaged:README.md"));
+        assert!(has(cx, handle, "change:unstaged:new.txt"));
+        assert!(!has(cx, handle, "change:staged:new.txt"));
+    }
+
+    #[gpui_kit::test]
+    async fn clicking_a_changed_file_asks_to_compare_that_side(cx: &mut TestAppContext) {
+        let dir = changed_repo();
+        let (handle, log) = open(cx, dir.path()).await;
+        let events = comparisons(cx, &log);
+
+        click(cx, handle, "change:staged:README.md");
+        click(cx, handle, "change:unstaged:README.md");
+        click(cx, handle, "change:unstaged:new.txt");
+
+        let events = events.borrow();
+        assert_eq!(
+            events.iter().map(target).collect::<Vec<_>>(),
+            [
+                (&Revisions::Staged, ChangeKind::Modified, "README.md"),
+                (&Revisions::Unstaged, ChangeKind::Modified, "README.md"),
+                (&Revisions::Unstaged, ChangeKind::Untracked, "new.txt"),
+            ]
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn the_context_menu_of_a_staged_file_asks_to_compare_it(cx: &mut TestAppContext) {
+        let dir = changed_repo();
+        let (handle, log) = open(cx, dir.path()).await;
+        let events = comparisons(cx, &log);
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.right_click(ElementId::Name("change:staged:README.md".into()), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let item = window.find_by_label("変更前と比較").bounds().center();
+            window.pointer_down(item, MouseButton::Left, cx);
+            window.pointer_up(item, MouseButton::Left, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(
+            events.borrow().iter().map(target).collect::<Vec<_>>(),
+            [(&Revisions::Staged, ChangeKind::Modified, "README.md")]
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn the_working_changes_row_returns_from_a_commit(cx: &mut TestAppContext) {
+        let dir = changed_repo();
+        let (handle, log) = open(cx, dir.path()).await;
+        let events = comparisons(cx, &log);
+        let oid = oid_of(cx, &log, "Initial commit");
+
+        click(cx, handle, &oid);
+        assert!(has(cx, handle, "change:commit:README.md"));
+        assert!(!has(cx, handle, "change:staged:README.md"));
+        click(cx, handle, "change:commit:README.md");
+
+        click(cx, handle, "working-changes");
+        assert_eq!(selected(cx, &log), None);
+        assert!(has(cx, handle, "change:staged:README.md"));
+        assert!(!has(cx, handle, "change:commit:README.md"));
+
+        let events = events.borrow();
+        assert_eq!(
+            events.iter().map(target).collect::<Vec<_>>(),
+            [(
+                &Revisions::Commit { oid, parent: None },
+                ChangeKind::Added,
+                "README.md"
+            )]
+        );
     }
 }

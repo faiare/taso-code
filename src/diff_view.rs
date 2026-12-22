@@ -82,8 +82,7 @@ impl DiffView {
 
     /// タブに出す名前。同じファイルのほかの比較や、編集中のタブと見分けられるようにする。
     pub fn title(&self) -> SharedString {
-        let path = self.comparison.file().path();
-        let name = path.rsplit('/').next().unwrap_or(path);
+        let (_, name) = self.comparison.file().dir_and_name();
         let revisions = match self.comparison.revisions() {
             Revisions::Commit { oid, .. } => short_rev(oid),
             Revisions::Staged => "ステージ済み",
@@ -340,5 +339,292 @@ impl Render for DiffView {
             .size_full()
             .child(self.render_header(cx))
             .child(div().flex_1().min_h_0().child(self.render_content(cx)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use gpui_kit::component::diff::{DiffSide, DiffState};
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{
+        AnyWindowHandle, AppContext as _, Bounds, Entity, TestAppContext, WindowBounds,
+        WindowOptions, point, px, size,
+    };
+
+    use super::{Content, DiffView, Parsed, parse};
+    use crate::git::test_repo::{commit, git, init};
+    use crate::git::{Comparison, Operation, Repository, Revisions};
+    use crate::git_state::GitState;
+
+    /// コミットしていない変更のうち、`path` の比較。
+    fn working(repo: &Repository, revisions: Revisions, path: &str) -> Comparison {
+        let snapshot = repo.snapshot(10).unwrap();
+        let files = match revisions {
+            Revisions::Staged => snapshot.changes().staged(),
+            Revisions::Unstaged => snapshot.changes().unstaged(),
+            Revisions::Commit { .. } => panic!("not a working change"),
+        };
+        let file = files.iter().find(|file| file.path() == path);
+        Comparison::new(revisions, file.expect("changed file").clone())
+    }
+
+    fn write(dir: &Path, file: &str, contents: impl AsRef<[u8]>) {
+        std::fs::write(dir.join(file), contents).unwrap();
+    }
+
+    /// 実際の `git` のパッチを読んだ結果。お知らせならその文、行を出すなら `None`。
+    fn message_for(dir: &Path, side: Revisions, path: &str) -> Option<&'static str> {
+        let repo = Repository::discover(dir).unwrap();
+        let output = repo.patch(&working(&repo, side, path)).unwrap();
+        match parse(&output, path, "text").unwrap() {
+            Parsed::Message(message) => Some(message),
+            Parsed::File(file) => {
+                assert_eq!(file.path().as_ref(), path);
+                None
+            }
+        }
+    }
+
+    const BINARY: &str = "バイナリファイルの中身は比較できません";
+    const NO_CONTENT_CHANGE: &str = "ファイルの中身に変更はありません";
+    const NOTHING: &str = "比べられる変更はありません";
+
+    #[test]
+    fn an_empty_patch_has_nothing_to_compare() {
+        assert!(matches!(
+            parse("", "a.txt", "text"),
+            Ok(Parsed::Message(NOTHING))
+        ));
+        assert!(matches!(
+            parse("* Unmerged path a.txt\n", "a.txt", "text"),
+            Ok(Parsed::Message(NOTHING))
+        ));
+    }
+
+    #[test]
+    fn a_binary_file_is_reported() {
+        let dir = init();
+        write(dir.path(), "blob.bin", [0, 1, 2, 0, 255]);
+
+        assert_eq!(
+            message_for(dir.path(), Revisions::Unstaged, "blob.bin"),
+            Some(BINARY)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_mode_only_change_is_reported() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = init();
+        std::fs::set_permissions(
+            dir.path().join("README.md"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+
+        assert_eq!(
+            message_for(dir.path(), Revisions::Unstaged, "README.md"),
+            Some(NO_CONTENT_CHANGE)
+        );
+    }
+
+    #[test]
+    fn a_rename_without_edits_and_an_empty_new_file_have_no_content_change() {
+        let dir = init();
+        git(dir.path(), &["mv", "README.md", "NEW.md"]);
+        write(dir.path(), "empty.txt", "");
+
+        assert_eq!(
+            message_for(dir.path(), Revisions::Staged, "NEW.md"),
+            Some(NO_CONTENT_CHANGE)
+        );
+        assert_eq!(
+            message_for(dir.path(), Revisions::Unstaged, "empty.txt"),
+            Some(NO_CONTENT_CHANGE)
+        );
+    }
+
+    #[test]
+    fn files_with_unusual_names_are_shown() {
+        let dir = init();
+        let names = [
+            "日本語.txt",
+            "with space.txt",
+            "新しい ファイル.txt",
+            "a b/c d.txt",
+            "quote\"d.txt",
+        ];
+        std::fs::create_dir(dir.path().join("a b")).unwrap();
+        for name in names {
+            write(dir.path(), name, "text\n");
+        }
+
+        for name in names {
+            assert_eq!(
+                message_for(dir.path(), Revisions::Unstaged, name),
+                None,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn deleted_and_conflicted_files_are_shown() {
+        let dir = init();
+        git(dir.path(), &["switch", "-q", "-c", "other"]);
+        commit(dir.path(), "README.md", "theirs");
+        git(dir.path(), &["switch", "-q", "main"]);
+        commit(dir.path(), "README.md", "ours");
+        commit(dir.path(), "gone.txt", "Add gone");
+        std::fs::remove_file(dir.path().join("gone.txt")).unwrap();
+        assert_eq!(
+            message_for(dir.path(), Revisions::Unstaged, "gone.txt"),
+            None
+        );
+
+        let repo = Repository::discover(dir.path()).unwrap();
+        assert!(
+            repo.run_operation(&Operation::Merge {
+                rev: "other".into()
+            })
+            .is_err()
+        );
+        assert_eq!(
+            message_for(dir.path(), Revisions::Unstaged, "README.md"),
+            None
+        );
+    }
+
+    /// `path` の未ステージの変更を比べるビューのウィンドウを開き、読み込みを終える。
+    async fn open(
+        cx: &mut TestAppContext,
+        dir: &Path,
+        path: &str,
+    ) -> (AnyWindowHandle, Entity<GitState>, Entity<DiffView>) {
+        cx.update(gpui_kit::init);
+        let repo = Repository::discover(dir).unwrap();
+        let comparison = working(&repo, Revisions::Unstaged, path);
+        let git = cx.new(|cx| GitState::new(repo, cx));
+        let (handle, view) = cx
+            .update(|cx| {
+                let git = git.clone();
+                gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            point(px(0.), px(0.)),
+                            size(px(900.), px(600.)),
+                        ))),
+                        ..Default::default()
+                    },
+                    cx,
+                    move |window, cx| cx.new(|cx| DiffView::new(comparison, &git, window, cx)),
+                )
+            })
+            .await
+            .expect("open test window");
+        settle(cx, handle);
+        (handle, git, view)
+    }
+
+    fn settle(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+    }
+
+    fn refresh(cx: &mut TestAppContext, handle: AnyWindowHandle, git: &Entity<GitState>) {
+        git.update(cx, GitState::refresh);
+        settle(cx, handle);
+    }
+
+    fn diff_of(cx: &TestAppContext, view: &Entity<DiffView>) -> Entity<DiffState> {
+        cx.read(|cx| match &view.read(cx).content {
+            Content::Diff(diff) => diff.clone(),
+            Content::Loading => panic!("still loading"),
+            Content::Message(message) | Content::Failed(message) => panic!("{message}"),
+        })
+    }
+
+    fn message_of(cx: &TestAppContext, view: &Entity<DiffView>) -> String {
+        cx.read(|cx| match &view.read(cx).content {
+            Content::Message(message) => message.to_string(),
+            _ => panic!("not a message"),
+        })
+    }
+
+    /// 右の版（作業ツリー）の行。
+    fn new_lines(cx: &TestAppContext, view: &Entity<DiffView>) -> Vec<String> {
+        let diff = diff_of(cx, view);
+        cx.read(|cx| {
+            diff.read(cx).files()[0]
+                .source_lines()
+                .filter(|(position, _)| position.side() == DiffSide::Modified)
+                .map(|(_, text)| text.trim_end().to_owned())
+                .collect()
+        })
+    }
+
+    #[gpui_kit::test]
+    async fn refresh_updates_the_diff_in_place(cx: &mut TestAppContext) {
+        let dir = init();
+        write(dir.path(), "README.md", "first\n");
+        let (handle, git, view) = open(cx, dir.path(), "README.md").await;
+        assert_eq!(new_lines(cx, &view), ["first"]);
+        let diff = diff_of(cx, &view);
+
+        write(dir.path(), "README.md", "second\n");
+        refresh(cx, handle, &git);
+
+        assert_eq!(new_lines(cx, &view), ["second"]);
+        assert_eq!(diff_of(cx, &view), diff);
+    }
+
+    #[gpui_kit::test]
+    async fn refresh_without_changes_keeps_the_diff_state(cx: &mut TestAppContext) {
+        let dir = init();
+        write(dir.path(), "README.md", "first\n");
+        let (handle, git, view) = open(cx, dir.path(), "README.md").await;
+        let diff = diff_of(cx, &view);
+
+        refresh(cx, handle, &git);
+
+        assert_eq!(diff_of(cx, &view), diff);
+        assert_eq!(new_lines(cx, &view), ["first"]);
+    }
+
+    #[gpui_kit::test]
+    async fn a_vanished_change_is_reported_and_shown_again_when_it_returns(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = init();
+        write(dir.path(), "README.md", "first\n");
+        let (handle, git, view) = open(cx, dir.path(), "README.md").await;
+
+        git_checkout(dir.path());
+        refresh(cx, handle, &git);
+        assert_eq!(message_of(cx, &view), "このファイルの変更はなくなりました");
+
+        // 前と同じ内容に戻っても、もう一度出る。
+        write(dir.path(), "README.md", "first\n");
+        refresh(cx, handle, &git);
+        assert_eq!(new_lines(cx, &view), ["first"]);
+    }
+
+    fn git_checkout(dir: &Path) {
+        git(dir, &["checkout", "-q", "--", "README.md"]);
+    }
+
+    #[gpui_kit::test]
+    async fn the_title_names_the_file_and_the_compared_version(cx: &mut TestAppContext) {
+        let dir = init();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        write(dir.path(), "sub/new.txt", "text\n");
+        let (_handle, _git, view) = open(cx, dir.path(), "sub/new.txt").await;
+
+        cx.read(|cx| assert_eq!(view.read(cx).title().as_ref(), "new.txt（未ステージ）"));
     }
 }

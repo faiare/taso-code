@@ -1219,6 +1219,123 @@ mod tests {
             assert!(workbench.read(cx).language_servers.is_none());
         });
     }
+    #[gpui_kit::test]
+    async fn revoking_trust_closes_comparison_tabs_but_keeps_files(cx: &mut TestAppContext) {
+        let repo = crate::git::test_repo::init();
+        let readme = repo.path().join("README.md");
+        std::fs::write(&readme, "changed\n").unwrap();
+        let (handle, workbench) = open_at(cx, repo.path().to_path_buf()).await;
+        wait_until(cx, handle, |cx, _| {
+            cx.update(|cx| match &workbench.read(cx).git {
+                super::GitIntegration::Repository { state, .. } => !state
+                    .read(cx)
+                    .loaded()
+                    .snapshot()
+                    .changes()
+                    .unstaged()
+                    .is_empty(),
+                _ => false,
+            })
+        });
+        let (log, comparison) = cx.update(|cx| {
+            let super::GitIntegration::Repository { state, log, .. } = &workbench.read(cx).git
+            else {
+                panic!("not a repository");
+            };
+            let file = state.read(cx).loaded().snapshot().changes().unstaged()[0].clone();
+            let comparison = crate::git::Comparison::new(crate::git::Revisions::Unstaged, file);
+            (log.clone(), comparison)
+        });
+        let file_tab = gpui_kit::ElementId::Name(format!("close:{}", readme.display()).into());
+        let diff_tab =
+            gpui_kit::ElementId::Name("close:diff:README.md（未ステージ）:README.md".into());
+
+        cx.update_window(handle, |_, window, cx| {
+            let editor = workbench.read(cx).editor.clone();
+            editor.update(cx, |editor, cx| editor.open(readme.clone(), window, cx));
+        })
+        .unwrap();
+        wait_until(cx, handle, |cx, _| {
+            cx.update(|cx| workbench.read(cx).editor.read(cx).editors().count() == 1)
+        });
+        // Git のツールウィンドウで選んだときと同じ知らせを出す。
+        log.update(cx, |_, cx| {
+            cx.emit(crate::git_log::GitLogEvent::Compare(comparison));
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(file_tab.clone()).is_some());
+            assert!(window.try_find(diff_tab.clone()).is_some());
+        })
+        .unwrap();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.dispatch_action(Box::new(crate::windows::RevokeTrust), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(file_tab.clone()).is_some());
+            assert!(window.try_find(diff_tab.clone()).is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn saving_an_edited_file_reloads_the_uncommitted_changes(cx: &mut TestAppContext) {
+        let repo = crate::git::test_repo::init();
+        let readme = repo.path().join("README.md");
+        let (handle, workbench) = open_at(cx, repo.path().to_path_buf()).await;
+        let unstaged = |cx: &mut TestAppContext| {
+            cx.update(|cx| match &workbench.read(cx).git {
+                super::GitIntegration::Repository { state, .. } => {
+                    let state = state.read(cx);
+                    let snapshot = state.loaded().snapshot();
+                    (!state.is_loading() && !snapshot.commits().is_empty()).then(|| {
+                        snapshot
+                            .changes()
+                            .unstaged()
+                            .iter()
+                            .map(|file| file.path().to_owned())
+                            .collect::<Vec<_>>()
+                    })
+                }
+                _ => None,
+            })
+        };
+        wait_until(cx, handle, |cx, _| unstaged(cx).is_some());
+        cx.update_window(handle, |_, window, cx| {
+            let editor = workbench.read(cx).editor.clone();
+            editor.update(cx, |editor, cx| editor.open(readme.clone(), window, cx));
+        })
+        .unwrap();
+        wait_until(cx, handle, |cx, _| {
+            cx.update(|cx| workbench.read(cx).editor.read(cx).editors().count() == 1)
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.input("edited", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        // 保存するまでは、読み込んだ様子は変わらない。
+        assert_eq!(unstaged(cx), Some(Vec::new()));
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.dispatch_action(Box::new(crate::editor_tabs::Save), cx);
+        })
+        .unwrap();
+        wait_until(cx, handle, |cx, _| {
+            unstaged(cx).is_some_and(|files| !files.is_empty())
+        });
+
+        assert_eq!(unstaged(cx), Some(vec!["README.md".to_owned()]));
+    }
+
     // ---- ⌘W（実際のキー割り当てとキー入力を通す） ----
 
     const CLOSE_KEY: &str = if cfg!(target_os = "macos") {

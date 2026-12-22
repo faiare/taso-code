@@ -226,6 +226,12 @@ impl Repository {
 
     /// `comparison` のパッチ。違いがなければ空。
     pub fn patch(&self, comparison: &Comparison) -> Result<String> {
+        let file = comparison.file();
+        // 追跡していないものには、入れ子のリポジトリやディレクトリへのリンクもある。
+        // `git diff --no-index` はディレクトリとファイルを比べられない。
+        if file.kind() == ChangeKind::Untracked && self.workdir.join(file.path()).is_dir() {
+            return Err(GitError::new("ディレクトリの中身は比較できません"));
+        }
         let mut child = git_command(&self.workdir)
             .args(comparison.args())
             .stdout(Stdio::piped())
@@ -394,8 +400,308 @@ pub(crate) mod test_repo {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::test_repo::{commit, git, init};
-    use super::{Head, Operation, RefKind, Repository, repository_name};
+    use super::{
+        ChangeKind, Comparison, Head, MAX_PATCH_BYTES, Operation, RefKind, Repository, Revisions,
+        repository_name,
+    };
+
+    /// コミットしていない変更のうち、`path` の比較。
+    fn working(repo: &Repository, revisions: Revisions, path: &str) -> Comparison {
+        let snapshot = repo.snapshot(10).unwrap();
+        let files = match revisions {
+            Revisions::Staged => snapshot.changes().staged(),
+            Revisions::Unstaged => snapshot.changes().unstaged(),
+            Revisions::Commit { .. } => panic!("not a working change"),
+        };
+        let file = files.iter().find(|file| file.path() == path);
+        Comparison::new(revisions, file.expect("changed file").clone())
+    }
+
+    /// 最新から `ix` 番目のコミットでの `path` の比較。
+    fn committed(repo: &Repository, ix: usize, path: &str) -> Comparison {
+        let oid = repo.snapshot(10).unwrap().commits()[ix].oid().to_owned();
+        let details = repo.commit_details(&oid).unwrap();
+        let revisions = Revisions::Commit {
+            oid,
+            parent: details.parents().first().cloned(),
+        };
+        let file = details.changes().iter().find(|file| file.path() == path);
+        Comparison::new(revisions, file.expect("changed file").clone())
+    }
+
+    fn write(dir: &Path, file: &str, contents: &str) {
+        std::fs::write(dir.join(file), contents).unwrap();
+    }
+
+    fn has_line(patch: &str, line: &str) -> bool {
+        patch.lines().any(|candidate| candidate == line)
+    }
+
+    #[test]
+    fn snapshot_reads_uncommitted_changes() {
+        let dir = init();
+        write(dir.path(), "README.md", "staged\n");
+        git(dir.path(), &["add", "README.md"]);
+        write(dir.path(), "README.md", "unstaged\n");
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        write(dir.path(), "sub/新しい ファイル.txt", "new\n");
+        let repo = Repository::discover(dir.path()).unwrap();
+
+        let snapshot = repo.snapshot(10).unwrap();
+
+        let list = |files: &[super::ChangedFile]| -> Vec<(ChangeKind, String)> {
+            files
+                .iter()
+                .map(|file| (file.kind(), file.path().to_owned()))
+                .collect()
+        };
+        assert_eq!(
+            list(snapshot.changes().staged()),
+            [(ChangeKind::Modified, "README.md".to_owned())]
+        );
+        // 追跡していないディレクトリは、中のファイルまで出る。
+        assert_eq!(
+            list(snapshot.changes().unstaged()),
+            [
+                (ChangeKind::Modified, "README.md".to_owned()),
+                (ChangeKind::Untracked, "sub/新しい ファイル.txt".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn patch_of_a_commit_compares_with_its_parent() {
+        let dir = init();
+        commit(dir.path(), "README.md", "Second");
+        let repo = Repository::discover(dir.path()).unwrap();
+
+        let patch = repo.patch(&committed(&repo, 0, "README.md")).unwrap();
+
+        assert!(
+            patch.starts_with("diff --git a/README.md b/README.md\n"),
+            "{patch}"
+        );
+        // 変わらない行も、ファイル全体が入る。
+        assert!(has_line(&patch, " Initial commit"), "{patch}");
+        assert!(has_line(&patch, "+Second"), "{patch}");
+    }
+
+    #[test]
+    fn patch_of_the_first_commit_adds_the_whole_file() {
+        let dir = init();
+        let repo = Repository::discover(dir.path()).unwrap();
+
+        let patch = repo.patch(&committed(&repo, 0, "README.md")).unwrap();
+
+        assert!(
+            patch.starts_with("diff --git a/README.md b/README.md\n"),
+            "{patch}"
+        );
+        assert!(has_line(&patch, "--- /dev/null"), "{patch}");
+        assert!(has_line(&patch, "+Initial commit"), "{patch}");
+    }
+
+    #[test]
+    fn staged_and_unstaged_patches_compare_different_versions() {
+        let dir = init();
+        write(dir.path(), "README.md", "staged\n");
+        git(dir.path(), &["add", "README.md"]);
+        write(dir.path(), "README.md", "work\n");
+        let repo = Repository::discover(dir.path()).unwrap();
+
+        let staged = repo
+            .patch(&working(&repo, Revisions::Staged, "README.md"))
+            .unwrap();
+        let unstaged = repo
+            .patch(&working(&repo, Revisions::Unstaged, "README.md"))
+            .unwrap();
+
+        assert!(has_line(&staged, "-Initial commit"), "{staged}");
+        assert!(has_line(&staged, "+staged"), "{staged}");
+        assert!(has_line(&unstaged, "-staged"), "{unstaged}");
+        assert!(has_line(&unstaged, "+work"), "{unstaged}");
+    }
+
+    #[test]
+    fn patch_of_an_untracked_file_adds_every_line() {
+        let dir = init();
+        write(dir.path(), "新しい ファイル.txt", "一行目\n二行目\n");
+        let repo = Repository::discover(dir.path()).unwrap();
+
+        let patch = repo
+            .patch(&working(&repo, Revisions::Unstaged, "新しい ファイル.txt"))
+            .unwrap();
+
+        assert!(has_line(&patch, "+一行目"), "{patch}");
+        assert!(has_line(&patch, "+二行目"), "{patch}");
+    }
+
+    #[test]
+    fn patch_of_a_rename_names_both_paths() {
+        let dir = init();
+        git(dir.path(), &["mv", "README.md", "NEW.md"]);
+        let repo = Repository::discover(dir.path()).unwrap();
+
+        let staged = repo
+            .patch(&working(&repo, Revisions::Staged, "NEW.md"))
+            .unwrap();
+        assert!(has_line(&staged, "rename from README.md"), "{staged}");
+        assert!(has_line(&staged, "rename to NEW.md"), "{staged}");
+
+        git(dir.path(), &["commit", "-q", "-m", "Rename"]);
+        let committed = repo.patch(&committed(&repo, 0, "NEW.md")).unwrap();
+        assert!(has_line(&committed, "rename from README.md"), "{committed}");
+        assert!(has_line(&committed, "rename to NEW.md"), "{committed}");
+    }
+
+    #[test]
+    fn patch_of_a_conflict_compares_our_side_with_the_work_tree() {
+        let dir = init();
+        git(dir.path(), &["switch", "-q", "-c", "other"]);
+        commit(dir.path(), "README.md", "theirs");
+        git(dir.path(), &["switch", "-q", "main"]);
+        commit(dir.path(), "README.md", "ours");
+        let repo = Repository::discover(dir.path()).unwrap();
+        assert!(
+            repo.run_operation(&Operation::Merge {
+                rev: "other".into()
+            })
+            .is_err()
+        );
+        let comparison = working(&repo, Revisions::Unstaged, "README.md");
+        assert_eq!(comparison.file().kind(), ChangeKind::Unmerged);
+
+        let patch = repo.patch(&comparison).unwrap();
+
+        // 3 方向の形式（`diff --cc`）ではなく、2 つの版の比較になる。
+        assert!(
+            has_line(&patch, "diff --git a/README.md b/README.md"),
+            "{patch}"
+        );
+        assert!(has_line(&patch, " ours"), "{patch}");
+        assert!(has_line(&patch, "+theirs"), "{patch}");
+    }
+
+    #[test]
+    fn patch_reads_a_star_in_a_path_literally() {
+        let dir = init();
+        write(dir.path(), "a*.txt", "star\n");
+        write(dir.path(), "ab.txt", "other\n");
+        git(dir.path(), &["add", "."]);
+        let repo = Repository::discover(dir.path()).unwrap();
+        let staged = repo
+            .patch(&working(&repo, Revisions::Staged, "a*.txt"))
+            .unwrap();
+        git(dir.path(), &["commit", "-q", "-m", "Add"]);
+        let in_commit = repo.patch(&committed(&repo, 0, "a*.txt")).unwrap();
+        write(dir.path(), "a*.txt", "star 2\n");
+        write(dir.path(), "ab.txt", "other 2\n");
+        let unstaged = repo
+            .patch(&working(&repo, Revisions::Unstaged, "a*.txt"))
+            .unwrap();
+
+        for patch in [staged, in_commit, unstaged] {
+            assert!(patch.contains("a*.txt"), "{patch}");
+            assert!(!patch.contains("ab.txt"), "{patch}");
+        }
+    }
+
+    #[test]
+    fn patch_format_ignores_the_users_diff_settings() {
+        let dir = init();
+        write(dir.path(), "README.md", "changed\n");
+        let repo = Repository::discover(dir.path()).unwrap();
+        let unstaged = working(&repo, Revisions::Unstaged, "README.md");
+        let plain = repo.patch(&unstaged).unwrap();
+
+        for (key, value) in [
+            ("diff.noprefix", "true"),
+            ("diff.mnemonicprefix", "true"),
+            ("diff.external", "false"),
+            ("color.diff", "always"),
+            ("color.ui", "always"),
+        ] {
+            git(dir.path(), &["config", key, value]);
+        }
+        write(dir.path(), "new.txt", "new\n");
+
+        assert_eq!(repo.patch(&unstaged).unwrap(), plain);
+        let untracked = repo
+            .patch(&working(&repo, Revisions::Unstaged, "new.txt"))
+            .unwrap();
+        git(dir.path(), &["add", "README.md"]);
+        let staged = repo
+            .patch(&working(&repo, Revisions::Staged, "README.md"))
+            .unwrap();
+        let in_commit = repo.patch(&committed(&repo, 0, "README.md")).unwrap();
+        assert!(
+            untracked.starts_with("diff --git a/new.txt b/new.txt\n"),
+            "{untracked:?}"
+        );
+        for patch in [staged, in_commit] {
+            assert!(
+                patch.starts_with("diff --git a/README.md b/README.md\n"),
+                "{patch:?}"
+            );
+            assert!(!patch.contains('\x1b'), "{patch:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn patch_of_an_untracked_directory_is_an_error() {
+        let dir = init();
+        std::fs::create_dir(dir.path().join("nested")).unwrap();
+        git(&dir.path().join("nested"), &["init", "-q"]);
+        write(dir.path(), "nested/a.txt", "a\n");
+        std::os::unix::fs::symlink("nested", dir.path().join("link")).unwrap();
+        let repo = Repository::discover(dir.path()).unwrap();
+
+        for path in ["nested/", "link"] {
+            let comparison = working(&repo, Revisions::Unstaged, path);
+            assert_eq!(comparison.file().kind(), ChangeKind::Untracked, "{path}");
+
+            let error = repo.patch(&comparison).unwrap_err();
+
+            assert_eq!(
+                error.to_string(),
+                "ディレクトリの中身は比較できません",
+                "{path}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn patch_of_an_untracked_link_to_a_file_shows_its_target() {
+        let dir = init();
+        std::os::unix::fs::symlink("README.md", dir.path().join("link")).unwrap();
+        let repo = Repository::discover(dir.path()).unwrap();
+
+        let patch = repo
+            .patch(&working(&repo, Revisions::Unstaged, "link"))
+            .unwrap();
+
+        assert!(has_line(&patch, "new file mode 120000"), "{patch}");
+        assert!(has_line(&patch, "+README.md"), "{patch}");
+    }
+
+    #[test]
+    fn patch_over_the_size_limit_is_an_error() {
+        let dir = init();
+        // 上限と同じ長さの 1 行。見出しと `+` の分だけ、パッチは上限を超える。
+        std::fs::write(dir.path().join("big.txt"), vec![b'a'; MAX_PATCH_BYTES]).unwrap();
+        let repo = Repository::discover(dir.path()).unwrap();
+
+        let error = repo
+            .patch(&working(&repo, Revisions::Unstaged, "big.txt"))
+            .unwrap_err();
+
+        assert!(error.to_string().contains("大きすぎる"), "{error}");
+    }
 
     #[test]
     fn discover_finds_the_top_of_the_work_tree() {

@@ -576,6 +576,9 @@ mod tests {
     };
 
     use super::EditorTabs;
+    use crate::git::test_repo::{git, init};
+    use crate::git::{Comparison, Repository, Revisions};
+    use crate::git_state::GitState;
 
     const SAVE_KEY: &str = if cfg!(target_os = "macos") {
         "cmd-s"
@@ -866,5 +869,136 @@ mod tests {
 
         assert_eq!(tab_count(cx, &tabs), 0);
         assert!(cx.update(|cx| cx.windows()).contains(&handle));
+    }
+
+    // ---- ファイルの新旧の比較 ----
+
+    /// `README.md` をステージした後にさらに書き換えたリポジトリと、そのステージ済み・未ステージの比較。
+    fn changed_repo(
+        cx: &mut TestAppContext,
+    ) -> (tempfile::TempDir, Entity<GitState>, Comparison, Comparison) {
+        let dir = init();
+        let readme = dir.path().join("README.md");
+        fs::write(&readme, "staged\n").unwrap();
+        git(dir.path(), &["add", "README.md"]);
+        fs::write(&readme, "work\n").unwrap();
+        let repository = Repository::discover(dir.path()).unwrap();
+        let snapshot = repository.snapshot(10).unwrap();
+        let staged = Comparison::new(Revisions::Staged, snapshot.changes().staged()[0].clone());
+        let unstaged = Comparison::new(
+            Revisions::Unstaged,
+            snapshot.changes().unstaged()[0].clone(),
+        );
+        let state = cx.new(|cx| GitState::new(repository, cx));
+        cx.run_until_parked();
+        (dir, state, staged, unstaged)
+    }
+
+    fn open_diff(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        tabs: &Entity<EditorTabs>,
+        state: &Entity<GitState>,
+        comparison: &Comparison,
+    ) {
+        let comparison = comparison.clone();
+        cx.update_window(handle, |_, window, cx| {
+            tabs.update(cx, |tabs, cx| {
+                tabs.open_diff(comparison, state, window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        render(cx, handle);
+    }
+
+    /// 前面の比較のタブの比較。
+    fn active_diff(cx: &TestAppContext, tabs: &Entity<EditorTabs>) -> Option<Comparison> {
+        cx.read(|cx| match tabs.read(cx).tabs.active_item() {
+            Some(super::OpenTab::Diff(view)) => Some(view.read(cx).comparison().clone()),
+            _ => None,
+        })
+    }
+
+    #[gpui_kit::test]
+    async fn opening_the_same_comparison_twice_keeps_one_tab(cx: &mut TestAppContext) {
+        let (handle, tabs) = setup(cx).await;
+        let (_dir, state, staged, _) = changed_repo(cx);
+
+        open_diff(cx, handle, &tabs, &state, &staged);
+        open_diff(cx, handle, &tabs, &state, &staged);
+
+        assert_eq!(tab_count(cx, &tabs), 1);
+        assert_eq!(active_diff(cx, &tabs), Some(staged));
+    }
+
+    #[gpui_kit::test]
+    async fn staged_and_unstaged_comparisons_have_their_own_tabs(cx: &mut TestAppContext) {
+        let (handle, tabs) = setup(cx).await;
+        let (_dir, state, staged, unstaged) = changed_repo(cx);
+
+        open_diff(cx, handle, &tabs, &state, &staged);
+        open_diff(cx, handle, &tabs, &state, &unstaged);
+        assert_eq!(tab_count(cx, &tabs), 2);
+        assert_eq!(active_diff(cx, &tabs), Some(unstaged));
+
+        // 開いている比較は、そのタブを前面に出す。
+        open_diff(cx, handle, &tabs, &state, &staged);
+        assert_eq!(tab_count(cx, &tabs), 2);
+        assert_eq!(active_diff(cx, &tabs), Some(staged));
+    }
+
+    #[gpui_kit::test]
+    async fn the_close_key_closes_a_comparison_without_asking(cx: &mut TestAppContext) {
+        let (handle, tabs) = setup(cx).await;
+        let (_dir, state, _, unstaged) = changed_repo(cx);
+        open_diff(cx, handle, &tabs, &state, &unstaged);
+
+        press(cx, handle, CLOSE_KEY);
+
+        assert_eq!(tab_count(cx, &tabs), 0);
+        assert!(!has(cx, handle, "discard"));
+        assert!(cx.update(|cx| cx.windows()).contains(&handle));
+    }
+
+    #[gpui_kit::test]
+    async fn a_comparison_is_not_counted_as_unsaved(cx: &mut TestAppContext) {
+        let (handle, tabs) = setup(cx).await;
+        let (_dir, state, _, unstaged) = changed_repo(cx);
+
+        open_diff(cx, handle, &tabs, &state, &unstaged);
+
+        assert_eq!(unsaved(cx, &tabs), 0);
+    }
+
+    #[gpui_kit::test]
+    async fn a_file_and_its_comparison_have_their_own_tabs_and_close_diffs_keeps_the_file(
+        cx: &mut TestAppContext,
+    ) {
+        let (handle, tabs) = setup(cx).await;
+        let (dir, state, staged, unstaged) = changed_repo(cx);
+        let path = dir.path().join("README.md");
+        open_diff(cx, handle, &tabs, &state, &staged);
+        open_file(cx, handle, &tabs, &path, 2);
+        open_diff(cx, handle, &tabs, &state, &unstaged);
+        cx.update_window(handle, |_, window, cx| {
+            tabs.update(cx, |tabs, cx| tabs.activate(1, window, cx));
+        })
+        .unwrap();
+        type_text(cx, handle, "X");
+        assert_eq!(unsaved(cx, &tabs), 1);
+
+        cx.update_window(handle, |_, window, cx| {
+            tabs.update(cx, |tabs, cx| tabs.close_diffs(window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(tab_count(cx, &tabs), 1);
+        assert_eq!(unsaved(cx, &tabs), 1);
+        assert_eq!(
+            active(cx, &tabs).map(|(name, _)| name).as_deref(),
+            Some("README.md")
+        );
     }
 }
