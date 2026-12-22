@@ -34,6 +34,7 @@ cargo fmt                   # 整形
 - RSS と CPU の退行テストは `tests/perf/`（macOS だけ）。最適化したビルド（`perf` プロファイルとフィーチャー）のアプリを driver で操作し、外から測る。
   - CPU は時間でなく命令数で比べる。上限は `BUDGETS` で、実測の最大に CPU は 1〜2 割、RSS は 5% ほどを足した値。意図した変更で超えたときだけ、実測し直して上げる。
   - ウィンドウが出るが、フォーカスは奪わない。並行して 2 つ動かさない。driver の `wait` は描画を進めることがあるので、アイドルの計測では使わない。
+  - ウィンドウが隠れていると描画が省かれ、描き直しの繰り返しを見逃す。それは `src/e2e/idle.rs` が、タイマーと次のフレームを待つ処理が残らないことで確かめる。
 - 起動中のアプリを操作・撮影するときは、`driver` フィーチャーを付けて gpui-kit の driver を使う（`GPUI_KIT_DRIVER=stdin cargo run --features driver < 手順のファイル`）。driver の `drag` コマンドではペインの境界がつかめないので、境界は `move`・`down`・`move`・`up` に分けて動かす。
 - release のビルドは `strip`・fat LTO にしている（バイナリの大きさのため）。
 - アプリのアイコンは `macos/app-icon.svg` だけを正とし、`.icns` はリポジトリに置かない（`macos/bundle.sh` が macOS 標準の `sips`・`iconutil` で毎回作る）。アプリにアイコンが付くのはバンドルから起動したときだけで、`cargo run` では付かない。

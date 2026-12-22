@@ -7,6 +7,7 @@
 //! 別のスレッドやプロセスから届くので、固定の時間は待たず、[`wait_for`] で条件を待つ。
 
 mod editing;
+mod idle;
 mod projects;
 mod tools;
 mod unsaved;
