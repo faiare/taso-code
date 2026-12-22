@@ -4,6 +4,9 @@
 //! - ファサードなどの別名（`use DB;`）。`class_alias` で作られるので、同じ名前のクラスを
 //!   書いたファイルを索引に入れる。
 //! - モデルから呼ぶ Builder のメソッド（`Question::find()`）。Model に注釈を足す。
+//!
+//! 組み込んでいる版の Phpactor は、注釈の指すクラスを何度も解析し直すので、それを直して
+//! 起動するスクリプト（[`write_launcher`]）も用意する。
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -17,6 +20,7 @@ use sha2::{Digest as _, Sha256};
 use crate::app_data;
 
 const MODEL_STUB: &str = include_str!("stubs/eloquent_model.php");
+const LAUNCHER: &str = include_str!("stubs/phpactor_launcher.php");
 
 /// 別名から、もとのクラスの完全な名前（先頭の `\` は付けない）。
 type Aliases = BTreeMap<String, String>;
@@ -57,6 +61,13 @@ pub fn prepare(
         None => {}
     }
     Ok(config_home)
+}
+
+/// `phar` の代わりに PHP に渡すスクリプトを `phar` の隣に書き、その場所を返す。
+pub fn write_launcher(phar: &Path) -> io::Result<PathBuf> {
+    let launcher = phar.with_file_name("launcher.php");
+    write_if_changed(&launcher, LAUNCHER)?;
+    Ok(launcher)
 }
 
 /// 利用者の設定を置くディレクトリ。

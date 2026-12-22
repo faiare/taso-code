@@ -244,7 +244,18 @@ fn add_laravel_stubs(
     match phpactor_stubs::prepare(app, root, &base, user_config.as_deref()) {
         Ok(config_home) => launch.env.push(("XDG_CONFIG_HOME", config_home)),
         // スタブがなくても、別名などが見つからないだけで使える。
-        Err(error) => eprintln!("Laravel のスタブを用意できません: {error}"),
+        Err(error) => {
+            eprintln!("Laravel のスタブを用意できません: {error}");
+            return;
+        }
+    }
+    // スタブがあると、そのままの phar ではホバーに 10 秒以上かかり、ほかの要求も待たされる。
+    let Some(phar) = launch.args.first_mut() else {
+        return;
+    };
+    match phpactor_stubs::write_launcher(Path::new(phar)) {
+        Ok(launcher) => *phar = launcher.to_string_lossy().into_owned(),
+        Err(error) => eprintln!("Phpactor の起動スクリプトを用意できません: {error}"),
     }
 }
 

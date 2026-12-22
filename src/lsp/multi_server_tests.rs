@@ -2,7 +2,7 @@
 //!
 //! どちらも偽のサーバー（`super::tests::fake_language_server`）を動かす。Phpactor は偽の `php` を、
 //! Laravel LSP はインストール先に置いたスクリプトを通す。ネットワークは使わない。
-//! どちらのスクリプトも、受け取った `XDG_CACHE_HOME`・`XDG_CONFIG_HOME` をログの隣のファイルに書く。
+//! どちらのスクリプトも、受け取った `XDG_CACHE_HOME`・`XDG_CONFIG_HOME`・最初の引数をログの隣のファイルに書く。
 
 use std::cell::RefCell;
 use std::fs;
@@ -42,10 +42,12 @@ fn script(path: &Path, log: &Path, config: &Value) {
              export TASO_FAKE_LSP_CONFIG='{config}'\n\
              printf '%s' \"${{XDG_CACHE_HOME-}}\" > '{}'\n\
              printf '%s' \"${{XDG_CONFIG_HOME-}}\" > '{}'\n\
+             printf '%s' \"${{1-}}\" > '{}'\n\
              exec '{}' --exact lsp::tests::fake_language_server --nocapture -q\n",
             log.display(),
             cache_home_file(log).display(),
             config_home_file(log).display(),
+            argument_file(log).display(),
             std::env::current_exe().unwrap().display()
         ),
     )
@@ -61,6 +63,11 @@ fn cache_home_file(log: &Path) -> PathBuf {
 /// `log` のサーバーが受け取った `XDG_CONFIG_HOME` を書くファイル。
 fn config_home_file(log: &Path) -> PathBuf {
     log.with_extension("config-home")
+}
+
+/// `log` のサーバーが受け取った最初の引数を書くファイル。
+fn argument_file(log: &Path) -> PathBuf {
+    log.with_extension("argument")
 }
 
 fn make_app(dir: &Path) {
@@ -1076,6 +1083,11 @@ async fn only_phpactor_is_given_the_stubs_for_laravel(cx: &mut TestAppContext) {
         aliases.contains("class DB extends \\Illuminate\\Support\\Facades\\DB {}"),
         "{aliases}"
     );
+    // スタブを読ませるときは、キャッシュを足すスクリプトを通す。
+    let script = PathBuf::from(fs::read_to_string(argument_file(&fixture.phpactor_log)).unwrap());
+    assert_eq!(script.file_name().unwrap(), "launcher.php");
+    assert!(script.with_file_name("phpactor.phar").is_file());
+    assert!(script.is_file());
     // Laravel LSP には、アプリの環境のまま。
     assert_eq!(
         config_home(&fixture.laravel_log),
@@ -1096,4 +1108,6 @@ async fn a_php_project_without_laravel_keeps_the_config_of_the_user(cx: &mut Tes
         fs::read_to_string(config_home_file(&fixture.phpactor_log)).unwrap(),
         std::env::var("XDG_CONFIG_HOME").unwrap_or_default()
     );
+    let script = fs::read_to_string(argument_file(&fixture.phpactor_log)).unwrap();
+    assert!(script.ends_with("/phpactor.phar"), "{script}");
 }

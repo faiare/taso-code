@@ -633,7 +633,7 @@ mod tests {
         );
     }
 
-    /// ネットワークから実際にダウンロードする（npm のパッケージには Node.js が要る）。
+    /// ネットワークから実際にダウンロードする（npm のパッケージには Node.js、Phpactor には PHP が要る）。
     /// `cargo test -- --ignored` で実行する。
     #[test]
     #[ignore = "ネットワークを使う"]
@@ -653,6 +653,19 @@ mod tests {
                     .output()
                     .unwrap();
                 assert!(output.status.success(), "{package:?}");
+            }
+            if package == Package::Phpactor {
+                // 起動スクリプトが、この版の Phpactor に修正を当てられるか。
+                let phar = installed.join(artifact.marker);
+                let launcher = crate::lsp::phpactor_stubs::write_launcher(&phar).unwrap();
+                let output = Command::new("php")
+                    .arg(launcher)
+                    .arg("--version")
+                    .output()
+                    .unwrap();
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(output.status.success(), "{stderr}");
+                assert!(!stderr.contains("Taso Code"), "{stderr}");
             }
         }
     }
