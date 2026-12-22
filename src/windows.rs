@@ -104,7 +104,9 @@ pub fn init(shell: Program, cx: &mut App) {
         KeyBinding::new(quit, Quit, None),
     ]);
     cx.on_action(|_: &OpenProject, cx| prompt_for_project(cx));
-    cx.on_action(|_: &Quit, cx| quit_if_saved(cx));
+    // アクションはウィンドウの更新の中で届き、その間はそのウィンドウを読み書きできない。
+    // 確認を出すのも保存するのも、更新が終わってから行う。
+    cx.on_action(|_: &Quit, cx| cx.defer(quit_if_saved));
     cx.set_menus([
         Menu::new(APP_NAME).items([MenuItem::action(format!("{APP_NAME} を終了"), Quit)]),
         Menu::new("ファイル").items([
@@ -185,7 +187,10 @@ fn quit_if_saved(cx: &mut App) {
             unsaved_dialog::confirm(
                 format!("{count} 件のファイルに未保存の変更があります"),
                 "保存しないで終了すると、変更は失われます。",
-                move |_, cx| save_all_and_quit(&unsaved, cx),
+                move |_, cx| {
+                    let unsaved = unsaved.clone();
+                    cx.defer(move |cx| save_all_and_quit(&unsaved, cx));
+                },
                 |_, cx| quit(cx),
                 window,
                 cx,
