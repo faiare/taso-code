@@ -296,6 +296,9 @@ impl FileTree {
 
     pub(super) fn rename(&mut self, _: &Rename, window: &mut Window, cx: &mut Context<Self>) {
         // 名前は 1 つずつしか決められない。
+        if self.rows.has_multiple_selected() {
+            return;
+        }
         let [from] = &self.selected_entries()[..] else {
             return;
         };

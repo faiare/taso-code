@@ -1289,4 +1289,238 @@ mod tests {
         assert_eq!(state(&rows, 2), DirState::Collapsed);
         assert_eq!(rows.selected(), Some(1));
     }
+
+    // ---- 複数の選択 ----
+
+    /// proj
+    ///   a.txt, b.txt, c.txt, d.txt
+    ///   （ほか 2 件のお知らせ）
+    fn flat() -> VisibleRows {
+        let mut rows = VisibleRows::new(root());
+        load(
+            &mut rows,
+            0,
+            &[
+                ("a.txt", false),
+                ("b.txt", false),
+                ("c.txt", false),
+                ("d.txt", false),
+            ],
+            2,
+        );
+        rows
+    }
+
+    /// 選んでいる行の名前を、上から並べたもの。
+    fn chosen(rows: &VisibleRows) -> Vec<String> {
+        rows.selected_rows()
+            .map(|row| {
+                let name = row.path().unwrap().file_name().unwrap();
+                name.to_string_lossy().into_owned()
+            })
+            .collect()
+    }
+
+    /// 中心の行の名前。
+    fn center(rows: &VisibleRows) -> String {
+        outline(rows)[rows.selected().unwrap()].1.clone()
+    }
+
+    #[test]
+    fn extending_keeps_the_anchor_and_shrinks_when_the_direction_turns() {
+        let mut rows = flat();
+        rows.select(2); // b
+        rows.extend_next();
+        rows.extend_next();
+        assert_eq!(chosen(&rows), ["b.txt", "c.txt", "d.txt"]);
+        assert_eq!(center(&rows), "d.txt");
+        assert!(rows.has_multiple_selected());
+
+        rows.extend_previous();
+        assert_eq!(chosen(&rows), ["b.txt", "c.txt"]);
+        rows.extend_previous();
+        rows.extend_previous();
+        assert_eq!(chosen(&rows), ["a.txt", "b.txt"]);
+        assert_eq!(center(&rows), "a.txt");
+
+        rows.extend_to(4);
+        assert_eq!(chosen(&rows), ["b.txt", "c.txt", "d.txt"]);
+    }
+
+    #[test]
+    fn a_range_never_contains_a_notice_row() {
+        let mut rows = flat();
+        rows.select(3); // c
+        rows.extend_to(5); // お知らせの行
+        assert_eq!(chosen(&rows), ["c.txt"]);
+        rows.extend_next();
+        rows.extend_next();
+        assert_eq!(chosen(&rows), ["c.txt", "d.txt"]);
+        assert_eq!(center(&rows), "d.txt");
+        assert!(!rows.is_selected(5));
+    }
+
+    #[test]
+    fn toggling_adds_a_row_and_removes_a_selected_one() {
+        let mut rows = flat();
+        rows.select(1);
+        rows.toggle_selected(3);
+        assert_eq!(chosen(&rows), ["a.txt", "c.txt"]);
+        assert_eq!(center(&rows), "c.txt");
+
+        // 中心でない行を外しても、中心は動かない。
+        rows.toggle_selected(1);
+        assert_eq!(chosen(&rows), ["c.txt"]);
+        assert_eq!(center(&rows), "c.txt");
+
+        rows.toggle_selected(5); // お知らせの行
+        assert_eq!(chosen(&rows), ["c.txt"]);
+    }
+
+    #[test]
+    fn toggling_off_the_center_moves_it_to_the_nearest_selected_row() {
+        let mut rows = flat();
+        rows.select(1); // a
+        rows.toggle_selected(4); // d
+        rows.toggle_selected(3); // c
+
+        rows.toggle_selected(3);
+
+        assert_eq!(chosen(&rows), ["a.txt", "d.txt"]);
+        assert_eq!(center(&rows), "d.txt");
+    }
+
+    #[test]
+    fn the_last_selected_row_cannot_be_toggled_off() {
+        let mut rows = flat();
+        rows.select(2);
+        rows.toggle_selected(2);
+        assert_eq!(chosen(&rows), ["b.txt"]);
+        assert_eq!(rows.selected(), Some(2));
+    }
+
+    #[test]
+    fn select_all_takes_every_entry_except_the_root() {
+        for start in [None, Some(0), Some(3)] {
+            let mut rows = flat();
+            if let Some(ix) = start {
+                rows.select(ix);
+            }
+
+            rows.select_all();
+
+            assert_eq!(chosen(&rows), ["a.txt", "b.txt", "c.txt", "d.txt"]);
+            assert!(!rows.is_selected(0), "{start:?}");
+            // 中心は、ルートでなければ動かない。
+            let expected = if start == Some(3) { 3 } else { 1 };
+            assert_eq!(rows.selected(), Some(expected), "{start:?}");
+        }
+
+        // ルートしかなければ、何も変わらない。
+        let mut rows = VisibleRows::new(root());
+        rows.select_all();
+        assert_eq!(rows.selected(), None);
+    }
+
+    #[test]
+    fn moving_or_selecting_returns_to_a_single_row() {
+        type Move = fn(&mut VisibleRows);
+        let moves: [(&str, Move, &str); 4] = [
+            ("select", |rows| rows.select(1), "a.txt"),
+            ("next", VisibleRows::select_next, "d.txt"),
+            ("previous", VisibleRows::select_previous, "b.txt"),
+            ("only current", VisibleRows::select_only_current, "c.txt"),
+        ];
+        for (what, act, expected) in moves {
+            let mut rows = flat();
+            rows.select(1);
+            rows.extend_to(3); // a..c、中心は c
+
+            act(&mut rows);
+
+            assert_eq!(chosen(&rows), [expected], "{what}");
+            assert!(!rows.has_multiple_selected(), "{what}");
+            // 次の範囲は、選び直した行から始まる。
+            let ix = rows.selected().unwrap();
+            rows.extend_to(ix);
+            assert_eq!(chosen(&rows), [expected], "{what}");
+        }
+    }
+
+    #[test]
+    fn focus_selected_moves_the_center_only_within_the_selection() {
+        let mut rows = flat();
+        rows.select(1);
+        rows.extend_to(3);
+
+        rows.focus_selected(2);
+        assert_eq!(rows.selected(), Some(2));
+        rows.focus_selected(4);
+        assert_eq!(rows.selected(), Some(2));
+        assert_eq!(chosen(&rows), ["a.txt", "b.txt", "c.txt"]);
+    }
+
+    #[test]
+    fn rereading_keeps_the_selection_and_drops_only_removed_paths() {
+        let mut rows = flat();
+        rows.select(1);
+        rows.toggle_selected(2);
+        rows.toggle_selected(4); // a, b, d、中心は d
+
+        reread(
+            &mut rows,
+            "/proj",
+            &[
+                ("0.txt", false),
+                ("a.txt", false),
+                ("c.txt", false),
+                ("d.txt", false),
+            ],
+        );
+
+        assert_eq!(chosen(&rows), ["a.txt", "d.txt"]);
+        assert_eq!(center(&rows), "d.txt");
+    }
+
+    #[test]
+    fn losing_the_center_on_reread_does_not_select_another_row() {
+        let mut rows = flat();
+        rows.select(1);
+        rows.toggle_selected(3); // a, c、中心は c
+
+        // c の位置には、選んでいなかった d が来る。
+        reread(
+            &mut rows,
+            "/proj",
+            &[("a.txt", false), ("b.txt", false), ("d.txt", false)],
+        );
+
+        assert_eq!(chosen(&rows), ["a.txt"]);
+        assert_eq!(center(&rows), "a.txt");
+    }
+
+    #[test]
+    fn collapsing_drops_the_selection_inside_the_directory() {
+        // proj, a, x.txt, b.txt
+        let mut rows = sample();
+        rows.select(2); // x
+        rows.toggle_selected(3); // x, b、中心は b
+
+        rows.collapse(1);
+
+        assert_eq!(chosen(&rows), ["b.txt"]);
+        assert_eq!(center(&rows), "b.txt");
+    }
+
+    #[test]
+    fn collapsing_over_the_center_selects_only_the_directory() {
+        let mut rows = sample();
+        rows.select(3); // b
+        rows.toggle_selected(2); // x, b、中心は x
+
+        rows.collapse(1);
+
+        assert_eq!(chosen(&rows), ["a"]);
+        assert_eq!(rows.selected(), Some(1));
+    }
 }

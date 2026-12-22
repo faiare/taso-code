@@ -330,7 +330,7 @@ mod tests {
     use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
 
-    use super::{FileOperation, check_name};
+    use super::{FileOperation, check_name, describe_paths};
 
     /// ```text
     /// root
@@ -586,5 +586,115 @@ mod tests {
 
         assert!(result.is_err());
         assert_eq!(fs::read_dir(&into).unwrap().count(), 0);
+    }
+
+    // ---- 取り消しと説明 ----
+
+    fn renaming(from: &str, to: &str) -> FileOperation {
+        FileOperation::Rename {
+            from: PathBuf::from(from),
+            to: PathBuf::from(to),
+        }
+    }
+
+    #[test]
+    fn making_something_is_reversed_by_trashing_the_result() {
+        let made = Path::new("/p/a copy");
+        for operation in [
+            FileOperation::CreateFile("/p/a".into()),
+            FileOperation::CreateDirectory("/p/a".into()),
+            FileOperation::CopyInto {
+                from: "/q/a".into(),
+                into: "/p".into(),
+            },
+        ] {
+            assert_eq!(
+                operation.reverse(Some(made)),
+                Some(FileOperation::Trash(made.to_path_buf())),
+                "{operation:?}"
+            );
+            assert_eq!(operation.reverse(None), None, "{operation:?}");
+        }
+    }
+
+    #[test]
+    fn renaming_and_trashing_are_reversed_by_renaming_back() {
+        assert_eq!(
+            renaming("/p/a", "/q/b").reverse(Some(Path::new("/q/b"))),
+            Some(renaming("/q/b", "/p/a"))
+        );
+        let trash = FileOperation::Trash("/p/a".into());
+        assert_eq!(
+            trash.reverse(Some(Path::new("/trash/a 2"))),
+            Some(renaming("/trash/a 2", "/p/a"))
+        );
+        // ゴミ箱の中の場所が分からなければ、戻せない。
+        assert_eq!(trash.reverse(None), None);
+    }
+
+    #[test]
+    fn running_the_reverse_of_a_rename_restores_the_entry() {
+        let dir = project();
+        for (from, to) in [
+            ("a.txt", "b.txt"),
+            ("a.txt", "A.TXT"),
+            ("dir", "moved"),
+            ("a.txt", "dir/sub/a.txt"),
+        ] {
+            let operation = FileOperation::Rename {
+                from: dir.path().join(from),
+                to: dir.path().join(to),
+            };
+            let result = operation.run().unwrap();
+
+            let reverse = operation.reverse(result.as_deref()).unwrap();
+            reverse.run().unwrap();
+
+            let mut names: Vec<_> = fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            names.sort();
+            assert_eq!(names, ["a.txt", "dir"], "{from} -> {to}");
+            assert_eq!(read(&dir.path().join("a.txt")), "a");
+            assert_eq!(read(&dir.path().join("dir/sub/deep.txt")), "deep");
+        }
+    }
+
+    #[test]
+    fn paths_are_described_by_name_or_by_count() {
+        assert_eq!(describe_paths(&["/p/a.rs"]), "「a.rs」");
+        assert_eq!(describe_paths(&["/p/a.rs", "/p/b.rs"]), "2 個の項目");
+    }
+
+    #[test]
+    fn a_label_names_the_kind_of_operation_and_its_subjects() {
+        let copy = FileOperation::CopyInto {
+            from: "/q/a".into(),
+            into: "/p".into(),
+        };
+        for (operations, expected) in [
+            (
+                vec![FileOperation::CreateFile("/p/a".into())],
+                "「a」の作成",
+            ),
+            (
+                vec![FileOperation::CreateDirectory("/p/d".into())],
+                "「d」の作成",
+            ),
+            (vec![renaming("/p/a", "/p/b")], "「a」の名前の変更"),
+            (vec![renaming("/p/a", "/q/a")], "「a」の移動"),
+            (
+                vec![renaming("/p/a", "/q/a"), renaming("/p/b", "/q/b")],
+                "2 個の項目の移動",
+            ),
+            (vec![copy], "「a」のコピー"),
+            (
+                vec![FileOperation::Trash("/p/a".into())],
+                "「a」のゴミ箱への移動",
+            ),
+        ] {
+            assert_eq!(FileOperation::label(&operations), expected);
+        }
     }
 }

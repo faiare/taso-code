@@ -330,6 +330,8 @@ impl Repository {
             "--name-status",
             "--no-ext-diff",
             "--diff-merges=first-parent",
+            // 利用者が `log.showRoot` を切っていても、最初のコミットの変更を出す。
+            "--root",
             &count,
             log::HISTORY_FORMAT,
             DATE_FORMAT,
@@ -585,8 +587,8 @@ mod tests {
 
     use super::test_repo::{commit, git, init};
     use super::{
-        ChangeKind, Comparison, Head, MAX_PATCH_BYTES, Operation, RefKind, Reload, Repository,
-        Revisions, repository_name,
+        ChangeKind, Comparison, Head, HistoryTarget, MAX_PATCH_BYTES, Operation, PathHistory,
+        RefKind, Reload, Repository, Revisions, repository_name,
     };
 
     /// コミットしていない変更のうち、`path` の比較。
@@ -1372,5 +1374,303 @@ mod tests {
         assert_eq!(read("d/a.txt"), "staged\n");
         assert_eq!(read("d/new.txt"), "new\n");
         assert_eq!(read("README.md"), "outside\n");
+    }
+
+    fn file_history(repo: &Repository, path: &str) -> PathHistory {
+        repo.path_history(&HistoryTarget::new(path, false), 100)
+            .unwrap()
+    }
+
+    fn subjects(history: &PathHistory) -> Vec<&str> {
+        history
+            .commits()
+            .iter()
+            .map(super::Commit::subject)
+            .collect()
+    }
+
+    /// 履歴の `ix` 番目のコミットで変わった、対象のファイル（種類・元のパス・パス）。
+    fn history_files(history: &PathHistory, ix: usize) -> Vec<(ChangeKind, Option<&str>, &str)> {
+        history
+            .files(history.commits()[ix].oid())
+            .iter()
+            .map(|file| (file.kind(), file.old_path(), file.path()))
+            .collect()
+    }
+
+    /// 履歴の `ix` 番目のコミットの、比較のパッチ。画面と同じく、最初の親と比べる。
+    fn history_patch(repo: &Repository, history: &PathHistory, ix: usize) -> String {
+        let commit = &history.commits()[ix];
+        let revisions = Revisions::Commit {
+            oid: commit.oid().to_owned(),
+            parent: commit.parents().first().cloned(),
+        };
+        let file = history.files(commit.oid())[0].clone();
+        repo.patch(&Comparison::new(revisions, file)).unwrap()
+    }
+
+    #[test]
+    fn path_history_lists_the_commits_that_changed_the_file_newest_first() {
+        let dir = init();
+        commit(dir.path(), "a.txt", "Add a");
+        commit(dir.path(), "b.txt", "Add b");
+        commit(dir.path(), "a.txt", "Change a");
+        let repo = Repository::discover(dir.path()).unwrap();
+
+        let history = file_history(&repo, "a.txt");
+
+        assert_eq!(subjects(&history), ["Change a", "Add a"]);
+        assert_eq!(
+            history_files(&history, 0),
+            [(ChangeKind::Modified, None, "a.txt")]
+        );
+        assert_eq!(
+            history_files(&history, 1),
+            [(ChangeKind::Added, None, "a.txt")]
+        );
+        assert_eq!(history.files("unknown"), []);
+        assert!(!history.truncated());
+    }
+
+    #[test]
+    fn path_history_follows_a_renamed_file_and_keeps_the_paths_of_that_time() {
+        let dir = init();
+        commit(dir.path(), "old.txt", "Add");
+        git(dir.path(), &["mv", "old.txt", "new.txt"]);
+        git(dir.path(), &["commit", "-q", "-m", "Rename"]);
+        commit(dir.path(), "new.txt", "Change");
+        let repo = Repository::discover(dir.path()).unwrap();
+
+        let history = file_history(&repo, "new.txt");
+
+        assert_eq!(subjects(&history), ["Change", "Rename", "Add"]);
+        assert_eq!(
+            history_files(&history, 1),
+            [(ChangeKind::Renamed, Some("old.txt"), "new.txt")]
+        );
+        assert_eq!(
+            history_files(&history, 2),
+            [(ChangeKind::Added, None, "old.txt")]
+        );
+        // 当時のパスのまま、比較のパッチが読める。
+        let renamed = history_patch(&repo, &history, 1);
+        assert!(has_line(&renamed, "rename from old.txt"), "{renamed}");
+        assert!(has_line(&renamed, "rename to new.txt"), "{renamed}");
+        let added = history_patch(&repo, &history, 2);
+        assert!(has_line(&added, "+++ b/old.txt"), "{added}");
+        assert!(has_line(&added, "+Add"), "{added}");
+    }
+
+    #[test]
+    fn path_history_of_a_directory_has_only_the_files_inside_it() {
+        let dir = init();
+        std::fs::create_dir(dir.path().join("d")).unwrap();
+        commit(dir.path(), "d/a.txt", "Add a");
+        commit(dir.path(), "outside.txt", "Outside");
+        // 名前がディレクトリ名で始まるだけのものは、中ではない。
+        commit(dir.path(), "d.txt", "Sibling");
+        write(dir.path(), "d/b.txt", "b\n");
+        write(dir.path(), "outside.txt", "changed\n");
+        git(dir.path(), &["add", "."]);
+        git(dir.path(), &["commit", "-q", "-m", "Both"]);
+        let repo = Repository::discover(dir.path()).unwrap();
+
+        let history = repo
+            .path_history(&HistoryTarget::new("d", true), 100)
+            .unwrap();
+
+        assert_eq!(subjects(&history), ["Both", "Add a"]);
+        assert_eq!(
+            history_files(&history, 0),
+            [(ChangeKind::Added, None, "d/b.txt")]
+        );
+        assert_eq!(
+            history_files(&history, 1),
+            [(ChangeKind::Added, None, "d/a.txt")]
+        );
+    }
+
+    #[test]
+    fn path_history_stops_at_the_limit_counting_only_matching_commits() {
+        let dir = init();
+        for message in ["First", "Second", "Third"] {
+            commit(dir.path(), "a.txt", message);
+            commit(dir.path(), "other.txt", &format!("Other {message}"));
+        }
+        let repo = Repository::discover(dir.path()).unwrap();
+        let target = HistoryTarget::new("a.txt", false);
+
+        let limited = repo.path_history(&target, 2).unwrap();
+        assert_eq!(subjects(&limited), ["Third", "Second"]);
+        assert!(limited.truncated());
+
+        let exact = repo.path_history(&target, 3).unwrap();
+        assert_eq!(subjects(&exact), ["Third", "Second", "First"]);
+        assert!(!exact.truncated());
+    }
+
+    #[test]
+    fn path_history_is_empty_without_a_commit_of_the_path() {
+        let empty = tempfile::tempdir().unwrap();
+        git(empty.path(), &["init", "-q", "-b", "main"]);
+        write(empty.path(), "a.txt", "a\n");
+        let repo = Repository::discover(empty.path()).unwrap();
+        assert_eq!(file_history(&repo, "a.txt"), PathHistory::default());
+
+        let dir = init();
+        write(dir.path(), "new.txt", "new\n");
+        let repo = Repository::discover(dir.path()).unwrap();
+        assert_eq!(file_history(&repo, "new.txt"), PathHistory::default());
+    }
+
+    #[test]
+    fn path_history_takes_the_name_literally() {
+        for name in ["a*.txt", "-n.txt", ":(top)x"] {
+            let dir = init();
+            commit(dir.path(), "ab.txt", "Other");
+            write(dir.path(), name, "target\n");
+            git(dir.path(), &["--literal-pathspecs", "add", "--", name]);
+            git(dir.path(), &["commit", "-q", "-m", "Target"]);
+            let repo = Repository::discover(dir.path()).unwrap();
+
+            let history = file_history(&repo, name);
+
+            assert_eq!(subjects(&history), ["Target"], "{name}");
+            assert_eq!(
+                history_files(&history, 0),
+                [(ChangeKind::Added, None, name)]
+            );
+        }
+    }
+
+    #[test]
+    fn path_history_reads_a_japanese_name() {
+        let dir = init();
+        std::fs::create_dir(dir.path().join("資料")).unwrap();
+        commit(dir.path(), "資料/使い方ガイド.txt", "追加する");
+        let repo = Repository::discover(dir.path()).unwrap();
+
+        let history = file_history(&repo, "資料/使い方ガイド.txt");
+
+        assert_eq!(subjects(&history), ["追加する"]);
+        assert_eq!(
+            history_files(&history, 0),
+            [(ChangeKind::Added, None, "資料/使い方ガイド.txt")]
+        );
+    }
+
+    #[test]
+    fn path_history_shows_a_resolved_merge_against_its_first_parent() {
+        let dir = init();
+        git(dir.path(), &["switch", "-q", "-c", "other"]);
+        commit(dir.path(), "README.md", "theirs");
+        git(dir.path(), &["switch", "-q", "main"]);
+        commit(dir.path(), "README.md", "ours");
+        let repo = Repository::discover(dir.path()).unwrap();
+        assert!(
+            repo.run_operation(&Operation::Merge {
+                rev: "other".into()
+            })
+            .is_err()
+        );
+        write(dir.path(), "README.md", "Initial commit\nours\ntheirs\n");
+        git(dir.path(), &["add", "README.md"]);
+        git(dir.path(), &["commit", "-q", "-m", "Merge"]);
+
+        let history = file_history(&repo, "README.md");
+
+        assert_eq!(history.commits()[0].subject(), "Merge");
+        assert!(history.commits()[0].is_merge());
+        assert_eq!(
+            history_files(&history, 0),
+            [(ChangeKind::Modified, None, "README.md")]
+        );
+        let mut rest = subjects(&history)[1..].to_vec();
+        rest.sort_unstable();
+        assert_eq!(rest, ["Initial commit", "ours", "theirs"]);
+        let patch = history_patch(&repo, &history, 0);
+        assert!(has_line(&patch, "+theirs"), "{patch}");
+        assert!(has_line(&patch, " ours"), "{patch}");
+    }
+
+    #[test]
+    fn path_history_works_when_a_subdirectory_is_open() {
+        let dir = init();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        commit(dir.path(), "sub/a.txt", "Add a");
+        let repo = discover_sub(dir.path());
+        let target = repo.repo_path(&dir.path().join("sub/a.txt")).unwrap();
+
+        let history = file_history(&repo, &target);
+
+        assert_eq!(subjects(&history), ["Add a"]);
+        let patch = history_patch(&repo, &history, 0);
+        assert!(has_line(&patch, "+Add a"), "{patch}");
+    }
+
+    #[test]
+    fn path_history_keeps_the_first_commit_whatever_the_users_log_settings_are() {
+        let root = tempfile::tempdir().unwrap();
+        git(root.path(), &["init", "-q", "-b", "main"]);
+        std::fs::create_dir(root.path().join("d")).unwrap();
+        write(root.path(), "d/a.txt", "a\n");
+        git(root.path(), &["add", "."]);
+        git(root.path(), &["commit", "-q", "-m", "Root"]);
+        git(root.path(), &["config", "log.showroot", "false"]);
+        let repo = Repository::discover(root.path()).unwrap();
+
+        for target in [
+            HistoryTarget::new("d/a.txt", false),
+            HistoryTarget::new("d", true),
+        ] {
+            let history = repo.path_history(&target, 10).unwrap();
+
+            assert_eq!(subjects(&history), ["Root"], "{target:?}");
+            assert_eq!(
+                history_files(&history, 0),
+                [(ChangeKind::Added, None, "d/a.txt")],
+                "{target:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn operations_on_several_paths_touch_exactly_those_paths() {
+        let dir = init();
+        for file in ["a*.txt", "ab.txt", "b.txt"] {
+            write(dir.path(), file, "1\n");
+        }
+        git(dir.path(), &["add", "."]);
+        git(dir.path(), &["commit", "-q", "-m", "Add"]);
+        for file in ["a*.txt", "ab.txt", "b.txt"] {
+            write(dir.path(), file, "2\n");
+        }
+        let repo = Repository::discover(dir.path()).unwrap();
+        let paths = vec!["a*.txt".to_owned(), "b.txt".to_owned()];
+        let staged = || listed(repo.changes().unwrap().staged());
+
+        repo.run_operation(&Operation::Stage {
+            paths: paths.clone(),
+        })
+        .unwrap();
+        assert_eq!(
+            staged(),
+            [
+                (ChangeKind::Modified, "a*.txt".to_owned()),
+                (ChangeKind::Modified, "b.txt".to_owned()),
+            ]
+        );
+
+        repo.run_operation(&Operation::Unstage {
+            paths: paths.clone(),
+        })
+        .unwrap();
+        assert_eq!(staged(), []);
+
+        repo.run_operation(&Operation::Discard { paths }).unwrap();
+        assert_eq!(
+            listed(repo.changes().unwrap().unstaged()),
+            [(ChangeKind::Modified, "ab.txt".to_owned())]
+        );
     }
 }

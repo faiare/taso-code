@@ -1243,7 +1243,7 @@ mod tests {
 
     use super::{GitLog, GitLogEvent};
     use crate::git::test_repo::{commit, git, init};
-    use crate::git::{ChangeKind, Comparison, Repository, Revisions};
+    use crate::git::{ChangeKind, Comparison, HistoryTarget, Repository, Revisions};
     use crate::git_state::GitState;
 
     /// `dir` のリポジトリを読み込んだ `GitLog` のウィンドウを開く。
@@ -1535,5 +1535,242 @@ mod tests {
                 "README.md"
             )]
         );
+    }
+
+    /// `old.txt` を作り、無関係な変更を挟んで `new.txt` に名前を変え、書き換えたリポジトリ。
+    fn history_repo() -> tempfile::TempDir {
+        let dir = init();
+        commit(dir.path(), "old.txt", "Add old");
+        commit(dir.path(), "other.txt", "Unrelated");
+        git(dir.path(), &["mv", "old.txt", "new.txt"]);
+        git(dir.path(), &["commit", "-q", "-m", "Rename to new"]);
+        commit(dir.path(), "new.txt", "Change new");
+        dir
+    }
+
+    fn show_history(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        log: &Entity<GitLog>,
+        path: &str,
+        is_dir: bool,
+    ) {
+        let target = HistoryTarget::new(path, is_dir);
+        cx.update(|cx| log.update(cx, |log, cx| log.show_history(target, cx)));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+    }
+
+    /// 並んでいるコミットの件名。
+    fn shown_subjects(cx: &mut TestAppContext, log: &Entity<GitLog>) -> Vec<String> {
+        cx.read(|cx| {
+            let log = log.read(cx);
+            log.visible
+                .iter()
+                .map(|ix| log.commits()[*ix].subject().to_owned())
+                .collect()
+        })
+    }
+
+    /// 右の一覧のファイルの行の ID。
+    fn change_ids(cx: &mut TestAppContext, log: &Entity<GitLog>) -> Vec<String> {
+        cx.read(|cx| {
+            log.read(cx)
+                .change_rows
+                .iter()
+                .filter_map(|row| match row {
+                    super::ChangeRow::File { id, .. } => Some(id.to_string()),
+                    super::ChangeRow::Heading(_) => None,
+                })
+                .collect()
+        })
+    }
+
+    /// フォーカスをログの一覧に置いて、`key` を押す。
+    fn press_in_log(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        log: &Entity<GitLog>,
+        key: &str,
+    ) {
+        cx.update_window(handle, |_, window, cx| {
+            let focus = log.read(cx).focus_handle.clone();
+            focus.focus(window, cx);
+            window.render_frame(cx);
+            window.press(key, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    async fn history_lists_only_the_commits_of_the_file_and_selects_the_newest(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = history_repo();
+        let (handle, log) = open(cx, dir.path()).await;
+        let newest = oid_of(cx, &log, "Change new");
+
+        show_history(cx, handle, &log, "new.txt", false);
+
+        assert_eq!(
+            shown_subjects(cx, &log),
+            ["Change new", "Rename to new", "Add old"]
+        );
+        assert_eq!(selected(cx, &log), Some(newest));
+        assert!(has(cx, handle, "close-history"));
+        assert!(!has(cx, handle, "working-changes"));
+        // ほかに変わったファイルがなければ、同じ一覧を繰り返さない。
+        assert_eq!(change_ids(cx, &log), ["change:history:new.txt"]);
+    }
+
+    #[gpui_kit::test]
+    async fn history_puts_the_target_first_and_keeps_the_other_changes(cx: &mut TestAppContext) {
+        let dir = init();
+        std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "b\n").unwrap();
+        git(dir.path(), &["add", "."]);
+        git(dir.path(), &["commit", "-q", "-m", "Both"]);
+        let (handle, log) = open(cx, dir.path()).await;
+
+        show_history(cx, handle, &log, "b.txt", false);
+
+        assert_eq!(
+            change_ids(cx, &log),
+            [
+                "change:history:b.txt",
+                "change:commit:a.txt",
+                "change:commit:b.txt"
+            ]
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn enter_in_the_history_compares_the_file_by_its_path_of_that_time(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = history_repo();
+        let (handle, log) = open(cx, dir.path()).await;
+        let events = comparisons(cx, &log);
+        show_history(cx, handle, &log, "new.txt", false);
+
+        press_in_log(cx, handle, &log, "down");
+        press_in_log(cx, handle, &log, "enter");
+        press_in_log(cx, handle, &log, "down");
+        press_in_log(cx, handle, &log, "enter");
+
+        let events = events.borrow();
+        let compared: Vec<_> = events
+            .iter()
+            .map(|comparison| (comparison.file().old_path(), comparison.file().path()))
+            .collect();
+        assert_eq!(compared, [(Some("old.txt"), "new.txt"), (None, "old.txt")]);
+        assert!(events.iter().all(|comparison| matches!(
+            comparison.revisions(),
+            Revisions::Commit {
+                parent: Some(_),
+                ..
+            }
+        )));
+    }
+
+    #[gpui_kit::test]
+    async fn enter_does_not_compare_in_the_history_of_a_directory(cx: &mut TestAppContext) {
+        let dir = init();
+        std::fs::create_dir(dir.path().join("d")).unwrap();
+        commit(dir.path(), "d/a.txt", "Add a");
+        let (handle, log) = open(cx, dir.path()).await;
+        let events = comparisons(cx, &log);
+        show_history(cx, handle, &log, "d", true);
+        assert_eq!(shown_subjects(cx, &log), ["Add a"]);
+
+        press_in_log(cx, handle, &log, "enter");
+
+        assert!(events.borrow().is_empty());
+        // 代わりに、右の一覧から選んで比べられる。
+        click(cx, handle, "change:history:d/a.txt");
+        assert_eq!(events.borrow()[0].file().path(), "d/a.txt");
+    }
+
+    #[gpui_kit::test]
+    async fn closing_the_history_returns_to_the_log_keeping_the_selected_commit(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = history_repo();
+        let (handle, log) = open(cx, dir.path()).await;
+        let renamed = oid_of(cx, &log, "Rename to new");
+        show_history(cx, handle, &log, "new.txt", false);
+        click(cx, handle, &renamed);
+
+        click(cx, handle, "close-history");
+
+        assert_eq!(shown_subjects(cx, &log).len(), 5);
+        assert_eq!(selected(cx, &log), Some(renamed));
+        assert!(has(cx, handle, "working-changes"));
+        assert!(!has(cx, handle, "close-history"));
+        assert_eq!(change_ids(cx, &log), ["change:commit:new.txt"]);
+    }
+
+    #[gpui_kit::test]
+    async fn showing_another_history_drops_the_result_of_the_previous_one(cx: &mut TestAppContext) {
+        let dir = history_repo();
+        let (handle, log) = open(cx, dir.path()).await;
+
+        // 前の読み込みが終わる前に、別のパスを開く。
+        cx.update(|cx| {
+            log.update(cx, |log, cx| {
+                log.show_history(HistoryTarget::new("new.txt", false), cx);
+                log.show_history(HistoryTarget::new("other.txt", false), cx);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(shown_subjects(cx, &log), ["Unrelated"]);
+
+        // 読み終えた後に開き直しても、前の行や選択は残らない。
+        show_history(cx, handle, &log, "README.md", false);
+        assert_eq!(shown_subjects(cx, &log), ["Initial commit"]);
+        let initial = cx.read(|cx| log.read(cx).commits()[0].oid().to_owned());
+        assert_eq!(selected(cx, &log), Some(initial));
+        assert_eq!(change_ids(cx, &log), ["change:history:README.md"]);
+    }
+
+    #[gpui_kit::test]
+    async fn refreshing_after_a_new_commit_updates_the_history(cx: &mut TestAppContext) {
+        let dir = history_repo();
+        let (handle, log) = open(cx, dir.path()).await;
+        show_history(cx, handle, &log, "new.txt", false);
+        let selected_before = selected(cx, &log);
+
+        commit(dir.path(), "new.txt", "Change again");
+        cx.update(|cx| {
+            let state = log.read(cx).state.clone();
+            state.update(cx, GitState::refresh);
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            shown_subjects(cx, &log),
+            ["Change again", "Change new", "Rename to new", "Add old"]
+        );
+        // 読み直しでは、選んでいたコミットを動かさない。
+        assert_eq!(selected(cx, &log), selected_before);
+    }
+
+    #[gpui_kit::test]
+    async fn the_text_filter_narrows_the_history_too(cx: &mut TestAppContext) {
+        let dir = history_repo();
+        let (handle, log) = open(cx, dir.path()).await;
+        show_history(cx, handle, &log, "new.txt", false);
+        let filter = cx.read(|cx| log.read(cx).text_filter.clone());
+
+        cx.update_window(handle, |_, window, cx| {
+            filter.update(cx, |filter, cx| filter.focus(window, cx));
+            window.input("rename", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(shown_subjects(cx, &log), ["Rename to new"]);
     }
 }

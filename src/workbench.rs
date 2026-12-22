@@ -1802,4 +1802,55 @@ mod tests {
 
         wait_for_row(cx, handle, &path, |_, selected| selected == Some(true));
     }
+
+    #[gpui_kit::test]
+    async fn showing_a_history_from_the_tree_opens_the_git_tool_window(cx: &mut TestAppContext) {
+        let repo = crate::git::test_repo::init();
+        let (handle, workbench) = open_at(cx, repo.path().to_path_buf()).await;
+        wait_until(cx, handle, |cx, _| {
+            cx.read(|cx| {
+                matches!(
+                    workbench.read(cx).git,
+                    super::GitIntegration::Repository { .. }
+                )
+            })
+        });
+        // 閉じた状態から始める。
+        cx.update(|cx| {
+            workbench.update(cx, |workbench, _| {
+                if workbench.layout.is_open(ToolWindow::Git) {
+                    workbench.layout.toggle(ToolWindow::Git);
+                }
+            });
+        });
+        let show = |cx: &mut TestAppContext| {
+            cx.update_window(handle, |_, _, cx| {
+                let tree = workbench.read(cx).file_tree.clone();
+                tree.update(cx, |_, cx| {
+                    let target = crate::git::HistoryTarget::new("README.md", false);
+                    cx.emit(crate::file_tree::FileTreeEvent::ShowHistory(target));
+                });
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        let history_is_shown = |cx: &mut TestAppContext| {
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.try_find("close-history").is_some()
+                    && window.try_find_by_label("Initial commit").is_some()
+            })
+            .unwrap()
+        };
+
+        show(cx);
+        wait_until(cx, handle, |cx, _| history_is_shown(cx));
+
+        cx.read(|cx| assert!(workbench.read(cx).layout.is_open(ToolWindow::Git)));
+        assert!(history_is_shown(cx));
+
+        // 開いているときにもう一度頼んでも、閉じない。
+        show(cx);
+        cx.read(|cx| assert!(workbench.read(cx).layout.is_open(ToolWindow::Git)));
+    }
 }

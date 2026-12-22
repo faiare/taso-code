@@ -203,3 +203,46 @@ fn history_target(
         .unwrap_or(path);
     Some(HistoryTarget::new(committed, is_dir))
 }
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{AppContext as _, TestAppContext};
+
+    use super::history_target;
+    use crate::git::test_repo::{commit, git, init};
+    use crate::git::{HistoryTarget, Repository};
+    use crate::git_state::GitState;
+
+    #[gpui_kit::test]
+    fn history_is_offered_only_for_what_a_commit_can_have(cx: &mut TestAppContext) {
+        let dir = init();
+        std::fs::create_dir(dir.path().join("d")).unwrap();
+        commit(dir.path(), "d/a.txt", "Add a");
+        commit(dir.path(), "old.txt", "Add old");
+        git(dir.path(), &["mv", "old.txt", "new.txt"]);
+        std::fs::write(dir.path().join(".gitignore"), "*.log\n").unwrap();
+        std::fs::write(dir.path().join("a.log"), "").unwrap();
+        std::fs::write(dir.path().join("untracked.txt"), "").unwrap();
+        std::fs::write(dir.path().join("d/untracked.txt"), "").unwrap();
+        let repository = Repository::discover(dir.path()).unwrap();
+        let state = cx.new(|cx| GitState::new(repository, cx));
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let target = |path, is_dir| history_target(&state, path, is_dir, cx);
+            assert_eq!(
+                target("README.md", false),
+                Some(HistoryTarget::new("README.md", false))
+            );
+            // 追跡していないファイルを含んでも、ディレクトリには履歴がありうる。
+            assert_eq!(target("d", true), Some(HistoryTarget::new("d", true)));
+            // ステージした名前の変更は、元の名前で調べる。
+            assert_eq!(
+                target("new.txt", false),
+                Some(HistoryTarget::new("old.txt", false))
+            );
+            assert_eq!(target("untracked.txt", false), None);
+            assert_eq!(target("a.log", false), None);
+        });
+    }
+}

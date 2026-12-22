@@ -433,4 +433,27 @@ mod tests {
         assert_eq!(stage_of(cx, "README.md"), Some(Stage::Staged));
         cx.read(|cx| assert_eq!(state.read(cx).loaded().snapshot().commits().len(), 1));
     }
+
+    #[gpui_kit::test]
+    fn ignoring_several_paths_ignores_all_of_them(cx: &mut TestAppContext) {
+        let dir = init();
+        std::fs::write(dir.path().join("a.log"), "").unwrap();
+        std::fs::create_dir(dir.path().join("out")).unwrap();
+        std::fs::write(dir.path().join("out/b.txt"), "").unwrap();
+        std::fs::write(dir.path().join("keep.txt"), "").unwrap();
+        let state = open(cx, dir.path());
+
+        state.update(cx, |state, cx| {
+            state.ignore(vec![("a.log".into(), false), ("out".into(), true)], cx);
+        });
+        cx.run_until_parked();
+
+        cx.read(|cx| {
+            let status = state.read(cx).loaded().tree_status();
+            let stage_of = |path| status.get(path).map(crate::git::PathStatus::stage);
+            assert_eq!(stage_of("a.log"), Some(Stage::Ignored));
+            assert_eq!(stage_of("out/b.txt"), Some(Stage::Ignored));
+            assert_eq!(stage_of("keep.txt"), Some(Stage::Untracked));
+        });
+    }
 }
