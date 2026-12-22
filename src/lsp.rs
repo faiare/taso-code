@@ -7,6 +7,8 @@ mod client;
 mod combined;
 mod download;
 mod laravel;
+#[cfg(test)]
+mod multi_server_tests;
 mod position;
 mod providers;
 mod servers;
@@ -334,6 +336,14 @@ impl LanguageServers {
                 Some(Server::Running(_)) => self.open_on_server(ix, *kind, cx),
                 Some(Server::Starting | Server::Offered(_) | Server::Unavailable) => {}
             }
+        }
+        // Laravel のアプリでは Phpactor も使うので、Blade を先に開いても一緒に起動する
+        // （ダウンロードの確認や、PHP がないことの知らせを 2 度に分けない）。
+        if missing.contains(&ServerKind::Laravel)
+            && !missing.contains(&ServerKind::Php)
+            && !self.servers.contains_key(&ServerKind::Php)
+        {
+            missing.insert(0, ServerKind::Php);
         }
         if !missing.is_empty() {
             self.start(missing, self.documents[ix].path.clone(), cx);
@@ -1052,19 +1062,31 @@ pub(crate) mod tests {
 
     const FAKE_ENV: &str = "TASO_FAKE_LSP";
     const LOG_ENV: &str = "TASO_FAKE_LSP_LOG";
+    const CONFIG_ENV: &str = "TASO_FAKE_LSP_CONFIG";
 
     /// 偽の言語サーバー。通常のテストとしては何もしない。
     ///
     /// 環境変数 `TASO_FAKE_LSP` があるときだけ、標準入出力で最小限の LSP を話す
     /// （`node_modules` に置いた `sh` のスクリプトが、このテストを子プロセスとして起動する）。
     /// 定義は、1 行目なら同じファイルの先頭と答え、ほかの行なら答えない。
-    /// 受け取った `didOpen`・`didChange`・`didClose`・定義の要求・取りやめは、1 行 1 件で `TASO_FAKE_LSP_LOG` のファイルに足す。
+    /// 受け取った `initialize`・ファイルの知らせ・補完などの要求・取りやめは、1 行 1 件で
+    /// `TASO_FAKE_LSP_LOG` のファイルに足す。
+    ///
+    /// `TASO_FAKE_LSP_CONFIG`（JSON）があれば、ふるまいを変える。
+    /// - `capabilities`: `initialize` で答える能力
+    /// - `results`: 要求のメソッドごとの答え
+    /// - `publish`: `didOpen` を受けたら送る診断
+    /// - `exitOn`: このメソッドを受けたら終了する
     #[test]
     fn fake_language_server() {
         if std::env::var_os(FAKE_ENV).is_none() {
             return;
         }
         let log_path = std::env::var_os(LOG_ENV).map(PathBuf::from);
+        let config: Value = std::env::var(CONFIG_ENV)
+            .ok()
+            .and_then(|config| serde_json::from_str(&config).ok())
+            .unwrap_or_default();
         let mut stdin = BufReader::new(std::io::stdin().lock());
         let mut stdout = std::io::stdout().lock();
         while let Ok(Some(body)) = transport::read_message(&mut stdin) {
@@ -1073,10 +1095,15 @@ pub(crate) mod tests {
             };
             let method = message.get("method").and_then(Value::as_str);
             if let Some(
-                "textDocument/didOpen"
+                "initialize"
+                | "textDocument/didOpen"
                 | "textDocument/didChange"
+                | "textDocument/didSave"
                 | "textDocument/didClose"
+                | "textDocument/completion"
+                | "textDocument/hover"
                 | "textDocument/definition"
+                | "workspace/didChangeWatchedFiles"
                 | "$/cancelRequest",
             ) = method
                 && let Some(path) = &log_path
@@ -1084,7 +1111,29 @@ pub(crate) mod tests {
             {
                 writeln!(file, "{message}").unwrap();
             }
+            if method.is_some() && method == config["exitOn"].as_str() {
+                eprintln!("fake server crashed");
+                std::process::exit(1);
+            }
+            if method == Some("textDocument/didOpen") && config["publish"].is_array() {
+                let notification = json!({
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/publishDiagnostics",
+                    "params": {
+                        "uri": message["params"]["textDocument"]["uri"],
+                        "diagnostics": config["publish"]
+                    }
+                });
+                transport::write_message(&mut stdout, notification.to_string().as_bytes()).unwrap();
+            }
+            let configured = method.and_then(|method| match method {
+                "initialize" => config
+                    .get("capabilities")
+                    .map(|capabilities| json!({"capabilities": capabilities})),
+                _ => config["results"].get(method).cloned(),
+            });
             let result = match method {
+                _ if configured.is_some() => configured.unwrap_or_default(),
                 Some("initialize") => json!({"capabilities": {
                     "positionEncoding": "utf-16",
                     "textDocumentSync": 2,
@@ -1186,7 +1235,7 @@ pub(crate) mod tests {
         }
     }
 
-    async fn open_window(cx: &mut TestAppContext) -> AnyWindowHandle {
+    pub(super) async fn open_window(cx: &mut TestAppContext) -> AnyWindowHandle {
         cx.update(gpui_kit::init);
         let (handle, _) = cx
             .update(|cx| {
@@ -1207,7 +1256,7 @@ pub(crate) mod tests {
         handle
     }
 
-    fn new_editor(
+    pub(super) fn new_editor(
         cx: &mut TestAppContext,
         handle: AnyWindowHandle,
         text: &str,
@@ -1224,7 +1273,10 @@ pub(crate) mod tests {
     }
 
     /// 条件が成り立つまで（最大 5 秒）、子プロセスとのやり取りを進めながら待つ。
-    fn wait_until(cx: &mut TestAppContext, mut done: impl FnMut(&mut TestAppContext) -> bool) {
+    pub(super) fn wait_until(
+        cx: &mut TestAppContext,
+        mut done: impl FnMut(&mut TestAppContext) -> bool,
+    ) {
         cx.executor().allow_parking();
         for _ in 0..250 {
             cx.run_until_parked();
@@ -1248,7 +1300,7 @@ pub(crate) mod tests {
             .collect()
     }
 
-    fn diagnostic_count(cx: &mut TestAppContext, editor: &Entity<EditorState>) -> usize {
+    pub(super) fn diagnostic_count(cx: &mut TestAppContext, editor: &Entity<EditorState>) -> usize {
         cx.update(|cx| {
             editor
                 .read(cx)

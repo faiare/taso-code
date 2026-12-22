@@ -1107,7 +1107,46 @@ mod tests {
 
     use std::path::PathBuf;
 
-    use super::{DockSide, PaneStateStore, Program, ToolWindow, TrustStore, Workbench};
+    use super::{
+        DockSide, PaneStateStore, Program, ToolWindow, TrustStore, Workbench, describe_offer,
+    };
+    use crate::lsp::{DownloadItem, DownloadOffer, Package};
+
+    fn offer(items: Vec<DownloadItem>) -> DownloadOffer {
+        DownloadOffer {
+            items,
+            destination: PathBuf::from("/data/servers"),
+        }
+    }
+
+    fn item(package: Package, name: &'static str, megabytes: u32) -> DownloadItem {
+        DownloadItem {
+            package,
+            name,
+            source: "取得元",
+            version: "1.0",
+            megabytes,
+        }
+    }
+
+    #[test]
+    fn an_offer_of_one_server_has_no_total() {
+        let description = describe_offer(&offer(vec![item(Package::Phpactor, "Phpactor", 5)]));
+        assert!(description.contains("Phpactor: 取得元（1.0、約 5 MB）"));
+        assert!(description.contains("保存先: /data/servers"));
+        assert!(!description.contains("合計"), "{description}");
+    }
+
+    #[test]
+    fn an_offer_of_two_servers_lists_both_and_their_total_size() {
+        let description = describe_offer(&offer(vec![
+            item(Package::Phpactor, "Phpactor", 5),
+            item(Package::LaravelLsp, "Laravel LSP", 56),
+        ]));
+        assert!(description.contains("Phpactor: 取得元（1.0、約 5 MB）"));
+        assert!(description.contains("Laravel LSP: 取得元（1.0、約 56 MB）"));
+        assert!(description.contains("合計: 約 61 MB"), "{description}");
+    }
 
     async fn open(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<Workbench>) {
         open_at(cx, PathBuf::from(env!("CARGO_MANIFEST_DIR"))).await

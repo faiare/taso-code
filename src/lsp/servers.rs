@@ -72,7 +72,7 @@ impl ServerKind {
             Self::Css => "CSS",
             Self::Json => "JSON",
             Self::Php => "PHP",
-            Self::Laravel => "Laravel",
+            Self::Laravel => "Laravel LSP",
         }
     }
 
@@ -400,6 +400,7 @@ mod tests {
         search_path, typescript_major,
     };
     use crate::lsp::download::{self, Package};
+    use crate::lsp::position::Encoding;
 
     fn make_executable(path: &Path) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -567,6 +568,67 @@ mod tests {
             ),
             Located::Download(Package::Phpactor)
         );
+    }
+
+    #[test]
+    fn laravel_lsp_needs_php_and_is_downloaded_when_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("routes/web.php");
+        let Located::Unavailable(Some(message)) =
+            locate(ServerKind::Laravel, &file, &root, &[], None)
+        else {
+            panic!("PHP がないことを知らせない");
+        };
+        assert!(message.contains("PHP"));
+        let bin = root.join("bin");
+        make_executable(&bin.join("php"));
+        assert_eq!(
+            locate(
+                ServerKind::Laravel,
+                &file,
+                &root,
+                std::slice::from_ref(&bin),
+                Some(&root.join("servers"))
+            ),
+            Located::Download(Package::LaravelLsp)
+        );
+    }
+
+    #[test]
+    fn installed_laravel_lsp_runs_without_writing_pest_helpers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let bin = root.join("bin");
+        make_executable(&bin.join("php"));
+        let servers = root.join("servers");
+        let program = servers
+            .join("laravel-lsp")
+            .join(download::artifact(Package::LaravelLsp).unwrap().version)
+            .join("laravel-lsp");
+        make_executable(&program);
+        let Located::Ready(launch) = locate(
+            ServerKind::Laravel,
+            &root.join("routes/web.php"),
+            &root,
+            std::slice::from_ref(&bin),
+            Some(&servers),
+        ) else {
+            panic!("インストールした Laravel LSP を使わない");
+        };
+        // 本体は、PHP を通さずに起動する。
+        assert_eq!(launch.program, program);
+        assert_eq!(launch.args, [] as [String; 0]);
+        assert_eq!(
+            launch.initialization_options,
+            json!({"pestGenerateDocBlocks": false})
+        );
+    }
+
+    #[test]
+    fn laravel_lsp_counts_bytes_when_it_does_not_declare_an_encoding() {
+        assert_eq!(ServerKind::Laravel.unstated_encoding(), Encoding::Utf8);
+        assert_eq!(ServerKind::Php.unstated_encoding(), Encoding::Utf16);
     }
 
     #[test]
