@@ -8,6 +8,7 @@
 mod branch_list;
 mod branch_rows;
 mod change_list;
+mod commit_filter;
 mod graph_cell;
 
 use std::ops::Range;
@@ -18,12 +19,14 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::list::ListItem;
-use gpui_kit::component::menu::ContextMenuExt as _;
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::resizable::{
     ResizablePanel, ResizableState, h_resizable, resizable_panel,
 };
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, Selectable as _, Sizable as _, StyledExt as _, h_flex, v_flex,
+};
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClickEvent, Context, ElementId, Entity, EventEmitter,
     FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyBinding, MouseButton,
@@ -40,6 +43,7 @@ use crate::git_menus;
 use crate::git_state::{GitState, LOG_PAGE, Loaded};
 use branch_list::{BranchList, BranchListEvent};
 use change_list::{ChangeList, ChangeListEvent, Section};
+use commit_filter::{CommitFilter, Period, top_authors};
 
 actions!(
     git_log,
@@ -54,6 +58,13 @@ actions!(
 );
 
 const CONTEXT: &str = "GitLog";
+
+/// 絞り込んでいるときに、続きから一度に探すコミットの数。合うものが少なくても、
+/// 何度も「さらに読み込む」を押さずに済むようにする。
+const SEARCH_PAGE: usize = 10 * LOG_PAGE;
+
+/// 絞り込みのメニューに並べる作者の数。約 20 を超えると、メニューが途中で切れる。
+const AUTHORS_IN_MENU: usize = 15;
 
 /// ログの 1 行の高さ。
 const ROW_HEIGHT: f32 = 24.;
@@ -140,6 +151,8 @@ pub struct GitLog {
     shown: Option<Arc<Loaded>>,
     branches: Entity<BranchList>,
     text_filter: Entity<InputState>,
+    /// `text_filter` の語も含む、絞り込みの条件。
+    filter: CommitFilter,
     /// `Some` なら、ログの代わりに出す。
     history: Option<History>,
     /// 出している行の、ログ（か履歴）での位置。絞り込んでいなければすべて。
@@ -163,11 +176,12 @@ impl GitLog {
         let branches = cx.new(|cx| BranchList::new(state.clone(), window, cx));
         let changes = cx.new(|cx| ChangeList::new(state.clone(), window, cx));
         let text_filter =
-            cx.new(|cx| InputState::new(window, cx).placeholder("テキストまたはハッシュ"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("件名・作者・ハッシュを検索"));
         let subscriptions = vec![
             cx.observe(&state, |this, _, cx| this.sync(false, cx)),
-            cx.subscribe(&text_filter, |this, _, event: &InputEvent, cx| {
+            cx.subscribe(&text_filter, |this, input, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
+                    this.filter.set_text(&input.read(cx).value());
                     this.sync(true, cx);
                 }
             }),
@@ -196,6 +210,7 @@ impl GitLog {
             shown: None,
             branches,
             text_filter,
+            filter: CommitFilter::default(),
             history: None,
             visible: Vec::new(),
             selected: None,
@@ -230,17 +245,12 @@ impl GitLog {
         }
 
         self.shown = Some(loaded);
-        let query = self.text_filter.read(cx).value().trim().to_lowercase();
+        let now = unix_now();
         self.visible = self
             .commits()
             .iter()
             .enumerate()
-            .filter(|(_, commit)| {
-                query.is_empty()
-                    || commit.oid().starts_with(&query)
-                    || commit.subject().to_lowercase().contains(&query)
-                    || commit.author().to_lowercase().contains(&query)
-            })
+            .filter(|(_, commit)| self.filter.matches(commit, now))
             .map(|(ix, _)| ix)
             .collect();
         // 選んでいたコミットが消えたら、詳細も消す。
@@ -364,10 +374,6 @@ impl GitLog {
                 file.clone(),
             )));
         }
-    }
-
-    fn is_filtering_commits(&self, cx: &App) -> bool {
-        !self.text_filter.read(cx).value().trim().is_empty()
     }
 
     fn loaded(&self) -> Arc<Loaded> {
@@ -559,8 +565,7 @@ impl GitLog {
             || loaded.snapshot().truncated(),
             |history| history.commits().is_some_and(PathHistory::truncated),
         );
-        let truncated = more && !self.is_filtering_commits(cx);
-        let row_count = self.visible.len() + usize::from(truncated);
+        let row_count = self.visible.len() + usize::from(more);
 
         let toolbar = h_flex()
             .gap_1()
@@ -573,6 +578,7 @@ impl GitLog {
                         .cleanable(true),
                 ),
             )
+            .child(self.render_filter_button(cx))
             .child(
                 Button::new("refresh")
                     .ghost()
@@ -588,7 +594,16 @@ impl GitLog {
         let body: AnyElement = if let Some(error) = load_error {
             message(error, cx.theme().danger).into_any_element()
         } else if self.visible.is_empty() {
-            message(self.empty_message(loading, cx), muted).into_any_element()
+            v_flex()
+                .size_full()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .child(message(self.empty_message(loading), muted)),
+                )
+                .when(more, |this| this.child(self.render_load_more(cx)))
+                .into_any_element()
         } else {
             div()
                 .id("git-log")
@@ -612,7 +627,7 @@ impl GitLog {
         v_flex()
             .size_full()
             .child(toolbar)
-            .children(self.render_scope_bar(cx))
+            .children(self.render_filter_bar(cx))
             .child(match &self.history {
                 Some(history) => Self::render_history_bar(&history.target, cx),
                 None => self.render_working_changes_row(cx).into_any_element(),
@@ -620,41 +635,103 @@ impl GitLog {
             .child(div().flex_1().min_h_0().child(body))
     }
 
-    /// 絞っているブランチと、絞り込みをやめるボタン。すべてを出しているか、履歴を出していれば `None`。
-    fn render_scope_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let label = match self.state.read(cx).log_scope() {
-            _ if self.history.is_some() => return None,
-            LogScope::All => return None,
-            LogScope::Head => "現在のブランチ".to_owned(),
-            LogScope::Ref { name, .. } => name.clone(),
+    fn set_author(&mut self, author: Option<String>, cx: &mut Context<Self>) {
+        self.filter.set_author(author);
+        self.filter_changed(cx);
+    }
+
+    fn set_period(&mut self, period: Option<Period>, cx: &mut Context<Self>) {
+        self.filter.set_period(period);
+        self.filter_changed(cx);
+    }
+
+    fn filter_changed(&mut self, cx: &mut Context<Self>) {
+        self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
+        self.sync(true, cx);
+    }
+
+    /// ログの範囲。履歴はいつも今のブランチのものなので、`All` とする。
+    fn scope<'a>(&self, cx: &'a App) -> &'a LogScope {
+        if self.history.is_some() {
+            &LogScope::All
+        } else {
+            self.state.read(cx).log_scope()
+        }
+    }
+
+    /// 範囲・期間・作者を選ぶメニューのボタン。
+    fn render_filter_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let active = *self.scope(cx) != LogScope::All
+            || self.filter.author().is_some()
+            || self.filter.period().is_some();
+        let this = cx.entity();
+        Button::new("filter")
+            .ghost()
+            .small()
+            .icon(IconName::ListFilter)
+            .tooltip("絞り込み")
+            .selected(active)
+            .dropdown_menu(move |menu, window, cx| filter_menu(menu, &this, window, cx))
+    }
+
+    /// 選んでいる範囲・作者・期間と、それぞれをやめるボタン。何も選んでいなければ `None`。
+    fn render_filter_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let chip = |id: &'static str, label: String| {
+            Button::new(id)
+                .secondary()
+                .xsmall()
+                .icon(gpui_kit::component::IconName::Close)
+                .label(label)
+                .tooltip("この絞り込みを解除")
         };
-        let chip = Button::new("clear-scope")
-            .secondary()
-            .xsmall()
-            .label(label)
-            .icon(gpui_kit::component::IconName::Close)
-            .tooltip("絞り込みを解除")
-            .on_click(cx.listener(|this, _, _, cx| this.show_only(LogScope::All, cx)));
+        let mut chips = Vec::new();
+        let scope = match self.scope(cx) {
+            LogScope::All => None,
+            LogScope::Head => Some("現在のブランチ".to_owned()),
+            LogScope::Ref { name, .. } => Some(name.clone()),
+        };
+        if let Some(label) = scope {
+            chips.push(
+                chip("clear-scope", label)
+                    .on_click(cx.listener(|this, _, _, cx| this.show_only(LogScope::All, cx))),
+            );
+        }
+        if let Some(author) = self.filter.author() {
+            chips.push(
+                chip("clear-author", author.to_owned())
+                    .on_click(cx.listener(|this, _, _, cx| this.set_author(None, cx))),
+            );
+        }
+        if let Some(period) = self.filter.period() {
+            chips.push(
+                chip("clear-period", period.label().to_owned())
+                    .on_click(cx.listener(|this, _, _, cx| this.set_period(None, cx))),
+            );
+        }
+        if chips.is_empty() {
+            return None;
+        }
         Some(
             h_flex()
                 .flex_none()
+                .flex_wrap()
                 .px_1()
                 .pb_1()
                 .gap_1()
-                .child(chip)
+                .children(chips)
                 .into_any_element(),
         )
     }
 
     /// 並べるコミットがないときのお知らせ。
-    fn empty_message(&self, loading: bool, cx: &App) -> &'static str {
+    fn empty_message(&self, loading: bool) -> &'static str {
         let loading = self
             .history
             .as_ref()
             .map_or(loading, |history| history.loaded.is_none());
         if self.commits().is_empty() && loading {
             "読み込んでいます…"
-        } else if self.is_filtering_commits(cx) {
+        } else if !self.filter.is_empty() {
             "一致するコミットはありません"
         } else if self.history.is_some() {
             "今のブランチに、これを変えたコミットはありません"
@@ -740,12 +817,12 @@ impl GitLog {
     fn render_rows(&self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let loaded = self.loaded();
         // 間のコミットを抜くと、線がつながらない。
-        let show_graph = self.history.is_none() && !self.is_filtering_commits(cx);
+        let show_graph = self.history.is_none() && self.filter.is_empty();
         let now = unix_now();
         range
             .map(|row| match self.visible.get(row) {
                 Some(&ix) => self.render_row(&loaded, ix, show_graph, now, cx),
-                None => Self::render_load_more(cx),
+                None => self.render_load_more(cx),
             })
             .collect()
     }
@@ -773,6 +850,8 @@ impl GitLog {
         let labels = render_ref_chips(&self.state, loaded, commit.oid(), "log", cx);
         let menu_state = self.state.clone();
         let menu_oid = oid.clone();
+        let author = commit.author().to_owned();
+        let this = cx.entity().downgrade();
         let select_oid = oid.clone();
 
         let cells = h_flex()
@@ -843,12 +922,37 @@ impl GitLog {
                 }
             }))
             .context_menu(move |menu, window, cx| {
+                let this = this.clone();
+                let author = author.clone();
                 git_menus::commit_menu(menu, &menu_state, &menu_oid, window, cx)
+                    .separator()
+                    .item(
+                        PopupMenuItem::new(format!("「{author}」のコミットだけを表示")).on_click(
+                            move |_, _, cx| {
+                                this.update(cx, |this, cx| {
+                                    this.set_author(Some(author.clone()), cx);
+                                })
+                                .ok();
+                            },
+                        ),
+                    )
             })
             .into_any_element()
     }
 
-    fn render_load_more(cx: &mut Context<Self>) -> AnyElement {
+    /// 続きを読むボタン。絞り込んでいるときは、どこまで探したかも分かるようにする。
+    fn render_load_more(&self, cx: &mut Context<Self>) -> AnyElement {
+        let (count, label) = if self.filter.is_empty() {
+            (LOG_PAGE, "さらに読み込む".to_owned())
+        } else {
+            (
+                SEARCH_PAGE,
+                format!(
+                    "新しい {} 件から探しました。続きを探す",
+                    self.commits().len()
+                ),
+            )
+        };
         h_flex()
             .id("load-more")
             .h(px(ROW_HEIGHT))
@@ -857,14 +961,15 @@ impl GitLog {
                 Button::new("load-more-button")
                     .ghost()
                     .xsmall()
-                    .label("さらに読み込む")
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .label(label)
+                    .loading(self.state.read(cx).is_loading())
+                    .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(history) = &this.history {
                             let (target, limit) = (history.target.clone(), history.limit);
-                            this.load_history(target, limit + LOG_PAGE, cx);
+                            this.load_history(target, limit + count, cx);
                         } else {
                             this.state
-                                .update(cx, |state, cx| state.load_more(LOG_PAGE, cx));
+                                .update(cx, |state, cx| state.load_more(count, cx));
                         }
                     })),
             )
@@ -1002,6 +1107,93 @@ impl Render for GitLog {
                     ),
             )
     }
+}
+
+/// ログを絞り込むメニュー。範囲と期間はそのまま並べ、作者はサブメニューから選ぶ。
+fn filter_menu(
+    menu: PopupMenu,
+    log: &Entity<GitLog>,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let this = log.read(cx);
+    let selected_author = this.filter.author().map(str::to_owned);
+    let period = this.filter.period();
+    let mut authors = top_authors(this.commits(), AUTHORS_IN_MENU);
+    // 選んだ後に範囲を変えて並ばなくなっても、選んでいることが分かるようにする。
+    if let Some(author) = &selected_author
+        && !authors.contains(author)
+    {
+        authors.insert(0, author.clone());
+    }
+
+    let mut menu = menu;
+    if this.history.is_none() {
+        let scope = this.scope(cx).clone();
+        let mut scopes = vec![
+            ("すべてのブランチ".to_owned(), LogScope::All),
+            ("現在のブランチ".to_owned(), LogScope::Head),
+        ];
+        if let LogScope::Ref { name, .. } = &scope {
+            scopes.push((name.clone(), scope.clone()));
+        }
+        menu = menu.label("範囲");
+        for (label, choice) in scopes {
+            menu = menu.item(filter_item(log, &label, scope == choice, move |log, cx| {
+                log.show_only(choice.clone(), cx);
+            }));
+        }
+        menu = menu.separator();
+    }
+    menu = menu.label("期間").item(filter_item(
+        log,
+        "すべての期間",
+        period.is_none(),
+        |log, cx| log.set_period(None, cx),
+    ));
+    for choice in Period::ALL {
+        menu = menu.item(filter_item(
+            log,
+            choice.label(),
+            period == Some(choice),
+            move |log, cx| log.set_period(Some(choice), cx),
+        ));
+    }
+
+    let log = log.clone();
+    menu.separator()
+        .submenu("作者", window, cx, move |menu, _, _| {
+            let all = filter_item(
+                &log,
+                "すべての作者",
+                selected_author.is_none(),
+                |log, cx| {
+                    log.set_author(None, cx);
+                },
+            );
+            authors.iter().fold(menu.item(all), |menu, author| {
+                let choice = author.clone();
+                menu.item(filter_item(
+                    &log,
+                    author,
+                    selected_author.as_ref() == Some(author),
+                    move |log, cx| log.set_author(Some(choice.clone()), cx),
+                ))
+            })
+        })
+}
+
+/// 選ぶと `choose` を呼ぶ、絞り込みのメニューの項目。
+fn filter_item(
+    log: &Entity<GitLog>,
+    label: &str,
+    checked: bool,
+    choose: impl Fn(&mut GitLog, &mut Context<GitLog>) + 'static,
+) -> PopupMenuItem {
+    let log = log.clone();
+    PopupMenuItem::new(label.to_owned())
+        .checked(checked)
+        .on_click(move |_, _, cx| log.update(cx, |log, cx| choose(log, cx)))
 }
 
 /// コミットの横に添える、ブランチ・タグの名前。
