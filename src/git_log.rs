@@ -1,5 +1,6 @@
 //! Git のツールウィンドウ。左にブランチとタグのツリー、中央にグラフ付きのログ、
-//! 右に選んだコミットの変更ファイルと詳細を並べる。
+//! 右に選んだコミットの変更ファイルと詳細を並べる。ログの上の行を選ぶと、右にコミットしていない
+//! 変更を並べる。
 //!
 //! ブランチ・タグ・コミットの操作は右クリックメニューから行う。
 
@@ -8,6 +9,7 @@ mod graph_cell;
 
 use std::collections::HashSet;
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -16,20 +18,22 @@ use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::list::ListItem;
-use gpui_kit::component::menu::ContextMenuExt as _;
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tree::{TreeEntry, TreeEvent, TreeState, tree};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, ElementId, Entity, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, KeyBinding, MouseButton, ParentElement as _, Render,
-    Role, ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-    Task, UniformListScrollHandle, Window, actions, div, prelude::FluentBuilder as _, px,
-    uniform_list,
+    AnyElement, App, AppContext as _, Context, ElementId, Entity, EventEmitter, FocusHandle,
+    Focusable, InteractiveElement as _, IntoElement, KeyBinding, MouseButton, ParentElement as _,
+    Render, Role, ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, UniformListScrollHandle, Window, actions, div, prelude::FluentBuilder as _,
+    px, uniform_list,
 };
 
-use crate::git::{ChangeKind, CommitDetails, Ref, RefKind, relative_time};
+use crate::git::{
+    ChangeKind, ChangedFile, CommitDetails, Comparison, Ref, RefKind, Revisions, relative_time,
+};
 use crate::git_menus;
 use crate::git_state::{GitState, Loaded};
 use branch_tree::Node;
@@ -48,12 +52,30 @@ pub fn init(cx: &mut App) {
     ]);
 }
 
-/// 右に出すコミットの詳細。
+pub enum GitLogEvent {
+    /// 変更の一覧で選んだファイルの新旧を比べる。
+    Compare(Comparison),
+}
+
+impl EventEmitter<GitLogEvent> for GitLog {}
+
+/// 右に出すもの。
 enum Details {
-    None,
+    /// コミットしていない変更。
+    WorkingChanges,
     Loading,
     Loaded(Box<CommitDetails>),
     Failed(SharedString),
+}
+
+/// 変更の一覧の 1 行。
+enum ChangeRow {
+    Heading(SharedString),
+    File {
+        /// 行の `ElementId`。同じファイルがステージ済みと未ステージの両方に並ぶことがある。
+        id: SharedString,
+        comparison: Comparison,
+    },
 }
 
 pub struct GitLog {
@@ -72,6 +94,9 @@ pub struct GitLog {
     selected: Option<String>,
     details: Details,
     details_task: Option<Task<()>>,
+    /// 右に並べる変更の一覧。
+    change_rows: Rc<Vec<ChangeRow>>,
+    changes_scroll_handle: UniformListScrollHandle,
     scroll_handle: UniformListScrollHandle,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -127,8 +152,10 @@ impl GitLog {
             text_filter,
             visible: Vec::new(),
             selected: None,
-            details: Details::None,
+            details: Details::WorkingChanges,
             details_task: None,
+            change_rows: Rc::default(),
+            changes_scroll_handle: UniformListScrollHandle::default(),
             scroll_handle: UniformListScrollHandle::default(),
             focus_handle: cx.focus_handle(),
             _subscriptions: subscriptions,
@@ -176,9 +203,10 @@ impl GitLog {
                 .any(|commit| commit.oid() == selected)
         {
             self.selected = None;
-            self.details = Details::None;
+            self.details = Details::WorkingChanges;
         }
         self.shown = Some(loaded);
+        self.rebuild_change_rows();
         cx.notify();
     }
 
@@ -188,6 +216,72 @@ impl GitLog {
 
     fn loaded(&self) -> Arc<Loaded> {
         self.shown.clone().unwrap_or_default()
+    }
+
+    /// 右に出しているものに合わせて、変更の一覧の行を作り直す。
+    fn rebuild_change_rows(&mut self) {
+        let mut rows = Vec::new();
+        let mut section = |key: &str, title: &str, revisions: &Revisions, files: &[ChangedFile]| {
+            rows.push(ChangeRow::Heading(
+                format!("{title}（{}）", files.len()).into(),
+            ));
+            rows.extend(files.iter().map(|file| ChangeRow::File {
+                id: format!("change:{key}:{}", file.path()).into(),
+                comparison: Comparison::new(revisions.clone(), file.clone()),
+            }));
+        };
+        match &self.details {
+            Details::WorkingChanges => {
+                let loaded = self.loaded();
+                let changes = loaded.snapshot().changes();
+                if !changes.staged().is_empty() {
+                    section(
+                        "staged",
+                        "ステージ済み",
+                        &Revisions::Staged,
+                        changes.staged(),
+                    );
+                }
+                if !changes.unstaged().is_empty() {
+                    section(
+                        "unstaged",
+                        "ステージしていない変更",
+                        &Revisions::Unstaged,
+                        changes.unstaged(),
+                    );
+                }
+            }
+            Details::Loaded(details) => {
+                let revisions = Revisions::Commit {
+                    oid: details.oid().to_owned(),
+                    parent: details.parents().first().cloned(),
+                };
+                section(
+                    "commit",
+                    "変更されたファイル",
+                    &revisions,
+                    details.changes(),
+                );
+            }
+            Details::Loading | Details::Failed(_) => {}
+        }
+        self.change_rows = Rc::new(rows);
+    }
+
+    /// コミットの代わりに、コミットしていない変更を右に出す。
+    fn select_working_changes(&mut self, cx: &mut Context<Self>) {
+        self.selected = None;
+        self.details = Details::WorkingChanges;
+        self.details_task = None;
+        self.show_change_rows();
+        cx.notify();
+    }
+
+    /// 右に出すものを切り替えた後に、一覧を先頭から出す。
+    fn show_change_rows(&mut self) {
+        self.rebuild_change_rows();
+        self.changes_scroll_handle
+            .scroll_to_item(0, ScrollStrategy::Top);
     }
 
     /// `oid` のコミットを選び、詳細を読む。
@@ -211,6 +305,7 @@ impl GitLog {
                     Ok(details) => Details::Loaded(Box::new(details)),
                     Err(error) => Details::Failed(error.to_string().into()),
                 };
+                this.show_change_rows();
                 cx.notify();
             })
             .ok();
@@ -397,7 +492,79 @@ impl GitLog {
         v_flex()
             .size_full()
             .child(toolbar)
+            .child(self.render_working_changes_row(cx))
             .child(div().flex_1().min_h_0().child(body))
+    }
+
+    /// ログの上に固定した、コミットしていない変更の行。
+    fn render_working_changes_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let loaded = self.loaded();
+        let changes = loaded.snapshot().changes();
+        let selected = matches!(self.details, Details::WorkingChanges);
+        let summary = match (changes.staged().len(), changes.unstaged().len()) {
+            (0, 0) => "なし".to_owned(),
+            (staged, unstaged) => format!("ステージ済み {staged}、未ステージ {unstaged}"),
+        };
+        ListItem::new("working-changes")
+            .flex_none()
+            .h(px(ROW_HEIGHT))
+            .w_full()
+            .py_0()
+            .px_2()
+            .rounded_none()
+            .text_sm()
+            .selected(selected)
+            .role(Role::ListItem)
+            .accessibility_label("コミットしていない変更")
+            .aria_selected(selected)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_none().child("コミットしていない変更"))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(summary),
+                    ),
+            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.focus_handle.focus(window, cx);
+                this.select_working_changes(cx);
+            }))
+    }
+
+    /// 変更の一覧。数が多くてもよいように、画面に入っている分だけを描く。
+    fn render_change_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("changed-files")
+            .role(Role::List)
+            .flex_1()
+            .min_h_0()
+            .p_1()
+            .child(
+                uniform_list(
+                    "changed-file-rows",
+                    self.change_rows.len(),
+                    cx.processor(|this, range: Range<usize>, _, cx| {
+                        let rows = this.change_rows.clone();
+                        rows[range]
+                            .iter()
+                            .map(|row| match row {
+                                ChangeRow::Heading(title) => render_change_heading(title, cx),
+                                ChangeRow::File { id, comparison } => {
+                                    render_changed_file(id, comparison, cx)
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .size_full()
+                .track_scroll(&self.changes_scroll_handle),
+            )
+            .vertical_scrollbar(&self.changes_scroll_handle)
     }
 
     fn render_rows(&self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -535,8 +702,14 @@ impl GitLog {
     fn render_details(&self, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
         let details = match &self.details {
-            Details::None => {
-                return message("変更を表示するコミットを選んでください", muted).into_any_element();
+            Details::WorkingChanges if self.change_rows.is_empty() => {
+                return message("コミットしていない変更はありません", muted).into_any_element();
+            }
+            Details::WorkingChanges => {
+                return v_flex()
+                    .size_full()
+                    .child(self.render_change_list(cx))
+                    .into_any_element();
             }
             Details::Loading => return message("読み込んでいます…", muted).into_any_element(),
             Details::Failed(error) => {
@@ -556,8 +729,6 @@ impl GitLog {
             .map_or((details.message(), ""), |(subject, body)| {
                 (subject, body.trim())
             });
-
-        let files = render_changed_files(details, cx);
 
         let info = v_flex()
             .id("commit-info")
@@ -593,7 +764,7 @@ impl GitLog {
 
         v_flex()
             .size_full()
-            .child(files)
+            .child(self.render_change_list(cx))
             .child(info)
             .into_any_element()
     }
@@ -646,39 +817,45 @@ impl Render for GitLog {
     }
 }
 
-/// コミットで変わったファイルの一覧。
-fn render_changed_files(details: &CommitDetails, cx: &App) -> impl IntoElement {
-    let muted = cx.theme().muted_foreground;
-    v_flex()
-        .id("changed-files")
-        .flex_1()
-        .min_h_0()
-        .p_1()
-        .overflow_y_scrollbar()
+/// 変更の一覧の見出し。
+fn render_change_heading(title: &SharedString, cx: &App) -> AnyElement {
+    h_flex()
+        .h(px(ROW_HEIGHT))
+        .px_1()
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .child(title.clone())
+        .into_any_element()
+}
+
+/// 変更の一覧の、ファイルの行。クリックか右クリックメニューで、新旧の比較を開く。
+fn render_changed_file(
+    id: &SharedString,
+    comparison: &Comparison,
+    cx: &Context<GitLog>,
+) -> AnyElement {
+    let file = comparison.file();
+    let clicked = comparison.clone();
+    let from_menu = comparison.clone();
+    let this = cx.entity().downgrade();
+    let (dir, name) = file.dir_and_name();
+    ListItem::new(ElementId::Name(id.clone()))
+        .h(px(ROW_HEIGHT))
+        .w_full()
+        .py_0()
+        .px_1()
+        .text_sm()
+        .role(Role::ListItem)
+        .accessibility_label(file.path().to_owned())
         .child(
-            div()
-                .px_1()
-                .pb_1()
-                .text_xs()
-                .text_color(muted)
-                .child(format!("変更されたファイル（{}）", details.changes().len())),
-        )
-        .children(details.changes().iter().map(|change| {
-            let (dir, name) = change
-                .path()
-                .rsplit_once('/')
-                .map_or(("", change.path()), |(dir, name)| (dir, name));
             h_flex()
                 .gap_2()
-                .px_1()
-                .h_6()
-                .text_sm()
                 .child(
                     div()
                         .flex_none()
                         .w_3()
-                        .text_color(change_color(change.kind(), cx))
-                        .child(change.kind().letter()),
+                        .text_color(change_color(file.kind(), cx))
+                        .child(file.kind().letter()),
                 )
                 .child(div().flex_none().child(name.to_owned()))
                 .child(
@@ -686,14 +863,29 @@ fn render_changed_files(details: &CommitDetails, cx: &App) -> impl IntoElement {
                         .min_w_0()
                         .truncate()
                         .text_xs()
-                        .text_color(muted)
-                        .child(match change.old_path() {
+                        .text_color(cx.theme().muted_foreground)
+                        .child(match file.old_path() {
                             Some(old) => format!("{dir}  ← {old}"),
                             None => dir.to_owned(),
                         }),
-                )
-                .into_any_element()
+                ),
+        )
+        .on_click(cx.listener(move |_, _, _, cx| {
+            cx.emit(GitLogEvent::Compare(clicked.clone()));
         }))
+        .context_menu(move |menu, _, _| {
+            let this = this.clone();
+            let comparison = from_menu.clone();
+            menu.item(
+                PopupMenuItem::new("変更前と比較").on_click(move |_, _, cx| {
+                    this.update(cx, |_, cx| {
+                        cx.emit(GitLogEvent::Compare(comparison.clone()));
+                    })
+                    .ok();
+                }),
+            )
+        })
+        .into_any_element()
 }
 
 /// ツリーの 1 行。
@@ -809,7 +1001,8 @@ fn change_color(kind: ChangeKind, cx: &App) -> gpui_kit::Hsla {
     let theme = cx.theme();
     match kind {
         ChangeKind::Added | ChangeKind::Copied => theme.success,
-        ChangeKind::Deleted => theme.danger,
+        ChangeKind::Deleted | ChangeKind::Unmerged => theme.danger,
+        ChangeKind::Untracked => theme.muted_foreground,
         ChangeKind::Renamed | ChangeKind::Other => theme.info,
         ChangeKind::Modified => theme.link,
     }
@@ -829,15 +1022,18 @@ fn message(text: impl Into<SharedString>, color: gpui_kit::Hsla) -> impl IntoEle
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
     use gpui_kit::{
-        AnyWindowHandle, AppContext as _, Bounds, Entity, TestAppContext, WindowBounds,
-        WindowOptions, point, px, size,
+        AnyWindowHandle, AppContext as _, Bounds, ElementId, Entity, MouseButton, TestAppContext,
+        WindowBounds, WindowOptions, point, px, size,
     };
 
-    use super::GitLog;
-    use crate::git::Repository;
-    use crate::git::test_repo::{commit, init};
+    use super::{GitLog, GitLogEvent};
+    use crate::git::test_repo::{commit, git, init};
+    use crate::git::{ChangeKind, Comparison, Repository, Revisions};
     use crate::git_state::GitState;
 
     /// `dir` のリポジトリを読み込んだ `GitLog` のウィンドウを開く。
@@ -991,5 +1187,143 @@ mod tests {
         cx.update_window(handle, |_, window, cx| window.press("up", cx))
             .unwrap();
         assert_eq!(selected(cx, &log), Some(second));
+    }
+
+    /// `README.md` をステージした後にさらに書き換えた、追跡していないファイルもあるリポジトリ。
+    fn changed_repo() -> tempfile::TempDir {
+        let dir = init();
+        std::fs::write(dir.path().join("README.md"), "staged\n").unwrap();
+        git(dir.path(), &["add", "README.md"]);
+        std::fs::write(dir.path().join("README.md"), "work\n").unwrap();
+        std::fs::write(dir.path().join("new.txt"), "new\n").unwrap();
+        dir
+    }
+
+    /// `log` が出した比較を集める。
+    fn comparisons(cx: &mut TestAppContext, log: &Entity<GitLog>) -> Rc<RefCell<Vec<Comparison>>> {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        cx.update(|cx| {
+            let events = events.clone();
+            cx.subscribe(log, move |_, event: &GitLogEvent, _| match event {
+                GitLogEvent::Compare(comparison) => events.borrow_mut().push(comparison.clone()),
+            })
+            .detach();
+        });
+        events
+    }
+
+    fn click(cx: &mut TestAppContext, handle: AnyWindowHandle, id: &str) {
+        let id = ElementId::Name(id.to_owned().into());
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn has(cx: &mut TestAppContext, handle: AnyWindowHandle, id: &str) -> bool {
+        let id = ElementId::Name(id.to_owned().into());
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find(id).is_some()
+        })
+        .unwrap()
+    }
+
+    fn target(comparison: &Comparison) -> (&Revisions, ChangeKind, &str) {
+        (
+            comparison.revisions(),
+            comparison.file().kind(),
+            comparison.file().path(),
+        )
+    }
+
+    #[gpui_kit::test]
+    async fn uncommitted_changes_are_listed_at_first(cx: &mut TestAppContext) {
+        let dir = changed_repo();
+        let (handle, log) = open(cx, dir.path()).await;
+
+        assert_eq!(selected(cx, &log), None);
+        assert!(has(cx, handle, "change:staged:README.md"));
+        assert!(has(cx, handle, "change:unstaged:README.md"));
+        assert!(has(cx, handle, "change:unstaged:new.txt"));
+        assert!(!has(cx, handle, "change:staged:new.txt"));
+    }
+
+    #[gpui_kit::test]
+    async fn clicking_a_changed_file_asks_to_compare_that_side(cx: &mut TestAppContext) {
+        let dir = changed_repo();
+        let (handle, log) = open(cx, dir.path()).await;
+        let events = comparisons(cx, &log);
+
+        click(cx, handle, "change:staged:README.md");
+        click(cx, handle, "change:unstaged:README.md");
+        click(cx, handle, "change:unstaged:new.txt");
+
+        let events = events.borrow();
+        assert_eq!(
+            events.iter().map(target).collect::<Vec<_>>(),
+            [
+                (&Revisions::Staged, ChangeKind::Modified, "README.md"),
+                (&Revisions::Unstaged, ChangeKind::Modified, "README.md"),
+                (&Revisions::Unstaged, ChangeKind::Untracked, "new.txt"),
+            ]
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn the_context_menu_of_a_staged_file_asks_to_compare_it(cx: &mut TestAppContext) {
+        let dir = changed_repo();
+        let (handle, log) = open(cx, dir.path()).await;
+        let events = comparisons(cx, &log);
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.right_click(ElementId::Name("change:staged:README.md".into()), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let item = window.find_by_label("変更前と比較").bounds().center();
+            window.pointer_down(item, MouseButton::Left, cx);
+            window.pointer_up(item, MouseButton::Left, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(
+            events.borrow().iter().map(target).collect::<Vec<_>>(),
+            [(&Revisions::Staged, ChangeKind::Modified, "README.md")]
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn the_working_changes_row_returns_from_a_commit(cx: &mut TestAppContext) {
+        let dir = changed_repo();
+        let (handle, log) = open(cx, dir.path()).await;
+        let events = comparisons(cx, &log);
+        let oid = oid_of(cx, &log, "Initial commit");
+
+        click(cx, handle, &oid);
+        assert!(has(cx, handle, "change:commit:README.md"));
+        assert!(!has(cx, handle, "change:staged:README.md"));
+        click(cx, handle, "change:commit:README.md");
+
+        click(cx, handle, "working-changes");
+        assert_eq!(selected(cx, &log), None);
+        assert!(has(cx, handle, "change:staged:README.md"));
+        assert!(!has(cx, handle, "change:commit:README.md"));
+
+        let events = events.borrow();
+        assert_eq!(
+            events.iter().map(target).collect::<Vec<_>>(),
+            [(
+                &Revisions::Commit { oid, parent: None },
+                ChangeKind::Added,
+                "README.md"
+            )]
+        );
     }
 }
