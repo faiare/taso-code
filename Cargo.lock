@@ -7089,6 +7089,7 @@ dependencies = [
  "futures",
  "gpui-kit",
  "icu_normalizer",
+ "libc",
  "libghostty-vt",
  "lsp-types",
  "notify",

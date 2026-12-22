@@ -1,0 +1,3 @@
+[alias]
+# RSS と CPU の退行テスト。
+perf = "test --profile perf --features perf --test perf"

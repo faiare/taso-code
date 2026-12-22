@@ -61,9 +61,9 @@ impl Global for RecentProjectsStore {}
 const WHAT: &str = "最近のプロジェクト";
 
 impl RecentProjectsStore {
-    /// 既定の保存先から一覧を読み、グローバルに置く。終了時には実行中の保存を待つ。
+    /// データディレクトリから一覧を読み、グローバルに置く。終了時には実行中の保存を待つ。
     pub fn init(cx: &mut App) {
-        Self::init_with_file(app_data::default_file("recent-projects"), cx);
+        Self::init_with_file(app_data::file("recent-projects", cx), cx);
     }
 
     /// [`init`](Self::init) の保存先を `file` にしたもの。`None` なら保存しない。
