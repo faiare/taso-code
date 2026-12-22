@@ -238,12 +238,13 @@ fn summarize(paths: &[String]) -> String {
     }
 }
 
-/// コミットハッシュなら先頭 8 文字に縮める。ブランチ名などはそのまま。
+/// 表示に使う短い書き方。コミットハッシュなら先頭 8 文字に縮め、`refs/tags/` からの名前なら
+/// タグの名前だけにする。ブランチ名などはそのまま。
 pub fn short_rev(rev: &str) -> &str {
     if rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()) {
         super::log::short(rev)
     } else {
-        rev
+        rev.strip_prefix("refs/tags/").unwrap_or(rev)
     }
 }
 

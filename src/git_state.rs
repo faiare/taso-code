@@ -11,8 +11,8 @@ use gpui_kit::{AppContext as _, Context, EventEmitter, Task};
 use crate::file_watcher::FileChanges;
 use crate::git::graph::{self, GraphRow};
 use crate::git::{
-    CommitDetails, Comparison, HistoryTarget, Operation, PathHistory, Ref, Reload, Repository,
-    Snapshot, TreeStatus, WorkingChanges,
+    CommitDetails, Comparison, HistoryTarget, LogScope, Operation, PathHistory, Ref, Reload,
+    Repository, Snapshot, TreeStatus, WorkingChanges,
 };
 
 /// 一度に読むコミットの数。続きは「さらに読み込む」で同じ数ずつ足す。
@@ -89,6 +89,7 @@ impl Loaded {
 pub struct GitState {
     repository: Repository,
     loaded: Arc<Loaded>,
+    log_scope: LogScope,
     log_limit: usize,
     /// 読み込みに失敗したときの知らせ。
     load_error: Option<String>,
@@ -106,6 +107,7 @@ impl GitState {
         let mut state = Self {
             repository,
             loaded: Arc::default(),
+            log_scope: LogScope::All,
             log_limit: LOG_PAGE,
             load_error: None,
             loading: None,
@@ -164,13 +166,14 @@ impl GitState {
             return;
         }
         let repository = self.repository.clone();
+        let scope = self.log_scope.clone();
         let limit = self.log_limit;
         let current = self.loaded.clone();
         self.loading = Some(cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
                     match reload {
-                        Reload::All => repository.snapshot(limit).map(Loaded::new),
+                        Reload::All => repository.snapshot_of(&scope, limit).map(Loaded::new),
                         Reload::Changes => repository
                             .changes()
                             .map(|changes| current.with_changes(changes)),
@@ -181,6 +184,11 @@ impl GitState {
                 this.loading = None;
                 match result {
                     Ok(loaded) => {
+                        // 絞っていたブランチがなくなっていた。読み込み中に範囲を変えていれば、
+                        // この後に読み直すので触らない。
+                        if this.reload_pending != Some(Reload::All) {
+                            this.log_scope = loaded.snapshot.scope().clone();
+                        }
                         this.loaded = Arc::new(loaded);
                         this.load_error = None;
                     }
@@ -196,9 +204,24 @@ impl GitState {
         cx.notify();
     }
 
-    /// ログの続きを読む。
-    pub fn load_more(&mut self, cx: &mut Context<Self>) {
-        self.log_limit += LOG_PAGE;
+    /// ログに並べる範囲。読み込み中は、読み終えた後の範囲。
+    pub fn log_scope(&self) -> &LogScope {
+        &self.log_scope
+    }
+
+    /// ログに並べる範囲を変えて、先頭から読み直す。
+    pub fn set_log_scope(&mut self, scope: LogScope, cx: &mut Context<Self>) {
+        if self.log_scope == scope {
+            return;
+        }
+        self.log_scope = scope;
+        self.log_limit = LOG_PAGE;
+        self.refresh(cx);
+    }
+
+    /// ログの続きを、さらに `count` 件読む。
+    pub fn load_more(&mut self, count: usize, cx: &mut Context<Self>) {
+        self.log_limit += count;
         self.refresh(cx);
     }
 
@@ -309,8 +332,8 @@ mod tests {
 
     use super::{GitEvent, GitState, failure_title};
     use crate::file_watcher::FileChanges;
-    use crate::git::test_repo::{commit, init};
-    use crate::git::{Head, Operation, Repository, Stage};
+    use crate::git::test_repo::{commit, git, init};
+    use crate::git::{Head, LogScope, Operation, RefKind, Repository, Stage};
 
     fn open(cx: &mut TestAppContext, dir: &std::path::Path) -> Entity<GitState> {
         let repository = Repository::discover(dir).unwrap();
@@ -455,5 +478,48 @@ mod tests {
             assert_eq!(stage_of("out/b.txt"), Some(Stage::Ignored));
             assert_eq!(stage_of("keep.txt"), Some(Stage::Untracked));
         });
+    }
+
+    fn subjects(cx: &mut TestAppContext, state: &Entity<GitState>) -> Vec<String> {
+        cx.read(|cx| {
+            let commits = state.read(cx).loaded().snapshot().commits();
+            commits
+                .iter()
+                .map(|commit| commit.subject().to_owned())
+                .collect()
+        })
+    }
+
+    #[gpui_kit::test]
+    fn setting_the_log_scope_reads_the_log_again_and_a_removed_branch_returns_to_all(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = init();
+        git(dir.path(), &["switch", "-q", "-c", "topic"]);
+        commit(dir.path(), "a.txt", "On topic");
+        git(dir.path(), &["switch", "-q", "main"]);
+        let state = open(cx, dir.path());
+        assert_eq!(subjects(cx, &state), ["On topic", "Initial commit"]);
+
+        state.update(cx, |state, cx| state.set_log_scope(LogScope::Head, cx));
+        cx.run_until_parked();
+        assert_eq!(subjects(cx, &state), ["Initial commit"]);
+
+        let topic = LogScope::Ref {
+            kind: RefKind::LocalBranch,
+            name: "topic".into(),
+        };
+        state.update(cx, |state, cx| state.set_log_scope(topic.clone(), cx));
+        // 読み込み中も、選んだ範囲を答える。
+        cx.read(|cx| assert_eq!(state.read(cx).log_scope(), &topic));
+        cx.run_until_parked();
+        assert_eq!(subjects(cx, &state), ["On topic", "Initial commit"]);
+
+        git(dir.path(), &["branch", "-q", "-D", "topic"]);
+        state.update(cx, GitState::refresh);
+        cx.run_until_parked();
+
+        cx.read(|cx| assert_eq!(state.read(cx).log_scope(), &LogScope::All));
+        assert_eq!(subjects(cx, &state), ["Initial commit"]);
     }
 }

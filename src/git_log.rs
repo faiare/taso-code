@@ -1,64 +1,94 @@
-//! Git のツールウィンドウ。左にブランチとタグのツリー、中央にグラフ付きのログ、
+//! Git のツールウィンドウ。左にブランチとタグの一覧、中央にグラフ付きのログ、
 //! 右に選んだコミットの変更ファイルと詳細を並べる。ログの上の行を選ぶと、右にコミットしていない
 //! 変更を並べる。
 //!
-//! ブランチ・タグ・コミットの操作は右クリックメニューから行う。
+//! ブランチ・タグ・コミットは、ダブルクリックでチェックアウトする。ほかの操作は
+//! 右クリックメニューから行う。
 
-mod branch_tree;
+mod branch_list;
+mod branch_rows;
+mod change_list;
+mod commit_filter;
 mod graph_cell;
 
-use std::collections::HashSet;
 use std::ops::Range;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::list::ListItem;
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::resizable::{
     ResizablePanel, ResizableState, h_resizable, resizable_panel,
 };
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::tree::{TreeEntry, TreeEvent, TreeState, tree};
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, Selectable as _, Sizable as _, StyledExt as _, h_flex, v_flex,
+};
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClickEvent, Context, ElementId, Entity, EventEmitter,
     FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyBinding, MouseButton,
     ParentElement as _, Pixels, Render, Role, ScrollStrategy, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, UniformListScrollHandle,
-    Window, actions, div, prelude::FluentBuilder as _, px, uniform_list,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _,
+    UniformListScrollHandle, Window, actions, div, prelude::FluentBuilder as _, px, uniform_list,
 };
 
 use crate::git::{
-    ChangeKind, ChangedFile, Commit, CommitDetails, Comparison, HistoryTarget, PathHistory, Ref,
+    ChangedFile, Commit, CommitDetails, Comparison, HistoryTarget, LogScope, PathHistory, Ref,
     RefKind, Revisions, relative_time,
 };
 use crate::git_menus;
 use crate::git_state::{GitState, LOG_PAGE, Loaded};
-use branch_tree::Node;
+use branch_list::{BranchList, BranchListEvent};
+use change_list::{ChangeList, ChangeListEvent, Section};
+use commit_filter::{CommitFilter, Period, top_authors};
 
-actions!(git_log, [SelectPrevious, SelectNext, CompareSelected]);
+actions!(
+    git_log,
+    [
+        SelectPrevious,
+        SelectNext,
+        /// 選んでいる行を、ダブルクリックしたときと同じように開く。
+        Activate,
+        /// フォーカスのある一覧の検索欄へ移る。
+        FocusSearch,
+    ]
+);
 
 const CONTEXT: &str = "GitLog";
+
+/// 絞り込んでいるときに、続きから一度に探すコミットの数。合うものが少なくても、
+/// 何度も「さらに読み込む」を押さずに済むようにする。
+const SEARCH_PAGE: usize = 10 * LOG_PAGE;
+
+/// 絞り込みのメニューに並べる作者の数。約 20 を超えると、メニューが途中で切れる。
+const AUTHORS_IN_MENU: usize = 15;
 
 /// ログの 1 行の高さ。
 const ROW_HEIGHT: f32 = 24.;
 
 pub fn init(cx: &mut App) {
+    change_list::init(cx);
+    let find = if cfg!(target_os = "macos") {
+        "cmd-f"
+    } else {
+        "ctrl-f"
+    };
     cx.bind_keys([
         KeyBinding::new("up", SelectPrevious, Some(CONTEXT)),
         KeyBinding::new("down", SelectNext, Some(CONTEXT)),
-        KeyBinding::new("enter", CompareSelected, Some(CONTEXT)),
+        KeyBinding::new("enter", Activate, Some(CONTEXT)),
+        KeyBinding::new(find, FocusSearch, Some(CONTEXT)),
     ]);
 }
 
 pub enum GitLogEvent {
     /// 変更の一覧で選んだファイルの新旧を比べる。
     Compare(Comparison),
+    /// リポジトリの最上位からのパスのファイルを、エディタで開く。
+    Open(String),
     /// 左右のペインの幅を変えた。
     PanesResized(LogPaneSizes),
 }
@@ -75,7 +105,7 @@ pub struct LogPaneSizes {
 impl Default for LogPaneSizes {
     fn default() -> Self {
         Self {
-            branches: px(200.),
+            branches: px(240.),
             details: px(300.),
         }
     }
@@ -93,16 +123,6 @@ enum Details {
     Loading,
     Loaded(Box<CommitDetails>),
     Failed(SharedString),
-}
-
-/// 変更の一覧の 1 行。
-enum ChangeRow {
-    Heading(SharedString),
-    File {
-        /// 行の `ElementId`。同じファイルがステージ済みと未ステージの両方に並ぶことがある。
-        id: SharedString,
-        comparison: Comparison,
-    },
 }
 
 /// ログの代わりに出す、1 つのファイルかディレクトリの履歴。
@@ -129,13 +149,10 @@ pub struct GitLog {
     panes: Entity<ResizableState>,
     /// 最後に行とツリーを作ったときの読み込み結果。変わったら作り直す。
     shown: Option<Arc<Loaded>>,
-    branch_tree: Entity<TreeState>,
-    branch_filter: Entity<InputState>,
-    /// 利用者が既定から開閉を切り替えたフォルダー。
-    toggled: HashSet<String>,
-    /// ツリーで最後に選んだ行。
-    revealed: Option<SharedString>,
+    branches: Entity<BranchList>,
     text_filter: Entity<InputState>,
+    /// `text_filter` の語も含む、絞り込みの条件。
+    filter: CommitFilter,
     /// `Some` なら、ログの代わりに出す。
     history: Option<History>,
     /// 出している行の、ログ（か履歴）での位置。絞り込んでいなければすべて。
@@ -143,9 +160,7 @@ pub struct GitLog {
     selected: Option<String>,
     details: Details,
     details_task: Option<Task<()>>,
-    /// 右に並べる変更の一覧。
-    change_rows: Rc<Vec<ChangeRow>>,
-    changes_scroll_handle: UniformListScrollHandle,
+    changes: Entity<ChangeList>,
     scroll_handle: UniformListScrollHandle,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -158,61 +173,50 @@ impl GitLog {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let branch_tree = cx.new(|cx| TreeState::new(cx));
-        let branch_filter =
-            cx.new(|cx| InputState::new(window, cx).placeholder("ブランチまたはタグ"));
+        let branches = cx.new(|cx| BranchList::new(state.clone(), window, cx));
+        let changes = cx.new(|cx| ChangeList::new(state.clone(), window, cx));
         let text_filter =
-            cx.new(|cx| InputState::new(window, cx).placeholder("テキストまたはハッシュ"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("件名・作者・ハッシュを検索"));
         let subscriptions = vec![
             cx.observe(&state, |this, _, cx| this.sync(false, cx)),
-            cx.subscribe(&branch_filter, |this, _, event: &InputEvent, cx| {
+            cx.subscribe(&text_filter, |this, input, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
+                    this.filter.set_text(&input.read(cx).value());
                     this.sync(true, cx);
                 }
             }),
-            cx.subscribe(&text_filter, |this, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    this.sync(true, cx);
-                }
-            }),
-            cx.subscribe(&branch_tree, |this, _, event: &TreeEvent, cx| {
-                let id = match event {
-                    TreeEvent::Expanded(id) | TreeEvent::Collapsed(id) => id.to_string(),
-                };
-                // 絞り込み中はすべて開いているので、利用者の開閉として覚えない。
-                let filtering = !this.branch_filter.read(cx).value().trim().is_empty();
-                if !filtering && !this.toggled.remove(&id) {
-                    this.toggled.insert(id);
-                }
-            }),
-            cx.observe(&branch_tree, |this, tree, cx| {
-                // ツリーは開閉や作り直しでも知らせてくるので、選んだ行が変わったときだけ移る。
-                let selected = tree.read(cx).selected_item().map(|item| item.id.clone());
-                if selected != this.revealed {
-                    this.revealed.clone_from(&selected);
-                    if let Some(id) = selected {
-                        this.reveal_ref(id.as_ref(), cx);
+            cx.subscribe(
+                &branches,
+                |this, _, event: &BranchListEvent, cx| match event {
+                    BranchListEvent::Reveal(oid) => this.reveal(oid.clone(), cx),
+                    BranchListEvent::ShowOnly(scope) => this.show_only(scope.clone(), cx),
+                },
+            ),
+            cx.subscribe(
+                &changes,
+                |this, _, event: &ChangeListEvent, cx| match event {
+                    ChangeListEvent::Compare(comparison) => {
+                        cx.emit(GitLogEvent::Compare(comparison.clone()));
                     }
-                }
-            }),
+                    ChangeListEvent::Open(path) => cx.emit(GitLogEvent::Open(path.clone())),
+                    ChangeListEvent::ShowHistory(target) => this.show_history(target.clone(), cx),
+                },
+            ),
         ];
         let mut this = Self {
             state,
             pane_sizes,
             panes: cx.new(|_| ResizableState::default()),
             shown: None,
-            branch_tree,
-            branch_filter,
-            toggled: HashSet::new(),
-            revealed: None,
+            branches,
             text_filter,
+            filter: CommitFilter::default(),
             history: None,
             visible: Vec::new(),
             selected: None,
             details: Details::WorkingChanges,
             details_task: None,
-            change_rows: Rc::default(),
-            changes_scroll_handle: UniformListScrollHandle::default(),
+            changes,
             scroll_handle: UniformListScrollHandle::default(),
             focus_handle: cx.focus_handle(),
             _subscriptions: subscriptions,
@@ -232,11 +236,6 @@ impl GitLog {
             cx.notify();
             return;
         }
-        let branch_filter = self.branch_filter.read(cx).value().to_string();
-        let items = branch_tree::build(loaded.snapshot(), &branch_filter, &self.toggled);
-        self.branch_tree
-            .update(cx, |tree, cx| tree.set_items(items, cx));
-
         // コミットが増えたか、ブランチを切り替えた。
         if let Some(history) = &self.history
             && history.head.as_deref() != loaded.snapshot().head().oid()
@@ -246,21 +245,18 @@ impl GitLog {
         }
 
         self.shown = Some(loaded);
-        let query = self.text_filter.read(cx).value().trim().to_lowercase();
+        let now = unix_now();
         self.visible = self
             .commits()
             .iter()
             .enumerate()
-            .filter(|(_, commit)| {
-                query.is_empty()
-                    || commit.oid().starts_with(&query)
-                    || commit.subject().to_lowercase().contains(&query)
-                    || commit.author().to_lowercase().contains(&query)
-            })
+            .filter(|(_, commit)| self.filter.matches(commit, now))
             .map(|(ix, _)| ix)
             .collect();
-        // 選んでいたコミットが消えたら、詳細も消す。
+        // 選んでいたコミットが消えたら、詳細も消す。並んでいなくても、左の一覧から選べる
+        // ブランチ・タグの指すコミットは残す。
         if let Some(selected) = &self.selected
+            && self.loaded().refs_at(selected).next().is_none()
             && !self.commits().iter().any(|commit| commit.oid() == selected)
         {
             self.selected = None;
@@ -270,7 +266,7 @@ impl GitLog {
                 Details::WorkingChanges
             };
         }
-        self.rebuild_change_rows();
+        self.update_changes(cx);
         cx.notify();
     }
 
@@ -312,7 +308,7 @@ impl GitLog {
                 this.sync(true, cx);
                 if this.selected.is_none() {
                     this.details = Details::Nothing;
-                    this.rebuild_change_rows();
+                    this.show_changes(cx);
                     if first {
                         this.select_row(0, cx);
                     }
@@ -342,21 +338,25 @@ impl GitLog {
         }
     }
 
-    /// 履歴で選んでいるコミットの、対象のファイルの比較を開く。
-    fn compare_selected(
-        &mut self,
-        _: &CompareSelected,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn activate(&mut self, _: &Activate, window: &mut Window, cx: &mut Context<Self>) {
         // 絞り込みの入力欄などで打った Enter では開かない。
         if self.focus_handle.is_focused(window) {
-            self.compare_history(cx);
+            self.open_selected(window, cx);
         } else {
             cx.propagate();
         }
     }
 
+    /// 選んでいるコミットを開く。履歴ではそのファイルの比較を出し、ログではチェックアウトする。
+    fn open_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.history.is_some() {
+            self.compare_history(cx);
+        } else if let Some(oid) = self.selected.clone() {
+            git_menus::check_out_commit(&self.state, &oid, window, cx);
+        }
+    }
+
+    /// 履歴で選んでいるコミットの、対象のファイルの比較を開く。
     /// 対象がディレクトリなら、どのファイルかを決められないので、右の一覧から選んでもらう。
     fn compare_history(&mut self, cx: &mut Context<Self>) {
         let Some(history) = self.history.as_ref().filter(|h| !h.target.is_dir()) else {
@@ -378,46 +378,37 @@ impl GitLog {
         }
     }
 
-    fn is_filtering_commits(&self, cx: &App) -> bool {
-        !self.text_filter.read(cx).value().trim().is_empty()
-    }
-
     fn loaded(&self) -> Arc<Loaded> {
         self.shown.clone().unwrap_or_default()
     }
 
-    /// 右に出しているものに合わせて、変更の一覧の行を作り直す。
-    fn rebuild_change_rows(&mut self) {
-        let mut rows = Vec::new();
-        let mut section = |key: &str, title: &str, revisions: &Revisions, files: &[ChangedFile]| {
-            rows.push(ChangeRow::Heading(
-                format!("{title}（{}）", files.len()).into(),
-            ));
-            rows.extend(files.iter().map(|file| ChangeRow::File {
-                id: format!("change:{key}:{}", file.path()).into(),
-                comparison: Comparison::new(revisions.clone(), file.clone()),
-            }));
+    /// 右に出しているものの、変更されたファイル。
+    fn change_sections(&self) -> Vec<Section> {
+        let mut sections = Vec::new();
+        let mut section = |key, title, revisions: &Revisions, files: &[ChangedFile]| {
+            sections.push(Section {
+                key,
+                title,
+                revisions: revisions.clone(),
+                files: files.to_vec(),
+            });
         };
         match &self.details {
             Details::WorkingChanges => {
                 let loaded = self.loaded();
                 let changes = loaded.snapshot().changes();
-                if !changes.staged().is_empty() {
-                    section(
-                        "staged",
-                        "ステージ済み",
-                        &Revisions::Staged,
-                        changes.staged(),
-                    );
-                }
-                if !changes.unstaged().is_empty() {
-                    section(
-                        "unstaged",
-                        "ステージしていない変更",
-                        &Revisions::Unstaged,
-                        changes.unstaged(),
-                    );
-                }
+                section(
+                    "staged",
+                    "ステージ済み",
+                    &Revisions::Staged,
+                    changes.staged(),
+                );
+                section(
+                    "unstaged",
+                    "ステージしていない変更",
+                    &Revisions::Unstaged,
+                    changes.unstaged(),
+                );
             }
             Details::Loaded(details) => {
                 let revisions = Revisions::Commit {
@@ -449,7 +440,14 @@ impl GitLog {
             }
             Details::Nothing | Details::Loading | Details::Failed(_) => {}
         }
-        self.change_rows = Rc::new(rows);
+        sections
+    }
+
+    /// 右に出しているものは変えずに、読み直した変更を一覧に出す。
+    fn update_changes(&mut self, cx: &mut Context<Self>) {
+        let sections = self.change_sections();
+        self.changes
+            .update(cx, |changes, cx| changes.update_sections(sections, cx));
     }
 
     /// コミットの代わりに、コミットしていない変更を右に出す。
@@ -457,15 +455,15 @@ impl GitLog {
         self.selected = None;
         self.details = Details::WorkingChanges;
         self.details_task = None;
-        self.show_change_rows();
+        self.show_changes(cx);
         cx.notify();
     }
 
     /// 右に出すものを切り替えた後に、一覧を先頭から出す。
-    fn show_change_rows(&mut self) {
-        self.rebuild_change_rows();
-        self.changes_scroll_handle
-            .scroll_to_item(0, ScrollStrategy::Top);
+    fn show_changes(&mut self, cx: &mut Context<Self>) {
+        let sections = self.change_sections();
+        self.changes
+            .update(cx, |changes, cx| changes.show(sections, cx));
     }
 
     /// `oid` のコミットを選び、詳細を読む。
@@ -489,7 +487,7 @@ impl GitLog {
                     Ok(details) => Details::Loaded(Box::new(details)),
                     Err(error) => Details::Failed(error.to_string().into()),
                 };
-                this.show_change_rows();
+                this.show_changes(cx);
                 cx.notify();
             })
             .ok();
@@ -527,66 +525,32 @@ impl GitLog {
         self.select_row(row, cx);
     }
 
-    /// ツリーで選んだブランチ・タグの指すコミットへ移る。
-    fn reveal_ref(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some(loaded) = self.shown.clone() else {
-            return;
-        };
-        let snapshot = loaded.snapshot();
-        let oid = match branch_tree::node(id) {
-            Node::Head => snapshot.head().oid().map(str::to_owned),
-            Node::Ref { kind, name } => snapshot
-                .refs()
-                .iter()
-                .find(|r| r.kind() == kind && r.name() == name)
-                .map(|r| r.oid().to_owned()),
-            Node::Folder => None,
-        };
-        let Some(oid) = oid else { return };
-        if self.selected.as_deref() == Some(oid.as_str()) {
-            return;
-        }
-        let commits = self.commits();
-        if let Some(row) = self.visible.iter().position(|ix| commits[*ix].oid() == oid) {
-            self.select_row(row, cx);
+    /// 左で選んだブランチ・タグの指すコミットへ移る。絞り込みで行がなくても、詳細は出す。
+    fn reveal(&mut self, oid: String, cx: &mut Context<Self>) {
+        self.select(oid, cx);
+        if let Some(row) = self.selected_row() {
+            self.scroll_handle
+                .scroll_to_item(row, ScrollStrategy::Nearest);
         }
     }
 
-    fn render_branches(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let loaded = self.loaded();
-        let current = loaded.snapshot().head().branch().map(str::to_owned);
-        let menu_state = self.state.clone();
-        let theme = cx.theme();
-        let (muted, current_color) = (theme.muted_foreground, theme.warning);
-        v_flex()
-            .size_full()
-            .child(
-                div().p_1().child(
-                    Input::new(&self.branch_filter)
-                        .small()
-                        .prefix(Icon::new(IconName::Search).small().text_color(muted))
-                        .cleanable(true),
-                ),
-            )
-            .child(
-                div().flex_1().min_h_0().child(
-                    tree(&self.branch_tree, move |ix, entry, _, _, _| {
-                        render_branch_row(ix, entry, current.as_deref(), muted, current_color)
-                    })
-                    .context_menu(move |_, entry, menu, _, cx| {
-                        let loaded = menu_state.read(cx).loaded().clone();
-                        match ref_for_node(&loaded, &branch_tree::node(&entry.item().id)) {
-                            Some(r) => git_menus::ref_menu(menu, &menu_state, &r, cx),
-                            None => menu,
-                        }
-                    }),
-                ),
-            )
+    /// ログを `scope` に絞る。履歴を出していれば閉じる。
+    fn show_only(&mut self, scope: LogScope, cx: &mut Context<Self>) {
+        if self.history.is_some() {
+            self.close_history(cx);
+        }
+        self.state
+            .update(cx, |state, cx| state.set_log_scope(scope, cx));
+        self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
+    }
+
+    fn focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
+        self.text_filter
+            .update(cx, |filter, cx| filter.focus(window, cx));
     }
 
     fn render_log(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.state.read(cx);
-        let busy = state.running().is_some();
         let loading = state.is_loading();
         let history_error = self.history.as_ref().and_then(|history| {
             history
@@ -603,8 +567,7 @@ impl GitLog {
             || loaded.snapshot().truncated(),
             |history| history.commits().is_some_and(PathHistory::truncated),
         );
-        let truncated = more && !self.is_filtering_commits(cx);
-        let row_count = self.visible.len() + usize::from(truncated);
+        let row_count = self.visible.len() + usize::from(more);
 
         let toolbar = h_flex()
             .gap_1()
@@ -617,6 +580,7 @@ impl GitLog {
                         .cleanable(true),
                 ),
             )
+            .child(self.render_filter_button(cx))
             .child(
                 Button::new("refresh")
                     .ghost()
@@ -627,25 +591,21 @@ impl GitLog {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.state.update(cx, GitState::refresh);
                     })),
-            )
-            .child(
-                Button::new("fetch")
-                    .ghost()
-                    .small()
-                    .icon(IconName::CloudDownload)
-                    .tooltip("フェッチ")
-                    .disabled(busy || loaded.snapshot().remotes().is_empty())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.state.update(cx, |state, cx| {
-                            state.run(crate::git::Operation::Fetch, cx);
-                        });
-                    })),
             );
 
         let body: AnyElement = if let Some(error) = load_error {
             message(error, cx.theme().danger).into_any_element()
         } else if self.visible.is_empty() {
-            message(self.empty_message(loading, cx), muted).into_any_element()
+            v_flex()
+                .size_full()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .child(message(self.empty_message(loading), muted)),
+                )
+                .when(more, |this| this.child(self.render_load_more(cx)))
+                .into_any_element()
         } else {
             div()
                 .id("git-log")
@@ -669,6 +629,7 @@ impl GitLog {
         v_flex()
             .size_full()
             .child(toolbar)
+            .children(self.render_filter_bar(cx))
             .child(match &self.history {
                 Some(history) => Self::render_history_bar(&history.target, cx),
                 None => self.render_working_changes_row(cx).into_any_element(),
@@ -676,15 +637,103 @@ impl GitLog {
             .child(div().flex_1().min_h_0().child(body))
     }
 
+    fn set_author(&mut self, author: Option<String>, cx: &mut Context<Self>) {
+        self.filter.set_author(author);
+        self.filter_changed(cx);
+    }
+
+    fn set_period(&mut self, period: Option<Period>, cx: &mut Context<Self>) {
+        self.filter.set_period(period);
+        self.filter_changed(cx);
+    }
+
+    fn filter_changed(&mut self, cx: &mut Context<Self>) {
+        self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
+        self.sync(true, cx);
+    }
+
+    /// ログの範囲。履歴はいつも今のブランチのものなので、`All` とする。
+    fn scope<'a>(&self, cx: &'a App) -> &'a LogScope {
+        if self.history.is_some() {
+            &LogScope::All
+        } else {
+            self.state.read(cx).log_scope()
+        }
+    }
+
+    /// 範囲・期間・作者を選ぶメニューのボタン。
+    fn render_filter_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let active = *self.scope(cx) != LogScope::All
+            || self.filter.author().is_some()
+            || self.filter.period().is_some();
+        let this = cx.entity();
+        Button::new("filter")
+            .ghost()
+            .small()
+            .icon(IconName::ListFilter)
+            .tooltip("絞り込み")
+            .selected(active)
+            .dropdown_menu(move |menu, window, cx| filter_menu(menu, &this, window, cx))
+    }
+
+    /// 選んでいる範囲・作者・期間と、それぞれをやめるボタン。何も選んでいなければ `None`。
+    fn render_filter_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let chip = |id: &'static str, label: String| {
+            Button::new(id)
+                .secondary()
+                .xsmall()
+                .icon(gpui_kit::component::IconName::Close)
+                .label(label)
+                .tooltip("この絞り込みを解除")
+        };
+        let mut chips = Vec::new();
+        let scope = match self.scope(cx) {
+            LogScope::All => None,
+            LogScope::Head => Some("現在のブランチ".to_owned()),
+            LogScope::Ref { name, .. } => Some(name.clone()),
+        };
+        if let Some(label) = scope {
+            chips.push(
+                chip("clear-scope", label)
+                    .on_click(cx.listener(|this, _, _, cx| this.show_only(LogScope::All, cx))),
+            );
+        }
+        if let Some(author) = self.filter.author() {
+            chips.push(
+                chip("clear-author", author.to_owned())
+                    .on_click(cx.listener(|this, _, _, cx| this.set_author(None, cx))),
+            );
+        }
+        if let Some(period) = self.filter.period() {
+            chips.push(
+                chip("clear-period", period.label().to_owned())
+                    .on_click(cx.listener(|this, _, _, cx| this.set_period(None, cx))),
+            );
+        }
+        if chips.is_empty() {
+            return None;
+        }
+        Some(
+            h_flex()
+                .flex_none()
+                .flex_wrap()
+                .px_1()
+                .pb_1()
+                .gap_1()
+                .children(chips)
+                .into_any_element(),
+        )
+    }
+
     /// 並べるコミットがないときのお知らせ。
-    fn empty_message(&self, loading: bool, cx: &App) -> &'static str {
+    fn empty_message(&self, loading: bool) -> &'static str {
         let loading = self
             .history
             .as_ref()
             .map_or(loading, |history| history.loaded.is_none());
         if self.commits().is_empty() && loading {
             "読み込んでいます…"
-        } else if self.is_filtering_commits(cx) {
+        } else if !self.filter.is_empty() {
             "一致するコミットはありません"
         } else if self.history.is_some() {
             "今のブランチに、これを変えたコミットはありません"
@@ -767,50 +816,15 @@ impl GitLog {
             }))
     }
 
-    /// 変更の一覧。数が多くてもよいように、画面に入っている分だけを描く。
-    fn render_change_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .id("changed-files")
-            .role(Role::List)
-            .flex_1()
-            .min_h_0()
-            .p_1()
-            .child(
-                uniform_list(
-                    "changed-file-rows",
-                    self.change_rows.len(),
-                    cx.processor(|this, range: Range<usize>, _, cx| {
-                        let rows = this.change_rows.clone();
-                        rows[range]
-                            .iter()
-                            .map(|row| match row {
-                                ChangeRow::Heading(title) => render_change_heading(title, cx),
-                                ChangeRow::File { id, comparison } => {
-                                    render_changed_file(id, comparison, cx)
-                                }
-                            })
-                            .collect::<Vec<_>>()
-                    }),
-                )
-                .size_full()
-                .track_scroll(&self.changes_scroll_handle),
-            )
-            .vertical_scrollbar(&self.changes_scroll_handle)
-    }
-
     fn render_rows(&self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let loaded = self.loaded();
         // 間のコミットを抜くと、線がつながらない。
-        let show_graph = self.history.is_none() && !self.is_filtering_commits(cx);
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |elapsed| {
-                i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
-            });
+        let show_graph = self.history.is_none() && self.filter.is_empty();
+        let now = unix_now();
         range
             .map(|row| match self.visible.get(row) {
                 Some(&ix) => self.render_row(&loaded, ix, show_graph, now, cx),
-                None => Self::render_load_more(cx),
+                None => self.render_load_more(cx),
             })
             .collect()
     }
@@ -835,13 +849,11 @@ impl GitLog {
         } else {
             theme.foreground
         };
-        let current = loaded.snapshot().head().branch();
-        let labels: Vec<AnyElement> = loaded
-            .refs_at(commit.oid())
-            .map(|r| ref_label(r, current, cx))
-            .collect();
+        let labels = render_ref_chips(&self.state, loaded, commit.oid(), "log", cx);
         let menu_state = self.state.clone();
         let menu_oid = oid.clone();
+        let author = commit.author().to_owned();
+        let this = cx.entity().downgrade();
         let select_oid = oid.clone();
 
         let cells = h_flex()
@@ -866,7 +878,7 @@ impl GitLog {
                         .flex_shrink(1.)
                         .min_w_0()
                         .overflow_hidden()
-                        .gap_2()
+                        .gap_1()
                         .children(labels),
                 )
             })
@@ -908,16 +920,41 @@ impl GitLog {
                 this.focus_handle.focus(window, cx);
                 this.select(oid.clone(), cx);
                 if event.click_count() == 2 {
-                    this.compare_history(cx);
+                    this.open_selected(window, cx);
                 }
             }))
             .context_menu(move |menu, window, cx| {
+                let this = this.clone();
+                let author = author.clone();
                 git_menus::commit_menu(menu, &menu_state, &menu_oid, window, cx)
+                    .separator()
+                    .item(
+                        PopupMenuItem::new(format!("「{author}」のコミットだけを表示")).on_click(
+                            move |_, _, cx| {
+                                this.update(cx, |this, cx| {
+                                    this.set_author(Some(author.clone()), cx);
+                                })
+                                .ok();
+                            },
+                        ),
+                    )
             })
             .into_any_element()
     }
 
-    fn render_load_more(cx: &mut Context<Self>) -> AnyElement {
+    /// 続きを読むボタン。絞り込んでいるときは、どこまで探したかも分かるようにする。
+    fn render_load_more(&self, cx: &mut Context<Self>) -> AnyElement {
+        let (count, label) = if self.filter.is_empty() {
+            (LOG_PAGE, "さらに読み込む".to_owned())
+        } else {
+            (
+                SEARCH_PAGE,
+                format!(
+                    "新しい {} 件から探しました。続きを探す",
+                    self.commits().len()
+                ),
+            )
+        };
         h_flex()
             .id("load-more")
             .h(px(ROW_HEIGHT))
@@ -926,13 +963,15 @@ impl GitLog {
                 Button::new("load-more-button")
                     .ghost()
                     .xsmall()
-                    .label("さらに読み込む")
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .label(label)
+                    .loading(self.state.read(cx).is_loading())
+                    .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(history) = &this.history {
                             let (target, limit) = (history.target.clone(), history.limit);
-                            this.load_history(target, limit + LOG_PAGE, cx);
+                            this.load_history(target, limit + count, cx);
                         } else {
-                            this.state.update(cx, GitState::load_more);
+                            this.state
+                                .update(cx, |state, cx| state.load_more(count, cx));
                         }
                     })),
             )
@@ -942,15 +981,7 @@ impl GitLog {
     fn render_details(&self, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
         let details = match &self.details {
-            Details::WorkingChanges if self.change_rows.is_empty() => {
-                return message("コミットしていない変更はありません", muted).into_any_element();
-            }
-            Details::WorkingChanges => {
-                return v_flex()
-                    .size_full()
-                    .child(self.render_change_list(cx))
-                    .into_any_element();
-            }
+            Details::WorkingChanges => return self.changes.clone().into_any_element(),
             Details::Nothing => return div().into_any_element(),
             Details::Loading => return message("読み込んでいます…", muted).into_any_element(),
             Details::Failed(error) => {
@@ -959,11 +990,7 @@ impl GitLog {
             Details::Loaded(details) => details,
         };
         let loaded = self.loaded();
-        let current = loaded.snapshot().head().branch();
-        let labels: Vec<AnyElement> = loaded
-            .refs_at(details.oid())
-            .map(|r| ref_label(r, current, cx))
-            .collect();
+        let labels = render_ref_chips(&self.state, &loaded, details.oid(), "details", cx);
         let (subject, body) = details
             .message()
             .split_once('\n')
@@ -1005,7 +1032,7 @@ impl GitLog {
 
         v_flex()
             .size_full()
-            .child(self.render_change_list(cx))
+            .child(div().flex_1().min_h_0().child(self.changes.clone()))
             .child(info)
             .into_any_element()
     }
@@ -1032,7 +1059,8 @@ impl Render for GitLog {
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::select_previous))
             .on_action(cx.listener(Self::select_next))
-            .on_action(cx.listener(Self::compare_selected))
+            .on_action(cx.listener(Self::activate))
+            .on_action(cx.listener(Self::focus_search))
             .size_full()
             .child(
                 h_resizable("git-log-panes")
@@ -1052,13 +1080,13 @@ impl Render for GitLog {
                         resizable_panel()
                             .size(branches)
                             .when(fits, ResizablePanel::fixed)
-                            .size_range(px(120.)..px(480.))
+                            .size_range(px(160.)..px(480.))
                             .child(
                                 div()
                                     .size_full()
                                     .border_r_1()
                                     .border_color(border)
-                                    .child(self.render_branches(cx)),
+                                    .child(self.branches.clone()),
                             ),
                     )
                     .child(
@@ -1083,195 +1111,190 @@ impl Render for GitLog {
     }
 }
 
-/// 変更の一覧の見出し。
-fn render_change_heading(title: &SharedString, cx: &App) -> AnyElement {
-    h_flex()
-        .h(px(ROW_HEIGHT))
-        .px_1()
-        .text_xs()
-        .text_color(cx.theme().muted_foreground)
-        .child(title.clone())
-        .into_any_element()
-}
-
-/// 変更の一覧の、ファイルの行。クリックか右クリックメニューで、新旧の比較を開く。
-fn render_changed_file(
-    id: &SharedString,
-    comparison: &Comparison,
-    cx: &Context<GitLog>,
-) -> AnyElement {
-    let file = comparison.file();
-    let clicked = comparison.clone();
-    let from_menu = comparison.clone();
-    let this = cx.entity().downgrade();
-    let (dir, name) = file.dir_and_name();
-    ListItem::new(ElementId::Name(id.clone()))
-        .h(px(ROW_HEIGHT))
-        .w_full()
-        .py_0()
-        .px_1()
-        .text_sm()
-        .role(Role::ListItem)
-        .accessibility_label(file.path().to_owned())
-        .child(
-            h_flex()
-                .gap_2()
-                .child(
-                    div()
-                        .flex_none()
-                        .w_3()
-                        .text_color(change_color(file.kind(), cx))
-                        .child(file.kind().letter()),
-                )
-                .child(div().flex_none().child(name.to_owned()))
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(match file.old_path() {
-                            Some(old) => format!("{dir}  ← {old}"),
-                            None => dir.to_owned(),
-                        }),
-                ),
-        )
-        .on_click(cx.listener(move |_, _, _, cx| {
-            cx.emit(GitLogEvent::Compare(clicked.clone()));
-        }))
-        .context_menu(move |menu, _, _| {
-            let this = this.clone();
-            let comparison = from_menu.clone();
-            menu.item(
-                PopupMenuItem::new("変更前と比較").on_click(move |_, _, cx| {
-                    this.update(cx, |_, cx| {
-                        cx.emit(GitLogEvent::Compare(comparison.clone()));
-                    })
-                    .ok();
-                }),
-            )
-        })
-        .into_any_element()
-}
-
-/// ツリーの 1 行。
-fn render_branch_row(
-    ix: usize,
-    entry: &TreeEntry,
-    current: Option<&str>,
-    muted: gpui_kit::Hsla,
-    current_color: gpui_kit::Hsla,
-) -> ListItem {
-    let item = entry.item();
-    let node = branch_tree::node(&item.id);
-    let is_current = matches!(
-        &node,
-        Node::Ref { kind: RefKind::LocalBranch, name } if Some(name.as_str()) == current
-    );
-    let (icon, color) = match &node {
-        Node::Head => (None, muted),
-        Node::Folder if entry.depth() == 0 => (None, muted),
-        Node::Folder => (
-            Some(if entry.is_expanded() {
-                IconName::FolderOpen
-            } else {
-                IconName::Folder
-            }),
-            muted,
-        ),
-        Node::Ref {
-            kind: RefKind::Tag, ..
-        } => (Some(IconName::Tag), muted),
-        Node::Ref { .. } if is_current => (Some(IconName::Tag), current_color),
-        Node::Ref { .. } => (Some(IconName::GitBranch), muted),
-    };
-    let chevron = item.is_folder().then(|| {
-        if entry.is_expanded() {
-            IconName::ChevronDown
-        } else {
-            IconName::ChevronRight
-        }
-    });
-    #[allow(clippy::cast_precision_loss)]
-    let indent = px(4. + 14. * entry.depth() as f32);
-    ListItem::new(ix).h_6().py_0().pl(indent).text_sm().child(
-        h_flex()
-            .gap_1()
-            .min_w_0()
-            .child(
-                div()
-                    .flex_none()
-                    .w_4()
-                    .text_color(muted)
-                    .children(chevron.map(|chevron| Icon::new(chevron).xsmall())),
-            )
-            .children(icon.map(|icon| Icon::new(icon).small().text_color(color)))
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .when(is_current || node == Node::Head, |this| {
-                        this.font_semibold()
-                    })
-                    .child(item.label.clone()),
-            ),
-    )
-}
-
-/// ツリーの行が表すブランチ・タグ。HEAD なら今のブランチ。
-fn ref_for_node(loaded: &Loaded, node: &Node) -> Option<Ref> {
-    let snapshot = loaded.snapshot();
-    match node {
-        Node::Head => snapshot
-            .head()
-            .branch()
-            .and_then(|name| snapshot.local_branch(name))
-            .cloned(),
-        Node::Ref { kind, name } => snapshot
-            .refs()
-            .iter()
-            .find(|r| r.kind() == *kind && r.name() == name)
-            .cloned(),
-        Node::Folder => None,
+/// ログを絞り込むメニュー。範囲と期間はそのまま並べ、作者はサブメニューから選ぶ。
+fn filter_menu(
+    menu: PopupMenu,
+    log: &Entity<GitLog>,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let this = log.read(cx);
+    let selected_author = this.filter.author().map(str::to_owned);
+    let period = this.filter.period();
+    let mut authors = top_authors(this.commits(), AUTHORS_IN_MENU);
+    // 選んだ後に範囲を変えて並ばなくなっても、選んでいることが分かるようにする。
+    if let Some(author) = &selected_author
+        && !authors.contains(author)
+    {
+        authors.insert(0, author.clone());
     }
+
+    let mut menu = menu;
+    if this.history.is_none() {
+        let scope = this.scope(cx).clone();
+        let mut scopes = vec![
+            ("すべてのブランチ".to_owned(), LogScope::All),
+            ("現在のブランチ".to_owned(), LogScope::Head),
+        ];
+        if let LogScope::Ref { name, .. } = &scope {
+            scopes.push((name.clone(), scope.clone()));
+        }
+        menu = menu.label("範囲");
+        for (label, choice) in scopes {
+            menu = menu.item(filter_item(log, &label, scope == choice, move |log, cx| {
+                log.show_only(choice.clone(), cx);
+            }));
+        }
+        menu = menu.separator();
+    }
+    menu = menu.label("期間").item(filter_item(
+        log,
+        "すべての期間",
+        period.is_none(),
+        |log, cx| log.set_period(None, cx),
+    ));
+    for choice in Period::ALL {
+        menu = menu.item(filter_item(
+            log,
+            choice.label(),
+            period == Some(choice),
+            move |log, cx| log.set_period(Some(choice), cx),
+        ));
+    }
+
+    let log = log.clone();
+    menu.separator()
+        .submenu("作者", window, cx, move |menu, _, _| {
+            let all = filter_item(
+                &log,
+                "すべての作者",
+                selected_author.is_none(),
+                |log, cx| {
+                    log.set_author(None, cx);
+                },
+            );
+            authors.iter().fold(menu.item(all), |menu, author| {
+                let choice = author.clone();
+                menu.item(filter_item(
+                    &log,
+                    author,
+                    selected_author.as_ref() == Some(author),
+                    move |log, cx| log.set_author(Some(choice.clone()), cx),
+                ))
+            })
+        })
+}
+
+/// 選ぶと `choose` を呼ぶ、絞り込みのメニューの項目。
+fn filter_item(
+    log: &Entity<GitLog>,
+    label: &str,
+    checked: bool,
+    choose: impl Fn(&mut GitLog, &mut Context<GitLog>) + 'static,
+) -> PopupMenuItem {
+    let log = log.clone();
+    PopupMenuItem::new(label.to_owned())
+        .checked(checked)
+        .on_click(move |_, _, cx| log.update(cx, |log, cx| choose(log, cx)))
 }
 
 /// コミットの横に添える、ブランチ・タグの名前。
-fn ref_label(r: &Ref, current: Option<&str>, cx: &App) -> AnyElement {
-    let theme = cx.theme();
-    let is_current = r.kind() == RefKind::LocalBranch && current == Some(r.name());
-    let (icon, color) = match r.kind() {
-        RefKind::LocalBranch if is_current => (IconName::Tag, theme.warning),
-        RefKind::LocalBranch => (IconName::GitBranch, theme.success),
-        RefKind::RemoteBranch => (IconName::GitBranch, theme.info),
-        RefKind::Tag => (IconName::Tag, theme.muted_foreground),
-    };
-    h_flex()
-        .flex_shrink_0()
-        .max_w(px(180.))
-        .gap_0p5()
-        .text_xs()
-        .text_color(color)
-        .child(Icon::new(icon).xsmall())
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .when(is_current, gpui_kit::component::StyledExt::font_semibold)
-                .child(r.name().to_owned()),
-        )
-        .into_any_element()
+struct RefChip<'a> {
+    r: &'a Ref,
+    current: bool,
+    /// 上流も同じコミットを指している。上流の名前は繰り返さず、印だけを出す。
+    synced: bool,
 }
 
-fn change_color(kind: ChangeKind, cx: &App) -> gpui_kit::Hsla {
+/// 同じコミットを指す `refs` を、今のブランチ・ローカル・リモート・タグの順に並べる。
+fn ref_chips<'a>(refs: &[&'a Ref], current: Option<&str>) -> Vec<RefChip<'a>> {
+    let has_remote = |name: &str| {
+        refs.iter()
+            .any(|r| r.kind() == RefKind::RemoteBranch && r.name() == name)
+    };
+    let is_upstream = |r: &Ref| {
+        r.kind() == RefKind::RemoteBranch
+            && refs.iter().any(|local| {
+                local.kind() == RefKind::LocalBranch && local.upstream() == Some(r.name())
+            })
+    };
+    let mut chips: Vec<RefChip> = refs
+        .iter()
+        .copied()
+        .filter(|r| !is_upstream(r))
+        .map(|r| RefChip {
+            r,
+            current: r.kind() == RefKind::LocalBranch && current == Some(r.name()),
+            synced: r.kind() == RefKind::LocalBranch && r.upstream().is_some_and(has_remote),
+        })
+        .collect();
+    chips.sort_by_key(|chip| (!chip.current, chip.r.kind()));
+    chips
+}
+
+/// コミット `oid` に付いたブランチ・タグ。ダブルクリックで、それをチェックアウトする。
+/// `place` は、同じものを別の場所にも出すときに `ElementId` を分ける名前。
+fn render_ref_chips(
+    state: &Entity<GitState>,
+    loaded: &Loaded,
+    oid: &str,
+    place: &str,
+    cx: &App,
+) -> Vec<AnyElement> {
     let theme = cx.theme();
-    match kind {
-        ChangeKind::Added | ChangeKind::Copied => theme.success,
-        ChangeKind::Deleted | ChangeKind::Unmerged => theme.danger,
-        ChangeKind::Untracked => theme.muted_foreground,
-        ChangeKind::Renamed | ChangeKind::Other => theme.info,
-        ChangeKind::Modified => theme.link,
-    }
+    let refs: Vec<&Ref> = loaded.refs_at(oid).collect();
+    ref_chips(&refs, loaded.snapshot().head().branch())
+        .into_iter()
+        .map(|chip| {
+            let icon = match chip.r.kind() {
+                RefKind::LocalBranch => IconName::GitBranch,
+                RefKind::RemoteBranch => IconName::Cloud,
+                RefKind::Tag => IconName::Tag,
+            };
+            let (background, foreground) = if chip.current {
+                (theme.primary, theme.primary_foreground)
+            } else {
+                (theme.secondary, theme.secondary_foreground)
+            };
+            let state = state.clone();
+            let r = chip.r.clone();
+            h_flex()
+                .id(ElementId::Name(
+                    format!("{place}:{:?}:{}", chip.r.kind(), chip.r.name()).into(),
+                ))
+                .test_support()
+                .flex_shrink_0()
+                .max_w(px(180.))
+                .px_1()
+                .gap_1()
+                .rounded_sm()
+                .bg(background)
+                .text_xs()
+                .text_color(foreground)
+                .child(Icon::new(icon).xsmall())
+                .child(div().min_w_0().truncate().child(chip.r.name().to_owned()))
+                .when(chip.synced, |this| {
+                    this.child(Icon::new(IconName::Cloud).xsmall())
+                })
+                .on_click(move |event: &ClickEvent, window, cx| {
+                    if event.click_count() == 2 {
+                        // 行のダブルクリックとして、二重に扱わせない。
+                        cx.stop_propagation();
+                        git_menus::check_out_ref(&state, &r, window, cx);
+                    }
+                })
+                .into_any_element()
+        })
+        .collect()
+}
+
+/// 今の UNIX 時刻（秒）。
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
+        })
 }
 
 /// 枠の中央に出すお知らせ。
@@ -1291,6 +1314,7 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
+    use gpui_kit::component::WindowExt as _;
     use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
     use gpui_kit::{
         AnyWindowHandle, AppContext as _, Bounds, ElementId, Entity, MouseButton, TestAppContext,
@@ -1472,7 +1496,7 @@ mod tests {
             let events = events.clone();
             cx.subscribe(log, move |_, event: &GitLogEvent, _| match event {
                 GitLogEvent::Compare(comparison) => events.borrow_mut().push(comparison.clone()),
-                GitLogEvent::PanesResized(_) => {}
+                GitLogEvent::Open(_) | GitLogEvent::PanesResized(_) => {}
             })
             .detach();
         });
@@ -1484,6 +1508,16 @@ mod tests {
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             window.click(id, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn double_click(cx: &mut TestAppContext, handle: AnyWindowHandle, id: &str) {
+        let id = ElementId::Name(id.to_owned().into());
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.double_click(id, cx);
         })
         .unwrap();
         cx.run_until_parked();
@@ -1519,14 +1553,14 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    async fn clicking_a_changed_file_asks_to_compare_that_side(cx: &mut TestAppContext) {
+    async fn double_clicking_a_changed_file_asks_to_compare_that_side(cx: &mut TestAppContext) {
         let dir = changed_repo();
         let (handle, log) = open(cx, dir.path()).await;
         let events = comparisons(cx, &log);
 
-        click(cx, handle, "change:staged:README.md");
-        click(cx, handle, "change:unstaged:README.md");
-        click(cx, handle, "change:unstaged:new.txt");
+        double_click(cx, handle, "change:staged:README.md");
+        double_click(cx, handle, "change:unstaged:README.md");
+        double_click(cx, handle, "change:unstaged:new.txt");
 
         let events = events.borrow();
         assert_eq!(
@@ -1576,7 +1610,7 @@ mod tests {
         click(cx, handle, &oid);
         assert!(has(cx, handle, "change:commit:README.md"));
         assert!(!has(cx, handle, "change:staged:README.md"));
-        click(cx, handle, "change:commit:README.md");
+        double_click(cx, handle, "change:commit:README.md");
 
         click(cx, handle, "working-changes");
         assert_eq!(selected(cx, &log), None);
@@ -1632,16 +1666,7 @@ mod tests {
 
     /// 右の一覧のファイルの行の ID。
     fn change_ids(cx: &mut TestAppContext, log: &Entity<GitLog>) -> Vec<String> {
-        cx.read(|cx| {
-            log.read(cx)
-                .change_rows
-                .iter()
-                .filter_map(|row| match row {
-                    super::ChangeRow::File { id, .. } => Some(id.to_string()),
-                    super::ChangeRow::Heading(_) => None,
-                })
-                .collect()
-        })
+        cx.read(|cx| log.read(cx).changes.read(cx).file_ids())
     }
 
     /// フォーカスをログの一覧に置いて、`key` を押す。
@@ -1746,7 +1771,7 @@ mod tests {
 
         assert!(events.borrow().is_empty());
         // 代わりに、右の一覧から選んで比べられる。
-        click(cx, handle, "change:history:d/a.txt");
+        double_click(cx, handle, "change:history:d/a.txt");
         assert_eq!(events.borrow()[0].file().path(), "d/a.txt");
     }
 
@@ -1829,5 +1854,362 @@ mod tests {
         cx.run_until_parked();
 
         assert_eq!(shown_subjects(cx, &log), ["Rename to new"]);
+    }
+
+    /// `HEAD` のブランチ名。離れていれば `HEAD`。
+    fn head_branch(dir: &std::path::Path) -> String {
+        git(dir, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .trim()
+            .to_owned()
+    }
+
+    /// `main` の手前のコミットから分かれた `topic` があるリポジトリ。
+    fn forked_repo() -> tempfile::TempDir {
+        let dir = init();
+        git(dir.path(), &["switch", "-q", "-c", "topic"]);
+        commit(dir.path(), "topic.txt", "On topic");
+        git(dir.path(), &["switch", "-q", "main"]);
+        commit(dir.path(), "main.txt", "On main");
+        dir
+    }
+
+    fn has_dialog(cx: &mut TestAppContext, handle: AnyWindowHandle) -> bool {
+        cx.update_window(handle, |_, window, cx| window.has_active_dialog(cx))
+            .unwrap()
+    }
+
+    /// 読み上げの名前が `label` の要素の中央を、左ボタンで押す。
+    fn click_label(cx: &mut TestAppContext, handle: AnyWindowHandle, label: &str) {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let item = window.find_by_label(label).bounds().center();
+            window.pointer_down(item, MouseButton::Left, cx);
+            window.pointer_up(item, MouseButton::Left, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn press(cx: &mut TestAppContext, handle: AnyWindowHandle, key: &str) {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press(key, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn type_text(cx: &mut TestAppContext, handle: AnyWindowHandle, text: &str) {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.input(text, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn is_selected(cx: &mut TestAppContext, handle: AnyWindowHandle, id: &str) -> bool {
+        let id = ElementId::Name(id.to_owned().into());
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.find(id).selected() == Some(true)
+        })
+        .unwrap()
+    }
+
+    #[gpui_kit::test]
+    async fn clicking_a_branch_selects_its_commit_without_checking_it_out(cx: &mut TestAppContext) {
+        let dir = forked_repo();
+        let (handle, log) = open(cx, dir.path()).await;
+        let topic = oid_of(cx, &log, "On topic");
+
+        click(cx, handle, "ref:local:topic");
+
+        assert_eq!(selected(cx, &log), Some(topic));
+        assert!(is_selected(cx, handle, "ref:local:topic"));
+        assert_eq!(head_branch(dir.path()), "main");
+        assert!(!has_dialog(cx, handle));
+    }
+
+    #[gpui_kit::test]
+    async fn double_clicking_a_branch_checks_it_out(cx: &mut TestAppContext) {
+        let dir = forked_repo();
+        let (handle, _log) = open(cx, dir.path()).await;
+
+        double_click(cx, handle, "ref:local:topic");
+
+        assert_eq!(head_branch(dir.path()), "topic");
+        assert!(!has_dialog(cx, handle));
+    }
+
+    #[gpui_kit::test]
+    async fn double_clicking_the_commit_of_a_branch_switches_to_the_branch(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = forked_repo();
+        let (handle, log) = open(cx, dir.path()).await;
+        let topic = oid_of(cx, &log, "On topic");
+
+        double_click(cx, handle, &topic);
+
+        assert_eq!(head_branch(dir.path()), "topic");
+        assert!(!has_dialog(cx, handle));
+    }
+
+    #[gpui_kit::test]
+    async fn double_clicking_a_commit_without_a_branch_asks_before_leaving_the_branch(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = forked_repo();
+        let (handle, log) = open(cx, dir.path()).await;
+        let initial = oid_of(cx, &log, "Initial commit");
+
+        double_click(cx, handle, &initial);
+
+        assert!(has_dialog(cx, handle));
+        assert_eq!(head_branch(dir.path()), "main");
+
+        click_label(cx, handle, "チェックアウト");
+
+        assert_eq!(head_branch(dir.path()), "HEAD");
+        assert_eq!(git(dir.path(), &["rev-parse", "HEAD"]).trim(), initial);
+    }
+
+    /// 追跡している `a.txt`・`b.txt`・`c.txt` を書き換えたリポジトリ。
+    fn modified_repo() -> tempfile::TempDir {
+        let dir = init();
+        for file in ["a.txt", "b.txt", "c.txt"] {
+            commit(dir.path(), file, file);
+        }
+        for file in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(dir.path().join(file), "work\n").unwrap();
+        }
+        dir
+    }
+
+    fn staged_files(dir: &std::path::Path) -> Vec<String> {
+        git(dir, &["diff", "--cached", "--name-only"])
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[gpui_kit::test]
+    async fn a_changed_file_is_compared_by_enter_but_not_by_a_single_click(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = modified_repo();
+        let (handle, log) = open(cx, dir.path()).await;
+        let events = comparisons(cx, &log);
+
+        click(cx, handle, "change:unstaged:b.txt");
+        assert!(is_selected(cx, handle, "change:unstaged:b.txt"));
+        assert!(events.borrow().is_empty());
+
+        press(cx, handle, "enter");
+
+        assert_eq!(
+            events.borrow().iter().map(target).collect::<Vec<_>>(),
+            [(&Revisions::Unstaged, ChangeKind::Modified, "b.txt")]
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn space_stages_the_file_and_selects_the_next_unstaged_one(cx: &mut TestAppContext) {
+        let dir = modified_repo();
+        let (handle, _log) = open(cx, dir.path()).await;
+        click(cx, handle, "change:unstaged:b.txt");
+
+        press(cx, handle, "space");
+
+        assert_eq!(staged_files(dir.path()), ["b.txt"]);
+        assert!(is_selected(cx, handle, "change:unstaged:c.txt"));
+
+        // 続けて押せる。末尾を移した後は、残った末尾を選ぶ。
+        press(cx, handle, "space");
+
+        assert_eq!(staged_files(dir.path()), ["b.txt", "c.txt"]);
+        assert!(is_selected(cx, handle, "change:unstaged:a.txt"));
+    }
+
+    #[gpui_kit::test]
+    async fn keys_typed_in_the_file_search_neither_stage_nor_compare(cx: &mut TestAppContext) {
+        let dir = modified_repo();
+        let (handle, log) = open(cx, dir.path()).await;
+        let events = comparisons(cx, &log);
+        click(cx, handle, "change:unstaged:b.txt");
+        let find = if cfg!(target_os = "macos") {
+            "cmd-f"
+        } else {
+            "ctrl-f"
+        };
+
+        press(cx, handle, find);
+        press(cx, handle, "space");
+        press(cx, handle, "enter");
+
+        assert_eq!(staged_files(dir.path()), [] as [String; 0]);
+        assert!(events.borrow().is_empty());
+        // 打った先は、ファイルの検索欄。
+        type_text(cx, handle, "c.txt");
+        assert_eq!(change_ids(cx, &log), ["change:unstaged:c.txt"]);
+    }
+
+    #[gpui_kit::test]
+    async fn searching_file_names_narrows_the_changed_files(cx: &mut TestAppContext) {
+        let dir = changed_repo();
+        let (handle, log) = open(cx, dir.path()).await;
+        click(cx, handle, "change:unstaged:new.txt");
+        press(
+            cx,
+            handle,
+            if cfg!(target_os = "macos") {
+                "cmd-f"
+            } else {
+                "ctrl-f"
+            },
+        );
+
+        type_text(cx, handle, "readme");
+
+        assert_eq!(
+            change_ids(cx, &log),
+            ["change:staged:README.md", "change:unstaged:README.md"]
+        );
+        assert!(!has(cx, handle, "change:unstaged:new.txt"));
+    }
+
+    /// 2000 年の Alice のコミットの上に、今の Tester のコミットがあるリポジトリ。
+    fn authors_repo() -> tempfile::TempDir {
+        let dir = init();
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["commit", "-q", "--allow-empty", "-m", "By Alice"])
+            .env("GIT_AUTHOR_NAME", "Alice")
+            .env("GIT_AUTHOR_EMAIL", "alice@example.com")
+            .env("GIT_AUTHOR_DATE", "946684800 +0000")
+            .env("GIT_COMMITTER_NAME", "Alice")
+            .env("GIT_COMMITTER_EMAIL", "alice@example.com")
+            .env("GIT_COMMITTER_DATE", "946684800 +0000")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .expect("run git");
+        assert!(status.success());
+        commit(dir.path(), "a.txt", "Latest");
+        dir
+    }
+
+    /// 絞り込みのメニューを開いて、`label` の項目を選ぶ。
+    fn choose_filter(cx: &mut TestAppContext, handle: AnyWindowHandle, label: &str) {
+        click(cx, handle, "filter");
+        click_label(cx, handle, label);
+    }
+
+    #[gpui_kit::test]
+    async fn filtering_by_author_can_be_cleared_by_its_chip(cx: &mut TestAppContext) {
+        let dir = authors_repo();
+        let (handle, log) = open(cx, dir.path()).await;
+        let alice = oid_of(cx, &log, "By Alice");
+        assert!(!has(cx, handle, "clear-author"));
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.right_click(ElementId::Name(alice.clone().into()), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        click_label(cx, handle, "「Alice」のコミットだけを表示");
+
+        assert_eq!(shown_subjects(cx, &log), ["By Alice"]);
+
+        click(cx, handle, "clear-author");
+
+        assert_eq!(shown_subjects(cx, &log).len(), 3);
+        assert!(!has(cx, handle, "clear-author"));
+    }
+
+    #[gpui_kit::test]
+    async fn filtering_by_period_can_be_cleared_by_its_chip(cx: &mut TestAppContext) {
+        let dir = authors_repo();
+        let (handle, log) = open(cx, dir.path()).await;
+
+        choose_filter(cx, handle, "過去 24 時間");
+
+        let shown = shown_subjects(cx, &log);
+        assert!(shown.contains(&"Latest".to_owned()), "{shown:?}");
+        assert!(!shown.contains(&"By Alice".to_owned()), "{shown:?}");
+
+        click(cx, handle, "clear-period");
+
+        assert_eq!(shown_subjects(cx, &log).len(), 3);
+        assert!(!has(cx, handle, "clear-period"));
+    }
+
+    #[gpui_kit::test]
+    async fn narrowing_to_the_current_branch_can_be_cleared_by_its_chip(cx: &mut TestAppContext) {
+        let dir = forked_repo();
+        let (handle, log) = open(cx, dir.path()).await;
+        assert!(!has(cx, handle, "clear-scope"));
+
+        choose_filter(cx, handle, "現在のブランチ");
+
+        assert_eq!(shown_subjects(cx, &log), ["On main", "Initial commit"]);
+
+        click(cx, handle, "clear-scope");
+
+        assert_eq!(shown_subjects(cx, &log).len(), 3);
+        assert!(!has(cx, handle, "clear-scope"));
+    }
+
+    /// コミットに並べる名前の、`(名前, 現在のブランチか, 上流も同じか)`。
+    fn chips_of(dir: &std::path::Path) -> Vec<(String, bool, bool)> {
+        let repository = Repository::discover(dir).unwrap();
+        let snapshot = repository.snapshot(10).unwrap();
+        let head = snapshot.head().oid();
+        let refs: Vec<_> = snapshot
+            .refs()
+            .iter()
+            .filter(|r| Some(r.oid()) == head)
+            .collect();
+        super::ref_chips(&refs, snapshot.head().branch())
+            .into_iter()
+            .map(|chip| (chip.r.name().to_owned(), chip.current, chip.synced))
+            .collect()
+    }
+
+    fn chip(name: &str, current: bool, synced: bool) -> (String, bool, bool) {
+        (name.to_owned(), current, synced)
+    }
+
+    #[test]
+    fn ref_chips_fold_the_upstream_and_order_current_local_remote_and_tag() {
+        let remote = tempfile::tempdir().unwrap();
+        git(remote.path(), &["init", "-q", "--bare", "-b", "main"]);
+        let dir = init();
+        let path = dir.path();
+        git(
+            path,
+            &["remote", "add", "origin", remote.path().to_str().unwrap()],
+        );
+        git(path, &["push", "-q", "-u", "origin", "main"]);
+        git(path, &["tag", "v1"]);
+        git(path, &["branch", "aaa"]);
+        git(path, &["update-ref", "refs/remotes/origin/other", "main"]);
+
+        assert_eq!(
+            chips_of(path),
+            [
+                chip("main", true, true),
+                chip("aaa", false, false),
+                chip("origin/other", false, false),
+                chip("v1", false, false),
+            ]
+        );
+
+        // 上流が別のコミットにあれば、印を付けない。
+        commit(path, "a.txt", "Ahead");
+        assert_eq!(chips_of(path), [chip("main", true, false)]);
     }
 }

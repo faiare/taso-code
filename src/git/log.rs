@@ -371,10 +371,35 @@ pub fn relative_time(now: i64, timestamp: i64, date: &str) -> String {
     }
 }
 
+/// 幅の狭い一覧に出す、`timestamp` から今までの隔たり。
+pub fn compact_age(now: i64, timestamp: i64) -> String {
+    const MINUTE: i64 = 60;
+    const HOUR: i64 = 60 * MINUTE;
+    const DAY: i64 = 24 * HOUR;
+    let elapsed = now - timestamp;
+    let days = elapsed / DAY;
+    let (count, unit) = if elapsed < MINUTE {
+        // 時計のずれで未来の日時になっていても「今」とする。
+        return "今".to_owned();
+    } else if elapsed < HOUR {
+        (elapsed / MINUTE, "分")
+    } else if elapsed < DAY {
+        (elapsed / HOUR, "時間")
+    } else if days < 30 {
+        (days, "日")
+    } else if days < 365 {
+        (days / 30, "か月")
+    } else {
+        (days / 365, "年")
+    };
+    format!("{count}{unit}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        ChangeKind, ChangedFile, parse_details, parse_log, parse_name_status, relative_time,
+        ChangeKind, ChangedFile, compact_age, parse_details, parse_log, parse_name_status,
+        relative_time,
     };
 
     #[test]
@@ -441,5 +466,35 @@ mod tests {
 
             assert_eq!(file.dir_and_name(), expected, "{path}");
         }
+    }
+
+    #[test]
+    fn compact_age_steps_up_at_each_boundary() {
+        const MINUTE: i64 = 60;
+        const HOUR: i64 = 60 * MINUTE;
+        const DAY: i64 = 24 * HOUR;
+        let then = 1_000_000;
+        for (elapsed, expected) in [
+            (0, "今"),
+            (MINUTE - 1, "今"),
+            (MINUTE, "1分"),
+            (HOUR - 1, "59分"),
+            (HOUR, "1時間"),
+            (DAY - 1, "23時間"),
+            (DAY, "1日"),
+            (30 * DAY - 1, "29日"),
+            (30 * DAY, "1か月"),
+            (365 * DAY - 1, "12か月"),
+            (365 * DAY, "1年"),
+            (2 * 365 * DAY, "2年"),
+        ] {
+            assert_eq!(compact_age(then + elapsed, then), expected, "{elapsed}");
+        }
+    }
+
+    #[test]
+    fn compact_age_of_a_future_time_is_now() {
+        assert_eq!(compact_age(1_000, 1_001), "今");
+        assert_eq!(compact_age(1_000, 1_000_000_000), "今");
     }
 }

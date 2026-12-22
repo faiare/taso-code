@@ -22,10 +22,11 @@ use std::process::{Command, Output, Stdio};
 
 pub use comparison::{Comparison, Revisions};
 pub use log::{
-    ChangeKind, ChangedFile, Commit, CommitDetails, HistoryTarget, PathHistory, relative_time,
+    ChangeKind, ChangedFile, Commit, CommitDetails, HistoryTarget, PathHistory, compact_age,
+    relative_time,
 };
 pub use operation::{Operation, ResetMode, short_rev};
-pub use refs::{Head, Ref, RefKind};
+pub use refs::{Head, LogScope, Ref, RefKind};
 pub use status::WorkingChanges;
 pub use tree_status::{PathStatus, Stage, TreeStatus};
 
@@ -61,6 +62,8 @@ pub struct Snapshot {
     head: Head,
     refs: Vec<Ref>,
     remotes: Vec<String>,
+    /// `commits` に並べた範囲。
+    scope: LogScope,
     commits: Vec<Commit>,
     /// `commits` が読む上限に達して、まだ古いコミットがありうるか。
     truncated: bool,
@@ -78,6 +81,10 @@ impl Snapshot {
 
     pub fn remotes(&self) -> &[String] {
         &self.remotes
+    }
+
+    pub fn scope(&self) -> &LogScope {
+        &self.scope
     }
 
     pub fn commits(&self) -> &[Commit] {
@@ -197,6 +204,13 @@ impl Repository {
         Some(path.trim_end_matches('/').to_owned())
     }
 
+    /// リポジトリの最上位からの相対パス `path` の、ファイルシステムでのパス。開いたディレクトリの
+    /// 中なら、[`repo_path`](Self::repo_path) に渡した形に戻す。
+    pub fn full_path(&self, path: &str) -> PathBuf {
+        path.strip_prefix(&self.prefix)
+            .map_or_else(|| self.workdir.join(path), |inside| self.root.join(inside))
+    }
+
     /// `path` が変わったときに読み直すべき範囲。何にも影響しなければ `None`。
     pub fn reload_for(&self, path: &Path, status: &TreeStatus) -> Option<Reload> {
         if let Some(inside) = self
@@ -225,8 +239,15 @@ impl Repository {
         ])?))
     }
 
-    /// HEAD・ブランチ・タグ・リモートと、新しい方から `log_limit` 件のコミットを読む。
+    /// すべてのブランチとタグのログを読む [`snapshot_of`](Self::snapshot_of)。
+    #[cfg(test)]
     pub fn snapshot(&self, log_limit: usize) -> Result<Snapshot> {
+        self.snapshot_of(&LogScope::All, log_limit)
+    }
+
+    /// HEAD・ブランチ・タグ・リモートと、`scope` のうち新しい方から `log_limit` 件のコミットを
+    /// 読む。`scope` のブランチかタグがなくなっていれば、すべてを読む。
+    pub fn snapshot_of(&self, scope: &LogScope, log_limit: usize) -> Result<Snapshot> {
         let head = self.head()?;
         let refs = refs::parse_refs(&self.run([
             "for-each-ref",
@@ -236,24 +257,25 @@ impl Repository {
             "refs/tags",
         ])?);
         let remotes = self.run(["remote"])?.lines().map(str::to_owned).collect();
+        let scope = if scope.exists_in(&refs) {
+            scope.clone()
+        } else {
+            LogScope::All
+        };
         // コミットがまだなければ、読むログもない。
-        let mut commits = if refs.is_empty() && head.oid().is_none() {
+        let mut commits = if head.oid().is_none() && (refs.is_empty() || scope == LogScope::Head) {
             Vec::new()
         } else {
             // 1 件多く読んで、上限の先にまだあるかを知る。
             let count = format!("--max-count={}", log_limit + 1);
-            log::parse_log(&self.run([
-                "log",
-                "--branches",
-                "--remotes",
-                "--tags",
-                "HEAD",
-                "--date-order",
-                "-z",
-                &count,
-                log::FORMAT,
-                DATE_FORMAT,
-            ])?)
+            let mut args = vec!["log".to_owned()];
+            args.extend(scope.revisions());
+            args.extend(
+                ["--date-order", "-z", &count, log::FORMAT, DATE_FORMAT].map(str::to_owned),
+            );
+            // リビジョンを、同じ名前のファイルと取り違えない。
+            args.push("--".to_owned());
+            log::parse_log(&self.run(args)?)
         };
         let truncated = commits.len() > log_limit;
         commits.truncate(log_limit);
@@ -262,6 +284,7 @@ impl Repository {
             head,
             refs,
             remotes,
+            scope,
             commits,
             truncated,
             changes,
@@ -273,8 +296,12 @@ impl Repository {
             .run_allowing_failure(["rev-parse", "--verify", "-q", "HEAD"])
             .map(|oid| oid.trim().to_owned());
         let branch = self
-            .run_allowing_failure(["symbolic-ref", "-q", "--short", "HEAD"])
-            .map(|name| name.trim().to_owned());
+            // `--short` は、同じ名前のタグがあると `heads/` を付けて出す。
+            .run_allowing_failure(["symbolic-ref", "-q", "HEAD"])
+            .map(|name| {
+                let name = name.trim();
+                name.strip_prefix("refs/heads/").unwrap_or(name).to_owned()
+            });
         Ok(match (branch, oid) {
             (Some(name), oid) => Head::Branch { name, oid },
             (None, Some(oid)) => Head::Detached { oid },
@@ -587,8 +614,8 @@ mod tests {
 
     use super::test_repo::{commit, git, init};
     use super::{
-        ChangeKind, Comparison, Head, HistoryTarget, MAX_PATCH_BYTES, Operation, PathHistory,
-        RefKind, Reload, Repository, Revisions, repository_name,
+        ChangeKind, Commit, Comparison, Head, HistoryTarget, LogScope, MAX_PATCH_BYTES, Operation,
+        PathHistory, RefKind, Reload, Repository, Revisions, Snapshot, repository_name,
     };
 
     /// コミットしていない変更のうち、`path` の比較。
@@ -1672,5 +1699,163 @@ mod tests {
             listed(repo.changes().unwrap().unstaged()),
             [(ChangeKind::Modified, "ab.txt".to_owned())]
         );
+    }
+
+    /// `scope` で読んだスナップショット。
+    fn scoped(dir: &Path, scope: &LogScope) -> Snapshot {
+        let repo = Repository::discover(dir).unwrap();
+        repo.snapshot_of(scope, 50).unwrap()
+    }
+
+    /// 件名を並べ替えたもの。範囲に何が入るかだけを比べる。
+    fn scoped_subjects(snapshot: &Snapshot) -> Vec<&str> {
+        let mut subjects: Vec<&str> = snapshot.commits().iter().map(Commit::subject).collect();
+        subjects.sort_unstable();
+        subjects
+    }
+
+    fn scope_of(kind: RefKind, name: &str) -> LogScope {
+        LogScope::Ref {
+            kind,
+            name: name.into(),
+        }
+    }
+
+    /// `main` と、そこから分かれた `topic` に 1 件ずつコミットがあるリポジトリ。
+    fn forked_repo() -> tempfile::TempDir {
+        let dir = init();
+        git(dir.path(), &["switch", "-q", "-c", "topic"]);
+        commit(dir.path(), "topic.txt", "On topic");
+        git(dir.path(), &["switch", "-q", "main"]);
+        commit(dir.path(), "main.txt", "On main");
+        dir
+    }
+
+    #[test]
+    fn snapshot_of_head_reads_only_the_commits_of_the_current_branch() {
+        let dir = forked_repo();
+
+        let snapshot = scoped(dir.path(), &LogScope::Head);
+
+        assert_eq!(scoped_subjects(&snapshot), ["Initial commit", "On main"]);
+        assert_eq!(snapshot.scope(), &LogScope::Head);
+        // ブランチの一覧は、範囲で絞らない。
+        assert!(snapshot.local_branch("topic").is_some());
+    }
+
+    #[test]
+    fn snapshot_of_a_ref_reads_only_what_the_branch_or_tag_reaches() {
+        let dir = forked_repo();
+        git(dir.path(), &["tag", "v1", "topic"]);
+        git(
+            dir.path(),
+            &["update-ref", "refs/remotes/origin/topic", "topic"],
+        );
+
+        for (kind, name) in [
+            (RefKind::LocalBranch, "topic"),
+            (RefKind::RemoteBranch, "origin/topic"),
+            (RefKind::Tag, "v1"),
+        ] {
+            let scope = scope_of(kind, name);
+
+            let snapshot = scoped(dir.path(), &scope);
+
+            assert_eq!(
+                scoped_subjects(&snapshot),
+                ["Initial commit", "On topic"],
+                "{name}"
+            );
+            assert_eq!(snapshot.scope(), &scope);
+        }
+    }
+
+    #[test]
+    fn snapshot_of_a_ref_tells_apart_a_branch_a_tag_and_a_file_of_the_same_name() {
+        let dir = init();
+        commit(dir.path(), "a.txt", "Tagged");
+        git(dir.path(), &["tag", "same"]);
+        git(dir.path(), &["switch", "-q", "-c", "same"]);
+        commit(dir.path(), "b.txt", "Branched");
+        git(dir.path(), &["switch", "-q", "main"]);
+        commit(dir.path(), "same", "Add the file");
+
+        let branch = scoped(dir.path(), &scope_of(RefKind::LocalBranch, "same"));
+        let tag = scoped(dir.path(), &scope_of(RefKind::Tag, "same"));
+
+        assert_eq!(
+            scoped_subjects(&branch),
+            ["Branched", "Initial commit", "Tagged"]
+        );
+        assert_eq!(scoped_subjects(&tag), ["Initial commit", "Tagged"]);
+    }
+
+    #[test]
+    fn snapshot_of_a_missing_ref_reads_everything() {
+        let dir = forked_repo();
+
+        for scope in [
+            scope_of(RefKind::LocalBranch, "gone"),
+            // 同じ名前でも、種類が違えば別のもの。
+            scope_of(RefKind::Tag, "topic"),
+        ] {
+            let snapshot = scoped(dir.path(), &scope);
+
+            assert_eq!(snapshot.scope(), &LogScope::All, "{scope:?}");
+            assert_eq!(
+                scoped_subjects(&snapshot),
+                ["Initial commit", "On main", "On topic"]
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_of_head_in_a_repository_without_commits_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-q", "-b", "main"]);
+
+        let snapshot = scoped(dir.path(), &LogScope::Head);
+
+        assert_eq!(snapshot.commits(), []);
+        assert_eq!(snapshot.scope(), &LogScope::Head);
+    }
+
+    #[test]
+    fn snapshot_of_head_on_an_orphan_branch_is_empty_though_other_branches_have_commits() {
+        let dir = init();
+        git(dir.path(), &["switch", "-q", "--orphan", "empty"]);
+
+        let snapshot = scoped(dir.path(), &LogScope::Head);
+
+        assert_eq!(snapshot.commits(), []);
+    }
+
+    #[test]
+    fn full_path_is_the_inverse_of_repo_path_inside_and_outside_the_open_directory() {
+        let dir = init();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let sub = dir.path().join("sub");
+        let repo = Repository::discover(&sub).unwrap();
+
+        // 開いたディレクトリの中は、開いたときのパスの形で返る。
+        assert_eq!(repo.full_path("sub/a/b.txt"), sub.join("a/b.txt"));
+        assert_eq!(
+            repo.repo_path(&repo.full_path("sub/a/b.txt")),
+            Some("sub/a/b.txt".to_owned())
+        );
+        // 外は、作業ツリーの最上位（シンボリックリンクを解決した形）から数える。
+        let top = dir.path().canonicalize().unwrap();
+        for outside in ["README.md", "subway/c.txt"] {
+            let full = repo.full_path(outside);
+            assert_eq!(full.canonicalize().unwrap_or(full), top.join(outside));
+        }
+    }
+
+    #[test]
+    fn full_path_from_the_top_joins_the_open_directory() {
+        let dir = init();
+        let repo = Repository::discover(dir.path()).unwrap();
+
+        assert_eq!(repo.full_path("a/b.txt"), dir.path().join("a/b.txt"));
     }
 }

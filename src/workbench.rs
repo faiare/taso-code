@@ -322,6 +322,9 @@ impl Workbench {
 
     /// ツールウィンドウの見出しの右に並べるボタン。
     fn render_tool_actions(&self, tool: ToolWindow, cx: &Context<Self>) -> Option<AnyElement> {
+        if let (ToolWindow::Git, GitIntegration::Repository { state, .. }) = (tool, &self.git) {
+            return Some(git_menus::sync_buttons(state, cx).into_any_element());
+        }
         if tool != ToolWindow::Project {
             return None;
         }
@@ -658,6 +661,11 @@ impl Workbench {
                 GitLogEvent::Compare(comparison) => this.editor.update(cx, |editor, cx| {
                     editor.open_diff(comparison.clone(), &state, window, cx);
                 }),
+                GitLogEvent::Open(path) => {
+                    let path = state.read(cx).repository().full_path(path);
+                    this.editor
+                        .update(cx, |editor, cx| editor.open(path, window, cx));
+                }
                 GitLogEvent::PanesResized(sizes) => {
                     this.log_panes = *sizes;
                     cx.notify();
