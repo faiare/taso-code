@@ -931,19 +931,46 @@ impl Workbench {
     }
 
     /// ツールウィンドウを開閉する。ターミナルを開いたらフォーカスを移し、フォーカスのあった
-    /// ターミナルを閉じたらフォーカスをウィンドウに戻す（戻さないと、ウィンドウのキーが届かない）。
+    /// ターミナルや Git が閉じたらフォーカスをウィンドウに戻す（戻さないと、ウィンドウのキーが
+    /// 届かない）。
     fn toggle_tool(&mut self, tool: ToolWindow, window: &mut Window, cx: &mut Context<Self>) {
         let terminal_had_focus = self.terminal.read(cx).contains_focus(window, cx);
+        let git_had_focus = self.git_contains_focus(window, cx);
         self.layout.toggle(tool);
-        if self.layout.is_open(ToolWindow::Terminal) {
-            if tool == ToolWindow::Terminal {
-                self.terminal
-                    .update(cx, |terminal, cx| terminal.focus_terminal(window, cx));
-            }
-        } else if terminal_had_focus {
+        if tool == ToolWindow::Terminal && self.layout.is_open(tool) {
+            self.terminal
+                .update(cx, |terminal, cx| terminal.focus_terminal(window, cx));
+        } else if (terminal_had_focus && !self.layout.is_open(ToolWindow::Terminal))
+            || (git_had_focus && !self.layout.is_open(ToolWindow::Git))
+        {
             self.focus_handle.focus(window, cx);
         }
         cx.notify();
+    }
+
+    /// Git のツールウィンドウの中（一覧や検索欄）にフォーカスがあるか。
+    fn git_contains_focus(&self, window: &Window, cx: &App) -> bool {
+        match &self.git {
+            GitIntegration::Repository { log, .. } => {
+                log.focus_handle(cx).contains_focused(window, cx)
+            }
+            _ => false,
+        }
+    }
+
+    /// ⌘W。Git のツールウィンドウにフォーカスがあれば、それを閉じる。ほかでは前面のタブを閉じ、
+    /// タブがなければウィンドウを閉じる（ターミナルは、自分のタブを閉じるので届かない）。
+    fn close_focused(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.layout.is_open(ToolWindow::Git) && self.git_contains_focus(window, cx) {
+            self.toggle_tool(ToolWindow::Git, window, cx);
+            return;
+        }
+        let closed = self
+            .editor
+            .update(cx, |editor, cx| editor.close_active(window, cx));
+        if !closed {
+            self.close_window(window, cx);
+        }
     }
 
     fn toggle_terminal(&mut self, _: &ToggleTerminal, window: &mut Window, cx: &mut Context<Self>) {
@@ -1042,15 +1069,7 @@ impl Render for Workbench {
         v_flex()
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
-            // ⌘W は、どこにフォーカスがあっても前面のタブを閉じる。タブがなければウィンドウを閉じる。
-            .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
-                let closed = this
-                    .editor
-                    .update(cx, |editor, cx| editor.close_active(window, cx));
-                if !closed {
-                    this.close_window(window, cx);
-                }
-            }))
+            .on_action(cx.listener(Self::close_focused))
             .on_action(cx.listener(|this, _: &CloseProject, window, cx| {
                 this.close_window(window, cx);
             }))
@@ -2191,5 +2210,112 @@ mod tests {
         // 開いているときにもう一度頼んでも、閉じない。
         show(cx);
         cx.read(|cx| assert!(workbench.read(cx).layout.is_open(ToolWindow::Git)));
+    }
+
+    // ---- Git のツールウィンドウの ⌘W ----
+
+    /// 一時リポジトリをプロジェクトとして開き、Git が見つかるまで（最大 10 秒）待つ。
+    fn open_repository_window(
+        cx: &mut TestAppContext,
+        root: &std::path::Path,
+    ) -> (AnyWindowHandle, Entity<Workbench>) {
+        let (handle, workbench) = open_project_window(cx, root);
+        cx.executor().allow_parking();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !cx.read(|cx| {
+            matches!(
+                workbench.read(cx).git,
+                super::GitIntegration::Repository { .. }
+            )
+        }) {
+            assert!(std::time::Instant::now() < deadline, "Git が見つかりません");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            cx.run_until_parked();
+        }
+        (handle, workbench)
+    }
+
+    fn focus_git(cx: &mut TestAppContext, handle: AnyWindowHandle, workbench: &Entity<Workbench>) {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let focus = match &workbench.read(cx).git {
+                super::GitIntegration::Repository { log, .. } => {
+                    gpui_kit::Focusable::focus_handle(log.read(cx), cx)
+                }
+                _ => panic!("リポジトリではありません"),
+            };
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
+
+    fn git_is_open(cx: &mut TestAppContext, workbench: &Entity<Workbench>) -> bool {
+        cx.run_until_parked();
+        cx.read(|cx| workbench.read(cx).layout.is_open(ToolWindow::Git))
+    }
+
+    #[gpui_kit::test]
+    fn close_shortcut_closes_only_the_git_tool_window_when_it_is_focused(cx: &mut TestAppContext) {
+        let repo = crate::git::test_repo::init();
+        let (handle, workbench) = open_repository_window(cx, repo.path());
+        open_two_files(cx, handle, &workbench, repo.path());
+        assert!(git_is_open(cx, &workbench));
+        focus_git(cx, handle, &workbench);
+
+        cx.simulate_keystrokes(handle, CLOSE_KEY);
+
+        assert_eq!(
+            remaining_tabs(cx, &workbench),
+            Some(vec!["a.txt".to_owned(), "b.txt".to_owned()])
+        );
+        assert!(!git_is_open(cx, &workbench));
+
+        // フォーカスはウィンドウに戻るので、次の閉じるキーは前面のタブを閉じる。
+        cx.simulate_keystrokes(handle, CLOSE_KEY);
+        assert_eq!(
+            remaining_tabs(cx, &workbench),
+            Some(vec!["a.txt".to_owned()])
+        );
+    }
+
+    #[gpui_kit::test]
+    fn close_shortcut_on_the_git_tool_window_keeps_a_project_window_without_tabs(
+        cx: &mut TestAppContext,
+    ) {
+        let repo = crate::git::test_repo::init();
+        let (handle, workbench) = open_repository_window(cx, repo.path());
+        assert!(git_is_open(cx, &workbench));
+        focus_git(cx, handle, &workbench);
+
+        cx.simulate_keystrokes(handle, CLOSE_KEY);
+
+        assert!(!git_is_open(cx, &workbench));
+        // ウェルカム画面に置き換わらず、同じプロジェクトのウィンドウが残る。
+        assert_eq!(cx.update(|cx| cx.windows()), [handle]);
+    }
+
+    #[gpui_kit::test]
+    fn close_shortcut_in_the_editor_closes_the_tab_and_keeps_the_git_tool_window(
+        cx: &mut TestAppContext,
+    ) {
+        let repo = crate::git::test_repo::init();
+        let (handle, workbench) = open_repository_window(cx, repo.path());
+        open_two_files(cx, handle, &workbench, repo.path());
+        assert!(git_is_open(cx, &workbench));
+        cx.update_window(handle, |_, window, cx| {
+            let editor = workbench.read(cx).editor.clone();
+            let focus = gpui_kit::Focusable::focus_handle(editor.read(cx), cx);
+            window.focus(&focus, cx);
+        })
+        .unwrap();
+
+        cx.simulate_keystrokes(handle, CLOSE_KEY);
+
+        assert_eq!(
+            remaining_tabs(cx, &workbench),
+            Some(vec!["a.txt".to_owned()])
+        );
+        assert!(git_is_open(cx, &workbench));
     }
 }
