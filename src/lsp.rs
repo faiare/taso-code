@@ -9,6 +9,7 @@ mod definitions;
 mod download;
 mod intelephense;
 mod laravel;
+mod moved_imports;
 #[cfg(test)]
 mod multi_server_tests;
 #[cfg(test)]
@@ -16,10 +17,12 @@ mod php_servers_tests;
 mod phpactor_stubs;
 mod position;
 mod providers;
+mod refactoring;
 mod rust_files;
 mod servers;
 mod transport;
 mod uri;
+mod workspace_edit;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -46,11 +49,12 @@ use lsp_types::{
     GotoCapability, HoverClientCapabilities, InitializeParams, InitializeResult, MarkupKind,
     MessageType, NumberOrString, PartialResultParams, Position, PositionEncodingKind,
     ProgressParams, ProgressParamsValue, ProgressToken, PublishDiagnosticsClientCapabilities,
-    PublishDiagnosticsParams, ShowMessageParams, TextDocumentClientCapabilities,
-    TextDocumentContentChangeEvent, TextDocumentIdentifier, TextDocumentItem,
-    TextDocumentSyncCapability, TextDocumentSyncClientCapabilities, TextDocumentSyncKind, Uri,
-    VersionedTextDocumentIdentifier, WindowClientCapabilities, WorkDoneProgress,
-    WorkDoneProgressParams, WorkspaceFolder,
+    PublishDiagnosticsParams, ResourceOperationKind, ShowMessageParams,
+    TextDocumentClientCapabilities, TextDocumentContentChangeEvent, TextDocumentIdentifier,
+    TextDocumentItem, TextDocumentSyncCapability, TextDocumentSyncClientCapabilities,
+    TextDocumentSyncKind, Uri, VersionedTextDocumentIdentifier, WindowClientCapabilities,
+    WorkDoneProgress, WorkDoneProgressParams, WorkspaceEditClientCapabilities,
+    WorkspaceFileOperationsClientCapabilities, WorkspaceFolder,
 };
 
 use serde_json::{Value, json};
@@ -65,9 +69,11 @@ use definitions::DefinitionSource;
 pub use download::{Package, Progress as DownloadProgress, Terms};
 pub use position::{Encoding, to_editor as to_editor_position};
 use providers::DocumentProvider;
+pub use refactoring::Symbol;
 use rust_files::RustFiles;
 use servers::Located;
 pub use servers::ServerKind;
+pub use workspace_edit::{Move, ProjectEdit};
 
 /// 言語サーバーからウィンドウに頼むこと。
 pub enum LanguageServersEvent {
@@ -176,6 +182,7 @@ enum Server {
 /// PHP のファイルを見せるサーバー。答えを並べる順。
 const PHP_SERVERS: [ServerKind; 2] = [ServerKind::Intelephense, ServerKind::Php];
 
+#[allow(clippy::struct_excessive_bools)]
 struct Running {
     server: Rc<LanguageServer>,
     encoding: Encoding,
@@ -188,6 +195,11 @@ struct Running {
     /// rust-analyzer がプロジェクトを読み込んでいる（`SERVER_STATUS`）。または、PHP の
     /// サーバーが索引を作り始めるのを待っている（`INDEXING_GRACE`）。
     loading: bool,
+    /// 起動した直後で、読み込みや索引の作成を始めると知らせてくるかもしれない。参照の書き換えは、
+    /// 揃っていない答えを使わないよう、これが下りるまで待つ。
+    unreported: bool,
+    /// ファイルを移す前に、参照の書き換えを尋ねられる（`workspace/willRenameFiles`）。
+    will_rename: bool,
     /// ファイルの変更の渡し先（`report_rust_files`）。rust-analyzer だけ。
     rust_changes: Option<async_mpsc::UnboundedSender<FileChanges>>,
     _messages: Task<()>,
@@ -1250,13 +1262,15 @@ impl LanguageServers {
     /// 切った Phpactor など）を待ち続けないよう、時間で打ち切る。
     fn await_indexing(&mut self, kind: ServerKind, cx: &mut Context<Self>) {
         // 主の Phpactor は、索引を待たずに分かるところから答えさせる。
-        if kind != ServerKind::Intelephense && !self.is_backup(kind) {
+        let waits = kind == ServerKind::Intelephense || self.is_backup(kind);
+        if !waits && !matches!(kind, ServerKind::Php | ServerKind::RustAnalyzer) {
             return;
         }
         let Some(Server::Running(running)) = self.servers.get_mut(&kind) else {
             return;
         };
-        running.loading = true;
+        running.loading = waits;
+        running.unreported = true;
         let waited = Rc::downgrade(&running.server);
         let grace = cx.background_executor().timer(INDEXING_GRACE);
         cx.spawn(async move |this, cx| {
@@ -1264,10 +1278,14 @@ impl LanguageServers {
             this.update(cx, |this, cx| {
                 // 待っている間に起動し直したサーバーには触れない。
                 if let Some(Server::Running(running)) = this.servers.get_mut(&kind)
-                    && running.loading
+                    && running.unreported
                     && waited.ptr_eq(&Rc::downgrade(&running.server))
                 {
-                    running.loading = false;
+                    running.unreported = false;
+                    // rust-analyzer では、読み込んでいる間を表す。
+                    if waits {
+                        running.loading = false;
+                    }
                     this.readiness_changed(cx);
                 }
             })
@@ -1287,6 +1305,7 @@ impl LanguageServers {
             WorkDoneProgress::Begin(begin) if kind.is_indexing_title(&begin.title) => {
                 running.indexing = Some(params.token);
                 running.loading = false;
+                running.unreported = false;
                 self.readiness_changed(cx);
             }
             WorkDoneProgress::End(_) if running.indexing.as_ref() == Some(&params.token) => {
@@ -1305,8 +1324,9 @@ impl LanguageServers {
         else {
             return;
         };
-        if running.loading == quiescent {
+        if running.loading == quiescent || running.unreported {
             running.loading = !quiescent;
+            running.unreported = false;
             self.readiness_changed(cx);
         }
     }
@@ -1328,6 +1348,14 @@ impl LanguageServers {
     fn readiness_changed(&mut self, cx: &mut Context<Self>) {
         self.waiting.clear();
         cx.notify();
+    }
+
+    /// サーバーの準備の状態が変わると終わる。
+    fn wait_for_readiness(&mut self) -> oneshot::Receiver<()> {
+        let (sender, receiver) = oneshot::channel();
+        self.waiting.retain(|waiting| !waiting.is_canceled());
+        self.waiting.push(sender);
+        receiver
     }
 
     /// 準備を始めた `kinds` のサーバーに見せるファイルで、定義へ移動を受け付けて待たせる。
@@ -1404,12 +1432,7 @@ impl LanguageServers {
             .iter()
             .filter_map(|view| view.provider.clone())
             .collect();
-        let changed = preparing.then(|| {
-            let (sender, receiver) = oneshot::channel();
-            self.waiting.retain(|waiting| !waiting.is_canceled());
-            self.waiting.push(sender);
-            receiver
-        });
+        let changed = preparing.then(|| self.wait_for_readiness());
         Some(definitions::Asked::new(
             providers.into_iter(),
             text,
@@ -1571,6 +1594,12 @@ fn running(
             .unwrap_or_default(),
         indexing: None,
         loading: false,
+        unreported: false,
+        will_rename: capabilities
+            .workspace
+            .as_ref()
+            .and_then(|workspace| workspace.file_operations.as_ref())
+            .is_some_and(|operations| operations.will_rename.is_some()),
         rust_changes: None,
         _messages: receive,
     }
@@ -1666,6 +1695,15 @@ fn initialize_params(
             // 設定を尋ねられたら答える（vtsls は、これがないと設定を尋ねない）。
             workspace: Some(lsp_types::WorkspaceClientCapabilities {
                 configuration: Some(true),
+                workspace_edit: Some(WorkspaceEditClientCapabilities {
+                    document_changes: Some(true),
+                    resource_operations: Some(vec![ResourceOperationKind::Rename]),
+                    ..Default::default()
+                }),
+                file_operations: Some(WorkspaceFileOperationsClientCapabilities {
+                    will_rename: Some(true),
+                    ..Default::default()
+                }),
                 // 引き受けると、rust-analyzer は自分で見張らない（`rust_files`）。
                 did_change_watched_files: (kind == ServerKind::RustAnalyzer).then_some(
                     DidChangeWatchedFilesClientCapabilities {

@@ -4,6 +4,7 @@
 //! バイナリや別の文字コードを開いて保存すると中身が壊れるので、読む時点で断る。
 
 use std::fs;
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::io::{self, Read, Seek as _, Write as _};
 use std::path::Path;
 
@@ -100,6 +101,13 @@ pub fn save_over(
     file.rewind().map_err(failed)?;
     file.set_len(0).map_err(failed)?;
     file.write_all(text.as_bytes()).map_err(failed)
+}
+
+/// 中身が変わったかを見分ける指紋。
+pub fn fingerprint(text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// 字下げにタブを使っているファイルか。字下げした行の多数決で決める（先頭の 1,000 行まで）。
