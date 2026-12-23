@@ -1,0 +1,48 @@
+//! 名前で探して実行できる操作。
+
+use gpui_kit::Action;
+use gpui_kit::component::input::{GoToDefinition, ShowCompletions, ShowHover};
+
+use crate::editor_tabs::{
+    CloseTab, CompleteStatement, DeleteLine, DuplicateLine, GoBack, GoForward, GoToLine, JoinLines,
+    MoveLineDown, MoveLineUp, ReformatCode, RenameSymbol, Save, StartNewLine, StartNewLineBefore,
+    ToggleBlockComment, ToggleCase, ToggleLineComment,
+};
+use crate::windows::{
+    CloseProject, OpenProject, RecentFiles, SelectOpenFile, ToggleGit, ToggleProject,
+    ToggleTerminal,
+};
+
+/// 操作の名前と、そのアクション。エディタにフォーカスを置いて送る。
+pub fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
+    vec![
+        ("ステートメントを補完", Box::new(CompleteStatement)),
+        ("コードを整形", Box::new(ReformatCode)),
+        ("行コメントの切り替え", Box::new(ToggleLineComment)),
+        ("ブロックコメントの切り替え", Box::new(ToggleBlockComment)),
+        ("候補を表示", Box::new(ShowCompletions)),
+        ("説明を表示", Box::new(ShowHover)),
+        ("名前を変更…", Box::new(RenameSymbol)),
+        ("宣言へ移動", Box::new(GoToDefinition)),
+        ("行へ移動…", Box::new(GoToLine)),
+        ("戻る", Box::new(GoBack)),
+        ("進む", Box::new(GoForward)),
+        ("最近のファイル", Box::new(RecentFiles)),
+        ("行を複製", Box::new(DuplicateLine)),
+        ("行を削除", Box::new(DeleteLine)),
+        ("行を上へ移動", Box::new(MoveLineUp)),
+        ("行を下へ移動", Box::new(MoveLineDown)),
+        ("行を連結", Box::new(JoinLines)),
+        ("下に新しい行", Box::new(StartNewLine)),
+        ("上に新しい行", Box::new(StartNewLineBefore)),
+        ("大文字・小文字の切り替え", Box::new(ToggleCase)),
+        ("保存", Box::new(Save)),
+        ("タブを閉じる", Box::new(CloseTab)),
+        ("プロジェクトのツリー", Box::new(ToggleProject)),
+        ("Git", Box::new(ToggleGit)),
+        ("ターミナル", Box::new(ToggleTerminal)),
+        ("開いているファイルをツリーで表示", Box::new(SelectOpenFile)),
+        ("プロジェクトを開く…", Box::new(OpenProject)),
+        ("プロジェクトを閉じる", Box::new(CloseProject)),
+    ]
+}

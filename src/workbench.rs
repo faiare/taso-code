@@ -8,9 +8,13 @@
 //! ウィンドウの下端にはステータスバーを出す。
 
 mod dock_sizes;
+mod double_shift;
+mod formatting;
 mod layout;
+mod navigation;
 mod refactoring;
 mod saved_panes;
+mod search;
 mod session;
 mod tool_window;
 
@@ -43,16 +47,22 @@ use crate::git_menus;
 use crate::git_state::GitState;
 use crate::lsp::{self, LanguageServers, LanguageServersEvent};
 use crate::notifications::{Notice, Notifications};
+use crate::quick_search::Scope;
 use crate::status_bar::StatusBar;
 use crate::terminal::Program;
 use crate::terminal_tabs::{TerminalTabs, TerminalTabsEvent};
 use crate::trust::TrustStore;
 use crate::unsaved_dialog;
-use crate::windows::{CloseProject, CloseWindow, RevokeTrust, SelectOpenFile, ToggleTerminal};
+use crate::windows::{
+    CloseProject, CloseWindow, RecentFiles, RevokeTrust, SearchEverywhere, SelectOpenFile,
+    ToggleGit, ToggleProject, ToggleTerminal,
+};
 use dock_sizes::DockSizes;
+use double_shift::DoubleShift;
 use layout::{DockSide, ToolWindowLayout};
 pub use saved_panes::PaneStateStore;
 use saved_panes::SavedPanes;
+use search::OpenSearch;
 use session::CurrentSession;
 pub use session::SessionStore;
 use tool_window::ToolWindow;
@@ -81,9 +91,12 @@ pub struct Workbench {
     git: GitIntegration,
     /// 信頼したプロジェクトでだけ持つ。
     language_servers: Option<LanguageIntegration>,
+    /// 開いているどこでも検索か、最近のファイル。
+    search: Option<OpenSearch>,
+    double_shift: DoubleShift,
     /// プロジェクトのディレクトリの見張り。
     _watcher: Entity<FileWatcher>,
-    _subscriptions: [Subscription; 10],
+    _subscriptions: [Subscription; 11],
 }
 
 struct LanguageIntegration {
@@ -178,13 +191,9 @@ impl Workbench {
             Self::show_notices(&editor, window, cx),
             Self::show_notices(&terminal, window, cx),
         );
+        let keystrokes = Self::watch_keystrokes(cx);
         let session = CurrentSession::new(&editor, &file_tree, cx);
-        // ウィンドウの閉じるボタン。未保存の変更があれば、保存してから閉じる。
-        let this = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |window, cx| {
-            this.update(cx, |this, cx| this.close_if_saved(window, cx))
-                .unwrap_or(true)
-        });
+        Self::save_before_closing(window, cx);
         Self {
             focus_handle,
             root,
@@ -206,6 +215,8 @@ impl Workbench {
                 GitIntegration::Restricted
             },
             language_servers: None,
+            search: None,
+            double_shift: DoubleShift::default(),
             _watcher: watcher,
             _subscriptions: [
                 activation,
@@ -218,8 +229,28 @@ impl Workbench {
                 notices.0,
                 notices.1,
                 notices.2,
+                keystrokes,
             ],
         }
+    }
+
+    /// 割り当てのあるキーも含めて、Shift の間に押したキーを知る。GPUI は、Shift だけを押して
+    /// 離したときも `shift` のキーとして知らせるので、それは数えない。
+    fn watch_keystrokes(cx: &mut Context<Self>) -> Subscription {
+        cx.observe_keystrokes(|this, event, _, _| {
+            if event.keystroke.key != "shift" {
+                this.double_shift.interrupt();
+            }
+        })
+    }
+
+    /// ウィンドウの閉じるボタンで、未保存の変更があれば、保存してから閉じる。
+    fn save_before_closing(window: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            this.update(cx, |this, cx| this.close_if_saved(window, cx))
+                .unwrap_or(true)
+        });
     }
 
     /// `source` が発行した知らせを、トーストと通知のツールウィンドウに出す。
@@ -1033,6 +1064,9 @@ impl Workbench {
     /// ⌘W。Git のツールウィンドウにフォーカスがあれば、それを閉じる。ほかでは前面のタブを閉じ、
     /// タブがなければウィンドウを閉じる（ターミナルは、自分のタブを閉じるので届かない）。
     fn close_focused(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_search(window, cx) {
+            return;
+        }
         if self.layout.is_open(ToolWindow::Git) && self.git_contains_focus(window, cx) {
             self.toggle_tool(ToolWindow::Git, window, cx);
             return;
@@ -1053,6 +1087,72 @@ impl Workbench {
             return;
         }
         self.toggle_tool(ToolWindow::Terminal, window, cx);
+    }
+
+    /// ⌘1。ファイルツリーにフォーカスを移す。フォーカスがあれば閉じる。
+    fn toggle_project(&mut self, _: &ToggleProject, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = self.file_tree.focus_handle(cx);
+        self.toggle_focused(ToolWindow::Project, &focus, window, cx);
+    }
+
+    /// ⌘9。Git のツールウィンドウにフォーカスを移す。フォーカスがあれば閉じる。
+    fn toggle_git(&mut self, _: &ToggleGit, window: &mut Window, cx: &mut Context<Self>) {
+        let GitIntegration::Repository { log, .. } = &self.git else {
+            // 使えない理由を見せるだけなので、フォーカスは移さない。
+            self.toggle_tool(ToolWindow::Git, window, cx);
+            return;
+        };
+        let focus = log.focus_handle(cx);
+        self.toggle_focused(ToolWindow::Git, &focus, window, cx);
+    }
+
+    fn toggle_focused(
+        &mut self,
+        tool: ToolWindow,
+        focus: &FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.layout.is_open(tool) && focus.contains_focused(window, cx) {
+            self.layout.toggle(tool);
+            // 続けて書けるよう、エディタに戻す。
+            let editor = self.editor.read(cx).active_editor();
+            editor
+                .map_or_else(
+                    || self.focus_handle.clone(),
+                    |editor| editor.focus_handle(cx),
+                )
+                .focus(window, cx);
+        } else {
+            if !self.layout.is_open(tool) {
+                self.layout.toggle(tool);
+            }
+            focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Shift を 2 度続けて押したら、どこでも検索を開く。
+    fn modifiers_changed(
+        &mut self,
+        event: &ModifiersChangedEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // 日本語の変換中は、打ったキーが届かないことがあるので数えない。
+        let composing = self
+            .editor
+            .read(cx)
+            .active_editor()
+            .is_some_and(|editor| editor.read(cx).is_composing());
+        if composing || self.search.is_some() {
+            self.double_shift.interrupt();
+        } else if self
+            .double_shift
+            .modifiers_changed(event.modifiers, cx.background_executor().now())
+        {
+            self.open_search(Scope::Everywhere, window, cx);
+        }
     }
 
     /// 開いていれば `side` のペインの幅、閉じていれば 0。
@@ -1148,11 +1248,13 @@ impl Render for Workbench {
             .on_action(cx.listener(|this, _: &CloseWindow, window, cx| {
                 this.close_window(window, cx);
             }))
+            .relative()
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             // 説明のカードは近くの行を覆い、クリックを遮る。定義へ移動できるよう、⌘ を押したら閉じる。
-            .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
+            .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, window, cx| {
+                this.modifiers_changed(event, window, cx);
                 if event.modifiers.secondary(cx) {
                     this.editor.update(cx, EditorTabs::close_hover);
                 }
@@ -1160,7 +1262,18 @@ impl Render for Workbench {
             .on_action(cx.listener(Self::revoke_trust))
             .on_action(cx.listener(Self::toggle_terminal))
             .on_action(cx.listener(Self::select_open_file))
+            .on_action(cx.listener(Self::toggle_project))
+            .on_action(cx.listener(Self::toggle_git))
+            .on_action(cx.listener(|this, _: &SearchEverywhere, window, cx| {
+                this.open_search(Scope::Everywhere, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RecentFiles, window, cx| {
+                this.open_search(Scope::Recent, window, cx);
+            }))
+            .capture_any_mouse_down(cx.listener(|this, _, _, _| this.double_shift.interrupt()))
             .on_action(cx.listener(Self::rename_symbol))
+            .on_action(cx.listener(Self::go_to_line))
+            .on_action(cx.listener(Self::reformat_code))
             .on_action(cx.listener(|this, _: &GoBack, window, cx| this.go_back(window, cx)))
             .on_action(cx.listener(|this, _: &GoForward, window, cx| {
                 this.go_forward(window, cx);
@@ -1177,6 +1290,7 @@ impl Render for Workbench {
             .children(self.render_restricted_banner(cx))
             .child(body)
             .child(self.status_bar.clone())
+            .children(self.search.as_ref().map(|open| open.view.clone()))
     }
 }
 

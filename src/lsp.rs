@@ -7,6 +7,7 @@ mod client;
 mod combined;
 mod definitions;
 mod download;
+mod formatting;
 mod laravel;
 mod moved_imports;
 #[cfg(test)]
@@ -19,6 +20,7 @@ mod refactoring;
 mod refactoring_tests;
 mod rust_files;
 mod servers;
+mod symbols;
 mod transport;
 mod uri;
 mod workspace_edit;
@@ -46,7 +48,7 @@ use lsp_types::{
     DidSaveTextDocumentParams, DocumentDiagnosticParams, DocumentDiagnosticReport,
     DocumentDiagnosticReportResult, FileChangeType, FileEvent, GeneralClientCapabilities,
     GotoCapability, HoverClientCapabilities, InitializeParams, InitializeResult, MarkupKind,
-    MessageType, PartialResultParams, Position, PositionEncodingKind, ProgressParams,
+    MessageType, OneOf, PartialResultParams, Position, PositionEncodingKind, ProgressParams,
     ProgressParamsValue, ProgressToken, PublishDiagnosticsClientCapabilities,
     PublishDiagnosticsParams, ResourceOperationKind, ShowMessageParams,
     TextDocumentClientCapabilities, TextDocumentContentChangeEvent, TextDocumentIdentifier,
@@ -72,6 +74,7 @@ pub use refactoring::Symbol;
 use rust_files::RustFiles;
 use servers::Located;
 pub use servers::ServerKind;
+pub use symbols::SymbolLocation;
 pub use workspace_edit::{Move, ProjectEdit};
 
 /// 言語サーバーからウィンドウに頼むこと。
@@ -181,6 +184,10 @@ struct Running {
     unreported: bool,
     /// ファイルを移す前に、参照の書き換えを尋ねられる（`workspace/willRenameFiles`）。
     will_rename: bool,
+    /// ファイルを整形できる（`textDocument/formatting`）。
+    formats: bool,
+    /// シンボルを名前で探せる（`workspace/symbol`）。
+    finds_symbols: bool,
     /// ファイルの変更の渡し先（`report_rust_files`）。rust-analyzer だけ。
     rust_changes: Option<async_mpsc::UnboundedSender<FileChanges>>,
     _messages: Task<()>,
@@ -310,6 +317,11 @@ impl LanguageServers {
             pulls: HashMap::new(),
             waiting: Vec::new(),
         }
+    }
+
+    /// プロジェクトの使うプログラムを探すディレクトリ。
+    pub fn search_path(&self) -> &[PathBuf] {
+        &self.search_path
     }
 
     /// エディタで開いたファイルを、その言語のサーバーに見せる。サーバーがなければ何もしない。
@@ -1341,6 +1353,14 @@ fn running(
             .as_ref()
             .and_then(|workspace| workspace.file_operations.as_ref())
             .is_some_and(|operations| operations.will_rename.is_some()),
+        formats: capabilities
+            .document_formatting_provider
+            .as_ref()
+            .is_some_and(|provider| !matches!(provider, OneOf::Left(false))),
+        finds_symbols: capabilities
+            .workspace_symbol_provider
+            .as_ref()
+            .is_some_and(|provider| !matches!(provider, OneOf::Left(false))),
         rust_changes: None,
         _messages: receive,
     }
@@ -1507,7 +1527,7 @@ pub(crate) mod tests {
     const CONFIG_ENV: &str = "TASO_FAKE_LSP_CONFIG";
 
     /// 偽のサーバーがログに残すメソッド。
-    const RECORDED: [&str; 14] = [
+    const RECORDED: [&str; 15] = [
         "initialize",
         "textDocument/didOpen",
         "textDocument/didChange",
@@ -1518,6 +1538,7 @@ pub(crate) mod tests {
         "textDocument/definition",
         "textDocument/diagnostic",
         "textDocument/rename",
+        "textDocument/formatting",
         "workspace/willRenameFiles",
         "workspace/executeCommand",
         "workspace/didChangeWatchedFiles",

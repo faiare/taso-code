@@ -1,7 +1,9 @@
 //! 中央のペイン。開いたファイルをタブに並べ、前面のタブをエディタで編集する。
 //! ファイルの新旧の比較（`DiffView`）も、同じ並びのタブに出す。
 
+mod commands;
 mod history;
+mod recent;
 mod revision;
 mod saved_tabs;
 
@@ -36,7 +38,13 @@ use crate::notifications::Notice;
 use crate::tabs::Tabs;
 use crate::unsaved_dialog;
 use crate::{document, languages};
+pub use commands::{
+    CompleteStatement, DeleteLine, DuplicateLine, GoToLine, JoinLines, MoveLineDown, MoveLineUp,
+    ReformatCode, StartNewLine, StartNewLineBefore, ToggleBlockComment, ToggleCase,
+    ToggleLineComment, parse_position,
+};
 use history::{History, Place};
+use recent::RecentFiles;
 use revision::Revision;
 pub use saved_tabs::{EditorView, SavedTab, SavedTabs};
 
@@ -101,6 +109,7 @@ pub fn init(cx: &mut App) {
             ]);
         }
     }
+    commands::bind_keys(cx);
 }
 
 /// 開いたファイルの出来事。言語サーバーなど、ファイルの中身を見るものに知らせる。
@@ -131,6 +140,7 @@ pub struct EditorTabs {
     /// 次に作る `UnloadedFile` の番号。
     next_unloaded: u64,
     history: History,
+    recent: RecentFiles,
     focus_handle: FocusHandle,
 }
 
@@ -187,6 +197,7 @@ struct OpenFile {
     path: PathBuf,
     name: SharedString,
     state: Entity<EditorState>,
+    tab_size: TabSize,
     revision: Revision,
     /// 最後に読むか書いたときの、ディスク上の中身の指紋。外で変えられたかを見分ける。
     on_disk: u64,
@@ -216,6 +227,7 @@ impl EditorTabs {
             loading: Vec::new(),
             next_unloaded: 0,
             history: History::default(),
+            recent: RecentFiles::default(),
             focus_handle: cx.focus_handle(),
         }
     }
@@ -309,6 +321,16 @@ impl EditorTabs {
         };
         let path = file.path.clone();
         self.history.record(Place { path, cursor: from });
+        cx.notify();
+    }
+
+    /// 前面のエディタの中で `position` へ移動し、いまの場所を戻る先として覚える。
+    pub fn go_to(&mut self, position: Position, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(ix), Some(from)) = (self.tabs.active(), self.current_place(cx)) else {
+            return;
+        };
+        self.history.record(from);
+        self.place_cursor(ix, Some(Box::new(move |_| position)), window, cx);
         cx.notify();
     }
 
@@ -494,6 +516,7 @@ impl EditorTabs {
             name: display_name(&path).into(),
             path,
             state,
+            tab_size,
             revision: Revision::default(),
             on_disk,
             disk: Arc::default(),
@@ -595,6 +618,9 @@ impl EditorTabs {
             Some(OpenTab::Unloaded(_)) | None if focus => self.focus_handle.focus(window, cx),
             _ => {}
         }
+        if let Some(path) = self.active_path().map(Path::to_path_buf) {
+            self.recent.used(path);
+        }
         if let Some(ix) = self.tabs.active() {
             self.load_unloaded(ix, window, cx);
         }
@@ -604,6 +630,19 @@ impl EditorTabs {
     /// 開いているファイルのタブのパス。
     pub fn paths(&self) -> impl Iterator<Item = &Path> {
         self.tabs.iter().filter_map(OpenTab::path)
+    }
+
+    /// 前面のほかの、最近前面に出したファイル。新しい順。まだ前面に出していないタブを後ろに並べる。
+    pub fn recent_files(&self) -> Vec<PathBuf> {
+        let active = self.active_path();
+        let mut files: Vec<PathBuf> = self.recent.iter().cloned().collect();
+        for path in self.paths() {
+            if !files.iter().any(|file| file == path) {
+                files.push(path.to_path_buf());
+            }
+        }
+        files.retain(|file| Some(file.as_path()) != active);
+        files
     }
 
     /// 開いているファイルのタブを、後で `restore` で戻せる形にしたもの。
@@ -815,6 +854,16 @@ impl EditorTabs {
         self.tabs.active_item()?.path()
     }
 
+    /// 前面のタブで編集しているファイル。
+    fn active_file(&self) -> Option<&OpenFile> {
+        self.tabs.active_item()?.file()
+    }
+
+    /// 前面のエディタの字下げの書き方。
+    pub fn active_tab_size(&self) -> Option<TabSize> {
+        Some(self.active_file()?.tab_size)
+    }
+
     /// 前面のタブのエディタ。まだ読んでいないファイルと、比較のタブなら `None`。
     pub fn active_editor(&self) -> Option<&Entity<EditorState>> {
         Some(&self.tabs.active_item()?.file()?.state)
@@ -831,6 +880,7 @@ impl EditorTabs {
     pub fn path_renamed(&mut self, from: &Path, to: &Path, cx: &mut Context<Self>) {
         let renamed = |path: &Path| rebase(path, from, to);
         self.history.rename(renamed);
+        self.recent.rename(renamed);
         for tab in self.tabs.iter_mut() {
             let Some(path) = tab.path().and_then(renamed) else {
                 continue;
@@ -1220,8 +1270,7 @@ impl Focusable for EditorTabs {
 
 impl Render for EditorTabs {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = v_flex()
-            .id("editor-tabs")
+        let content = Self::on_edit_actions(v_flex().id("editor-tabs"), cx)
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::save))

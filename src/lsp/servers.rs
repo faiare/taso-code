@@ -208,6 +208,8 @@ pub fn installed_launch(
                     "less": {"validate": true},
                     "json": {"validate": {"enable": true}},
                 }),
+                // 渡さないと、整形できることを宣言しない。
+                initialization_options: json!({"provideFormatter": true}),
                 ..script(
                     &format!(
                         "node_modules/vscode-langservers-extracted/bin/vscode-{server}-language-server"

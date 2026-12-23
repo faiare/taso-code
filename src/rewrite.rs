@@ -125,7 +125,7 @@ impl Rewrite {
     }
 
     /// `text` を書き換えたもの。範囲の中身が合わなければ `None`。
-    fn apply(&self, text: &str) -> Option<String> {
+    pub fn apply(&self, text: &str) -> Option<String> {
         let mut result = String::with_capacity(text.len());
         let mut copied = 0;
         for part in &self.parts {

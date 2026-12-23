@@ -11,6 +11,7 @@ mod idle;
 mod projects;
 mod refactoring;
 mod sessions;
+mod shortcuts;
 mod tools;
 mod unsaved;
 

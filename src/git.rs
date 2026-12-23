@@ -239,6 +239,33 @@ impl Repository {
         ])?))
     }
 
+    /// 開いたディレクトリの中の、無視していないファイル（まだ追跡していないものも含む）。
+    /// 開いたディレクトリからの相対パスで返す。消したばかりのファイルも含みうる。
+    pub fn files(&self) -> Result<Vec<String>> {
+        // 名前に `*` などがあっても、パターンとして読ませない。
+        let mut args = vec![
+            "--literal-pathspecs",
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ];
+        if !self.prefix.is_empty() {
+            args.extend(["--", &self.prefix]);
+        }
+        let output = self.run(args)?;
+        let mut files: Vec<String> = output
+            .split_terminator('\0')
+            .filter_map(|path| path.strip_prefix(&self.prefix))
+            .map(str::to_owned)
+            .collect();
+        // 衝突しているファイルは、版の数だけ出る。
+        files.sort_unstable();
+        files.dedup();
+        Ok(files)
+    }
+
     /// すべてのブランチとタグのログを読む [`snapshot_of`](Self::snapshot_of)。
     #[cfg(test)]
     pub fn snapshot(&self, log_limit: usize) -> Result<Snapshot> {

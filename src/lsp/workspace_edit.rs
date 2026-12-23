@@ -226,6 +226,18 @@ fn operations(edit: WorkspaceEdit) -> Vec<DocumentChangeOperation> {
     }
 }
 
+/// `text` に、1 つのファイルの `edits` を行ったもの。
+pub fn apply_edits(text: &Rope, edits: Vec<TextEdit>, encoding: Encoding) -> Result<String> {
+    let replacements = edits
+        .into_iter()
+        .map(|edit| (byte_range(text, edit.range, encoding), edit.new_text))
+        .collect();
+    let text = text.to_string();
+    Ok(Rewrite::new(PathBuf::new(), &text, replacements)?
+        .and_then(|rewrite| rewrite.apply(&text))
+        .unwrap_or(text))
+}
+
 fn to_path(uri: &Uri) -> Result<PathBuf> {
     uri::to_path(uri).with_context(|| format!("ファイルではない場所です: {}", uri.as_str()))
 }
