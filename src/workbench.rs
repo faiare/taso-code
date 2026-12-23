@@ -9,6 +9,7 @@
 
 mod dock_sizes;
 mod layout;
+mod refactoring;
 mod saved_panes;
 mod session;
 mod tool_window;
@@ -314,6 +315,12 @@ impl Workbench {
             FileTreeEvent::Removed(path) => self
                 .editor
                 .update(cx, |editor, cx| editor.path_removed(path, window, cx)),
+            FileTreeEvent::Move(operations) => {
+                self.move_with_references(operations.clone(), window, cx);
+            }
+            FileTreeEvent::Rewritten(paths) => {
+                self.apply_file_changes(&FileChanges::of(paths.iter().cloned()), window, cx);
+            }
             FileTreeEvent::OpenTerminal(dir) => {
                 if !self.layout.is_open(ToolWindow::Terminal) {
                     self.layout.toggle(ToolWindow::Terminal);
@@ -418,6 +425,16 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.apply_file_changes(changes, window, cx);
+    }
+
+    /// ディスクのファイルが変わったことを、それぞれに伝える。
+    fn apply_file_changes(
+        &mut self,
+        changes: &FileChanges,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.file_tree
             .update(cx, |tree, cx| tree.files_changed(changes, cx));
         self.editor
@@ -518,6 +535,8 @@ impl Workbench {
         self.status_bar.update(cx, |bar, cx| {
             bar.set_language_servers(Some(servers.clone()), cx);
         });
+        self.file_tree
+            .update(cx, |tree, _| tree.set_updates_references(true));
         self.language_servers = Some(LanguageIntegration {
             servers,
             _subscriptions: [events, notices],
@@ -533,6 +552,8 @@ impl Workbench {
         self.file_tree.update(cx, |tree, cx| tree.set_git(None, cx));
         self.editor
             .update(cx, |editor, cx| editor.close_diffs(window, cx));
+        self.file_tree
+            .update(cx, |tree, _| tree.set_updates_references(false));
         // 落とすと、言語サーバーのプロセスを止める。
         if let Some(language) = self.language_servers.take() {
             language.servers.update(cx, LanguageServers::detach_editors);
@@ -1130,6 +1151,7 @@ impl Render for Workbench {
             .on_action(cx.listener(Self::revoke_trust))
             .on_action(cx.listener(Self::toggle_terminal))
             .on_action(cx.listener(Self::select_open_file))
+            .on_action(cx.listener(Self::rename_symbol))
             .on_action(cx.listener(|this, _: &GoBack, window, cx| this.go_back(window, cx)))
             .on_action(cx.listener(|this, _: &GoForward, window, cx| {
                 this.go_forward(window, cx);
@@ -1177,7 +1199,7 @@ impl Render for DraggedToolWindow {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
     use gpui_kit::{
         AnyWindowHandle, AppContext as _, Bounds, Entity, MouseButton, TestAppContext, Window,
@@ -2345,5 +2367,26 @@ mod tests {
             Some(vec!["a.txt".to_owned()])
         );
         assert!(git_is_open(cx, &workbench));
+    }
+
+    /// `handle` のプロジェクトのウィンドウの言語サーバー。E2E がサーバーを偽のものに替える。
+    pub(crate) fn language_servers(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+    ) -> Entity<crate::lsp::LanguageServers> {
+        cx.update_window(handle, |root, _, cx| {
+            let root = root
+                .downcast::<gpui_kit::base::Root>()
+                .expect("window root");
+            let workbench = root
+                .read(cx)
+                .view()
+                .clone()
+                .downcast::<Workbench>()
+                .expect("workbench");
+            let language = workbench.read(cx).language_servers.as_ref();
+            language.expect("信頼したプロジェクト").servers.clone()
+        })
+        .expect("window is open")
     }
 }

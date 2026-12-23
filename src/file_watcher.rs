@@ -69,7 +69,7 @@ impl FileChanges {
         self.paths.clear();
     }
 
-    #[cfg(test)]
+    /// `paths` が変わったという知らせ。
     pub fn of(paths: impl IntoIterator<Item = PathBuf>) -> Self {
         let mut changes = Self::default();
         for path in paths {

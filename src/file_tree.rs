@@ -31,7 +31,7 @@ use gpui_kit::{
     Window, actions, div, prelude::FluentBuilder as _, px, uniform_list,
 };
 
-use crate::file_ops::describe_paths;
+use crate::file_ops::{FileOperation, describe_paths};
 use crate::file_watcher::FileChanges;
 use crate::git::{Comparison, HistoryTarget, PathStatus};
 use crate::git_state::GitState;
@@ -130,6 +130,10 @@ pub enum FileTreeEvent {
     Renamed { from: PathBuf, to: PathBuf },
     /// ゴミ箱に移した。
     Removed(PathBuf),
+    /// 参照を書き換えながら移すよう頼む（`set_updates_references`）。
+    Move(Vec<FileOperation>),
+    /// ファイルの中身を書き換えた。
+    Rewritten(Vec<PathBuf>),
     /// ディレクトリをターミナルで開く。
     OpenTerminal(PathBuf),
     /// ファイルの新旧の比較を開く。
@@ -153,6 +157,8 @@ pub struct FileTree {
     /// 信頼した Git のリポジトリでだけ持つ。行に状態を出す。
     git: Option<GitLink>,
     undo: UndoHistory,
+    /// 名前の変更と移動を、自分で行わずに `FileTreeEvent::Move` で頼む。
+    updates_references: bool,
     /// まだ終わっていないファイル操作の数。
     operating: usize,
     /// いま届いている右クリックを、行が受け取ったか。
@@ -220,6 +226,7 @@ impl FileTree {
             typed: (String::new(), Instant::now()),
             git: None,
             undo: UndoHistory::default(),
+            updates_references: false,
             operating: 0,
             right_clicked_row: false,
             focus_handle: cx.focus_handle(),
@@ -236,6 +243,11 @@ impl FileTree {
             state,
         });
         cx.notify();
+    }
+
+    /// 移したファイルへの参照を書き換えられるか。言語サーバーを使える間だけ立てる。
+    pub fn set_updates_references(&mut self, updates: bool) {
+        self.updates_references = updates;
     }
 
     fn git_status(&self, path: &Path, cx: &App) -> Option<PathStatus> {
@@ -1285,6 +1297,8 @@ mod tests {
                     FileTreeEvent::OpenTerminal(path) => ("terminal", path.clone()),
                     FileTreeEvent::Compare(_) => ("compare", PathBuf::new()),
                     FileTreeEvent::ShowHistory(target) => ("history", target.path().into()),
+                    FileTreeEvent::Move(_) => ("move", PathBuf::new()),
+                    FileTreeEvent::Rewritten(paths) => ("rewritten", paths[0].clone()),
                 });
             })
             .detach();

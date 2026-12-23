@@ -24,6 +24,7 @@ mod notifications;
 mod project_states;
 mod recent_projects;
 mod resource_usage;
+mod rewrite;
 mod status_bar;
 mod tabs;
 mod terminal;

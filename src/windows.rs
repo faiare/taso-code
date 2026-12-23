@@ -20,7 +20,7 @@ use gpui_kit::{
 use gpui_kit::component::TitleBar;
 
 use crate::appearance;
-use crate::editor_tabs::{CloseTab, GoBack, GoForward};
+use crate::editor_tabs::{CloseTab, GoBack, GoForward, RenameSymbol};
 use crate::recent_projects::RecentProjectsStore;
 use crate::terminal::Program;
 use crate::unsaved_dialog;
@@ -125,6 +125,7 @@ pub fn init(shell: Program, cx: &mut App) {
             MenuItem::action("戻る", GoBack),
             MenuItem::action("進む", GoForward),
         ]),
+        Menu::new("リファクタリング").items([MenuItem::action("名前を変更…", RenameSymbol)]),
     ]);
 
     // Dock などから終了したときも、閉じていくウィンドウに反応しない。

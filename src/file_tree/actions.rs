@@ -9,13 +9,15 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::{
     AppContext as _, ClipboardEntry, ClipboardItem, ClipboardString, Context, ExternalPaths,
-    SharedString, Window, actions,
+    SharedString, Task, Window, actions,
 };
 
 use super::rows::{Row, RowKind};
 use super::undo::{Origin, Step};
 use super::{FileTree, FileTreeEvent};
-use crate::file_ops::{self, FileOperation, describe_paths, display_name};
+use crate::file_ops::{
+    self, Done, Failed, FileOperation, describe_paths, display_name, rebase, run_all,
+};
 use crate::name_dialog::{self, NamePrompt};
 use crate::notifications::Notice;
 
@@ -51,9 +53,6 @@ const CLIPBOARD_KEY: &str = "taso-code-file";
 
 /// 失敗の通知に並べる数。
 const MAX_FAILURES: usize = 5;
-
-/// 済んだ操作と、その結果のパス。
-type Done = Vec<(FileOperation, Option<PathBuf>)>;
 
 /// 貼り付けるもの。
 #[derive(Debug, PartialEq, Eq)]
@@ -141,6 +140,14 @@ impl FileTree {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let moves = !operations.is_empty()
+            && operations
+                .iter()
+                .all(|operation| matches!(operation, FileOperation::Rename { .. }));
+        if self.updates_references && moves {
+            cx.emit(FileTreeEvent::Move(operations));
+            return;
+        }
         let label = FileOperation::label(&operations);
         self.perform_as(Origin::User, label, operations, window, cx);
     }
@@ -163,39 +170,73 @@ impl FileTree {
                 .await;
             this.update(cx, |this, cx| {
                 this.operating -= 1;
-                if let Some((operation, error)) = failed.first() {
-                    let message = if failed.len() == 1 {
-                        error.clone()
-                    } else {
-                        summarize_failures(&failed)
-                    };
-                    cx.emit(Notice::error(message).title(operation.failure_title()));
-                } else if let Some(what) = match origin {
-                    Origin::User => None,
-                    Origin::Undo => Some("取り消しました"),
-                    Origin::Redo => Some("やり直しました"),
-                } {
+                if failed.is_empty()
+                    && let Some(what) = match origin {
+                        Origin::User => None,
+                        Origin::Undo => Some("取り消しました"),
+                        Origin::Redo => Some("やり直しました"),
+                    }
+                {
                     cx.emit(Notice::success(format!("{label}を{what}")));
                 }
-                this.finish(origin, label, &done, cx);
+                this.reflect(&done, &failed, cx);
+                if !done.is_empty() {
+                    this.undo.record(origin, Step::reversing(label, &done));
+                }
             })
             .ok();
         })
         .detach();
     }
 
-    /// 済んだ操作 `done` をツリー・クリップボード・取り消しの記録に反映し、ほかに知らせる。
-    fn finish(&mut self, origin: Origin, label: String, done: &Done, cx: &mut Context<Self>) {
-        if done.is_empty() {
-            return;
+    /// 続けて行う操作を始める。終わったら、必ず [`Self::end_step`] を呼ぶ。間は取り消せない。
+    pub fn begin_step(&mut self) {
+        self.operating += 1;
+    }
+
+    /// [`Self::begin_step`] の後の操作の一部を行い、済んだものを返す。失敗は通知に出す。
+    pub fn run_step(operations: Vec<FileOperation>, cx: &mut Context<Self>) -> Task<Done> {
+        cx.spawn(async move |this, cx| {
+            let (done, failed) = cx
+                .background_spawn(async move { run_all(operations) })
+                .await;
+            this.update(cx, |this, cx| this.reflect(&done, &failed, cx))
+                .ok();
+            done
+        })
+    }
+
+    /// 続けて行った操作 `done` を、1 度に取り消せるように覚える。
+    pub fn end_step(&mut self, label: String, done: &Done) {
+        self.operating -= 1;
+        if !done.is_empty() {
+            self.undo.record(Origin::User, Step::reversing(label, done));
+        }
+    }
+
+    /// 済んだ操作 `done` をツリーとクリップボードに反映し、ほかに知らせる。失敗は通知に出す。
+    fn reflect(&mut self, done: &Done, failed: &Failed, cx: &mut Context<Self>) {
+        if let Some((operation, error)) = failed.first() {
+            let message = if failed.len() == 1 {
+                error.clone()
+            } else {
+                summarize_failures(failed)
+            };
+            cx.emit(Notice::error(message).title(operation.failure_title()));
         }
         let mut renamed = HashMap::new();
+        let mut rewritten: Vec<PathBuf> = Vec::new();
         let mut shown = None;
         for (operation, result) in done {
             match operation {
                 FileOperation::Rename { from, to } => {
                     self.reload_around(from, cx);
                     renamed.insert(from.clone(), to.clone());
+                    for path in &mut rewritten {
+                        if let Some(moved) = rebase(path, from, to) {
+                            *path = moved;
+                        }
+                    }
                     cx.emit(FileTreeEvent::Renamed {
                         from: from.clone(),
                         to: to.clone(),
@@ -205,6 +246,10 @@ impl FileTree {
                     self.reload_around(path, cx);
                     cx.emit(FileTreeEvent::Removed(path.clone()));
                     // 結果はゴミ箱の中なので、ツリーには出ない。
+                    continue;
+                }
+                FileOperation::Rewrite(rewrite) => {
+                    rewritten.push(rewrite.path().to_path_buf());
                     continue;
                 }
                 FileOperation::CreateFile(path) => cx.emit(FileTreeEvent::Open(path.clone())),
@@ -218,8 +263,10 @@ impl FileTree {
         if let Some(path) = shown {
             self.reveal(path, cx);
         }
+        if !rewritten.is_empty() {
+            cx.emit(FileTreeEvent::Rewritten(rewritten));
+        }
         update_clipboard(&renamed, cx);
-        self.undo.record(origin, Step::reversing(label, done));
     }
 
     pub(super) fn undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
@@ -449,7 +496,11 @@ impl FileTree {
                 describe_paths(&moved),
                 display_name(into)
             ),
-            "ファイルの中の参照（import など）は書き換えません。",
+            if self.updates_references {
+                "ファイルの中の参照（import など）も、言語サーバーの分かる範囲で書き換えます。"
+            } else {
+                "ファイルの中の参照（import など）は書き換えません。"
+            },
             "移動",
             ButtonVariant::Primary,
             operations,
@@ -616,20 +667,7 @@ impl FileTree {
     }
 }
 
-/// 順に行い、済んだものと、失敗したもの（と理由）に分ける。1 つが失敗しても残りは続ける。
-fn run_all(operations: Vec<FileOperation>) -> (Done, Vec<(FileOperation, String)>) {
-    let mut done = Vec::new();
-    let mut failed = Vec::new();
-    for operation in operations {
-        match operation.run() {
-            Ok(result) => done.push((operation, result)),
-            Err(error) => failed.push((operation, error.to_string())),
-        }
-    }
-    (done, failed)
-}
-
-fn summarize_failures(failed: &[(FileOperation, String)]) -> String {
+fn summarize_failures(failed: &Failed) -> String {
     let mut lines: Vec<String> = failed
         .iter()
         .take(MAX_FAILURES)

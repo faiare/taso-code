@@ -6,7 +6,6 @@ mod revision;
 mod saved_tabs;
 
 use std::collections::HashSet;
-use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,7 +14,7 @@ use futures::lock::Mutex;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
     Editor, EditorState, GoToDefinition, InputEvent, InputHitArea, Position, Rope, RopeExt as _,
-    TabSize,
+    TabSize, default_context_menu,
 };
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, h_flex, v_flex};
@@ -27,9 +26,9 @@ use gpui_kit::{
 };
 
 use crate::diff_view::DiffView;
-use crate::document::{LoadError, SaveOverError};
+use crate::document::{LoadError, SaveOverError, fingerprint};
 use crate::editor_scroll::center_cursor;
-use crate::file_ops::display_name;
+use crate::file_ops::{display_name, rebase};
 use crate::file_watcher::FileChanges;
 use crate::git::Comparison;
 use crate::git_state::GitState;
@@ -55,7 +54,9 @@ actions!(
         /// 定義へ移動する前の場所に戻る。プロジェクトのウィンドウが受ける。
         GoBack,
         /// 戻る前の場所に進む。プロジェクトのウィンドウが受ける。
-        GoForward
+        GoForward,
+        /// カーソルの位置の名前を、使っている所もまとめて変える。プロジェクトのウィンドウが受ける。
+        RenameSymbol
     ]
 );
 
@@ -86,6 +87,9 @@ pub fn init(cx: &mut App) {
         KeyBinding::new(previous, PreviousTab, Some(CONTEXT)),
         KeyBinding::new(back, GoBack, Some(CONTEXT)),
         KeyBinding::new(forward, GoForward, Some(CONTEXT)),
+        // ファイルツリーの名前の変更と同じキー。
+        KeyBinding::new("shift-f6", RenameSymbol, Some(CONTEXT)),
+        KeyBinding::new("f2", RenameSymbol, Some(CONTEXT)),
     ]);
     if cfg!(target_os = "macos") {
         // エディタの部品は、⌘[ と ⌘] を字下げに割り当てている。同じ深さの文脈に後から割り当てて、
@@ -702,6 +706,13 @@ impl EditorTabs {
         self.tabs.iter().filter(|tab| tab.is_dirty()).count()
     }
 
+    /// `path` のファイルに未保存の変更があるか。
+    pub fn is_unsaved(&self, path: &Path) -> bool {
+        self.tabs
+            .iter()
+            .any(|tab| tab.is_dirty() && tab.path() == Some(path))
+    }
+
     /// 編集が止まったまま `AUTO_SAVE_DELAY` が過ぎたら、`state` のファイルを自動で保存する。
     fn auto_save_later(
         state: Entity<EditorState>,
@@ -818,15 +829,7 @@ impl EditorTabs {
 
     /// `from` が `to` に移った。`from` か、その中のファイルのタブを新しいパスに合わせる。
     pub fn path_renamed(&mut self, from: &Path, to: &Path, cx: &mut Context<Self>) {
-        let renamed = |path: &Path| {
-            let relative = path.strip_prefix(from).ok()?;
-            // 空のパスをつなぐと、末尾に `/` が付いてしまう。
-            Some(if relative.as_os_str().is_empty() {
-                to.to_path_buf()
-            } else {
-                to.join(relative)
-            })
-        };
+        let renamed = |path: &Path| rebase(path, from, to);
         self.history.rename(renamed);
         for tab in self.tabs.iter_mut() {
             let Some(path) = tab.path().and_then(renamed) else {
@@ -1209,12 +1212,6 @@ fn go_to_clicked_definition(
         .dispatch_action(&GoToDefinition, window, cx);
 }
 
-fn fingerprint(text: &str) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    text.hash(&mut hasher);
-    hasher.finish()
-}
-
 impl Focusable for EditorTabs {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
@@ -1249,7 +1246,22 @@ impl Render for EditorTabs {
                     let state = file.state.clone();
                     move |event, window, cx| go_to_clicked_definition(&state, event, window, cx)
                 })
-                .child(Editor::new(&file.state).bordered(false).size_full())
+                .child(
+                    Editor::new(&file.state)
+                        .bordered(false)
+                        .context_menu({
+                            let state = file.state.clone();
+                            move |menu, _, cx| {
+                                let menu =
+                                    menu.menu("名前を変更…", Box::new(RenameSymbol)).separator();
+                                default_context_menu(
+                                    menu,
+                                    state.read(cx).context_menu_capabilities(),
+                                )
+                            }
+                        })
+                        .size_full(),
+                )
                 .into_any_element(),
             // 読み終えるまでは、何も描かない。
             OpenTab::Unloaded(_) => div().size_full().into_any_element(),

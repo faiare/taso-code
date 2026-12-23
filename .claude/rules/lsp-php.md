@@ -15,7 +15,7 @@ paths:
 
 ## Intelephense と Phpactor の役割
 
-- PHP は Intelephense（`lsp/intelephense.rs`。無料の機能だけ）を主にし、Phpactor は補助にする。補助の間は、ほかのサーバーがどこにもないと答えた定義（と、Model のスタブを指す答え）だけを尋ね、そのとき初めて起動する。補完・ホバー・診断は出さない。
+- PHP は Intelephense（`lsp/intelephense.rs`。無料の機能だけ）を主にし、Phpactor は補助にする。補助の間は、ほかのサーバーがどこにもないと答えた定義（と、Model のスタブを指す答え）と、名前の変更・移動での参照の書き換え（Intelephense では有料）だけを尋ね、そのとき初めて起動する。補完・ホバー・診断は出さない。
   - Intelephense を使えない（Node.js がない・断られた・落ちた）ときは、Phpactor を主として動かす。役は `assign_phpactor` だけで決めるので、Intelephense の状態を変えたら呼ぶ。補助の Phpactor には診断を調べさせないので、主に替えるときは起動し直す。
   - Intelephense は OSS ではない。規約に従い、改変（パッチ）・同梱・再配布をせず、公式の npm から利用者が同意した後に取る（`Artifact::terms`・`src/download_dialog.rs`）。サーバーが送る知らせ（`window/showMessage`）は、必ず利用者に見せる。
   - PHP のバージョンは渡さない（渡さなければ最新として扱う。`composer.json` の下限を渡すと、使える構文にもエラーを出す）。

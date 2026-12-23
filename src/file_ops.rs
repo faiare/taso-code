@@ -9,6 +9,8 @@ use std::io;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
 
+use crate::rewrite::Rewrite;
+
 /// 同じディレクトリに並べられる、同じ名前のコピーの数。
 const MAX_COPIES: usize = 10_000;
 
@@ -28,6 +30,8 @@ pub enum FileOperation {
         into: PathBuf,
     },
     Trash(PathBuf),
+    /// 移したファイルへの参照などの書き換え。
+    Rewrite(Rewrite),
 }
 
 impl FileOperation {
@@ -51,6 +55,10 @@ impl FileOperation {
             }
             Self::CopyInto { from, into } => copy_into(from, into).map(Some),
             Self::Trash(path) => trash(path),
+            Self::Rewrite(rewrite) => {
+                rewrite.run()?;
+                Ok(Some(rewrite.path().to_path_buf()))
+            }
         }
     }
 
@@ -68,6 +76,7 @@ impl FileOperation {
                 from: trashed.to_path_buf(),
                 to: path.clone(),
             }),
+            Self::Rewrite(rewrite) => Some(Self::Rewrite(rewrite.reversed())),
         }
     }
 
@@ -76,6 +85,7 @@ impl FileOperation {
         match self {
             Self::CreateFile(path) | Self::CreateDirectory(path) | Self::Trash(path) => path,
             Self::Rename { from, .. } | Self::CopyInto { from, .. } => from,
+            Self::Rewrite(rewrite) => rewrite.path(),
         }
     }
 
@@ -87,6 +97,7 @@ impl FileOperation {
             [Self::Rename { .. }, ..] => "移動",
             [Self::CopyInto { .. }, ..] => "コピー",
             [Self::Trash(_), ..] => "ゴミ箱への移動",
+            [Self::Rewrite(_), ..] => "書き換え",
             [] => "操作",
         };
         let subjects: Vec<&Path> = operations.iter().map(Self::subject).collect();
@@ -105,8 +116,75 @@ impl FileOperation {
             Self::Rename { from, .. } => format!("{} を移動できません", display_name(from)),
             Self::CopyInto { from, .. } => format!("{} をコピーできません", display_name(from)),
             Self::Trash(path) => format!("{} をゴミ箱に移せません", display_name(path)),
+            Self::Rewrite(rewrite) => {
+                format!("{} を書き換えられません", display_name(rewrite.path()))
+            }
         }
     }
+}
+
+/// 済んだ操作と、その結果のパス。
+pub type Done = Vec<(FileOperation, Option<PathBuf>)>;
+
+/// できなかった操作と、その理由。
+pub type Failed = Vec<(FileOperation, String)>;
+
+/// 順に行い、済んだものと失敗したものに分ける。1 つが失敗しても残りは続ける。
+///
+/// 書き換えを含むときは、途中まで済んだ状態では参照が食い違うので、1 つでも失敗したら
+/// 済んだものを戻してやめる。戻せなかったものは、済んだものと失敗したものの両方に残す。
+pub fn run_all(operations: Vec<FileOperation>) -> (Done, Failed) {
+    let together = operations
+        .iter()
+        .any(|operation| matches!(operation, FileOperation::Rewrite(_)));
+    let mut done: Done = Vec::new();
+    let mut failed = Vec::new();
+    for operation in operations {
+        match operation.run() {
+            Ok(result) => done.push((operation, result)),
+            Err(error) => {
+                failed.push((operation, error.to_string()));
+                if together {
+                    done = roll_back(done, &mut failed);
+                    break;
+                }
+            }
+        }
+    }
+    (done, failed)
+}
+
+/// `done` を新しいものから順に戻し、戻せなかったものを返す。
+fn roll_back(done: Done, failed: &mut Failed) -> Done {
+    let mut left: Done = done
+        .into_iter()
+        .rev()
+        .filter(|(operation, result)| {
+            let Some(reverse) = operation.reverse(result.as_deref()) else {
+                return true;
+            };
+            match reverse.run() {
+                Ok(_) => false,
+                Err(error) => {
+                    failed.push((reverse, error.to_string()));
+                    true
+                }
+            }
+        })
+        .collect();
+    left.reverse();
+    left
+}
+
+/// `from` が `to` に移ったときの、`path` の新しいパス。`from` かその中でなければ `None`。
+pub fn rebase(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
+    let relative = path.strip_prefix(from).ok()?;
+    // 空のパスをつなぐと、末尾に `/` が付いてしまう。
+    Some(if relative.as_os_str().is_empty() {
+        to.to_path_buf()
+    } else {
+        to.join(relative)
+    })
 }
 
 pub fn display_name(path: &Path) -> String {
@@ -330,7 +408,8 @@ mod tests {
     use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
 
-    use super::{FileOperation, check_name, describe_paths};
+    use super::{FileOperation, check_name, describe_paths, rebase, run_all};
+    use crate::rewrite::Rewrite;
 
     /// ```text
     /// root
@@ -696,5 +775,108 @@ mod tests {
         ] {
             assert_eq!(FileOperation::label(&operations), expected);
         }
+    }
+
+    /// `path`（中身は `text`）の全体を `new` にする書き換え。
+    fn rewrite(path: PathBuf, text: &str, new: &str) -> FileOperation {
+        let rewrite = Rewrite::new(path, text, vec![(0..text.len(), new.to_owned())]);
+        FileOperation::Rewrite(rewrite.unwrap().unwrap())
+    }
+
+    fn moving(from: PathBuf, to: PathBuf) -> FileOperation {
+        FileOperation::Rename { from, to }
+    }
+
+    #[test]
+    fn a_failure_among_rewrites_rolls_everything_back_and_stops() {
+        let dir = project();
+        let root = dir.path();
+        fs::write(root.join("b.txt"), "b").unwrap();
+        let operations = vec![
+            moving(root.join("a.txt"), root.join("moved.txt")),
+            rewrite(root.join("moved.txt"), "a", "A"),
+            // 中身が合わないので失敗する。
+            rewrite(root.join("b.txt"), "other", "B"),
+            moving(root.join("dir"), root.join("dir2")),
+        ];
+
+        let (done, failed) = run_all(operations.clone());
+
+        assert!(done.is_empty(), "{done:?}");
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].0, operations[2]);
+        assert_eq!(read(&root.join("a.txt")), "a");
+        assert_eq!(read(&root.join("b.txt")), "b");
+        assert!(!root.join("moved.txt").exists());
+        assert!(root.join("dir").exists());
+        assert!(!root.join("dir2").exists());
+    }
+
+    #[test]
+    fn a_failing_rename_in_a_batch_with_rewrites_also_rolls_back() {
+        let dir = project();
+        let root = dir.path();
+        let operations = vec![
+            moving(root.join("dir"), root.join("dir2")),
+            moving(root.join("missing"), root.join("other")),
+            rewrite(root.join("a.txt"), "a", "A"),
+        ];
+
+        let (done, failed) = run_all(operations);
+
+        assert!(done.is_empty(), "{done:?}");
+        assert_eq!(failed.len(), 1);
+        assert_eq!(read(&root.join("dir/sub/deep.txt")), "deep");
+        assert_eq!(read(&root.join("a.txt")), "a");
+    }
+
+    #[test]
+    fn without_rewrites_a_failure_leaves_the_others_to_run() {
+        let dir = project();
+        let root = dir.path();
+        let operations = vec![
+            moving(root.join("a.txt"), root.join("b.txt")),
+            moving(root.join("missing"), root.join("other")),
+            moving(root.join("dir"), root.join("dir2")),
+        ];
+
+        let (done, failed) = run_all(operations);
+
+        assert_eq!(done.len(), 2);
+        assert_eq!(failed.len(), 1);
+        assert_eq!(read(&root.join("b.txt")), "a");
+        assert!(root.join("dir2/sub/deep.txt").exists());
+    }
+
+    #[test]
+    fn a_rewrite_reports_its_path_and_its_reverse_restores_it() {
+        let dir = project();
+        let path = dir.path().join("a.txt");
+        let operation = rewrite(path.clone(), "a", "longer text");
+
+        let result = operation.run().unwrap();
+        assert_eq!(result, Some(path.clone()));
+        assert_eq!(read(&path), "longer text");
+
+        let reverse = operation.reverse(result.as_deref()).unwrap();
+        reverse.run().unwrap();
+        assert_eq!(read(&path), "a");
+        // もう一度逆にすると、やり直せる。
+        reverse.reverse(Some(&path)).unwrap().run().unwrap();
+        assert_eq!(read(&path), "longer text");
+    }
+
+    #[test]
+    fn rebase_moves_the_path_and_what_is_inside_it() {
+        let rebased = |path: &str| {
+            rebase(Path::new(path), Path::new("/p/a"), Path::new("/p/b"))
+                .map(|path| path.into_os_string().into_string().unwrap())
+        };
+
+        // 末尾に `/` を付けない。
+        assert_eq!(rebased("/p/a"), Some("/p/b".to_owned()));
+        assert_eq!(rebased("/p/a/c/d.ts"), Some("/p/b/c/d.ts".to_owned()));
+        assert_eq!(rebased("/p/ab"), None);
+        assert_eq!(rebased("/p"), None);
     }
 }
