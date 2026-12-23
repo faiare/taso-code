@@ -26,7 +26,10 @@ pub fn toggle_lines(
         return None;
     }
     let selection = if selection.is_empty() {
-        let column = shifted_column(lines[0], &toggled[0], selection.start - range.start);
+        // 行のコメントは、行の終わりに何も足さない。
+        let close = syntax.block.filter(|_| syntax.line.is_none());
+        let close = close.map(|(_, close)| close);
+        let column = shifted_column(lines[0], &toggled[0], selection.start - range.start, close);
         let end = range.start + new.len();
         let cursor = if range.end < text.len() {
             // 次の行の同じ列。
@@ -51,11 +54,29 @@ pub fn toggle_lines(
     })
 }
 
-/// 行の中の位置 `column` が、書き換えた後にどこになるか。行の終わりからの長さを保つ。
-fn shifted_column(old: &str, new: &str, column: usize) -> usize {
-    let from_end = old.len() - column;
-    let column = new.len().saturating_sub(from_end);
+/// 行の中の位置 `column` が、書き換えた後にどこになるか。字下げの中と行の終わりならそのまま、
+/// ほかは中身の終わりからの長さを保つ。`close` は、中身の後ろに足すか外した印。
+fn shifted_column(old: &str, new: &str, column: usize, close: Option<&str>) -> usize {
+    if column < indent_of(old).len() {
+        return column;
+    }
+    if column == old.len() {
+        return new.len();
+    }
+    let from_end = content_end(old, close).saturating_sub(column);
+    let column = content_end(new, close).saturating_sub(from_end);
     new.floor_char_boundary(column)
+}
+
+/// `line` の、終わりの印 `close` を除いた中身の終わり。
+fn content_end(line: &str, close: Option<&str>) -> usize {
+    let Some(close) = close else {
+        return line.len();
+    };
+    let line = line.trim_end();
+    line.strip_suffix(close).map_or(line.len(), |inner| {
+        inner.strip_suffix(' ').unwrap_or(inner).len()
+    })
 }
 
 fn is_blank(line: &str) -> bool {
@@ -155,11 +176,7 @@ pub fn toggle_block(
     };
     let after = if selection.is_empty() {
         let cursor = selection.start.clamp(range.start, range.end);
-        let cursor = if new.len() > old.len() {
-            cursor + open.len() + 1
-        } else {
-            range.start + shifted_column(old, &new, cursor - range.start)
-        };
+        let cursor = range.start + shifted_column(old, &new, cursor - range.start, Some(close));
         cursor..cursor
     } else {
         range.start..range.start + new.len()

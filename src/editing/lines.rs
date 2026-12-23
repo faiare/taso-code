@@ -32,8 +32,13 @@ pub fn duplicate(text: &str, selection: &Range<usize>) -> TextChange {
 /// 選択のかかる行を削除する。カーソルは、次の行（最後の行を消したら前の行）の同じ列に置く。
 pub fn delete(text: &str, selection: &Range<usize>) -> TextChange {
     let lines = covered_lines(text, selection);
-    let cursor = selection.end.clamp(lines.start, lines.end);
-    let column = text[line_start(text, cursor)..cursor].chars().count();
+    // 選択が次の行の行頭で終わっていれば、カーソルは行頭のまま。
+    let column = if selection.end > lines.end {
+        0
+    } else {
+        let start = line_start(text, selection.end);
+        text[start..selection.end].chars().count()
+    };
     // 最後の行には後ろの改行がないので、前の改行と一緒に消す。
     let (range, start, next) = if lines.end < text.len() {
         let next = lines.end + 1;

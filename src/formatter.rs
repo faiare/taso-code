@@ -78,7 +78,7 @@ impl Formatter {
             "php" => dirs().find_map(php_formatter),
             _ => dirs().find_map(|dir| {
                 let bin = dir.join("node_modules/.bin");
-                biome(path, dir, &bin, language).or_else(|| prettier(path, dir, &bin, language))
+                biome(path, root, &bin, language).or_else(|| prettier(path, dir, &bin, language))
             }),
         }
     }
@@ -241,16 +241,23 @@ fn php_formatter(dir: &Path) -> Option<Formatter> {
     })
 }
 
-fn biome(path: &Path, dir: &Path, bin: &Path, language: &str) -> Option<Formatter> {
+/// モノレポでは設定と `node_modules` の階層が違うことがあるので、設定は `bin` と別に探す。
+fn biome(path: &Path, root: &Path, bin: &Path, language: &str) -> Option<Formatter> {
     let supported = matches!(
         language,
         "typescript" | "tsx" | "javascript" | "json" | "css" | "graphql"
     );
     let program = bin.join("biome");
-    let configured = ["biome.json", "biome.jsonc"]
-        .iter()
-        .any(|name| dir.join(name).is_file());
-    (supported && configured && program.is_file()).then(|| {
+    let dir = path
+        .ancestors()
+        .skip(1)
+        .take_while(|dir| dir.starts_with(root))
+        .find(|dir| {
+            ["biome.json", "biome.jsonc"]
+                .iter()
+                .any(|name| dir.join(name).is_file())
+        })?;
+    (supported && program.is_file()).then(|| {
         let mut file = OsString::from("--stdin-file-path=");
         file.push(path);
         Formatter {

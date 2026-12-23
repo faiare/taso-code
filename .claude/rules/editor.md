@@ -4,6 +4,9 @@ paths:
   - "src/editor_tabs/**"
   - "src/document.rs"
   - "src/unsaved_dialog.rs"
+  - "src/editing.rs"
+  - "src/editing/**"
+  - "src/languages/comments.rs"
 ---
 
 # エディタ
@@ -13,3 +16,9 @@ paths:
   - ディスクで変わったファイルは、未保存の変更がなければ読み直し、あれば書き換えずに知らせる（`files_changed`）。自分の保存とは中身の指紋で見分ける。1 つのファイルの読み書きは、結果を反映し終えるまで `OpenFile::disk` のロックを持ち、同時に行わない（保存の途中の中身を、外での変更と取り違えるため）。
   - 編集が止まって `AUTO_SAVE_DELAY` が過ぎると自動で保存する。自動保存（`document::save_over`）は、外での変更を上書きせず、なくなったファイルを作り直さない。できなければ知らせて止め（`auto_save_paused`）、手動の保存か読み直しで解消したら再開する。
   - 未保存の変更があるまま、タブ・プロジェクトのウィンドウ・アプリを閉じるときは、自動保存を待たずに済ませてから閉じる。自動では保存できない変更が残るときだけ、`src/unsaved_dialog.rs` で保存するかを確かめる。アプリの終了は、`windows.rs` が持つ各ウィンドウの `Workbench` に尋ねる。
+
+## 編集操作
+
+- ステートメント補完・コメント・行の操作は `src/editing/` の純粋な関数で、本文と選択（バイト）から 1 つの置き換え（`TextChange`）を作る。書きかけのコードは構文解析できないので、構文木でなく字句（`editing/scanner.rs`）で判断する。
+- キーは `editor_tabs/commands.rs` が `EditorTabs > Input` の文脈に割り当てる（部品のキーより優先するため）。この文脈はエディタの中の検索欄にも届くので、エディタ自身にフォーカスがなければ `propagate` する。
+- エディタへの反映は `begin_undo_group` でまとめ、1 度で取り消せるようにする。
