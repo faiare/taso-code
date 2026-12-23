@@ -1,6 +1,6 @@
 //! プロジェクトのウィンドウの下端に出すステータスバー。
 //!
-//! 左にこのアプリが使っている CPU とメモリ、言語サーバーのダウンロードの進み具合、右に前面の
+//! 左にこのアプリが使っている CPU とメモリ、言語サーバーのダウンロードと準備の様子、右に前面の
 //! エディタのカーソルの位置と選択の大きさを出す。
 
 use std::ops::Range;
@@ -37,7 +37,7 @@ struct ObservedEditor {
     _changes: Subscription,
 }
 
-/// ダウンロードの進み具合を出す言語サーバーと、その見張り。
+/// ダウンロードと準備の様子を出す言語サーバーと、その見張り。
 struct ObservedServers {
     servers: Entity<LanguageServers>,
     _changes: Subscription,
@@ -61,7 +61,7 @@ impl StatusBar {
         this
     }
 
-    /// ダウンロードの進み具合を出す言語サーバーを替える。制限モードでは `None`。
+    /// ダウンロードと準備の様子を出す言語サーバーを替える。制限モードでは `None`。
     pub fn set_language_servers(
         &mut self,
         servers: Option<Entity<LanguageServers>>,
@@ -131,8 +131,16 @@ impl Render for StatusBar {
             }),
         );
         if let Some(language) = &self.language_servers {
-            for (ix, download) in language.servers.read(cx).downloads().iter().enumerate() {
+            let servers = language.servers.read(cx);
+            for (ix, download) in servers.downloads().iter().enumerate() {
                 bar = bar.left(item(("download", ix), download_label(download)));
+            }
+            let preparing = servers.preparing();
+            if !preparing.is_empty() {
+                bar = bar.left(item(
+                    "preparing-servers",
+                    format!("言語サーバーを準備中（{}）", preparing.join("、")),
+                ));
             }
         }
         if let Some(editor) = &self.editor {

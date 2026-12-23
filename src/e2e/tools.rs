@@ -1,12 +1,19 @@
 //! ターミナル・言語サーバー・通知を、プロジェクトのウィンドウから使う流れ。
 
-use gpui_kit::component::WindowExt as _;
-use gpui_kit::component::input::AnyInputState;
-use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{ElementId, TestAppContext};
+use std::ops::Range;
 
-use super::{Dir, open_trusted, start, wait_for, wait_for_watcher};
-use crate::lsp::tests::{logged, project as typescript_project};
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::input::{AnyInputState, EditorState};
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{
+    App, ElementId, Entity, InputEvent as _, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
+    TestAppContext, VisualTestContext, Window,
+};
+
+use lsp_types::{Hover, HoverContents, MarkedString};
+
+use super::{Dir, Win, open_trusted, start, wait_for, wait_for_watcher};
+use crate::lsp::tests::{hold, logged, project as typescript_project};
 
 #[gpui_kit::test]
 fn a_file_created_from_the_terminal_appears_in_the_tree_and_exit_closes_the_panel(
@@ -61,6 +68,111 @@ fn opening_a_typescript_file_in_a_project_shows_the_server_diagnostics(cx: &mut 
         opened[0]["params"]["textDocument"]["languageId"],
         "typescript"
     );
+}
+
+#[gpui_kit::test]
+fn going_to_a_definition_while_the_server_starts_jumps_when_it_is_ready(cx: &mut TestAppContext) {
+    let project = typescript_project("7.1.2");
+    std::fs::write(hold(&project.log), "").unwrap();
+    let data = Dir::empty();
+    start(cx, &data.path);
+    let window = open_trusted(cx, &project.root);
+    window.click(cx, &project.root.join("src").display().to_string());
+    window.click(cx, &project.file.display().to_string());
+    window.wait_editor(cx, "let a = 1;\n");
+    window.wait_label(
+        cx,
+        "preparing-servers",
+        "言語サーバーを準備中（TypeScript）",
+    );
+
+    // 偽のサーバーは、1 行目の定義を先頭の 3 文字と答える。
+    secondary_click(cx, window, 4..5);
+    window.wait_label(cx, "cursor-position", "1 行、5 列");
+    assert!(!window.has(cx, "selection-size"));
+
+    std::fs::remove_file(hold(&project.log)).unwrap();
+    window.wait_label(cx, "selection-size", "3 文字、1 行を選択");
+    window.wait_gone(cx, "preparing-servers");
+}
+
+/// フォーカスのあるエディタの `range` の文字を、⌘（macOS 以外は Ctrl）を押しながらクリックする。
+fn secondary_click(cx: &mut TestAppContext, window: Win, range: Range<usize>) {
+    let modifiers = cx.update(|cx| Modifiers::secondary_key(cx));
+    VisualTestContext::from_window(window.0, cx).simulate_modifiers_change(modifiers);
+    cx.run_until_parked();
+    window.frame(cx, |window, cx| {
+        let position = focused_editor(window, cx)
+            .read(cx)
+            .range_to_bounds(&range)
+            .unwrap()
+            .center();
+        let press = MouseDownEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        };
+        window.dispatch_event(press.to_platform_input(), cx);
+        let release = MouseUpEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers,
+            click_count: 1,
+        };
+        window.dispatch_event(release.to_platform_input(), cx);
+    });
+    VisualTestContext::from_window(window.0, cx).simulate_modifiers_change(Modifiers::default());
+    cx.run_until_parked();
+}
+
+fn focused_editor(window: &mut Window, cx: &mut App) -> Entity<EditorState> {
+    match window.focused_input(cx) {
+        Some(AnyInputState::Editor(editor)) => editor,
+        _ => panic!("エディタにフォーカスがない"),
+    }
+}
+
+#[gpui_kit::test]
+fn a_definition_click_reaches_the_word_under_the_hover_card_of_the_next_line(
+    cx: &mut TestAppContext,
+) {
+    let project = typescript_project("7.1.2");
+    let text = "let a = 1;\nlet b = 2;\n";
+    std::fs::write(&project.file, text).unwrap();
+    let data = Dir::empty();
+    start(cx, &data.path);
+    let window = open_trusted(cx, &project.root);
+    window.click(cx, &project.root.join("src").display().to_string());
+    window.click(cx, &project.file.display().to_string());
+    window.wait_editor(cx, text);
+    window.wait_gone(cx, "preparing-servers");
+
+    // 2 行目の `b` のカードは上に出て、1 行目の `a` を覆う。
+    window.frame(cx, |window, cx| {
+        focused_editor(window, cx).update(cx, |editor, cx| {
+            let hover = Hover {
+                contents: HoverContents::Scalar(MarkedString::String("number".into())),
+                range: None,
+            };
+            editor.present_hover(15..16, hover, cx);
+        });
+    });
+    window.wait(cx, "hover-popover-content");
+    window.frame(cx, |window, cx| {
+        let word = focused_editor(window, cx)
+            .read(cx)
+            .range_to_bounds(&(4..5))
+            .unwrap();
+        let card = window.find("hover-popover-content").bounds();
+        assert!(card.contains(&word.center()), "{card:?} {word:?}");
+    });
+
+    secondary_click(cx, window, 4..5);
+
+    window.wait_label(cx, "selection-size", "3 文字、1 行を選択");
+    window.wait_gone(cx, "hover-popover-content");
 }
 
 #[gpui_kit::test]

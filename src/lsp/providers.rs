@@ -6,14 +6,13 @@
 use std::cell::RefCell;
 use std::ops::Range as ByteRange;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use futures::FutureExt as _;
-use futures::future::{BoxFuture, Shared};
-use gpui_kit::component::input::{
-    CompletionProvider, DefinitionProvider, HoverProvider, Rope, RopeExt as _,
-};
+use futures::future::{BoxFuture, Shared, ready};
+use gpui_kit::component::input::{CompletionProvider, HoverProvider, Rope, RopeExt as _};
 use gpui_kit::{App, AppContext as _, Task, Window};
 use lsp_types::request::{Completion, GotoDefinition, HoverRequest};
 use lsp_types::{
@@ -45,7 +44,7 @@ pub struct DocumentProvider {
 /// 変わったときに、古い答えを使い続けないよう短くする。
 const DEFINITION_LIFETIME: Duration = Duration::from_secs(5);
 
-type Definition = Shared<BoxFuture<'static, Result<Vec<LocationLink>, String>>>;
+pub type Definition = Shared<BoxFuture<'static, Result<Vec<LocationLink>, Arc<anyhow::Error>>>>;
 
 /// 単語について尋ねた定義。応答を待っている間も、届いた後も使い回す。
 struct AskedDefinition {
@@ -120,6 +119,30 @@ impl DocumentProvider {
                 .any(|trigger| typed.ends_with(trigger.as_str()))
     }
 
+    /// `offset` の定義。エディタは、⌘ を押したままマウスが動くたびに尋ね、クリックでも尋ねる。
+    /// 同じ単語の中では 1 つの問い合わせを分け合い、クリックしたときに答えが届いているようにする。
+    pub fn definition(&self, text: &Rope, offset: usize) -> Definition {
+        if self.names_only && !has_name(text, offset) {
+            return ready(Ok(Vec::new())).boxed().shared();
+        }
+        let word = text.word_range(offset).unwrap_or(offset..offset);
+        let notified = self.server.notified();
+        let mut asked = self.definition.borrow_mut();
+        if let Some(asked) = asked.as_ref()
+            && asked.answers(&word, notified)
+        {
+            return asked.links.clone();
+        }
+        let links = self.ask_definition(text, offset);
+        *asked = Some(AskedDefinition {
+            word,
+            notified,
+            asked_at: Instant::now(),
+            links: links.clone(),
+        });
+        links
+    }
+
     /// `offset` の定義をサーバーに尋ねる。
     fn ask_definition(&self, text: &Rope, offset: usize) -> Definition {
         let request = self
@@ -133,7 +156,7 @@ impl DocumentProvider {
         let encoding = self.encoding;
         let uri = self.uri.clone();
         async move {
-            let links = match request.await.map_err(|error| format!("{error:#}"))? {
+            let links = match request.await.map_err(Arc::new)? {
                 None => Vec::new(),
                 Some(GotoDefinitionResponse::Scalar(location)) => vec![location_link(location)],
                 Some(GotoDefinitionResponse::Array(locations)) => {
@@ -271,39 +294,6 @@ fn link_to_editor(
         link.target_selection_range = to_editor_range(text, link.target_selection_range, encoding);
     }
     link
-}
-
-impl DefinitionProvider for DocumentProvider {
-    /// エディタは、⌘ を押したままマウスが動くたびに尋ね、クリックでも尋ねる。同じ単語の
-    /// 中では 1 つの問い合わせを分け合い、クリックしたときに答えが届いているようにする。
-    fn definitions(
-        &self,
-        text: &Rope,
-        offset: usize,
-        _: &mut Window,
-        cx: &mut App,
-    ) -> Task<Result<Vec<LocationLink>>> {
-        if self.names_only && !has_name(text, offset) {
-            return Task::ready(Ok(Vec::new()));
-        }
-        let word = text.word_range(offset).unwrap_or(offset..offset);
-        let notified = self.server.notified();
-        let mut asked = self.definition.borrow_mut();
-        let links = match asked.as_ref() {
-            Some(asked) if asked.answers(&word, notified) => asked.links.clone(),
-            _ => {
-                let links = self.ask_definition(text, offset);
-                *asked = Some(AskedDefinition {
-                    word,
-                    notified,
-                    asked_at: Instant::now(),
-                    links: links.clone(),
-                });
-                links
-            }
-        };
-        cx.background_spawn(async move { links.await.map_err(|error| anyhow!(error)) })
-    }
 }
 
 /// `offset` に PHP の名前があるか。名前の前に付く `$` と `\` の上も含める。

@@ -5,6 +5,7 @@
 
 mod client;
 mod combined;
+mod definitions;
 mod download;
 mod laravel;
 #[cfg(test)]
@@ -22,9 +23,11 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use futures::StreamExt as _;
-use futures::channel::mpsc as async_mpsc;
+use futures::channel::{mpsc as async_mpsc, oneshot};
 use gpui_kit::component::input::{EditorState, InputEditsEvent, Rope};
-use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, Subscription, Task, Window};
+use gpui_kit::{
+    App, AppContext as _, Context, Entity, EntityId, EventEmitter, Subscription, Task, Window,
+};
 use lsp_types::notification::{
     DidChangeTextDocument, DidChangeWatchedFiles, DidCloseTextDocument, DidOpenTextDocument,
     DidSaveTextDocument, Initialized, Notification as _, Progress, PublishDiagnostics,
@@ -45,7 +48,7 @@ use lsp_types::{
     WorkDoneProgressParams, WorkspaceFolder,
 };
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::editor_scroll::center_cursor;
 use crate::file_watcher::FileChanges;
@@ -53,6 +56,7 @@ use crate::languages;
 use crate::notifications::Notice;
 use client::{LanguageServer, ServerMessage};
 use combined::CombinedProvider;
+use definitions::DefinitionSource;
 pub use download::{Package, Progress as DownloadProgress};
 pub use position::{Encoding, to_editor as to_editor_position};
 use providers::DocumentProvider;
@@ -113,6 +117,8 @@ pub struct LanguageServers {
     documents: Vec<Document>,
     /// 診断の問い合わせ。次の問い合わせを決めたら、前のものは捨てる。
     pulls: HashMap<ServerKind, Task<()>>,
+    /// 準備が進むのを待っている、定義の問い合わせ。捨てると知らせになる。
+    waiting: Vec<oneshot::Sender<()>>,
 }
 
 /// 編集が止まってから、診断を問い合わせるまでの時間。
@@ -121,6 +127,9 @@ const PULL_DELAY: Duration = Duration::from_millis(300);
 /// Phpactor が索引を作り始めたときの、進み具合の題。
 const INDEXING: &str = "Indexing workspace";
 
+/// rust-analyzer が、プロジェクトを読み込み終えたか（`quiescent`）などを知らせる拡張。
+const SERVER_STATUS: &str = "experimental/serverStatus";
+
 /// Phpactor の、クラスや関数が見つからないという診断。
 const UNRESOLVED_NAME: &str = "worse.unresolved_name";
 
@@ -128,6 +137,9 @@ const UNRESOLVED_NAME: &str = "worse.unresolved_name";
 const RESTART_DELAY: Duration = Duration::from_secs(1);
 
 enum Server {
+    /// 許可を受けて、ダウンロードしている。終わったら起動する。
+    Downloading,
+    /// 探している・起動して初期化している。
     Starting,
     /// `Package` をダウンロードしてよいかを尋ねている。断られたら、プロジェクトを開き直す
     /// までこのまま。
@@ -146,6 +158,8 @@ struct Running {
     trigger_characters: Vec<String>,
     /// Phpactor がプロジェクトの索引を作っている間の、進み具合の知らせの印。
     indexing: Option<ProgressToken>,
+    /// rust-analyzer がプロジェクトを読み込んでいる（`SERVER_STATUS`）。
+    loading: bool,
     _messages: Task<()>,
 }
 
@@ -168,6 +182,17 @@ struct ServerView {
     provider: Option<Rc<DocumentProvider>>,
     /// このサーバーの診断。位置はエディタの単位。
     diagnostics: Vec<Diagnostic>,
+}
+
+impl Server {
+    /// 使えるようになるのを待てば、いまはない答えが得られるかもしれない。
+    fn is_preparing(&self) -> bool {
+        match self {
+            Self::Downloading | Self::Starting => true,
+            Self::Running(running) => running.loading || running.indexing.is_some(),
+            Self::Offered(_) | Self::Unavailable => false,
+        }
+    }
 }
 
 impl Document {
@@ -296,6 +321,7 @@ impl LanguageServers {
             downloads: Vec::new(),
             documents: Vec::new(),
             pulls: HashMap::new(),
+            waiting: Vec::new(),
         }
     }
 
@@ -387,7 +413,8 @@ impl LanguageServers {
             match self.servers.get(kind) {
                 None => missing.push(*kind),
                 Some(Server::Running(_)) => self.open_on_server(ix, *kind, cx),
-                Some(Server::Starting | Server::Offered(_) | Server::Unavailable) => {}
+                Some(Server::Downloading | Server::Starting) => self.connect_editor(ix, cx),
+                Some(Server::Offered(_) | Server::Unavailable) => {}
             }
         }
         // Laravel のアプリでは Phpactor も使うので、Blade を先に開いても一緒に起動する
@@ -475,6 +502,7 @@ impl LanguageServers {
             });
         }
         self.servers.clear();
+        self.readiness_changed(cx);
     }
 
     /// `kinds` のサーバーを探して起動する。プロジェクトや `PATH` になく、ダウンロードした
@@ -483,6 +511,7 @@ impl LanguageServers {
         for kind in &kinds {
             self.servers.insert(*kind, Server::Starting);
         }
+        self.accept_definitions(&kinds, cx);
         let root = self.root.clone();
         let search_path = self.search_path.clone();
         let servers_dir = self.servers_dir.clone();
@@ -550,6 +579,8 @@ impl LanguageServers {
                 .values()
                 .any(|server| matches!(server, Server::Offered(offered) if *offered == package));
             self.servers.insert(kind, Server::Offered(package));
+            self.disconnect(kind, cx);
+            self.readiness_changed(cx);
             if !asked {
                 items.push(DownloadItem {
                     package,
@@ -623,8 +654,9 @@ impl LanguageServers {
             return;
         }
         for kind in &kinds {
-            self.servers.insert(*kind, Server::Starting);
+            self.servers.insert(*kind, Server::Downloading);
         }
+        self.accept_definitions(&kinds, cx);
         let search_path = self.search_path.clone();
         let root = self.root.clone();
         let laravel_app = self.laravel_app.clone();
@@ -664,6 +696,8 @@ impl LanguageServers {
                     Ok(launches) => {
                         this.announce_laravel |= package == Package::LaravelLsp;
                         for (kind, launch) in launches {
+                            this.servers.insert(kind, Server::Starting);
+                            this.readiness_changed(cx);
                             this.run(kind, launch, cx);
                         }
                     }
@@ -745,6 +779,7 @@ impl LanguageServers {
                 for ix in 0..this.documents.len() {
                     this.open_on_server(ix, kind, cx);
                 }
+                this.readiness_changed(cx);
                 if kind == ServerKind::Laravel && std::mem::take(&mut this.announce_laravel) {
                     cx.emit(
                         Notice::info(
@@ -804,6 +839,7 @@ impl LanguageServers {
         else {
             // 見せているファイルがなければ、次に開いたときに起動する。
             self.servers.remove(&kind);
+            self.readiness_changed(cx);
             return;
         };
         self.disconnect(kind, cx);
@@ -819,14 +855,15 @@ impl LanguageServers {
             view.diagnostics.clear();
             if view.provider.take().is_some() {
                 self.documents[ix].show_diagnostics(cx);
-                self.connect_editor(ix, cx);
             }
+            self.connect_editor(ix, cx);
         }
     }
 
     fn unavailable(&mut self, kind: ServerKind, message: Option<String>, cx: &mut Context<Self>) {
         self.servers.insert(kind, Server::Unavailable);
         self.disconnect(kind, cx);
+        self.readiness_changed(cx);
         if let Some(message) = message {
             cx.emit(Notice::warning(message).title(format!("{} を使えません", kind.name())));
         }
@@ -876,14 +913,24 @@ impl LanguageServers {
             .iter()
             .filter_map(|view| view.provider.clone())
             .collect();
-        if providers.is_empty() {
+        let preparing = document.views.iter().any(|view| {
+            self.servers
+                .get(&view.kind)
+                .is_some_and(Server::is_preparing)
+        });
+        if providers.is_empty() && !preparing {
             document.editor.update(cx, |editor, cx| {
                 clear_language_features(editor);
                 cx.notify();
             });
             return;
         }
+        let answers = !providers.is_empty();
         let provider = Rc::new(CombinedProvider::new(providers));
+        let definitions = DefinitionSource {
+            servers: cx.weak_entity(),
+            editor: document.editor.downgrade(),
+        };
         let open_location = {
             let this = cx.entity().downgrade();
             let own_uri = document.uri.clone();
@@ -917,9 +964,10 @@ impl LanguageServers {
         };
         document.editor.update(cx, |editor, cx| {
             let lsp = editor.lsp_mut();
-            lsp.completion_provider = Some(provider.clone());
-            lsp.hover_provider = Some(provider.clone());
-            lsp.definition_provider = Some(provider);
+            // 準備ができるまで待つのは定義だけなので、ほかの受け口は、答えるサーバーがあれば付ける。
+            lsp.completion_provider = answers.then(|| provider.clone() as _);
+            lsp.hover_provider = answers.then_some(provider as _);
+            lsp.definition_provider = Some(Rc::new(definitions));
             lsp.show_document = Some(open_location);
             cx.notify();
         });
@@ -983,6 +1031,7 @@ impl LanguageServers {
                         self.track_indexing(kind, params, cx);
                     }
                 }
+                SERVER_STATUS => self.track_loading(kind, &params, cx),
                 client::DIAGNOSTIC_REFRESH => self.pull_diagnostics(kind, cx),
                 _ => {}
             },
@@ -1002,7 +1051,7 @@ impl LanguageServers {
 
     /// Phpactor の索引の作成を追う。終わったら、開いているファイルを調べ直させる
     /// （Phpactor は、編集されるまで調べ直さない）。
-    fn track_indexing(&mut self, kind: ServerKind, params: ProgressParams, cx: &App) {
+    fn track_indexing(&mut self, kind: ServerKind, params: ProgressParams, cx: &mut Context<Self>) {
         let Some(Server::Running(running)) = self.servers.get_mut(&kind) else {
             return;
         };
@@ -1012,13 +1061,87 @@ impl LanguageServers {
                 if kind == ServerKind::Php && begin.title == INDEXING =>
             {
                 running.indexing = Some(params.token);
+                self.readiness_changed(cx);
             }
             WorkDoneProgress::End(_) if running.indexing.as_ref() == Some(&params.token) => {
                 running.indexing = None;
                 self.resend_documents(kind, cx);
+                self.readiness_changed(cx);
             }
             _ => {}
         }
+    }
+
+    /// rust-analyzer がプロジェクトを読み込んでいるかを覚える。
+    fn track_loading(&mut self, kind: ServerKind, status: &Value, cx: &mut Context<Self>) {
+        let (Some(Server::Running(running)), Some(quiescent)) =
+            (self.servers.get_mut(&kind), status["quiescent"].as_bool())
+        else {
+            return;
+        };
+        if running.loading == quiescent {
+            running.loading = !quiescent;
+            self.readiness_changed(cx);
+        }
+    }
+
+    /// 準備をしている最中のサーバーの名前。ダウンロードしているものは [`Self::downloads`] に
+    /// あるので含めない。変わるたびに `notify` する。
+    pub fn preparing(&self) -> Vec<&'static str> {
+        let mut names: Vec<_> = self
+            .servers
+            .iter()
+            .filter(|(_, server)| server.is_preparing() && !matches!(server, Server::Downloading))
+            .map(|(kind, _)| kind.name())
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// サーバーの準備の状態が変わった。待っている問い合わせに、尋ね直させる。
+    fn readiness_changed(&mut self, cx: &mut Context<Self>) {
+        self.waiting.clear();
+        cx.notify();
+    }
+
+    /// 準備を始めた `kinds` のサーバーに見せるファイルで、定義へ移動を受け付けて待たせる。
+    fn accept_definitions(&mut self, kinds: &[ServerKind], cx: &mut Context<Self>) {
+        for (ix, document) in self.documents.iter().enumerate() {
+            if document.views.iter().any(|view| kinds.contains(&view.kind)) {
+                self.connect_editor(ix, cx);
+            }
+        }
+        self.readiness_changed(cx);
+    }
+
+    /// `editor` のファイルの `offset` の定義を、いま使えるサーバーに尋ねる。見せていない
+    /// ファイルなら `None`。
+    fn ask_definition(
+        &mut self,
+        editor: EntityId,
+        text: &Rope,
+        offset: usize,
+    ) -> Option<definitions::Asked> {
+        let views = &self
+            .documents
+            .iter()
+            .find(|document| document.editor.entity_id() == editor)?
+            .views;
+        let changed = views
+            .iter()
+            .any(|view| {
+                self.servers
+                    .get(&view.kind)
+                    .is_some_and(Server::is_preparing)
+            })
+            .then(|| {
+                let (sender, receiver) = oneshot::channel();
+                self.waiting.retain(|waiting| !waiting.is_canceled());
+                self.waiting.push(sender);
+                receiver
+            });
+        let providers = views.iter().filter_map(|view| view.provider.clone());
+        Some(definitions::Asked::new(providers, text, offset, changed))
     }
 
     /// 開いているファイルの全体を `kind` のサーバーに送り直し、診断を調べ直させる。
@@ -1167,6 +1290,7 @@ fn running(
             .and_then(|completion| completion.trigger_characters.clone())
             .unwrap_or_default(),
         indexing: None,
+        loading: false,
         _messages: receive,
     }
 }
@@ -1240,6 +1364,7 @@ fn initialize_params(root: &Path, initialization_options: Value) -> InitializePa
                 publish_diagnostics: Some(PublishDiagnosticsClientCapabilities::default()),
                 ..Default::default()
             }),
+            experimental: Some(json!({"serverStatusNotification": true})),
             ..Default::default()
         },
         ..Default::default()
@@ -1320,7 +1445,11 @@ pub(crate) mod tests {
     /// - `send`: メソッドごとの、送るメッセージの一覧の並び。そのメソッドを n 回目に受けたら
     ///   n 番目の一覧を順に送る。`publishDiagnostics` の `uri` には、受けたメッセージの
     ///   ファイルを入れる
+    /// - `answers`: メソッドごとの答えの並び。n 回目には n 番目を答え、尽きたら `results` などに従う。
+    ///   `{"error": …}` なら、エラーとして答える
     /// - `exitOn`: このメソッドを受けたら終了する
+    ///
+    /// どのスクリプトも、[`hold`] のファイルがある間は起動を待つ。
     #[test]
     fn fake_language_server() {
         if std::env::var_os(FAKE_ENV).is_none() {
@@ -1371,8 +1500,10 @@ pub(crate) mod tests {
                 });
                 transport::write_message(&mut stdout, notification.to_string().as_bytes()).unwrap();
             }
+            let mut in_turn = None;
             if let Some(method) = method {
                 let count = received.entry(method.to_owned()).or_default();
+                in_turn = config["answers"][method].get(*count).cloned();
                 for send in config["send"][method][*count]
                     .as_array()
                     .into_iter()
@@ -1395,15 +1526,26 @@ pub(crate) mod tests {
                     .map(|capabilities| json!({"capabilities": capabilities})),
                 _ => config["results"].get(method).cloned(),
             });
-            let Some(result) = configured.or_else(|| default_answer(method?, &message)) else {
+            let Some(result) = in_turn
+                .or(configured)
+                .or_else(|| default_answer(method?, &message))
+            else {
                 continue;
             };
             // 要求（`id` のあるもの）にだけ答える。
             if let Some(id) = message.get("id") {
-                let reply = json!({"jsonrpc": "2.0", "id": id, "result": result});
+                let reply = match result.get("error") {
+                    Some(error) => json!({"jsonrpc": "2.0", "id": id, "error": error}),
+                    None => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+                };
                 transport::write_message(&mut stdout, reply.to_string().as_bytes()).unwrap();
             }
         }
+    }
+
+    /// 置いておくと、`log` のサーバーの起動を止めるファイル。
+    pub(crate) fn hold(log: &Path) -> PathBuf {
+        log.with_extension("hold")
     }
 
     pub(crate) struct Project {
@@ -1443,8 +1585,10 @@ pub(crate) mod tests {
         fs::write(
             &tsc,
             format!(
-                "#!/bin/sh\nexport {FAKE_ENV}=1\nexport {LOG_ENV}='{}'\n\
+                "#!/bin/sh\nwhile [ -e '{}' ]; do sleep 0.02; done\n\
+                 export {FAKE_ENV}=1\nexport {LOG_ENV}='{}'\n\
                  exec '{}' --exact lsp::tests::fake_language_server --nocapture -q\n",
+                hold(&log).display(),
                 log.display(),
                 std::env::current_exe().unwrap().display()
             ),
