@@ -1527,7 +1527,7 @@ pub(crate) mod tests {
     const CONFIG_ENV: &str = "TASO_FAKE_LSP_CONFIG";
 
     /// 偽のサーバーがログに残すメソッド。
-    const RECORDED: [&str; 14] = [
+    const RECORDED: [&str; 15] = [
         "initialize",
         "textDocument/didOpen",
         "textDocument/didChange",
@@ -1538,6 +1538,7 @@ pub(crate) mod tests {
         "textDocument/definition",
         "textDocument/diagnostic",
         "textDocument/rename",
+        "textDocument/formatting",
         "workspace/willRenameFiles",
         "workspace/executeCommand",
         "workspace/didChangeWatchedFiles",

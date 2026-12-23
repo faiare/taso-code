@@ -61,22 +61,25 @@ fn subsequence(query: &[char], text: &str) -> Option<i32> {
     if whole.is_some() {
         return whole;
     }
-    let mut score = 0;
-    let mut at = 0;
-    for wanted in query {
-        let rest = &lowered[at..];
-        let next = rest.iter().position(|ch| ch == wanted)?;
-        at += next;
-        score += if next == 0 && at > 0 {
-            8
-        } else if starts_word(&chars, at) {
-            6
-        } else {
-            0
-        };
-        at += 1;
+    // 飛び飛びに含むなら、最も点の高い合い方を選ぶ（`et` は `editor_tabs` の 2 つの語の始まり）。
+    // `ending[ix]` は、そこまでの文字を `ix` で合わせ終えたときの点。
+    let mut ending: Vec<Option<i32>> = Vec::new();
+    for (nth, wanted) in query.iter().enumerate() {
+        let mut before = (nth == 0).then_some(0);
+        let mut next = vec![None; chars.len()];
+        for ix in 0..chars.len() {
+            let adjacent = ix.checked_sub(1).and_then(|ix| *ending.get(ix)?);
+            before = before.max(adjacent);
+            if lowered[ix] == *wanted {
+                let word = if starts_word(&chars, ix) { 6 } else { 0 };
+                next[ix] = before
+                    .map(|score| score + word)
+                    .max(adjacent.map(|score| score + 8));
+            }
+        }
+        ending = next;
     }
-    Some(score)
+    ending.into_iter().max().flatten()
 }
 
 /// `ix` の文字が、区切りの後か、`fooBar` の `B` のような語の始まりか。

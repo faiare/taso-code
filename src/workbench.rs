@@ -191,8 +191,7 @@ impl Workbench {
             Self::show_notices(&editor, window, cx),
             Self::show_notices(&terminal, window, cx),
         );
-        // 割り当てのあるキーも含めて、Shift の間に押したキーを知る。
-        let keystrokes = cx.observe_keystrokes(|this, _, _, _| this.double_shift.interrupt());
+        let keystrokes = Self::watch_keystrokes(cx);
         let session = CurrentSession::new(&editor, &file_tree, cx);
         Self::save_before_closing(window, cx);
         Self {
@@ -233,6 +232,16 @@ impl Workbench {
                 keystrokes,
             ],
         }
+    }
+
+    /// 割り当てのあるキーも含めて、Shift の間に押したキーを知る。GPUI は、Shift だけを押して
+    /// 離したときも `shift` のキーとして知らせるので、それは数えない。
+    fn watch_keystrokes(cx: &mut Context<Self>) -> Subscription {
+        cx.observe_keystrokes(|this, event, _, _| {
+            if event.keystroke.key != "shift" {
+                this.double_shift.interrupt();
+            }
+        })
     }
 
     /// ウィンドウの閉じるボタンで、未保存の変更があれば、保存してから閉じる。
