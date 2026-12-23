@@ -789,13 +789,31 @@ mod tests {
                 let phar = installed.join(artifact.marker);
                 let launcher = crate::lsp::phpactor_stubs::write_launcher(&phar).unwrap();
                 let output = Command::new("php")
-                    .arg(launcher)
+                    .arg(&launcher)
                     .arg("--version")
                     .output()
                     .unwrap();
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 assert!(output.status.success(), "{stderr}");
                 assert!(!stderr.contains("Taso Code"), "{stderr}");
+                // クロージャの中を尋ねた後も、外の変数から呼ぶメソッドの定義に答えるか。
+                let project = tempfile::tempdir().unwrap();
+                fs::write(
+                    project.path().join("check.php"),
+                    include_str!("stubs/phpactor_closure_check.php"),
+                )
+                .unwrap();
+                let output = Command::new("php")
+                    .arg(project.path().join("check.php"))
+                    .arg(&launcher)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
             }
         }
     }

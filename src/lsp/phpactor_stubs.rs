@@ -5,8 +5,8 @@
 //!   書いたファイルを索引に入れる。
 //! - モデルから呼ぶ Builder のメソッド（`Question::find()`）。Model に注釈を足す。
 //!
-//! 組み込んでいる版の Phpactor は、注釈の指すクラスを何度も解析し直すので、それを直して
-//! 起動するスクリプト（[`write_launcher`]）も用意する。
+//! 組み込んでいる版の Phpactor の不具合を直して起動するスクリプト（[`write_launcher`]）も
+//! 用意する（こちらは Laravel でなくても使う）。
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;

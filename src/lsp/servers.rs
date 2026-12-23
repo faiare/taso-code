@@ -87,6 +87,14 @@ impl ServerKind {
             _ => Encoding::Utf16,
         }
     }
+
+    /// 定義を、名前のある位置でだけ尋ねるか。
+    ///
+    /// Phpactor は、コメントや空白の位置を尋ねられるとファイル全体を調べ、大きなファイルでは
+    /// 数秒かかる。取りやめても途中で止まらず、後の要求を待たせる。
+    pub fn defines_names_only(self) -> bool {
+        self == Self::Php
+    }
 }
 
 /// LSP の `languageId`。

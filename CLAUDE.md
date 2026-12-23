@@ -108,7 +108,10 @@ cargo fmt                   # 整形
     - 索引の除外（`phpactor_config`）を変えるときは、索引の置き場所の名前も変える（作成済みの索引からは消えない）。
     - Laravel が実行時に作る別名（`use DB;`）と、モデルから呼ぶ Builder のメソッドは、`lsp/phpactor_stubs.rs` がプロジェクトごとに書くスタブで補う。別名は索引に入れ（`indexer.stub_paths`）、本物のあるクラスへの注釈は索引に入れずに足す（`worse_reflection.additive_stubs`。索引に入れると、本物の代わりに定義として答える）。
     - スタブの場所は `XDG_CONFIG_HOME` の設定ファイルで渡し、利用者の設定を引き継ぐ。`indexer.stub_paths` を `--config-extra` で渡すと、Phpactor が足す PHP 標準のスタブが消える。
-    - スタブを読ませるときは、phar を直接でなく `launcher.php`（`stubs/phpactor_launcher.php`）を通して起動する。組み込んでいる版は、スタブの `@mixin` の先を何度も解析し直し、ホバーに 10 秒以上かかって定義へ移動も待たせるので、上流の修正（phpactor#3091）を当てる。その修正が入った版に上げたら、スクリプトごと除く。
+    - phar を直接でなく `launcher.php`（`stubs/phpactor_launcher.php`）を通して起動し、組み込んでいる版の不具合を 2 つ直す。版を上げるときは、上流で直ったものを除き、両方が要らなくなったらスクリプトごと除く。
+      - スタブの `@mixin` の先を何度も解析し直し、ホバーに 10 秒以上かかって定義へ移動も待たせる（phpactor#3091 で修正済み）。
+      - クロージャの中を尋ねると、その変数だけの解析結果をメソッド全体に使い回し、ファイルが変わるまで定義やホバーに答えなくなる（`FrameResolver`。上流は未修正）。
+    - 定義は、名前のない位置（コメントの記号・空白など）では尋ねない（`ServerKind::defines_names_only`。ファイル全体を調べて数秒かかり、取りやめても止まらずに後の要求を待たせる）。
     - 索引を作っている間は「見つからない」という診断を出さず、終わったら調べ直させる（`track_indexing`）。
   - Laravel のアプリ（`artisan` があり、`composer.json` が `laravel/framework` を求める最も近いディレクトリ。`lsp/laravel.rs`）では、Phpactor と並べて Laravel LSP を使う。1 つのウィンドウで扱うのは、最初に見つけたアプリだけ。Blade は Laravel LSP にだけ見せる（Phpactor は構文を知らない）。
     - アプリを起動して情報を集めるので、信頼が前提（DB にも接続しうる）。アプリが起動できないと、実在する設定やビューにも警告を出す。
