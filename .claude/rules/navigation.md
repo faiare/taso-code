@@ -1,0 +1,27 @@
+---
+paths:
+  - "src/lsp.rs"
+  - "src/lsp/definitions.rs"
+  - "src/lsp/providers.rs"
+  - "src/editor_tabs.rs"
+  - "src/editor_tabs/history.rs"
+  - "src/editor_scroll.rs"
+  - "src/workbench.rs"
+---
+
+# 定義へ移動・戻る・進む
+
+## 定義へ移動
+
+- 定義へ移動した先の行は、中央に寄せる（`editor_scroll::center_cursor`。部品は、ぎりぎり見えるところまでしかスクロールしない）。同じファイルの中の移動は `lsp.rs` が、ほかのファイルへの移動は `EditorTabs::open_at` が行うので、両方から呼ぶ。
+- 定義へ移動は、⌘ クリックも `editor_tabs.rs` の `go_to_clicked_definition` でキーと同じアクションに渡す（部品に任せると、マウスを重ねて尋ねた答えが届く前のクリックは捨てられる）。定義の問い合わせは、同じ単語の間は `DocumentProvider` が使い回す。
+  - 語に重ねて出る説明のカードは、近くの行を覆ってクリックを遮る。⌘ を押したら `Workbench` が閉じる（`EditorTabs::close_hover`）。
+  - 準備中のサーバー（`Server::is_preparing`）があれば、空の答えを返さずに待ち、準備が進むたびに尋ね直す（`lsp/definitions.rs`）。読み込み中のサーバーは、実在する定義も「ない」と即座に答えるため。`content modified` のエラーも尋ね直す（rust-analyzer が、読み込み終えた直後に返す）。定義の受け口は、サーバーの起動前からエディタに付ける。
+  - 準備の状態（`servers`・`indexing`・`loading`）を変えたら、必ず `readiness_changed` を呼ぶ（呼ばないと、待っている移動が進まず、ステータスバーの表示も残る）。rust-analyzer の読み込みは、進み具合でなく `experimental/serverStatus` の `quiescent` で知る。
+
+## 戻る・進む
+
+- 戻る・進む（`GoBack`・`GoForward`。⌘[・⌘] と ⌘⌥←・⌘⌥→、タイトルバーのボタン、「移動」メニュー、マウスのサイドボタン）は、定義へ移動した跡（`editor_tabs/history.rs`）を行き来する。タブは閉じず、閉じたタブは開き直す。
+  - ⌘[・⌘] は、エディタの部品が字下げに割り当てているので、`EditorTabs > Input` の文脈にも割り当てて優先する（`EditorTabs` だけでは、より深い部品の割り当てが勝つ）。
+  - 移動は `EditorTabs::jump_to`（ほかのファイル）か `jumped_within`（同じファイル）で記録する。`open_at` は記録しない。
+  - 同じファイルの中の移動も、部品に任せずに `lsp.rs` の `open_location` が行う（部品に任せると、移動する前の位置が分からない）。

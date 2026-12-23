@@ -1,0 +1,30 @@
+---
+paths:
+  - "src/git.rs"
+  - "src/git/**"
+  - "src/git_state.rs"
+  - "src/git_menus.rs"
+  - "src/git_dialogs.rs"
+  - "src/git_log.rs"
+  - "src/git_log/**"
+  - "src/diff_view.rs"
+---
+
+# Git
+
+## 呼び出しと状態
+
+- 出力の解析（`git/refs.rs`・`git/log.rs`）、操作の引数（`git/operation.rs`）、グラフのレーン割り当て（`git/graph.rs`）は純粋な関数として単体テストする。
+- 利用者が入れた名前・リビジョンは `--` の後か、オプションと取り違えない位置に置く。`GIT_TERMINAL_PROMPT=0`・`GIT_EDITOR=true` で、端末の入力やエディタを待って止まらないようにする。
+- プロジェクトごとの状態は `src/git_state.rs` の `GitState`（エンティティ）が持つ。読み込み・操作はこれを通し、操作は同時に 1 つだけ。結果は `Notice` で知らせる。ウィンドウが前面に戻るたびに読み直す。ファイルの変更では、影響する範囲（`Reload`）だけを読み直し、無視しているパスと `.git` の中のオブジェクト・ロックでは読み直さない。
+- コミットしていない変更（`git/status.rs`）はログと一緒に読むほか、これだけを読み直せる（`Reload::Changes`）。
+
+## 新旧の比較
+
+- 新旧の比較は `src/diff_view.rs` の `DiffView`（gpui-component の `Diff` を使う。読むだけ）。`EditorTabs` のタブに、編集中のファイルと並べて出す。何と何を比べるかと `git` の引数は `git/comparison.rs` で決める。
+  - パッチはファイル全体を含めて取り（畳んだ行を開けるように）、`MAX_PATCH_BYTES` を超えたら読むのをやめる。差分の書式に効く利用者の設定（外部の差分ツール・接頭辞など）は、引数で打ち消す。
+  - コミットしていない変更の比較は、`GitState` を読み直すたびに追従する。信頼を取り消したら比較のタブを閉じる。
+
+## メニューとダイアログ
+
+- タイトルバーのメニューと、Git のツールウィンドウ（`src/git_log.rs`）・ファイルツリーの右クリックメニューは `src/git_menus.rs` の項目を共有する。名前の入力と取り消しにくい操作の確認は `src/git_dialogs.rs` のダイアログで行う（名前の入力欄はファイルツリーと共通の `src/name_dialog.rs`）。
