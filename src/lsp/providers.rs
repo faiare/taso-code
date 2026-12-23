@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use futures::FutureExt as _;
-use futures::future::{BoxFuture, Shared};
+use futures::future::{BoxFuture, Shared, ready};
 use gpui_kit::component::input::{CompletionProvider, HoverProvider, Rope, RopeExt as _};
 use gpui_kit::{App, AppContext as _, Task, Window};
 use lsp_types::request::{Completion, GotoDefinition, HoverRequest};
@@ -32,6 +32,10 @@ pub struct DocumentProvider {
     pub encoding: Encoding,
     /// 補完を始める文字（`.` など）。サーバーが決める。
     pub trigger_characters: Vec<String>,
+    /// 定義を、名前のある位置でだけ尋ねる（[`ServerKind::defines_names_only`]）。
+    ///
+    /// [`ServerKind::defines_names_only`]: super::ServerKind::defines_names_only
+    names_only: bool,
     /// 最後に尋ねた定義。
     definition: RefCell<Option<AskedDefinition>>,
 }
@@ -70,12 +74,14 @@ impl DocumentProvider {
         uri: Uri,
         encoding: Encoding,
         trigger_characters: Vec<String>,
+        names_only: bool,
     ) -> Self {
         Self {
             server,
             uri,
             encoding,
             trigger_characters,
+            names_only,
             definition: RefCell::default(),
         }
     }
@@ -116,6 +122,9 @@ impl DocumentProvider {
     /// `offset` の定義。エディタは、⌘ を押したままマウスが動くたびに尋ね、クリックでも尋ねる。
     /// 同じ単語の中では 1 つの問い合わせを分け合い、クリックしたときに答えが届いているようにする。
     pub fn definition(&self, text: &Rope, offset: usize) -> Definition {
+        if self.names_only && !has_name(text, offset) {
+            return ready(Ok(Vec::new())).boxed().shared();
+        }
         let word = text.word_range(offset).unwrap_or(offset..offset);
         let notified = self.server.notified();
         let mut asked = self.definition.borrow_mut();
@@ -287,6 +296,11 @@ fn link_to_editor(
     link
 }
 
+/// `offset` に PHP の名前があるか。名前の前に付く `$` と `\` の上も含める。
+fn has_name(text: &Rope, offset: usize) -> bool {
+    text.word_range(offset).is_some() || matches!(text.char_at(offset), Some('$' | '\\'))
+}
+
 fn location_link(location: lsp_types::Location) -> LocationLink {
     LocationLink {
         origin_selection_range: None,
@@ -303,8 +317,16 @@ mod tests {
         CompletionItem, CompletionTextEdit, LocationLink, Position, Range, TextEdit, Uri,
     };
 
-    use super::{completion_to_editor, link_to_editor};
+    use super::{completion_to_editor, has_name, link_to_editor};
     use crate::lsp::position::Encoding;
+
+    #[test]
+    fn names_are_words_and_the_marks_before_them() {
+        let text = Rope::from("/** */\n$a = \\B::c();\n");
+        let names: Vec<usize> = (0..=text.len()).filter(|&at| has_name(&text, at)).collect();
+        // `$a`・`\B`・`c` と、それぞれの直後。
+        assert_eq!(names, [7, 8, 9, 12, 13, 14, 16, 17]);
+    }
 
     #[test]
     fn completion_ranges_are_converted_to_character_columns() {

@@ -645,6 +645,9 @@ async fn going_to_a_definition_in_the_same_file_centers_its_line(cx: &mut TestAp
     });
     cx.executor().allow_parking();
     cx.update_window(window, |_, window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.set_cursor_position(Position::new(1, 0), window, cx);
+        });
         window.render_frame(cx);
         window.dispatch_action(Box::new(GoToDefinition), cx);
     })
@@ -1085,6 +1088,32 @@ async fn unresolved_names_are_hidden_until_indexing_ends_and_open_files_are_chec
 }
 
 #[gpui_kit::test]
+async fn phpactor_is_not_asked_for_definitions_where_there_is_no_name(cx: &mut TestAppContext) {
+    let fixture = Fixture::laravel(&json!({}), &pushing(&[]));
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    let text = "<?php\n/** */\nroute();\n";
+    let editor = session.open(cx, window, &fixture.root.join("routes/web.php"), text);
+    wait_until(cx, |_| {
+        !opened(&fixture.phpactor_log).is_empty() && !opened(&fixture.laravel_log).is_empty()
+    });
+    let asked = |log: &Path| logged(log, "textDocument/definition").len();
+
+    // Laravel LSP には、どこでも尋ねる。
+    let comment = ask_definition(cx, window, &editor, text.find("**").unwrap());
+    wait_until(cx, |_| asked(&fixture.laravel_log) == 1);
+    let name = ask_definition(cx, window, &editor, text.find("route").unwrap());
+    wait_until(cx, |_| {
+        asked(&fixture.laravel_log) == 2 && asked(&fixture.phpactor_log) > 0
+    });
+    assert_eq!(
+        logged(&fixture.phpactor_log, "textDocument/definition")[0]["params"]["position"],
+        json!({"line": 2, "character": 0})
+    );
+    drop((comment, name));
+}
+
+#[gpui_kit::test]
 async fn only_phpactor_is_given_the_place_of_its_index(cx: &mut TestAppContext) {
     let fixture = Fixture::laravel(&json!({}), &pushing(&[]));
     let window = open_window(cx).await;
@@ -1132,7 +1161,7 @@ async fn only_phpactor_is_given_the_stubs_for_laravel(cx: &mut TestAppContext) {
         aliases.contains("class DB extends \\Illuminate\\Support\\Facades\\DB {}"),
         "{aliases}"
     );
-    // スタブを読ませるときは、キャッシュを足すスクリプトを通す。
+    // 不具合を直すスクリプトを通す。
     let script = PathBuf::from(fs::read_to_string(argument_file(&fixture.phpactor_log)).unwrap());
     assert_eq!(script.file_name().unwrap(), "launcher.php");
     assert!(script.with_file_name("phpactor.phar").is_file());
@@ -1158,7 +1187,8 @@ async fn a_php_project_without_laravel_keeps_the_config_of_the_user(cx: &mut Tes
         std::env::var("XDG_CONFIG_HOME").unwrap_or_default()
     );
     let script = fs::read_to_string(argument_file(&fixture.phpactor_log)).unwrap();
-    assert!(script.ends_with("/phpactor.phar"), "{script}");
+    // Laravel でなくても、不具合を直すスクリプトを通す。
+    assert!(script.ends_with("/launcher.php"), "{script}");
 }
 
 /// `path` の先頭を定義とする答え。

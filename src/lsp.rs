@@ -282,10 +282,16 @@ fn add_laravel_stubs(
         // スタブがなくても、別名などが見つからないだけで使える。
         Err(error) => {
             eprintln!("Laravel のスタブを用意できません: {error}");
-            return;
         }
     }
-    // スタブがあると、そのままの phar ではホバーに 10 秒以上かかり、ほかの要求も待たされる。
+}
+
+/// `kind` が Phpactor なら、不具合を直して動かすスクリプトを通して起動させる。ファイルを
+/// 書くので、バックグラウンドで呼ぶ。
+fn patch_phpactor(kind: ServerKind, launch: &mut servers::Launch) {
+    if kind != ServerKind::Php {
+        return;
+    }
     let Some(phar) = launch.args.first_mut() else {
         return;
     };
@@ -523,6 +529,9 @@ impl LanguageServers {
                                 &search_path,
                                 servers_dir.as_deref(),
                             );
+                            if let Located::Ready(launch) = &mut located {
+                                patch_phpactor(kind, launch);
+                            }
                             if let (Located::Ready(launch), Some(app), Some(servers_dir)) =
                                 (&mut located, &laravel_app, &servers_dir)
                             {
@@ -664,6 +673,7 @@ impl LanguageServers {
                 let launches = installing.into_iter().map(|kind| {
                     let mut launch =
                         servers::installed_launch(kind, package, &dir, runtime.as_deref());
+                    patch_phpactor(kind, &mut launch);
                     if let Some(app) = &laravel_app {
                         add_laravel_stubs(kind, &mut launch, app, &root, &servers_dir);
                     }
@@ -889,6 +899,7 @@ impl LanguageServers {
             uri,
             running.encoding,
             running.trigger_characters.clone(),
+            kind.defines_names_only(),
         )));
         self.connect_editor(ix, cx);
         self.pull_diagnostics(kind, cx);
