@@ -4,13 +4,14 @@ use std::ops::Range;
 
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::input::{AnyInputState, EditorState};
-use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
 use gpui_kit::{
     App, ElementId, Entity, InputEvent as _, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
-    TestAppContext, VisualTestContext, Window,
+    NavigationDirection, TestAppContext, VisualTestContext, Window,
 };
 
 use lsp_types::{Hover, HoverContents, MarkedString};
+use serde_json::json;
 
 use super::{Dir, Win, open_trusted, start, wait_for, wait_for_watcher};
 use crate::lsp::tests::{hold, logged, project as typescript_project};
@@ -94,6 +95,89 @@ fn going_to_a_definition_while_the_server_starts_jumps_when_it_is_ready(cx: &mut
     std::fs::remove_file(hold(&project.log)).unwrap();
     window.wait_label(cx, "selection-size", "3 文字、1 行を選択");
     window.wait_gone(cx, "preparing-servers");
+}
+
+/// 戻るキーと進むキーの組。
+const HISTORY_KEYS: &[(&str, &str)] = if cfg!(target_os = "macos") {
+    &[("cmd-[", "cmd-]"), ("cmd-alt-left", "cmd-alt-right")]
+} else {
+    &[("ctrl-alt-left", "ctrl-alt-right")]
+};
+
+#[gpui_kit::test]
+fn back_and_forward_keys_retrace_a_definition_jump_within_a_file(cx: &mut TestAppContext) {
+    let project = typescript_project("7.1.2");
+    let data = Dir::empty();
+    start(cx, &data.path);
+    let window = open_trusted(cx, &project.root);
+    window.click(cx, &project.root.join("src").display().to_string());
+    window.click(cx, &project.file.display().to_string());
+    window.wait_editor(cx, "let a = 1;\n");
+
+    // 偽のサーバーは、1 行目の定義を先頭の 3 文字と答える。
+    secondary_click(cx, window, 4..5);
+    window.wait_label(cx, "selection-size", "3 文字、1 行を選択");
+
+    for (back, forward) in HISTORY_KEYS {
+        window.press(cx, back);
+        window.wait_label(cx, "cursor-position", "1 行、5 列");
+        window.wait_gone(cx, "selection-size");
+
+        window.press(cx, forward);
+        window.wait_label(cx, "cursor-position", "1 行、4 列");
+    }
+    // エディタの部品の割り当て（字下げ）は動かない。
+    window.wait_editor(cx, "let a = 1;\n");
+}
+
+#[gpui_kit::test]
+fn back_and_forward_buttons_retrace_a_definition_jump_and_keep_the_tab(cx: &mut TestAppContext) {
+    let project = typescript_project("7.1.2");
+    let target = project.root.join("src/target.ts");
+    let target_text = "// target\nlet b = 2;\n";
+    std::fs::write(&target, target_text).unwrap();
+    project.configure(&json!({"results": {"textDocument/definition": {
+        "uri": format!("file://{}", target.display()),
+        "range": {
+            "start": {"line": 1, "character": 4},
+            "end": {"line": 1, "character": 5}
+        }
+    }}}));
+    let data = Dir::empty();
+    start(cx, &data.path);
+    let window = open_trusted(cx, &project.root);
+    window.click(cx, &project.root.join("src").display().to_string());
+    window.click(cx, &project.file.display().to_string());
+    window.wait_editor(cx, "let a = 1;\n");
+    // 履歴がなければ、押しても何も起きない。
+    window.click(cx, "go-back");
+    window.wait_editor(cx, "let a = 1;\n");
+
+    secondary_click(cx, window, 4..5);
+    window.wait_editor(cx, target_text);
+    window.wait_label(cx, "cursor-position", "2 行、5 列");
+
+    window.click(cx, "go-back");
+    window.wait_editor(cx, "let a = 1;\n");
+    window.wait_label(cx, "cursor-position", "1 行、5 列");
+    assert!(window.has(cx, &format!("close:{}", target.display())));
+
+    window.click(cx, "go-forward");
+    window.wait_editor(cx, target_text);
+    window.wait_label(cx, "cursor-position", "2 行、5 列");
+
+    // マウスの戻るボタンは、エディタの上で押しても効く。
+    window.frame(cx, |window, cx| {
+        let position = focused_editor(window, cx)
+            .read(cx)
+            .range_to_bounds(&(0..1))
+            .unwrap()
+            .center();
+        let button = MouseButton::Navigate(NavigationDirection::Back);
+        window.pointer_down(position, button, cx);
+        window.pointer_up(position, button, cx);
+    });
+    window.wait_editor(cx, "let a = 1;\n");
 }
 
 /// フォーカスのあるエディタの `range` の文字を、⌘（macOS 以外は Ctrl）を押しながらクリックする。

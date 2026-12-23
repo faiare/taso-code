@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use futures::StreamExt as _;
 use futures::channel::{mpsc as async_mpsc, oneshot};
-use gpui_kit::component::input::{EditorState, InputEditsEvent, Rope};
+use gpui_kit::component::input::{EditorState, InputEditsEvent, Rope, RopeExt as _};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EntityId, EventEmitter, Subscription, Task, Window,
 };
@@ -70,6 +70,11 @@ pub enum LanguageServersEvent {
         path: PathBuf,
         position: Position,
         encoding: Encoding,
+    },
+    /// `editor` のファイルの中で、`from`（エディタの単位の位置）から定義へ移動した。
+    MovedWithin {
+        editor: Entity<EditorState>,
+        from: Position,
     },
     /// サーバーが見つからないので、ダウンロードしてよいかを利用者に尋ねる。
     /// よければ [`LanguageServers::download`] を呼ぶ。
@@ -939,12 +944,31 @@ impl LanguageServers {
             Rc::new(
                 move |params: &lsp_types::ShowDocumentParams, window: &mut Window, cx: &mut App| {
                     if params.uri == own_uri {
-                        // 移動は部品に任せ、終わってから中央に寄せる（いまはエディタの更新の中）。
+                        let Some(target) = params.selection else {
+                            return false;
+                        };
+                        // いまはエディタの更新の中なので、終わってから動かす。部品に任せると、
+                        // 移動する前の位置が分からない。
                         let editor = editor.clone();
+                        let this = this.clone();
                         window.defer(cx, move |_, cx| {
-                            editor.update(cx, center_cursor).ok();
+                            let Some(editor) = editor.upgrade() else {
+                                return;
+                            };
+                            let from = editor.update(cx, |state, cx| {
+                                let from = state.cursor_position();
+                                let start = state.text().position_to_offset(&target.start);
+                                let end = state.text().position_to_offset(&target.end);
+                                state.set_selected_range(start..end, cx);
+                                center_cursor(state, cx);
+                                from
+                            });
+                            this.update(cx, |_, cx| {
+                                cx.emit(LanguageServersEvent::MovedWithin { editor, from });
+                            })
+                            .ok();
                         });
-                        return false;
+                        return true;
                     }
                     let Some(path) = uri::to_path(&params.uri) else {
                         return false;
@@ -1554,6 +1578,21 @@ pub(crate) mod tests {
         pub(crate) root: PathBuf,
         pub(crate) file: PathBuf,
         pub(crate) log: PathBuf,
+        /// 偽のサーバーを起動するスクリプト。
+        tsc: PathBuf,
+    }
+
+    impl Project {
+        /// 偽のサーバーのふるまいを `config`（[`fake_language_server`]）で変える。起動する前に呼ぶ。
+        pub(crate) fn configure(&self, config: &Value) {
+            let script = fs::read_to_string(&self.tsc).unwrap();
+            let configured = script.replacen(
+                "\nexec ",
+                &format!("\nexport {CONFIG_ENV}='{config}'\nexec "),
+                1,
+            );
+            fs::write(&self.tsc, configured).unwrap();
+        }
     }
 
     /// `node_modules` に TypeScript `version` と、その `tsc` として偽のサーバーを置いたプロジェクト。
@@ -1606,6 +1645,7 @@ pub(crate) mod tests {
             root,
             file,
             log,
+            tsc,
         }
     }
 

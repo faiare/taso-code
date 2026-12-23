@@ -20,7 +20,7 @@ use gpui_kit::{
 use gpui_kit::component::TitleBar;
 
 use crate::appearance;
-use crate::editor_tabs::CloseTab;
+use crate::editor_tabs::{CloseTab, GoBack, GoForward};
 use crate::recent_projects::RecentProjectsStore;
 use crate::terminal::Program;
 use crate::unsaved_dialog;
@@ -120,6 +120,10 @@ pub fn init(shell: Program, cx: &mut App) {
         Menu::new("表示").items([
             MenuItem::action("開いているファイルをツリーで表示", SelectOpenFile),
             MenuItem::action("ターミナル", ToggleTerminal),
+        ]),
+        Menu::new("移動").items([
+            MenuItem::action("戻る", GoBack),
+            MenuItem::action("進む", GoForward),
         ]),
     ]);
 
