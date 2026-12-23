@@ -18,6 +18,8 @@ mod phpactor_stubs;
 mod position;
 mod providers;
 mod refactoring;
+#[cfg(test)]
+mod refactoring_tests;
 mod rust_files;
 mod servers;
 mod transport;
@@ -198,6 +200,8 @@ struct Running {
     /// 起動した直後で、読み込みや索引の作成を始めると知らせてくるかもしれない。参照の書き換えは、
     /// 揃っていない答えを使わないよう、これが下りるまで待つ。
     unreported: bool,
+    /// `unreported` を時間で下ろすタイマー。索引を更新させるときは、前のものを捨てる。
+    grace: Option<Task<()>>,
     /// ファイルを移す前に、参照の書き換えを尋ねられる（`workspace/willRenameFiles`）。
     will_rename: bool,
     /// ファイルの変更の渡し先（`report_rust_files`）。rust-analyzer だけ。
@@ -1273,7 +1277,7 @@ impl LanguageServers {
         running.unreported = true;
         let waited = Rc::downgrade(&running.server);
         let grace = cx.background_executor().timer(INDEXING_GRACE);
-        cx.spawn(async move |this, cx| {
+        running.grace = Some(cx.spawn(async move |this, cx| {
             grace.await;
             this.update(cx, |this, cx| {
                 // 待っている間に起動し直したサーバーには触れない。
@@ -1290,8 +1294,7 @@ impl LanguageServers {
                 }
             })
             .ok();
-        })
-        .detach();
+        }));
     }
 
     /// PHP のサーバーの索引の作成を追う。終わったら、開いているファイルを調べ直させる
@@ -1348,6 +1351,19 @@ impl LanguageServers {
     fn readiness_changed(&mut self, cx: &mut Context<Self>) {
         self.waiting.clear();
         cx.notify();
+    }
+
+    /// `kind` のサーバーが、これから索引を作り始めるものとして待たせる。
+    fn expect_indexing(&mut self, kind: ServerKind, cx: &mut Context<Self>) {
+        if let Some(Server::Running(running)) = self.servers.get_mut(&kind) {
+            running.unreported = true;
+            running.grace = None;
+            self.readiness_changed(cx);
+        }
+    }
+
+    fn is_unreported(&self, kind: ServerKind) -> bool {
+        matches!(self.servers.get(&kind), Some(Server::Running(running)) if running.unreported)
     }
 
     /// サーバーの準備の状態が変わると終わる。
@@ -1595,6 +1611,7 @@ fn running(
         indexing: None,
         loading: false,
         unreported: false,
+        grace: None,
         will_rename: capabilities
             .workspace
             .as_ref()
@@ -1771,6 +1788,25 @@ pub(crate) mod tests {
     const LOG_ENV: &str = "TASO_FAKE_LSP_LOG";
     const CONFIG_ENV: &str = "TASO_FAKE_LSP_CONFIG";
 
+    /// 偽のサーバーがログに残すメソッド。
+    const RECORDED: [&str; 15] = [
+        "initialize",
+        "textDocument/didOpen",
+        "textDocument/didChange",
+        "textDocument/didSave",
+        "textDocument/didClose",
+        "textDocument/completion",
+        "textDocument/hover",
+        "textDocument/definition",
+        "textDocument/diagnostic",
+        "textDocument/rename",
+        "workspace/willRenameFiles",
+        "workspace/executeCommand",
+        "phpactor/indexer/reindex",
+        "workspace/didChangeWatchedFiles",
+        "$/cancelRequest",
+    ];
+
     /// 偽のサーバーの、設定（`results` など）がないときの答え。
     fn default_answer(method: &str, message: &Value) -> Option<Value> {
         Some(match method {
@@ -1794,7 +1830,7 @@ pub(crate) mod tests {
                     "message": "fake error"
                 }]
             }),
-            "shutdown" => Value::Null,
+            "shutdown" | "phpactor/indexer/reindex" => Value::Null,
             "textDocument/definition" if message["params"]["position"]["line"] == json!(0) => {
                 json!({
                     "uri": message["params"]["textDocument"]["uri"],
@@ -1874,19 +1910,7 @@ pub(crate) mod tests {
                 });
                 record(path, &response);
             }
-            if let Some(
-                "initialize"
-                | "textDocument/didOpen"
-                | "textDocument/didChange"
-                | "textDocument/didSave"
-                | "textDocument/didClose"
-                | "textDocument/completion"
-                | "textDocument/hover"
-                | "textDocument/definition"
-                | "textDocument/diagnostic"
-                | "workspace/didChangeWatchedFiles"
-                | "$/cancelRequest",
-            ) = method
+            if method.is_some_and(|method| RECORDED.contains(&method))
                 && let Some(path) = &log_path
             {
                 record(path, &message);
@@ -1953,6 +1977,31 @@ pub(crate) mod tests {
     /// 置いておくと、`log` のサーバーの起動を止めるファイル。
     pub(crate) fn hold(log: &Path) -> PathBuf {
         log.with_extension("hold")
+    }
+
+    /// 偽の `php` で動く Phpactor。`PATH` に Node.js がないので、主のサーバーになる。
+    /// このモジュールの外（E2E）で使う。
+    pub(crate) struct FakePhpactor(super::multi_server_tests::Fixture);
+
+    impl FakePhpactor {
+        /// ふるまいは `config`（[`fake_language_server`]）で変える。
+        pub(crate) fn new(config: &Value) -> Self {
+            let fixture = super::multi_server_tests::Fixture::empty();
+            fixture.add_php(config);
+            fixture.install_phpactor();
+            Self(fixture)
+        }
+
+        pub(crate) fn log(&self) -> &Path {
+            &self.0.phpactor_log
+        }
+
+        /// 利用者の `PATH` やダウンロードしたサーバーの代わりに、これを使わせる。サーバーを
+        /// 起動する前に呼ぶ。
+        pub(crate) fn serve(&self, servers: &mut LanguageServers) {
+            servers.search_path = vec![self.0.bin.clone()];
+            servers.servers_dir = Some(self.0.servers_dir.clone());
+        }
     }
 
     pub(crate) struct Project {

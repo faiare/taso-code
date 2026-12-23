@@ -208,19 +208,30 @@ impl Workbench {
                 .await;
             // 移せなかったものの参照は書き換えない。
             php.retain(|step| was_moved(&done, &step.from));
-            if let Some(servers) = &servers
-                && !php.is_empty()
-            {
-                let (edit, failed) = servers
-                    .update(cx, |servers, cx| servers.references_after_move(php, cx))
-                    .await;
-                warnings.extend(failed);
-                match Self::operations(&this, edit, cx).await {
-                    Ok(operations) => {
-                        let run = tree.update(cx, |_, cx| FileTree::run_step(operations, cx));
-                        done.extend(run.await);
+            if let Some(servers) = &servers {
+                // 一緒に移したファイルの中の参照は、書き換えた後でないと見つからない。
+                let rounds = php.len().min(2);
+                for round in 0..rounds {
+                    let (edit, failed) = servers
+                        .update(cx, |servers, cx| {
+                            servers.references_after_move(php.clone(), round > 0, cx)
+                        })
+                        .await;
+                    for warning in failed {
+                        if !warnings.contains(&warning) {
+                            warnings.push(warning);
+                        }
                     }
-                    Err(error) => warnings.push(first_line(&error)),
+                    match Self::operations(&this, edit, cx).await {
+                        Ok(operations) => {
+                            let run = tree.update(cx, |_, cx| FileTree::run_step(operations, cx));
+                            done.extend(run.await);
+                        }
+                        Err(error) => {
+                            warnings.push(first_line(&error));
+                            break;
+                        }
+                    }
                 }
             }
             drop(waiting);

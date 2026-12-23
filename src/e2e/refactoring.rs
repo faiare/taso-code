@@ -1,0 +1,304 @@
+//! 名前の変更と、移したファイルへの参照の書き換えを、画面から行う流れ。
+//!
+//! 言語サーバーは、`node_modules` に置いた偽の TypeScript サーバー
+//! （`lsp::tests::fake_language_server`）を動かす。
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{ElementId, TestAppContext};
+use serde_json::{Value, json};
+
+use super::{
+    Dir, Win, keep_restricted, open_trusted, secondary, start, wait_for, wait_for_project_window,
+};
+use crate::lsp::tests::{FakePhpactor, Project, logged, project};
+use crate::windows;
+use crate::workbench::tests::language_servers;
+
+/// 偽のサーバーを置き、`src/main.ts` と `src/lib.ts` があるプロジェクト。
+fn typescript(main: &str, lib: &str) -> (Project, PathBuf) {
+    let project = project("7.1.2");
+    fs::write(&project.file, main).expect("write main.ts");
+    let lib_path = project.root.join("src/lib.ts");
+    fs::write(&lib_path, lib).expect("write lib.ts");
+    (project, lib_path)
+}
+
+fn read(path: &Path) -> String {
+    fs::read_to_string(path).unwrap_or_default()
+}
+
+fn row(path: &Path) -> String {
+    path.display().to_string()
+}
+
+fn tab(path: &Path) -> String {
+    format!("close:{}", path.display())
+}
+
+/// ツリーでファイルを開き、エディタに中身が出るまで待つ。
+#[track_caller]
+fn open_file(cx: &mut TestAppContext, window: Win, path: &Path) {
+    window.click(cx, &row(path));
+    window.wait(cx, &tab(path));
+    window.wait_editor(cx, &read(path));
+}
+
+/// 名前を尋ねるダイアログに `name` を入れて、確定する。
+#[track_caller]
+fn answer_name(cx: &mut TestAppContext, window: Win, name: &str) {
+    window.wait(cx, "ok");
+    window.input(cx, name);
+    window.press(cx, "enter");
+    window.wait_dialog_closed(cx, "ok");
+}
+
+/// 通知の一覧に、`text` を含むものが出るまで待つ。一覧を開いたままにする。
+#[track_caller]
+fn wait_notice(cx: &mut TestAppContext, window: Win, text: &str) {
+    wait_for(cx, "知らせ", |cx| {
+        window.frame(cx, |window, cx| !window.notifications(cx).is_empty())
+    });
+    if !window.tool_open(cx, "notifications") {
+        window.toggle_tool(cx, "notifications");
+    }
+    wait_for(cx, &format!("「{text}」の知らせ"), |cx| {
+        window.frame(cx, |window, _| {
+            (0u64..10).any(|ix| {
+                window
+                    .try_find(ElementId::from(("notification", ix)))
+                    .and_then(|element| element.label().map(|label| label.contains(text)))
+                    .unwrap_or(false)
+            })
+        })
+    });
+}
+
+fn uri(path: &Path) -> String {
+    format!("file://{}", path.display())
+}
+
+fn replace(line: u32, start: u32, end: u32, text: &str) -> Value {
+    json!({
+        "range": {
+            "start": {"line": line, "character": start},
+            "end": {"line": line, "character": end}
+        },
+        "newText": text
+    })
+}
+
+/// vtsls の中の tsserver の形の、1 ファイル分の編集。行も列も 1 から数える。
+fn ts_edit(path: &Path, start: u32, end: u32, text: &str) -> Value {
+    json!({
+        "fileName": path,
+        "textChanges": [{
+            "start": {"line": 1, "offset": start},
+            "end": {"line": 1, "offset": end},
+            "newText": text
+        }]
+    })
+}
+
+const MAIN: &str = "greet();\nimport { greet } from \"./lib\";\n";
+const LIB: &str = "export function greet() {}\n";
+
+#[gpui_kit::test]
+fn renaming_a_symbol_in_the_editor_rewrites_files_and_the_tree_undoes_it(cx: &mut TestAppContext) {
+    let (project, lib) = typescript(MAIN, LIB);
+    let main = project.file.clone();
+    let mut changes = serde_json::Map::new();
+    changes.insert(
+        uri(&main),
+        json!([replace(0, 0, 5, "hello"), replace(1, 9, 14, "hello")]),
+    );
+    changes.insert(uri(&lib), json!([replace(0, 16, 21, "hello")]));
+    project.configure(&json!({"results": {"textDocument/rename": {"changes": changes}}}));
+    let data = Dir::empty();
+    start(cx, &data.path);
+    let window = open_trusted(cx, &project.root);
+    window.click(cx, &row(&project.root.join("src")));
+    open_file(cx, window, &main);
+
+    window.press(cx, "f2");
+    answer_name(cx, window, "hello");
+
+    let renamed = "hello();\nimport { hello } from \"./lib\";\n";
+    wait_for(cx, "書き換え", |_| {
+        read(&main) == renamed && read(&lib) == "export function hello() {}\n"
+    });
+    window.wait_editor(cx, renamed);
+    // 開いていないファイルは、タブを増やさない。
+    assert!(!window.has(cx, &tab(&lib)));
+    assert_eq!(
+        logged(&project.log, "textDocument/rename")[0]["params"]["newName"],
+        "hello"
+    );
+    wait_notice(cx, window, "2 個のファイルを書き換えました");
+
+    window.press(cx, "alt-f1");
+    window.press(cx, &secondary("z"));
+
+    wait_for(cx, "取り消し", |_| {
+        read(&main) == MAIN && read(&lib) == LIB
+    });
+    window.press(cx, "enter");
+    window.wait_editor(cx, MAIN);
+}
+
+#[gpui_kit::test]
+fn renaming_a_file_in_the_tree_rewrites_imports_and_one_undo_restores_both(
+    cx: &mut TestAppContext,
+) {
+    let main_before = "import \"./lib\";\n";
+    let lib_before = "// lib\n";
+    let (project, lib) = typescript(main_before, lib_before);
+    let main = project.file.clone();
+    let util = project.root.join("src/util.ts");
+    project.configure(&json!({"results": {"workspace/executeCommand": {"body": [
+        ts_edit(&main, 9, 14, "./util"),
+        ts_edit(&lib, 4, 7, "util")
+    ]}}}));
+    let data = Dir::empty();
+    start(cx, &data.path);
+    let window = open_trusted(cx, &project.root);
+    window.click(cx, &row(&project.root.join("src")));
+    open_file(cx, window, &main);
+    open_file(cx, window, &lib);
+
+    window.press(cx, "alt-f1");
+    window.press(cx, "f2");
+    answer_name(cx, window, "util");
+
+    let main_after = "import \"./util\";\n";
+    window.wait(cx, &tab(&util));
+    window.wait_gone(cx, &tab(&lib));
+    wait_for(cx, "書き換え", |_| {
+        read(&main) == main_after && read(&util) == "// util\n"
+    });
+    assert!(!lib.exists());
+    wait_notice(cx, window, "2 個のファイルの参照を書き換えました");
+    // 開いているタブの中身も追従する。
+    open_file(cx, window, &util);
+    window.wait_editor(cx, "// util\n");
+    open_file(cx, window, &main);
+    window.wait_editor(cx, main_after);
+
+    window.press(cx, "alt-f1");
+    window.press(cx, &secondary("z"));
+
+    wait_for(cx, "取り消し", |_| {
+        read(&main) == main_before && read(&lib) == lib_before && !util.exists()
+    });
+    window.wait(cx, &tab(&lib));
+    window.wait_gone(cx, &tab(&util));
+    // 戻した名前のタブと、書き換えを戻したタブの中身。
+    open_file(cx, window, &lib);
+    window.wait_editor(cx, lib_before);
+    open_file(cx, window, &main);
+    window.wait_editor(cx, main_before);
+}
+
+#[gpui_kit::test]
+fn in_restricted_mode_a_rename_only_moves_the_file(cx: &mut TestAppContext) {
+    let main_before = "import \"./lib\";\n";
+    let (project, lib) = typescript(main_before, "// lib\n");
+    let main = project.file.clone();
+    let util = project.root.join("src/util.ts");
+    let data = Dir::empty();
+    start(cx, &data.path);
+    let before = cx.windows();
+    cx.update(|cx| windows::open_project(&project.root, cx))
+        .expect("open project");
+    let window = wait_for_project_window(cx, &before);
+    keep_restricted(cx, window);
+    window.click(cx, &row(&project.root.join("src")));
+    open_file(cx, window, &main);
+
+    // エディタの名前の変更は使えない。
+    window.press(cx, "f2");
+    wait_notice(cx, window, "制限モードでは使えません");
+    assert!(!window.has(cx, "ok"));
+
+    open_file(cx, window, &lib);
+    window.press(cx, "alt-f1");
+    window.press(cx, "f2");
+    answer_name(cx, window, "util");
+
+    window.wait(cx, &tab(&util));
+    wait_for(cx, "名前の変更", |_| util.exists() && !lib.exists());
+    assert_eq!(read(&main), main_before);
+    assert_eq!(read(&util), "// lib\n");
+    // 言語サーバーは起動しない。
+    assert!(!project.log.exists());
+}
+
+/// ログに残った、索引の更新と参照の問い合わせ。
+fn asked(log: &Path) -> Vec<String> {
+    read(log)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|message| message["method"].as_str().map(str::to_owned))
+        .filter(|method| {
+            method == "phpactor/indexer/reindex" || method == "workspace/willRenameFiles"
+        })
+        .collect()
+}
+
+#[gpui_kit::test]
+fn renaming_a_php_directory_asks_twice_and_one_undo_restores_everything(cx: &mut TestAppContext) {
+    const A: &str = "<?php\nnamespace App;\n// App\n// App\n";
+    const B: &str = "<?php\nnamespace App;\n";
+    const INDEX: &str = "<?php\nuse App\\A;\nuse App\\B;\n";
+    let project = Dir::with_files(&[("src/A.php", A), ("src/B.php", B), ("index.php", INDEX)]);
+    let change = |name: &str, line: u32, start: u32| {
+        let mut changes = serde_json::Map::new();
+        changes.insert(
+            uri(&project.join(name)),
+            json!([replace(line, start, start + 3, "Dom")]),
+        );
+        json!({ "changes": changes })
+    };
+    // 1 回の問い合わせは、ファイルごとに 1 つ。2 回目は、同じファイルの別の所も見つかる。
+    let phpactor = FakePhpactor::new(&json!({"answers": {"workspace/willRenameFiles": [
+        change("domain/A.php", 2, 3),
+        change("index.php", 1, 4),
+        change("domain/A.php", 3, 3),
+        change("index.php", 2, 4)
+    ]}}));
+    let data = Dir::empty();
+    start(cx, &data.path);
+    let window = open_trusted(cx, &project.path);
+    let servers = language_servers(cx, window.0);
+    cx.update(|cx| servers.update(cx, |servers, _| phpactor.serve(servers)));
+
+    window.click(cx, &project.row("src"));
+    window.wait(cx, &project.row("src/A.php"));
+    window.press(cx, "f2");
+    answer_name(cx, window, "domain");
+
+    let a_after = "<?php\nnamespace App;\n// Dom\n// Dom\n";
+    let index_after = "<?php\nuse Dom\\A;\nuse Dom\\B;\n";
+    wait_for(cx, "2 回の書き換え", |_| {
+        project.read("domain/A.php") == a_after && project.read("index.php") == index_after
+    });
+    wait_notice(cx, window, "2 個のファイルの参照を書き換えました");
+    let (reindex, will) = ("phpactor/indexer/reindex", "workspace/willRenameFiles");
+    assert_eq!(
+        asked(phpactor.log()),
+        [reindex, will, will, reindex, will, will]
+    );
+
+    window.click(cx, &project.row("domain"));
+    window.press(cx, &secondary("z"));
+
+    wait_for(cx, "取り消し", |_| {
+        project.read("src/A.php") == A
+            && project.read("src/B.php") == B
+            && project.read("index.php") == INDEX
+            && !project.join("domain").exists()
+    });
+}

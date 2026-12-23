@@ -7,7 +7,8 @@
 //!   `willRenameFiles` に答えないので、中の tsserver に直接尋ねる。
 //! - rust-analyzer: 移す前に尋ねる。モジュールのファイルの名前の変更だけに答え、別の
 //!   ディレクトリへの移動には答えない。
-//! - Phpactor: 移した後に尋ねる（移した先のファイルを読む）。
+//! - Phpactor: 移した後に尋ねる（移した先のファイルを読む）。参照は索引から探し、索引にない
+//!   ファイルは黙って飛ばすので、尋ねる前に索引を更新させる。
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -27,7 +28,7 @@ use lsp_types::{
     Position, Range, RenameFilesParams, RenameParams, TextDocumentIdentifier, TextDocumentItem,
     TextDocumentPositionParams, TextEdit, Uri, WorkDoneProgressParams,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::client::{ContentModified, LanguageServer};
@@ -136,7 +137,7 @@ impl LanguageServers {
                     .map(|document| document.path.clone())
             })?;
             let path = path.context("ファイルが閉じられました")?;
-            let connection = Self::connect(&this, kind, &path, cx).await?;
+            let connection = Self::connect_fresh(&this, kind, &path, cx).await?;
             let (versions, position, root) = this
                 .update(cx, |this, cx| {
                     let text = symbol.editor.read(cx).text();
@@ -190,10 +191,11 @@ impl LanguageServers {
     pub fn plan_move(&mut self, moves: Vec<Move>, cx: &mut Context<Self>) -> Task<MovePlan> {
         let root = self.root.clone();
         cx.spawn(async move |this, cx| {
-            let survey = cx
-                .background_spawn({
-                    let moves = moves.clone();
-                    async move { survey(&moves) }
+            let (moves, survey) = cx
+                .background_spawn(async move {
+                    let moves = with_module_dirs(moves);
+                    let survey = survey(&moves);
+                    (moves, survey)
                 })
                 .await;
             let mut plan = MovePlan {
@@ -215,7 +217,7 @@ impl LanguageServers {
             }
             if let Some(first) = survey.php.first() {
                 // 移す前のクラスを索引に入れておく。
-                match Self::connect(&this, ServerKind::Php, first, cx).await {
+                match Self::connect_fresh(&this, ServerKind::Php, first, cx).await {
                     Ok(_) => {
                         plan.php = survey
                             .php
@@ -234,9 +236,13 @@ impl LanguageServers {
     }
 
     /// 移し終えた PHP のファイル `moves` への参照の書き換えと、尋ねられなかった理由。
+    ///
+    /// 一緒に移したファイルの中の参照は、索引では移す前のパスにあるので見つからない。答えを
+    /// 書き込んだ後に、`reindex` を立ててもう一度呼ぶと見つかる。
     pub fn references_after_move(
         &mut self,
         moves: Vec<Move>,
+        reindex: bool,
         cx: &mut Context<Self>,
     ) -> Task<(ProjectEdit, Vec<String>)> {
         let root = self.root.clone();
@@ -244,6 +250,13 @@ impl LanguageServers {
             let mut edit = ProjectEdit::new(root, Vec::new());
             let mut warnings = Vec::new();
             let kind = ServerKind::Php;
+            if reindex
+                && let Some(first) = moves.first()
+                && let Err(error) = Self::connect_fresh(&this, kind, &first.to, cx).await
+            {
+                warnings.push(format!("PHP: {error:#}"));
+                return (edit, warnings);
+            }
             for step in &moves {
                 let result: Result<()> = async {
                     let connection = Self::connect(&this, kind, &step.to, cx).await?;
@@ -390,6 +403,32 @@ impl LanguageServers {
         Ok(())
     }
 
+    /// [`Self::connect`] と同じ。Phpactor には、いまのディスクの中身で索引を更新させる。
+    ///
+    /// Phpactor は間を置いてファイルを見張るので、書き換えた直後に尋ねると、古い索引から参照を
+    /// 探し、見つからなかったものを知らせずに一部だけの編集を答える。
+    async fn connect_fresh(
+        this: &WeakEntity<Self>,
+        kind: ServerKind,
+        file: &Path,
+        cx: &mut AsyncApp,
+    ) -> Result<Connection> {
+        let connection = Self::connect(this, kind, file, cx).await?;
+        if kind != ServerKind::Php {
+            return Ok(connection);
+        }
+        this.update(cx, |this, cx| this.expect_indexing(kind, cx))?;
+        let asked = ask::<Reindex>(&connection.server, &ReindexParams { soft: true }, cx).await;
+        // 答えの前に索引を作り始めていなければ、始めるのを待つ。始めなくても、待ち続けはしない。
+        this.update(cx, |this, cx| {
+            if this.is_unreported(kind) {
+                this.await_indexing(kind, cx);
+            }
+        })?;
+        asked.context("索引を更新できません")?;
+        Self::connect(this, kind, file, cx).await
+    }
+
     /// `kind` のサーバーを使えるようになるまで待つ。起動していなければ、`file` を見せるときと
     /// 同じように起動する。
     async fn connect(
@@ -481,6 +520,48 @@ impl LanguageServers {
     }
 }
 
+/// Phpactor に索引を作り直させる独自の要求。`soft` なら、変わったファイルだけを調べる。進み具合は
+/// 起動したときと同じように知らせてくる。
+enum Reindex {}
+
+#[derive(Serialize, Deserialize)]
+struct ReindexParams {
+    soft: bool,
+}
+
+impl Request for Reindex {
+    type Params = ReindexParams;
+    type Result = Option<serde_json::Value>;
+    const METHOD: &'static str = "phpactor/indexer/reindex";
+}
+
+/// 名前を変える Rust のモジュールのファイル（`foo.rs`）に、子のモジュールのディレクトリ（`foo/`）の
+/// 名前の変更を足す。残すと、子のモジュールが見つからなくなる。
+fn with_module_dirs(moves: Vec<Move>) -> Vec<Move> {
+    let dirs: Vec<Option<Move>> = moves
+        .iter()
+        .map(|step| {
+            let is_module = |path: &Path| path.extension().is_some_and(|ext| ext == "rs");
+            let dir = Move {
+                from: step.from.with_extension(""),
+                to: step.to.with_extension(""),
+            };
+            let wanted = is_module(&step.from)
+                && is_module(&step.to)
+                && step.from.parent() == step.to.parent()
+                && step.from.is_file()
+                && dir.from.is_dir()
+                && !dir.to.exists()
+                && !moves.iter().any(|other| other.from == dir.from);
+            wanted.then_some(dir)
+        })
+        .collect();
+    dirs.into_iter()
+        .zip(moves)
+        .flat_map(|(dir, step)| dir.into_iter().chain([step]))
+        .collect()
+}
+
 fn renames_symbols(kind: ServerKind) -> bool {
     match kind {
         ServerKind::RustAnalyzer
@@ -496,7 +577,11 @@ fn renames_symbols(kind: ServerKind) -> bool {
 /// `offset` を含むか、`offset` で終わる名前の範囲（バイト）。
 fn name_range(text: &Rope, offset: usize, kind: ServerKind) -> Option<std::ops::Range<usize>> {
     let hyphen = matches!(kind, ServerKind::Css | ServerKind::Html);
-    let is_part = |ch: char| ch.is_alphanumeric() || ch == '_' || (hyphen && ch == '-');
+    // PHP の `$` は、サーバーの置き換える範囲に入らない。
+    let dollar = kind == ServerKind::TypeScript;
+    let is_part = |ch: char| {
+        ch.is_alphanumeric() || ch == '_' || (hyphen && ch == '-') || (dollar && ch == '$')
+    };
     let row = text.offset_to_point(offset);
     let line_start = offset - row.column;
     let line = text.slice_line(row.row).to_string();
@@ -686,4 +771,160 @@ fn has_namespace(path: &Path) -> bool {
         text.lines()
             .any(|line| line.trim_start().starts_with("namespace "))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::component::input::Rope;
+
+    use super::{Move, ServerKind, complete_name, name_range, with_module_dirs};
+
+    /// `line` の `|` の位置にカーソルを置いたときの名前。
+    fn name(line: &str, kind: ServerKind) -> Option<String> {
+        let offset = line.find('|').unwrap();
+        let text = format!("first\n{}\nlast\n", line.replace('|', ""));
+        let range = name_range(&Rope::from(text.as_str()), "first\n".len() + offset, kind)?;
+        Some(text[range].to_owned())
+    }
+
+    #[test]
+    fn the_name_under_or_just_before_the_cursor_is_taken() {
+        for line in ["|count = 1", "co|unt = 1", "count| = 1", "x(count|)"] {
+            assert_eq!(
+                name(line, ServerKind::TypeScript).as_deref(),
+                Some("count"),
+                "{line}"
+            );
+        }
+        assert_eq!(
+            name("「日本|語_2」", ServerKind::TypeScript).as_deref(),
+            Some("日本語_2")
+        );
+        for line in ["a = | 1", "|", "a; |", "(|)"] {
+            assert_eq!(name(line, ServerKind::TypeScript), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn hyphens_and_marks_belong_to_names_only_in_css_and_html() {
+        assert_eq!(name("a-b|c", ServerKind::TypeScript).as_deref(), Some("bc"));
+        assert_eq!(name("a-b|c", ServerKind::Html).as_deref(), Some("a-bc"));
+        assert_eq!(
+            name(".btn-pri|mary {", ServerKind::Css).as_deref(),
+            Some(".btn-primary")
+        );
+        assert_eq!(name("#ma|in {", ServerKind::Css).as_deref(), Some("#main"));
+        assert_eq!(
+            name("var(--main-col|or)", ServerKind::Css).as_deref(),
+            Some("--main-color")
+        );
+        // 印はほかの言語では含めない。
+        assert_eq!(
+            name("a.le|ngth", ServerKind::TypeScript).as_deref(),
+            Some("length")
+        );
+        assert_eq!(name("$co|unt", ServerKind::Php).as_deref(), Some("count"));
+    }
+
+    #[test]
+    fn new_names_are_completed_as_each_server_expects() {
+        for (kind, old, new, expected) in [
+            (ServerKind::Php, "count", "$total", "total"),
+            (ServerKind::Php, "count", "total", "total"),
+            (ServerKind::TypeScript, "count", "$total", "$total"),
+            (ServerKind::Css, ".btn", "card", ".card"),
+            (ServerKind::Css, ".btn", ".card", ".card"),
+            (ServerKind::Css, "#main", "body", "#body"),
+            (ServerKind::Css, "#main", "#body", "#body"),
+            (ServerKind::Css, "--color", "accent", "--accent"),
+            (ServerKind::Css, "--color", "--accent", "--accent"),
+            (ServerKind::Css, "color", "accent", "accent"),
+            (ServerKind::Html, "div", "span", "span"),
+        ] {
+            assert_eq!(
+                complete_name(kind, old, new),
+                expected,
+                "{kind:?} {old} {new}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_dollar_belongs_to_names_only_in_typescript() {
+        assert_eq!(
+            name("$fo|o = 1", ServerKind::TypeScript).as_deref(),
+            Some("$foo")
+        );
+        assert_eq!(name("$fo|o = 1", ServerKind::Php).as_deref(), Some("foo"));
+        assert_eq!(name("x.$|$", ServerKind::TypeScript).as_deref(), Some("$$"));
+    }
+
+    /// `dirs` と `files` を置いて、`from` を `to` に（順に）移すときの移すもの。パスはルートから。
+    fn planned(files: &[&str], dirs: &[&str], moves: &[(&str, &str)]) -> Vec<(String, String)> {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for name in dirs {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+        }
+        for name in files {
+            std::fs::write(root.join(name), "").unwrap();
+        }
+        let moves = moves
+            .iter()
+            .map(|(from, to)| Move {
+                from: root.join(from),
+                to: root.join(to),
+            })
+            .collect();
+        let shown = |path: &std::path::Path| path.strip_prefix(root).unwrap().display().to_string();
+        with_module_dirs(moves)
+            .iter()
+            .map(|step| (shown(&step.from), shown(&step.to)))
+            .collect()
+    }
+
+    fn pairs(moves: &[(&str, &str)]) -> Vec<(String, String)> {
+        moves
+            .iter()
+            .map(|(from, to)| ((*from).to_owned(), (*to).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn renaming_a_module_file_also_renames_the_directory_of_its_children() {
+        assert_eq!(
+            planned(&["foo.rs"], &["foo"], &[("foo.rs", "bar.rs")]),
+            pairs(&[("foo", "bar"), ("foo.rs", "bar.rs")])
+        );
+    }
+
+    #[test]
+    fn the_module_directory_is_left_alone_when_it_should_not_move() {
+        type Case<'a> = (&'a [&'a str], &'a [&'a str], &'a [(&'a str, &'a str)]);
+        let cases: [Case; 6] = [
+            // 子のディレクトリがない。
+            (&["foo.rs"], &[], &[("foo.rs", "bar.rs")]),
+            // 移す先のディレクトリがある。
+            (&["foo.rs"], &["foo", "bar"], &[("foo.rs", "bar.rs")]),
+            // 別のディレクトリへの移動。
+            (&["foo.rs"], &["foo", "sub"], &[("foo.rs", "sub/foo.rs")]),
+            // Rust のファイルでない。
+            (&["foo.txt"], &["foo"], &[("foo.txt", "bar.txt")]),
+            // 拡張子が `.rs` でなくなる。
+            (&["foo.rs"], &["foo"], &[("foo.rs", "bar.txt")]),
+            // ディレクトリも移すものに入っている。
+            (
+                &["foo.rs"],
+                &["foo"],
+                &[("foo", "baz"), ("foo.rs", "bar.rs")],
+            ),
+        ];
+        for (files, dirs, moves) in cases {
+            assert_eq!(
+                planned(files, dirs, moves),
+                pairs(moves),
+                "{moves:?} {dirs:?}"
+            );
+        }
+    }
 }

@@ -99,3 +99,135 @@ fn relative(dir: &Path, target: &Path) -> String {
     );
     parts.join("/")
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use lsp_types::{Position, Range, TextEdit};
+
+    use super::{FileEdits, merge};
+    use crate::lsp::workspace_edit::Move;
+
+    fn step(from: &str, to: &str) -> Move {
+        Move {
+            from: from.into(),
+            to: to.into(),
+        }
+    }
+
+    fn edit(line: u32, text: &str) -> TextEdit {
+        let range = Range::new(Position::new(line, 8), Position::new(line, 12));
+        TextEdit::new(range, text.to_owned())
+    }
+
+    fn answer(files: &[(&str, &str)]) -> FileEdits {
+        files
+            .iter()
+            .map(|(path, text)| (PathBuf::from(path), vec![edit(0, text)]))
+            .collect()
+    }
+
+    #[test]
+    fn files_importing_each_other_moved_together_keep_their_relative_imports() {
+        let moves = [
+            step("/p/a.ts", "/p/lib/a.ts"),
+            step("/p/b.ts", "/p/lib/b.ts"),
+        ];
+        let answers = vec![
+            answer(&[("/p/a.ts", "../b"), ("/p/b.ts", "./lib/a")]),
+            answer(&[("/p/b.ts", "../a"), ("/p/a.ts", "./lib/b")]),
+        ];
+
+        assert_eq!(
+            merge(&moves, answers),
+            answer(&[("/p/a.ts", "./b"), ("/p/b.ts", "./a")])
+        );
+    }
+
+    #[test]
+    fn files_from_different_directories_import_each_other_from_their_new_places() {
+        let moves = [
+            step("/p/x/deep/a.ts", "/p/lib/a.ts"),
+            step("/p/y/b.ts", "/p/lib/b.ts"),
+        ];
+        let answers = vec![
+            answer(&[("/p/x/deep/a.ts", "../y/b"), ("/p/y/b.ts", "../lib/a")]),
+            answer(&[
+                ("/p/y/b.ts", "../x/deep/a"),
+                ("/p/x/deep/a.ts", "../../lib/b"),
+            ]),
+        ];
+
+        assert_eq!(
+            merge(&moves, answers),
+            answer(&[("/p/x/deep/a.ts", "./b"), ("/p/y/b.ts", "./a")])
+        );
+    }
+
+    #[test]
+    fn imports_between_different_destinations_go_up_and_down() {
+        let moves = [
+            step("/p/a.ts", "/p/q/r/a.ts"),
+            step("/p/s/b.ts", "/p/t/b.ts"),
+        ];
+        let answers = vec![
+            answer(&[("/p/a.ts", "../../s/b")]),
+            answer(&[("/p/a.ts", "./t/b")]),
+        ];
+
+        assert_eq!(merge(&moves, answers), answer(&[("/p/a.ts", "../../t/b")]));
+    }
+
+    #[test]
+    fn an_importer_inside_a_moved_directory_is_placed_by_the_directory() {
+        let moves = [step("/p/a", "/p/lib/a"), step("/p/b.ts", "/p/lib/b.ts")];
+        let answers = vec![
+            answer(&[("/p/a/x.ts", "../../b")]),
+            answer(&[("/p/a/x.ts", "../lib/b")]),
+        ];
+
+        assert_eq!(merge(&moves, answers), answer(&[("/p/a/x.ts", "../b")]));
+    }
+
+    #[test]
+    fn specifiers_that_are_not_relative_are_kept() {
+        let moves = [
+            step("/p/a.ts", "/p/lib/a.ts"),
+            step("/p/b.ts", "/p/lib/b.ts"),
+        ];
+        let answers = vec![
+            answer(&[("/p/a.ts", "@/b")]),
+            answer(&[("/p/a.ts", "@/lib/b")]),
+        ];
+
+        assert_eq!(merge(&moves, answers), answer(&[("/p/a.ts", "@/lib/b")]));
+    }
+
+    #[test]
+    fn edits_made_by_only_one_move_are_kept() {
+        let moves = [
+            step("/p/a.ts", "/p/lib/a.ts"),
+            step("/p/b.ts", "/p/lib/b.ts"),
+        ];
+        let answers = vec![
+            vec![
+                // 移すもの自身の import（移らない相手）と、移らないファイルの import。
+                ("/p/a.ts".into(), vec![edit(1, "../c")]),
+                ("/p/main.ts".into(), vec![edit(0, "./lib/a")]),
+            ],
+            vec![("/p/main.ts".into(), vec![edit(1, "./lib/b")])],
+        ];
+
+        assert_eq!(
+            merge(&moves, answers),
+            [
+                (PathBuf::from("/p/a.ts"), vec![edit(1, "../c")]),
+                (
+                    PathBuf::from("/p/main.ts"),
+                    vec![edit(0, "./lib/a"), edit(1, "./lib/b")]
+                ),
+            ]
+        );
+    }
+}

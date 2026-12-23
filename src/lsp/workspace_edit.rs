@@ -233,3 +233,317 @@ fn to_path(uri: &Uri) -> Result<PathBuf> {
 fn byte_range(text: &Rope, range: Range, encoding: Encoding) -> ByteRange<usize> {
     position::from_lsp(text, range.start, encoding)..position::from_lsp(text, range.end, encoding)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use lsp_types::WorkspaceEdit;
+    use serde_json::{Value, json};
+
+    use super::{Move, ProjectEdit, destination, text_edits};
+    use crate::file_ops::{FileOperation, run_all};
+    use crate::lsp::position::Encoding;
+    use crate::lsp::uri;
+
+    struct Project {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+    }
+
+    impl Project {
+        fn new(files: &[(&str, &str)]) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap().join("project");
+            fs::create_dir(&root).unwrap();
+            for (name, text) in files {
+                let path = root.join(name);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, text).unwrap();
+            }
+            Self { _dir: dir, root }
+        }
+
+        fn uri(&self, name: &str) -> String {
+            let path = self.root.join(name);
+            uri::from_path(&path).unwrap().as_str().to_owned()
+        }
+
+        fn read(&self, name: &str) -> String {
+            fs::read_to_string(self.root.join(name)).unwrap()
+        }
+
+        fn edit(&self) -> ProjectEdit {
+            ProjectEdit::new(self.root.clone(), Vec::new())
+        }
+
+        /// `changes` の形の答え。
+        fn changes(&self, name: &str, edits: &[Value]) -> WorkspaceEdit {
+            let mut changes = serde_json::Map::new();
+            changes.insert(self.uri(name), json!(edits));
+            answer(json!({ "changes": changes }))
+        }
+
+        /// `documentChanges` の 1 件。
+        fn document(&self, name: &str, edits: &[Value]) -> Value {
+            json!({"textDocument": {"uri": self.uri(name), "version": null}, "edits": edits})
+        }
+
+        fn rename(&self, from: &str, to: &str) -> Value {
+            json!({"kind": "rename", "oldUri": self.uri(from), "newUri": self.uri(to)})
+        }
+    }
+
+    fn answer(value: Value) -> WorkspaceEdit {
+        serde_json::from_value(value).unwrap()
+    }
+
+    /// `line` 行目の `start` から `end` までを `text` にする編集。
+    fn replace(line: u32, start: u32, end: u32, text: &str) -> Value {
+        json!({
+            "range": {
+                "start": {"line": line, "character": start},
+                "end": {"line": line, "character": end}
+            },
+            "newText": text
+        })
+    }
+
+    fn apply(edit: ProjectEdit) -> Vec<FileOperation> {
+        let operations = edit.into_operations().unwrap();
+        let (_, failed) = run_all(operations.clone());
+        assert!(failed.is_empty(), "{failed:?}");
+        operations
+    }
+
+    #[test]
+    fn both_changes_and_document_changes_are_read() {
+        let project = Project::new(&[("a.ts", "old\n"), ("b.ts", "old\n"), ("c.ts", "old\n")]);
+        let mut edit = project.edit();
+
+        edit.add(
+            project.changes("a.ts", &[replace(0, 0, 3, "a")]),
+            Encoding::Utf16,
+        )
+        .unwrap();
+        edit.add(
+            answer(json!({"documentChanges": [
+                project.document("b.ts", &[replace(0, 0, 3, "b")])
+            ]})),
+            Encoding::Utf16,
+        )
+        .unwrap();
+        // 注釈の付いた編集。
+        let mut annotated = replace(0, 0, 3, "c");
+        annotated["annotationId"] = "id".into();
+        edit.add(
+            answer(json!({"documentChanges": [project.document("c.ts", &[annotated])]})),
+            Encoding::Utf16,
+        )
+        .unwrap();
+        apply(edit);
+
+        assert_eq!(project.read("a.ts"), "a\n");
+        assert_eq!(project.read("b.ts"), "b\n");
+        assert_eq!(project.read("c.ts"), "c\n");
+    }
+
+    #[test]
+    fn columns_are_converted_from_the_encoding_of_the_server() {
+        // 「😀」は UTF-16 で 2、UTF-32 で 1。
+        for (encoding, start) in [(Encoding::Utf16, 5), (Encoding::Utf32, 4)] {
+            let project = Project::new(&[("a.ts", "x\n😀日 = old;\n")]);
+            let mut edit = project.edit();
+
+            edit.add(
+                project.changes("a.ts", &[replace(1, start + 1, start + 4, "new")]),
+                encoding,
+            )
+            .unwrap();
+            apply(edit);
+
+            assert_eq!(project.read("a.ts"), "x\n😀日 = new;\n", "{encoding:?}");
+        }
+    }
+
+    #[test]
+    fn edits_after_a_rename_in_the_answer_are_applied_before_moving_to_the_new_path() {
+        let project = Project::new(&[("src/a.rs", "old\n"), ("src/lib.rs", "mod a;\n")]);
+        let mut edit = project.edit();
+
+        edit.add(
+            answer(json!({"documentChanges": [
+                project.rename("src/a.rs", "src/b.rs"),
+                project.document("src/b.rs", &[replace(0, 0, 3, "new")]),
+                project.document("src/lib.rs", &[replace(0, 4, 5, "b")]),
+            ]})),
+            Encoding::Utf16,
+        )
+        .unwrap();
+
+        let mut paths: Vec<&Path> = edit.paths().collect();
+        paths.sort();
+        assert_eq!(
+            paths,
+            [
+                project.root.join("src/a.rs"),
+                project.root.join("src/lib.rs")
+            ]
+        );
+        assert_eq!(
+            edit.renames(),
+            [Move {
+                from: project.root.join("src/a.rs"),
+                to: project.root.join("src/b.rs"),
+            }]
+        );
+
+        let operations = apply(edit);
+
+        // 名前の変更が先で、書き換えは移した後のパス。
+        assert!(matches!(operations[0], FileOperation::Rename { .. }));
+        let rewritten: Vec<_> = operations[1..]
+            .iter()
+            .map(|operation| match operation {
+                FileOperation::Rewrite(rewrite) => rewrite.path().to_path_buf(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert!(rewritten.contains(&project.root.join("src/b.rs")));
+        assert_eq!(project.read("src/b.rs"), "new\n");
+        assert_eq!(project.read("src/lib.rs"), "mod b;\n");
+        assert!(!project.root.join("src/a.rs").exists());
+    }
+
+    #[test]
+    fn edits_under_a_renamed_directory_are_mapped_back() {
+        let project = Project::new(&[("foo/x.rs", "old\n")]);
+        let mut edit = project.edit();
+
+        edit.add(
+            answer(json!({"documentChanges": [
+                project.rename("foo", "bar"),
+                project.document("bar/x.rs", &[replace(0, 0, 3, "new")]),
+            ]})),
+            Encoding::Utf16,
+        )
+        .unwrap();
+        apply(edit);
+
+        assert_eq!(project.read("bar/x.rs"), "new\n");
+        assert!(!project.root.join("foo").exists());
+    }
+
+    #[test]
+    fn destination_follows_the_moves_in_order() {
+        let step = |from: &str, to: &str| Move {
+            from: from.into(),
+            to: to.into(),
+        };
+        let moves = [step("/p/a", "/p/b"), step("/p/b/x", "/p/c/x")];
+
+        assert_eq!(
+            destination(&moves, Path::new("/p/a/x")),
+            Path::new("/p/c/x")
+        );
+        assert_eq!(
+            destination(&moves, Path::new("/p/a/y")),
+            Path::new("/p/b/y")
+        );
+        assert_eq!(destination(&moves, Path::new("/p/z")), Path::new("/p/z"));
+    }
+
+    #[test]
+    fn files_outside_the_project_are_refused() {
+        let project = Project::new(&[("a.ts", "old\n")]);
+        for name in ["../outside.ts", "sub/../../outside.ts"] {
+            let mut edit = project.edit();
+            let error = edit
+                .add(
+                    project.changes(name, &[replace(0, 0, 3, "new")]),
+                    Encoding::Utf16,
+                )
+                .unwrap_err();
+            assert!(error.to_string().contains("プロジェクトの外"), "{error}");
+        }
+        let sibling = project.root.with_file_name("project-2").join("a.ts");
+        let mut edit = project.edit();
+        assert!(edit.add_file(sibling, Vec::new(), Encoding::Utf16).is_err());
+        // 移す先が外のときも断る。
+        for (from, to) in [("a.ts", "../a.ts"), ("../a.ts", "a.ts")] {
+            let mut edit = project.edit();
+            let renaming = answer(json!({"documentChanges": [project.rename(from, to)]}));
+            assert!(edit.add(renaming, Encoding::Utf16).is_err(), "{from} {to}");
+        }
+    }
+
+    #[test]
+    fn creating_or_deleting_files_is_refused() {
+        let project = Project::new(&[]);
+        for kind in ["create", "delete"] {
+            let mut edit = project.edit();
+            let operation = answer(json!({"documentChanges": [
+                {"kind": kind, "uri": project.uri("a.ts")}
+            ]}));
+
+            assert!(edit.add(operation, Encoding::Utf16).is_err(), "{kind}");
+        }
+    }
+
+    #[test]
+    fn the_same_edit_from_two_answers_is_applied_once() {
+        let project = Project::new(&[("a.ts", "old\n")]);
+        let mut edit = project.edit();
+        let edits = [replace(0, 0, 3, "new"), replace(0, 0, 0, "// ")];
+
+        for _ in 0..2 {
+            edit.add(project.changes("a.ts", &edits), Encoding::Utf16)
+                .unwrap();
+        }
+        apply(edit);
+
+        assert_eq!(project.read("a.ts"), "// new\n");
+    }
+
+    #[test]
+    fn the_same_insertion_twice_in_one_answer_is_made_twice() {
+        let project = Project::new(&[("a.ts", "a\n")]);
+        let mut edit = project.edit();
+
+        edit.add(
+            project.changes("a.ts", &[replace(0, 0, 0, "x"), replace(0, 0, 0, "x")]),
+            Encoding::Utf16,
+        )
+        .unwrap();
+        apply(edit);
+
+        assert_eq!(project.read("a.ts"), "xxa\n");
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_fails_without_operations() {
+        let project = Project::new(&[]);
+        let mut edit = project.edit();
+        edit.add(
+            project.changes("missing.ts", &[replace(0, 0, 0, "x")]),
+            Encoding::Utf16,
+        )
+        .unwrap();
+
+        let error = edit.into_operations().unwrap_err();
+
+        assert!(format!("{error:#}").contains("missing.ts"), "{error:#}");
+    }
+
+    #[test]
+    fn answers_of_text_only_reject_file_operations() {
+        let project = Project::new(&[]);
+
+        let files = text_edits(project.changes("a.ts", &[replace(0, 0, 0, "x")])).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].0, project.root.join("a.ts"));
+        let renaming = answer(json!({"documentChanges": [project.rename("a.ts", "b.ts")]}));
+        assert!(text_edits(renaming).is_err());
+    }
+}

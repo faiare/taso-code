@@ -408,7 +408,8 @@ mod tests {
     use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
 
-    use super::{FileOperation, check_name, describe_paths};
+    use super::{FileOperation, check_name, describe_paths, rebase, run_all};
+    use crate::rewrite::Rewrite;
 
     /// ```text
     /// root
@@ -774,5 +775,108 @@ mod tests {
         ] {
             assert_eq!(FileOperation::label(&operations), expected);
         }
+    }
+
+    /// `path`（中身は `text`）の全体を `new` にする書き換え。
+    fn rewrite(path: PathBuf, text: &str, new: &str) -> FileOperation {
+        let rewrite = Rewrite::new(path, text, vec![(0..text.len(), new.to_owned())]);
+        FileOperation::Rewrite(rewrite.unwrap().unwrap())
+    }
+
+    fn moving(from: PathBuf, to: PathBuf) -> FileOperation {
+        FileOperation::Rename { from, to }
+    }
+
+    #[test]
+    fn a_failure_among_rewrites_rolls_everything_back_and_stops() {
+        let dir = project();
+        let root = dir.path();
+        fs::write(root.join("b.txt"), "b").unwrap();
+        let operations = vec![
+            moving(root.join("a.txt"), root.join("moved.txt")),
+            rewrite(root.join("moved.txt"), "a", "A"),
+            // 中身が合わないので失敗する。
+            rewrite(root.join("b.txt"), "other", "B"),
+            moving(root.join("dir"), root.join("dir2")),
+        ];
+
+        let (done, failed) = run_all(operations.clone());
+
+        assert!(done.is_empty(), "{done:?}");
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].0, operations[2]);
+        assert_eq!(read(&root.join("a.txt")), "a");
+        assert_eq!(read(&root.join("b.txt")), "b");
+        assert!(!root.join("moved.txt").exists());
+        assert!(root.join("dir").exists());
+        assert!(!root.join("dir2").exists());
+    }
+
+    #[test]
+    fn a_failing_rename_in_a_batch_with_rewrites_also_rolls_back() {
+        let dir = project();
+        let root = dir.path();
+        let operations = vec![
+            moving(root.join("dir"), root.join("dir2")),
+            moving(root.join("missing"), root.join("other")),
+            rewrite(root.join("a.txt"), "a", "A"),
+        ];
+
+        let (done, failed) = run_all(operations);
+
+        assert!(done.is_empty(), "{done:?}");
+        assert_eq!(failed.len(), 1);
+        assert_eq!(read(&root.join("dir/sub/deep.txt")), "deep");
+        assert_eq!(read(&root.join("a.txt")), "a");
+    }
+
+    #[test]
+    fn without_rewrites_a_failure_leaves_the_others_to_run() {
+        let dir = project();
+        let root = dir.path();
+        let operations = vec![
+            moving(root.join("a.txt"), root.join("b.txt")),
+            moving(root.join("missing"), root.join("other")),
+            moving(root.join("dir"), root.join("dir2")),
+        ];
+
+        let (done, failed) = run_all(operations);
+
+        assert_eq!(done.len(), 2);
+        assert_eq!(failed.len(), 1);
+        assert_eq!(read(&root.join("b.txt")), "a");
+        assert!(root.join("dir2/sub/deep.txt").exists());
+    }
+
+    #[test]
+    fn a_rewrite_reports_its_path_and_its_reverse_restores_it() {
+        let dir = project();
+        let path = dir.path().join("a.txt");
+        let operation = rewrite(path.clone(), "a", "longer text");
+
+        let result = operation.run().unwrap();
+        assert_eq!(result, Some(path.clone()));
+        assert_eq!(read(&path), "longer text");
+
+        let reverse = operation.reverse(result.as_deref()).unwrap();
+        reverse.run().unwrap();
+        assert_eq!(read(&path), "a");
+        // もう一度逆にすると、やり直せる。
+        reverse.reverse(Some(&path)).unwrap().run().unwrap();
+        assert_eq!(read(&path), "longer text");
+    }
+
+    #[test]
+    fn rebase_moves_the_path_and_what_is_inside_it() {
+        let rebased = |path: &str| {
+            rebase(Path::new(path), Path::new("/p/a"), Path::new("/p/b"))
+                .map(|path| path.into_os_string().into_string().unwrap())
+        };
+
+        // 末尾に `/` を付けない。
+        assert_eq!(rebased("/p/a"), Some("/p/b".to_owned()));
+        assert_eq!(rebased("/p/a/c/d.ts"), Some("/p/b/c/d.ts".to_owned()));
+        assert_eq!(rebased("/p/ab"), None);
+        assert_eq!(rebased("/p"), None);
     }
 }

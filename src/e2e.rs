@@ -9,6 +9,7 @@
 mod editing;
 mod idle;
 mod projects;
+mod refactoring;
 mod sessions;
 mod tools;
 mod unsaved;

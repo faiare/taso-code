@@ -148,3 +148,164 @@ fn into_io(error: LoadError) -> io::Error {
         error => io::Error::other(error.to_string()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::ops::Range;
+    use std::path::PathBuf;
+
+    use super::{InvalidRanges, Rewrite};
+
+    fn replace(range: Range<usize>, new: &str) -> (Range<usize>, String) {
+        (range, new.to_owned())
+    }
+
+    /// 中身が `text` のファイル。
+    fn file(text: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        fs::write(&path, text).unwrap();
+        (dir, path)
+    }
+
+    /// `text` を `replacements` で書き換えたファイルの中身。
+    fn rewritten(text: &str, replacements: Vec<(Range<usize>, String)>) -> String {
+        let (_dir, path) = file(text);
+        let rewrite = Rewrite::new(path.clone(), text, replacements)
+            .unwrap()
+            .unwrap();
+        rewrite.run().unwrap();
+        fs::read_to_string(path).unwrap()
+    }
+
+    #[test]
+    fn replacements_given_in_any_order_are_applied_by_position() {
+        assert_eq!(
+            rewritten(
+                "aaa bbb ccc",
+                vec![replace(8..11, "3"), replace(0..3, "1"), replace(4..7, "22")]
+            ),
+            "1 22 3"
+        );
+    }
+
+    #[test]
+    fn insertions_at_the_same_position_keep_the_given_order() {
+        assert_eq!(
+            rewritten("ab", vec![replace(1..1, "x"), replace(1..1, "y")]),
+            "axyb"
+        );
+        // 同じ位置から始まる置き換えより、挿入が先になる。
+        assert_eq!(
+            rewritten("abc", vec![replace(1..2, "B"), replace(1..1, "x")]),
+            "axBc"
+        );
+    }
+
+    #[test]
+    fn overlapping_split_or_outside_ranges_are_rejected() {
+        let new = |text: &str, replacements| Rewrite::new("/a".into(), text, replacements);
+        for (text, replacements) in [
+            ("abcdef", vec![replace(0..3, "x"), replace(2..4, "y")]),
+            ("abcdef", vec![replace(1..4, "x"), replace(2..2, "y")]),
+            ("abcdef", vec![replace(1..3, "x"), replace(1..3, "x")]),
+            // 「日」は 3 バイト。
+            ("日本", vec![replace(1..3, "x")]),
+            ("日本", vec![replace(0..2, "x")]),
+            ("abc", vec![replace(2..4, "x")]),
+            ("abc", vec![replace(4..4, "x")]),
+        ] {
+            assert_eq!(
+                new(text, replacements.clone()),
+                Err(InvalidRanges),
+                "{text:?} {replacements:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nothing_to_change_makes_no_rewrite() {
+        let new = |replacements| Rewrite::new("/a".into(), "abc", replacements);
+
+        assert_eq!(new(Vec::new()), Ok(None));
+        assert_eq!(new(vec![replace(0..1, "a"), replace(2..2, "")]), Ok(None));
+    }
+
+    #[test]
+    fn a_file_changed_since_the_rewrite_was_made_is_not_written() {
+        let (_dir, path) = file("abc");
+        let rewrite = Rewrite::new(path.clone(), "abc", vec![replace(0..1, "x")])
+            .unwrap()
+            .unwrap();
+        // 置き換える範囲の外だけが変わっても、書かない。
+        fs::write(&path, "abc!").unwrap();
+
+        assert!(rewrite.run().is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "abc!");
+    }
+
+    #[test]
+    fn a_missing_file_is_not_created() {
+        let (_dir, path) = file("abc");
+        let rewrite = Rewrite::new(path.clone(), "abc", vec![replace(0..1, "x")])
+            .unwrap()
+            .unwrap();
+        fs::remove_file(&path).unwrap();
+
+        assert!(rewrite.run().is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn reversing_restores_the_text_and_reversing_again_redoes_it() {
+        let text = "一二三 abc 四五 def\n末尾";
+        let at = |part: &str| {
+            let start = text.find(part).unwrap();
+            start..start + part.len()
+        };
+        let (_dir, path) = file(text);
+        let rewrite = Rewrite::new(
+            path.clone(),
+            text,
+            vec![
+                // 長くなる置き換え、削除、挿入、短くなる置き換え。後ろの位置がずれる。
+                replace(at("一二三"), "ひとつふたつみっつ"),
+                replace(at("abc"), ""),
+                replace(at("四五").start..at("四五").start, "挿入"),
+                replace(at("def"), "g"),
+                replace(at("末尾"), "おわり"),
+            ],
+        )
+        .unwrap()
+        .unwrap();
+        let expected = "ひとつふたつみっつ  挿入四五 g\nおわり";
+        let read = || fs::read_to_string(&path).unwrap();
+
+        rewrite.run().unwrap();
+        assert_eq!(read(), expected);
+        let undo = rewrite.reversed();
+        undo.run().unwrap();
+        assert_eq!(read(), text);
+        assert_eq!(undo.reversed(), rewrite);
+        undo.reversed().run().unwrap();
+        assert_eq!(read(), expected);
+    }
+
+    #[test]
+    fn adjacent_ranges_can_be_reversed() {
+        let (_dir, path) = file("abcdef");
+        let rewrite = Rewrite::new(
+            path.clone(),
+            "abcdef",
+            vec![replace(0..3, ""), replace(3..3, "x"), replace(3..6, "y")],
+        )
+        .unwrap()
+        .unwrap();
+
+        rewrite.run().unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "xy");
+        rewrite.reversed().run().unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "abcdef");
+    }
+}

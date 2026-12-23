@@ -1199,7 +1199,7 @@ impl Render for DraggedToolWindow {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
     use gpui_kit::{
         AnyWindowHandle, AppContext as _, Bounds, Entity, MouseButton, TestAppContext, Window,
@@ -2367,5 +2367,26 @@ mod tests {
             Some(vec!["a.txt".to_owned()])
         );
         assert!(git_is_open(cx, &workbench));
+    }
+
+    /// `handle` のプロジェクトのウィンドウの言語サーバー。E2E がサーバーを偽のものに替える。
+    pub(crate) fn language_servers(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+    ) -> Entity<crate::lsp::LanguageServers> {
+        cx.update_window(handle, |root, _, cx| {
+            let root = root
+                .downcast::<gpui_kit::base::Root>()
+                .expect("window root");
+            let workbench = root
+                .read(cx)
+                .view()
+                .clone()
+                .downcast::<Workbench>()
+                .expect("workbench");
+            let language = workbench.read(cx).language_servers.as_ref();
+            language.expect("信頼したプロジェクト").servers.clone()
+        })
+        .expect("window is open")
     }
 }
