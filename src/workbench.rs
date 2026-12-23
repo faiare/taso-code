@@ -305,6 +305,15 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(language) = &self.language_servers {
+            let servers = language.servers.read(cx);
+            match event {
+                FileTreeEvent::Renamed { from, to } => servers.files_operated([from, to]),
+                FileTreeEvent::Removed(path) => servers.files_operated([path]),
+                // 書き換えたものは、下の `apply_file_changes` が知らせる。
+                _ => {}
+            }
+        }
         match event {
             FileTreeEvent::Open(path) => self
                 .editor
@@ -1764,15 +1773,15 @@ pub(crate) mod tests {
         };
 
         let downloading = |percent| Some(DownloadProgress::Downloading(percent));
-        set(cx, Package::Phpactor, downloading(None));
-        assert!(shows(cx, "Phpactor をダウンロード中"));
-        set(cx, Package::Phpactor, downloading(Some(45)));
+        set(cx, Package::PhpTasoLsp, downloading(None));
+        assert!(shows(cx, "php-taso-lsp をダウンロード中"));
+        set(cx, Package::PhpTasoLsp, downloading(Some(45)));
         set(cx, Package::Vtsls, Some(DownloadProgress::Installing));
-        assert!(shows(cx, "Phpactor をダウンロード中 45%"));
+        assert!(shows(cx, "php-taso-lsp をダウンロード中 45%"));
         assert!(shows(cx, "vtsls をインストール中"));
 
-        set(cx, Package::Phpactor, None);
-        assert!(!shows(cx, "Phpactor をダウンロード中 45%"));
+        set(cx, Package::PhpTasoLsp, None);
+        assert!(!shows(cx, "php-taso-lsp をダウンロード中 45%"));
         assert!(shows(cx, "vtsls をインストール中"));
 
         // 信頼を取り消すと、言語サーバーごと手放す。

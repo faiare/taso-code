@@ -75,7 +75,7 @@ pub struct LanguageServer {
 
 /// サーバーと、サーバーが起動したプロセスをまとめて止めるためのプロセスグループ。
 ///
-/// 標準入力が閉じても終わらないサーバー（Phpactor）や、サーバーだけを止めると残る子プロセスが
+/// 標準入力が閉じても終わらないサーバーや、サーバーだけを止めると残る子プロセスが
 /// ある。アプリが強制終了されたときは `Drop` も動かないので、グループのリーダーに見張りを置く。
 /// 見張りはアプリとつないだパイプが閉じるのを待ち、閉じたら（アプリがどう終わっても、OS が
 /// 閉じる）自分のグループごと止める。
@@ -155,7 +155,6 @@ impl LanguageServer {
     pub fn spawn(
         program: &Path,
         args: &[String],
-        env: &[(&'static str, PathBuf)],
         settings: Value,
         root: &Path,
         search_path: &[PathBuf],
@@ -166,7 +165,6 @@ impl LanguageServer {
             .spawn(
                 Command::new(program)
                     .args(args)
-                    .envs(env.iter().map(|(name, value)| (name, value)))
                     .env("PATH", std::env::join_paths(search_path)?)
                     .current_dir(root)
                     .stdin(Stdio::piped())
@@ -466,7 +464,6 @@ mod tests {
         let server = LanguageServer::spawn(
             "/bin/sh".as_ref(),
             &["-c".to_owned(), script.to_owned()],
-            &[],
             Value::Null,
             dir.path(),
             &[PathBuf::from("/usr/bin"), PathBuf::from("/bin")],

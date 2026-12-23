@@ -3,6 +3,7 @@
 //! エディタの補完・ホバーの受け口は 1 つずつしかないので、サーバーごとの [`DocumentProvider`] を
 //! ここで束ねる。定義は、準備を待つので [`super::definitions`] が束ねる。
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::rc::Rc;
 
@@ -12,7 +13,10 @@ use futures::future::join_all;
 use futures::stream::FuturesUnordered;
 use gpui_kit::component::input::{CompletionProvider, HoverProvider, Rope};
 use gpui_kit::{App, AppContext as _, Task, Window};
-use lsp_types::{CompletionContext, CompletionItem, CompletionResponse, Hover, ShowDocumentParams};
+use lsp_types::{
+    CompletionContext, CompletionItem, CompletionList, CompletionResponse, Hover,
+    ShowDocumentParams,
+};
 
 use super::position::Encoding;
 use super::providers::DocumentProvider;
@@ -55,20 +59,36 @@ pub async fn first_found<T>(
     fallback
 }
 
-/// すべてのサーバーの候補を、サーバーの順に並べる。答えたサーバーがなければ失敗を返す。
+/// 候補の指す名前。Blade のディレクティブを、php-taso-lsp は `foreach`、Laravel LSP は
+/// `@foreach(...)` と答えるので、揃えて比べる。
+fn name(label: &str) -> &str {
+    let label = label.strip_prefix('@').unwrap_or(label);
+    label.split_once('(').map_or(label, |(name, _)| name)
+}
+
+/// すべてのサーバーの候補を、サーバーの順に並べる。前のサーバーと同じ名前の候補は、後のものを
+/// 除く（ルートの名前などは、php-taso-lsp と Laravel LSP の両方が答える）。答えたサーバーが
+/// なければ失敗を返す。
 fn merge_completions(answers: Vec<Result<CompletionResponse>>) -> Result<CompletionResponse> {
     let mut items: Vec<CompletionItem> = Vec::new();
     let mut answered = false;
     let mut failure = None;
     for answer in answers {
         match answer {
-            Ok(CompletionResponse::Array(more)) => {
+            Ok(
+                CompletionResponse::Array(more)
+                | CompletionResponse::List(CompletionList { items: more, .. }),
+            ) => {
                 answered = true;
-                items.extend(more);
-            }
-            Ok(CompletionResponse::List(list)) => {
-                answered = true;
-                items.extend(list.items);
+                // 1 つのサーバーの中の同じ名前（別の名前空間のクラスなど）は、別のものなので残す。
+                let known: HashSet<String> = items
+                    .iter()
+                    .map(|item| name(&item.label).to_owned())
+                    .collect();
+                items.extend(
+                    more.into_iter()
+                        .filter(|item| !known.contains(name(&item.label))),
+                );
             }
             Err(error) => failure = failure.or(Some(error)),
         }
@@ -191,7 +211,40 @@ mod tests {
             })),
             Ok(CompletionResponse::Array(items(&["c", "a"]))),
         ]);
-        assert_eq!(labels(merged), ["b", "a", "c", "a"]);
+        assert_eq!(labels(merged), ["b", "a", "c"]);
+    }
+
+    #[test]
+    fn a_later_candidate_of_the_same_name_is_dropped_despite_the_at_and_the_arguments() {
+        let merged = merge_completions(vec![
+            Ok(CompletionResponse::Array(items(&[
+                "foreach", "@auth", "route",
+            ]))),
+            Ok(CompletionResponse::Array(items(&[
+                "@foreach(...)",
+                "auth",
+                "route('home')",
+                "@forelse(...)",
+                "for",
+            ]))),
+        ]);
+        // 残るのは、前のサーバーのもの。
+        assert_eq!(
+            labels(merged),
+            ["foreach", "@auth", "route", "@forelse(...)", "for"]
+        );
+    }
+
+    #[test]
+    fn candidates_of_the_same_name_from_one_server_are_all_kept() {
+        let same = ["User", "User", "@if", "if(...)"];
+        let merged = merge_completions(vec![Ok(CompletionResponse::Array(items(&same)))]);
+        assert_eq!(labels(merged), same);
+        let merged = merge_completions(vec![
+            Ok(CompletionResponse::Array(Vec::new())),
+            Ok(CompletionResponse::Array(items(&same))),
+        ]);
+        assert_eq!(labels(merged), same);
     }
 
     #[test]

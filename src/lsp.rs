@@ -7,14 +7,11 @@ mod client;
 mod combined;
 mod definitions;
 mod download;
-mod intelephense;
 mod laravel;
 mod moved_imports;
 #[cfg(test)]
 mod multi_server_tests;
-#[cfg(test)]
-mod php_servers_tests;
-mod phpactor_stubs;
+mod php_files;
 mod position;
 mod providers;
 mod refactoring;
@@ -41,7 +38,7 @@ use lsp_types::notification::{
     DidChangeTextDocument, DidChangeWatchedFiles, DidCloseTextDocument, DidOpenTextDocument,
     DidSaveTextDocument, Initialized, Notification as _, Progress, PublishDiagnostics, ShowMessage,
 };
-use lsp_types::request::{DocumentDiagnosticRequest, Initialize};
+use lsp_types::request::{DocumentDiagnosticRequest, Request};
 use lsp_types::{
     ClientCapabilities, ClientInfo, CompletionClientCapabilities, CompletionItemCapability,
     Diagnostic, DidChangeTextDocumentParams, DidChangeWatchedFilesClientCapabilities,
@@ -49,8 +46,8 @@ use lsp_types::{
     DidSaveTextDocumentParams, DocumentDiagnosticParams, DocumentDiagnosticReport,
     DocumentDiagnosticReportResult, FileChangeType, FileEvent, GeneralClientCapabilities,
     GotoCapability, HoverClientCapabilities, InitializeParams, InitializeResult, MarkupKind,
-    MessageType, NumberOrString, PartialResultParams, Position, PositionEncodingKind,
-    ProgressParams, ProgressParamsValue, ProgressToken, PublishDiagnosticsClientCapabilities,
+    MessageType, PartialResultParams, Position, PositionEncodingKind, ProgressParams,
+    ProgressParamsValue, ProgressToken, PublishDiagnosticsClientCapabilities,
     PublishDiagnosticsParams, ResourceOperationKind, ShowMessageParams,
     TextDocumentClientCapabilities, TextDocumentContentChangeEvent, TextDocumentIdentifier,
     TextDocumentItem, TextDocumentSyncCapability, TextDocumentSyncClientCapabilities,
@@ -68,7 +65,7 @@ use crate::notifications::Notice;
 use client::{LanguageServer, ServerMessage};
 use combined::CombinedProvider;
 use definitions::DefinitionSource;
-pub use download::{Package, Progress as DownloadProgress, Terms};
+pub use download::{Package, Progress as DownloadProgress};
 pub use position::{Encoding, to_editor as to_editor_position};
 use providers::DocumentProvider;
 pub use refactoring::Symbol;
@@ -98,8 +95,6 @@ pub enum LanguageServersEvent {
 /// ダウンロードを尋ねるときに見せること。一緒に使うものは、1 度にまとめて尋ねる。
 pub struct DownloadOffer {
     pub items: Vec<DownloadItem>,
-    /// Intelephense を断っても、インストール済みの Phpactor で動く。
-    pub phpactor_ready: bool,
     pub destination: PathBuf,
 }
 
@@ -111,7 +106,6 @@ pub struct DownloadItem {
     pub version: &'static str,
     pub megabytes: u32,
     pub purpose: &'static str,
-    pub terms: Option<Terms>,
 }
 
 /// ダウンロードしているサーバー。
@@ -135,11 +129,6 @@ pub struct LanguageServers {
     announce_laravel: bool,
     /// 変更が落ち着いたら起動し直すサーバー。
     restarts: HashMap<ServerKind, Task<()>>,
-    /// 使えるようになった Phpactor を起動するコマンド。
-    phpactor: Option<servers::Launch>,
-    /// Phpactor を、Intelephense の代わりに主として動かしている。そうでなければ、
-    /// Intelephense の答えられない定義だけを尋ねる。
-    phpactor_is_primary: bool,
     servers: HashMap<ServerKind, Server>,
     /// ダウンロードしている最中のもの。始めた順に並べる。
     downloads: Vec<Download>,
@@ -156,12 +145,8 @@ const PULL_DELAY: Duration = Duration::from_millis(300);
 /// rust-analyzer が、プロジェクトを読み込み終えたか（`quiescent`）などを知らせる拡張。
 const SERVER_STATUS: &str = "experimental/serverStatus";
 
-/// Phpactor の、クラスや関数が見つからないという診断。
-const UNRESOLVED_NAME: &str = "worse.unresolved_name";
-
-/// 起動してから、索引を作り始めたと知らせてくるのを待つ時間。その間は、実在する定義も
-/// 「ない」と答えうる。
-const INDEXING_GRACE: Duration = Duration::from_secs(3);
+/// 起動した rust-analyzer が、プロジェクトを読み込み始めたと知らせてくるのを待つ時間。
+const LOADING_GRACE: Duration = Duration::from_secs(3);
 
 /// 大量の変更が落ち着いてから、サーバーを起動し直すまでの時間。
 const RESTART_DELAY: Duration = Duration::from_secs(1);
@@ -174,15 +159,10 @@ enum Server {
     /// `Package` をダウンロードしてよいかを尋ねている。断られたら、プロジェクトを開き直す
     /// までこのまま。
     Offered(Package),
-    /// 使えるが、要るまで起動しない（補助としての Phpactor）。
-    Standby,
     Running(Running),
     /// 見つからない・起動できない・終了した。プロジェクトを開き直すまで起動し直さない。
     Unavailable,
 }
-
-/// PHP のファイルを見せるサーバー。答えを並べる順。
-const PHP_SERVERS: [ServerKind; 2] = [ServerKind::Intelephense, ServerKind::Php];
 
 #[allow(clippy::struct_excessive_bools)]
 struct Running {
@@ -194,14 +174,11 @@ struct Running {
     trigger_characters: Vec<String>,
     /// PHP のサーバーがプロジェクトの索引を作っている間の、進み具合の知らせの印。
     indexing: Option<ProgressToken>,
-    /// rust-analyzer がプロジェクトを読み込んでいる（`SERVER_STATUS`）。または、PHP の
-    /// サーバーが索引を作り始めるのを待っている（`INDEXING_GRACE`）。
+    /// rust-analyzer がプロジェクトを読み込んでいる（`SERVER_STATUS`）。
     loading: bool,
-    /// 起動した直後で、読み込みや索引の作成を始めると知らせてくるかもしれない。参照の書き換えは、
-    /// 揃っていない答えを使わないよう、これが下りるまで待つ。
+    /// 起動した直後の rust-analyzer で、読み込みを始めると知らせてくるかもしれない。参照の
+    /// 書き換えは、揃っていない答えを使わないよう、これが下りるまで待つ。
     unreported: bool,
-    /// `unreported` を時間で下ろすタイマー。索引を更新させるときは、前のものを捨てる。
-    grace: Option<Task<()>>,
     /// ファイルを移す前に、参照の書き換えを尋ねられる（`workspace/willRenameFiles`）。
     will_rename: bool,
     /// ファイルの変更の渡し先（`report_rust_files`）。rust-analyzer だけ。
@@ -236,7 +213,7 @@ impl Server {
         match self {
             Self::Downloading | Self::Starting => true,
             Self::Running(running) => running.loading || running.indexing.is_some(),
-            Self::Offered(_) | Self::Standby | Self::Unavailable => false,
+            Self::Offered(_) | Self::Unavailable => false,
         }
     }
 }
@@ -254,13 +231,15 @@ impl Document {
             .map(|view| view.kind)
     }
 
-    /// すべてのサーバーの診断を、まとめてエディタに出す。
+    /// すべてのサーバーの診断を、まとめてエディタに出す。前のサーバーと同じ範囲を指すものは、
+    /// 後のものを除く（ビューがないことは、php-taso-lsp と Laravel LSP の両方が知らせる）。
     fn show_diagnostics(&self, cx: &mut App) {
-        let mut diagnostics: Vec<Diagnostic> = self
-            .views
-            .iter()
-            .flat_map(|view| view.diagnostics.iter().cloned())
-            .collect();
+        let mut diagnostics: Vec<Diagnostic> = Vec::new();
+        for view in &self.views {
+            let told: Vec<_> = diagnostics.iter().map(|told| told.range).collect();
+            let more = view.diagnostics.iter();
+            diagnostics.extend(more.filter(|more| !told.contains(&more.range)).cloned());
+        }
         // エディタは、位置の順に並んでいるものとして探す。
         diagnostics.sort_by_key(|diagnostic| diagnostic.range.start);
         self.editor.update(cx, |editor, cx| {
@@ -309,52 +288,6 @@ impl ServerView {
     }
 }
 
-/// `kind` が PHP のサーバーなら、Laravel のアプリ（`app`）のためのスタブを読ませる。ファイルを
-/// 読み書きするので、バックグラウンドで呼ぶ。
-fn add_laravel_stubs(
-    kind: ServerKind,
-    launch: &mut servers::Launch,
-    app: &Path,
-    root: &Path,
-    servers_dir: &Path,
-) {
-    if kind == ServerKind::Intelephense {
-        match intelephense::write_stubs(app, servers_dir) {
-            Ok(stubs) => launch.settings = intelephense::settings(Some(&stubs)),
-            // スタブがなくても、別名などが見つからないだけで使える。
-            Err(error) => eprintln!("Laravel のスタブを用意できません: {error}"),
-        }
-        return;
-    }
-    if kind != ServerKind::Php {
-        return;
-    }
-    let base = servers_dir.join("phpactor-projects");
-    let user_config = phpactor_stubs::user_config_dir();
-    match phpactor_stubs::prepare(app, root, &base, user_config.as_deref()) {
-        Ok(config_home) => launch.env.push(("XDG_CONFIG_HOME", config_home)),
-        // スタブがなくても、別名などが見つからないだけで使える。
-        Err(error) => {
-            eprintln!("Laravel のスタブを用意できません: {error}");
-        }
-    }
-}
-
-/// `kind` が Phpactor なら、不具合を直して動かすスクリプトを通して起動させる。ファイルを
-/// 書くので、バックグラウンドで呼ぶ。
-fn patch_phpactor(kind: ServerKind, launch: &mut servers::Launch) {
-    if kind != ServerKind::Php {
-        return;
-    }
-    let Some(phar) = launch.args.first_mut() else {
-        return;
-    };
-    match phpactor_stubs::write_launcher(Path::new(phar)) {
-        Ok(launcher) => *phar = launcher.to_string_lossy().into_owned(),
-        Err(error) => eprintln!("Phpactor の起動スクリプトを用意できません: {error}"),
-    }
-}
-
 impl EventEmitter<LanguageServersEvent> for LanguageServers {}
 impl EventEmitter<Notice> for LanguageServers {}
 
@@ -371,8 +304,6 @@ impl LanguageServers {
             laravel_app: None,
             announce_laravel: false,
             restarts: HashMap::new(),
-            phpactor: None,
-            phpactor_is_primary: false,
             servers: HashMap::new(),
             downloads: Vec::new(),
             documents: Vec::new(),
@@ -400,17 +331,10 @@ impl LanguageServers {
         if kind != ServerKind::Php {
             return vec![kind];
         }
-        let php = PHP_SERVERS.to_vec();
-        let Some(app) = laravel::app_dir(path, &self.root) else {
-            return php;
-        };
-        // PHP のサーバーは Blade の構文を知らず、誤った診断を出すので、Laravel のアプリでは見せない。
-        let mut kinds = if laravel::is_blade(path) {
-            Vec::new()
-        } else {
-            php
-        };
-        if *self.laravel_app.get_or_insert_with(|| app.clone()) == app {
+        let mut kinds = vec![kind];
+        if let Some(app) = laravel::app_dir(path, &self.root)
+            && *self.laravel_app.get_or_insert_with(|| app.clone()) == app
+        {
             kinds.push(ServerKind::Laravel);
         }
         kinds
@@ -472,17 +396,8 @@ impl LanguageServers {
                 None => missing.push(*kind),
                 Some(Server::Running(_)) => self.open_on_server(ix, *kind, cx),
                 Some(Server::Downloading | Server::Starting) => self.connect_editor(ix, cx),
-                Some(Server::Offered(_) | Server::Standby | Server::Unavailable) => {}
+                Some(Server::Offered(_) | Server::Unavailable) => {}
             }
-        }
-        // Laravel のアプリでは PHP のサーバーも使うので、Blade を先に開いても一緒に起動する
-        // （ダウンロードの確認や、PHP がないことの知らせを 2 度に分けない）。
-        if missing.contains(&ServerKind::Laravel) {
-            let php = PHP_SERVERS
-                .into_iter()
-                .filter(|kind| !missing.contains(kind) && !self.servers.contains_key(kind))
-                .collect::<Vec<_>>();
-            missing.splice(0..0, php);
         }
         if !missing.is_empty() {
             self.start(missing, self.documents[ix].path.clone(), cx);
@@ -574,28 +489,19 @@ impl LanguageServers {
         let root = self.root.clone();
         let search_path = self.search_path.clone();
         let servers_dir = self.servers_dir.clone();
-        let laravel_app = self.laravel_app.clone();
         cx.spawn(async move |this, cx| {
             let located = cx
                 .background_spawn(async move {
                     kinds
                         .into_iter()
                         .map(|kind| {
-                            let mut located = servers::locate(
+                            let located = servers::locate(
                                 kind,
                                 &file,
                                 &root,
                                 &search_path,
                                 servers_dir.as_deref(),
                             );
-                            if let Located::Ready(launch) = &mut located {
-                                patch_phpactor(kind, launch);
-                            }
-                            if let (Located::Ready(launch), Some(app), Some(servers_dir)) =
-                                (&mut located, &laravel_app, &servers_dir)
-                            {
-                                add_laravel_stubs(kind, launch, app, &root, servers_dir);
-                            }
                             (kind, located)
                         })
                         .collect::<Vec<_>>()
@@ -603,23 +509,18 @@ impl LanguageServers {
                 .await;
             this.update(cx, |this, cx| {
                 let mut downloads = Vec::new();
-                let mut without_runtime = Vec::new();
                 for (kind, located) in located {
                     match located {
-                        Located::Ready(launch) => this.launch(kind, launch, cx),
+                        Located::Ready(launch) => this.run(kind, launch, cx),
                         Located::Download(package) => downloads.push((kind, package)),
                         Located::NeedsRuntime(runtime) => {
-                            without_runtime.push((kind, runtime));
                             this.unavailable(kind, None, cx);
+                            cx.emit(runtime_notice(kind, runtime));
                         }
                         Located::Unavailable => this.unavailable(kind, None, cx),
                     }
                 }
-                if let Some(notice) = runtime_notice(&without_runtime) {
-                    cx.emit(notice);
-                }
                 this.offer_downloads(downloads, cx);
-                this.assign_phpactor(cx);
             })
             .ok();
         })
@@ -650,7 +551,6 @@ impl LanguageServers {
                     version: artifact.version,
                     megabytes: artifact.megabytes,
                     purpose: artifact.purpose,
-                    terms: artifact.terms,
                 });
             }
         }
@@ -659,7 +559,6 @@ impl LanguageServers {
         {
             cx.emit(LanguageServersEvent::OfferDownload(DownloadOffer {
                 items,
-                phpactor_ready: self.phpactor.is_some(),
                 destination,
             }));
         }
@@ -722,8 +621,6 @@ impl LanguageServers {
         }
         self.accept_definitions(&kinds, cx);
         let search_path = self.search_path.clone();
-        let root = self.root.clone();
-        let laravel_app = self.laravel_app.clone();
         self.set_download_progress(package, Some(artifact.first_step()), cx);
         let (report, mut progress) = async_mpsc::unbounded();
         cx.spawn(async move |this, cx| {
@@ -735,12 +632,7 @@ impl LanguageServers {
                 let runtime = servers::find_runtime(package, &search_path)
                     .map_err(|label| anyhow::anyhow!("{label} が見つかりません"))?;
                 let launches = installing.into_iter().map(|kind| {
-                    let mut launch =
-                        servers::installed_launch(kind, package, &dir, runtime.as_deref());
-                    patch_phpactor(kind, &mut launch);
-                    if let Some(app) = &laravel_app {
-                        add_laravel_stubs(kind, &mut launch, app, &root, &servers_dir);
-                    }
+                    let launch = servers::installed_launch(kind, package, &dir, runtime.as_deref());
                     (kind, launch)
                 });
                 anyhow::Ok(launches.collect::<Vec<_>>())
@@ -762,9 +654,8 @@ impl LanguageServers {
                         for (kind, launch) in launches {
                             this.servers.insert(kind, Server::Starting);
                             this.readiness_changed(cx);
-                            this.launch(kind, launch, cx);
+                            this.run(kind, launch, cx);
                         }
-                        this.assign_phpactor(cx);
                     }
                     Err(error) => {
                         for kind in kinds {
@@ -782,72 +673,11 @@ impl LanguageServers {
         .detach();
     }
 
-    /// 使えるようになった `kind` のサーバーを起動する。Phpactor は控えさせるだけなので、
-    /// 後で [`Self::assign_phpactor`] を呼ぶ。
-    fn launch(&mut self, kind: ServerKind, launch: servers::Launch, cx: &mut Context<Self>) {
-        if kind == ServerKind::Php {
-            self.phpactor = Some(launch);
-            self.servers.insert(kind, Server::Standby);
-            self.readiness_changed(cx);
-        } else {
-            self.run(kind, launch, cx);
-        }
-    }
-
-    /// Intelephense の状態に合わせて、Phpactor の役を決める。Intelephense を使えない・
-    /// 使わないなら主として起動し、使えるなら補助として要るまで控えさせる。
-    fn assign_phpactor(&mut self, cx: &mut Context<Self>) {
-        let kind = ServerKind::Php;
-        let standby = match self.servers.get(&kind) {
-            Some(Server::Standby) => true,
-            Some(Server::Running(_)) => false,
-            _ => return,
-        };
-        match self.servers.get(&ServerKind::Intelephense) {
-            Some(Server::Offered(_) | Server::Unavailable) | None => {
-                if standby || !self.phpactor_is_primary {
-                    self.disconnect(kind, cx);
-                    self.run_phpactor(true, cx);
-                }
-            }
-            Some(Server::Running(_)) if !standby && self.phpactor_is_primary => {
-                self.phpactor_is_primary = false;
-                self.disconnect(kind, cx);
-                // 落とすと、プロセスを止める。
-                self.servers.insert(kind, Server::Standby);
-                self.readiness_changed(cx);
-            }
-            // 起動やダウンロードの結果を待つ。
-            Some(_) => {}
-        }
-    }
-
-    fn run_phpactor(&mut self, primary: bool, cx: &mut Context<Self>) {
-        let Some(launch) = self.phpactor.clone() else {
-            return;
-        };
-        self.phpactor_is_primary = primary;
-        self.servers.insert(ServerKind::Php, Server::Starting);
-        self.accept_definitions(&[ServerKind::Php], cx);
-        let launch = if primary {
-            launch
-        } else {
-            servers::without_phpactor_diagnostics(launch)
-        };
-        self.run(ServerKind::Php, launch, cx);
-    }
-
-    /// `kind` に、ほかのサーバーが見つけられない定義だけを尋ねるか。
-    fn is_backup(&self, kind: ServerKind) -> bool {
-        kind == ServerKind::Php && !self.phpactor_is_primary
-    }
-
     /// `launch` でサーバーを起動し、初期化してから、待っていたファイルを見せる。
     fn run(&mut self, kind: ServerKind, launch: servers::Launch, cx: &mut Context<Self>) {
         let servers::Launch {
             program,
             args,
-            env,
             settings,
             initialization_options,
         } = launch;
@@ -856,7 +686,6 @@ impl LanguageServers {
         let server = match LanguageServer::spawn(
             &program,
             &args,
-            &env,
             settings,
             &root,
             &self.search_path,
@@ -902,15 +731,11 @@ impl LanguageServers {
                     Server::Running(running(kind, server, &result, receive)),
                 );
                 this.report_rust_files(kind, cx);
-                this.await_indexing(kind, cx);
+                this.await_loading(kind, cx);
                 for ix in 0..this.documents.len() {
                     this.open_on_server(ix, kind, cx);
                 }
                 this.readiness_changed(cx);
-                // Phpactor の起動中に、Intelephense が使えるようになっていることもある。
-                if PHP_SERVERS.contains(&kind) {
-                    this.assign_phpactor(cx);
-                }
                 if kind == ServerKind::Laravel && std::mem::take(&mut this.announce_laravel) {
                     cx.emit(
                         Notice::info(
@@ -961,7 +786,7 @@ impl LanguageServers {
         .detach();
     }
 
-    /// プロジェクトのファイルが変わった。自分で見張らないサーバー（rust-analyzer・Intelephense・
+    /// プロジェクトのファイルが変わった。自分で見張らないサーバー（rust-analyzer・php-taso-lsp・
     /// Laravel LSP）に知らせる。ほかのサーバーは、自分で見張るか、開いているファイルだけで足りる。
     pub fn files_changed(&mut self, changes: &FileChanges, cx: &mut Context<Self>) {
         if let Some(Server::Running(running)) = self.servers.get(&ServerKind::RustAnalyzer)
@@ -969,7 +794,7 @@ impl LanguageServers {
         {
             sender.unbounded_send(changes.clone()).ok();
         }
-        for kind in [ServerKind::Intelephense, ServerKind::Laravel] {
+        for kind in [ServerKind::Php, ServerKind::Laravel] {
             let Some(Server::Running(running)) = self.servers.get(&kind) else {
                 continue;
             };
@@ -989,7 +814,7 @@ impl LanguageServers {
                 .paths()
                 .iter()
                 .filter_map(|path| match kind {
-                    ServerKind::Intelephense => intelephense::file_event(path, root),
+                    ServerKind::Php => php_files::file_event(path, root),
                     // Laravel LSP はパスしか見ないので、作成・削除を調べて分けることはしない。
                     _ => laravel::is_relevant(path, root)
                         .then(|| uri::from_path(path))
@@ -1002,6 +827,24 @@ impl LanguageServers {
                     .server
                     .notify::<DidChangeWatchedFiles>(&DidChangeWatchedFilesParams { changes });
             }
+        }
+    }
+
+    /// アプリ自身が変えたファイルを、見張り（[`Self::files_changed`]）より先に php-taso-lsp に
+    /// 知らせる。見張りはまとめて遅れて届くので、待つと、続けて移したときに古い索引から参照を
+    /// 探す。後で同じ知らせが重なっても、中身が同じなら何も変わらない。
+    pub fn files_operated<'a>(&self, paths: impl IntoIterator<Item = &'a PathBuf>) {
+        let Some(Server::Running(running)) = self.servers.get(&ServerKind::Php) else {
+            return;
+        };
+        let changes: Vec<FileEvent> = paths
+            .into_iter()
+            .filter_map(|path| php_files::file_event(path, &self.root))
+            .collect();
+        if !changes.is_empty() {
+            running
+                .server
+                .notify::<DidChangeWatchedFiles>(&DidChangeWatchedFilesParams { changes });
         }
     }
 
@@ -1045,9 +888,6 @@ impl LanguageServers {
         if let Some(message) = message {
             cx.emit(Notice::warning(message).title(format!("{} を使えません", kind.name())));
         }
-        if kind == ServerKind::Intelephense {
-            self.assign_phpactor(cx);
-        }
     }
 
     /// `ix` のファイルを開いたことを `kind` のサーバーに知らせ、エディタに補完などの受け口を
@@ -1080,7 +920,6 @@ impl LanguageServers {
             uri,
             running.encoding,
             running.trigger_characters.clone(),
-            kind.defines_names_only(),
         )));
         self.connect_editor(ix, cx);
         self.pull_diagnostics(kind, cx);
@@ -1089,14 +928,12 @@ impl LanguageServers {
     /// `ix` のファイルのエディタの補完などの受け口を、いま見せているサーバーにつなぎ直す。
     fn connect_editor(&self, ix: usize, cx: &mut Context<Self>) {
         let document = &self.documents[ix];
-        let primary = || {
-            document
-                .views
-                .iter()
-                .filter(|view| !self.is_backup(view.kind))
-        };
-        let providers: Vec<_> = primary().filter_map(|view| view.provider.clone()).collect();
-        let preparing = primary().any(|view| {
+        let providers: Vec<_> = document
+            .views
+            .iter()
+            .filter_map(|view| view.provider.clone())
+            .collect();
+        let preparing = document.views.iter().any(|view| {
             self.servers
                 .get(&view.kind)
                 .is_some_and(Server::is_preparing)
@@ -1113,20 +950,12 @@ impl LanguageServers {
         let definitions = DefinitionSource {
             servers: cx.weak_entity(),
             editor: document.editor.downgrade(),
-            servers_dir: self.servers_dir.clone(),
         };
         let open_location = {
             let this = cx.entity().downgrade();
             let own_uri = document.uri.clone();
             let editor = document.editor.downgrade();
-            // 補助のサーバーが答えた定義の位置も直せるよう、すべてのサーバーから探す。
-            let provider = CombinedProvider::new(
-                document
-                    .views
-                    .iter()
-                    .filter_map(|view| view.provider.clone())
-                    .collect(),
-            );
+            let provider = provider.clone();
             Rc::new(
                 move |params: &lsp_types::ShowDocumentParams, window: &mut Window, cx: &mut App| {
                     if params.uri == own_uri {
@@ -1262,22 +1091,21 @@ impl LanguageServers {
         }
     }
 
-    /// 索引を作り始めるまでの間も、準備中として扱う。知らせてこないサーバー（設定で索引を
-    /// 切った Phpactor など）を待ち続けないよう、時間で打ち切る。
-    fn await_indexing(&mut self, kind: ServerKind, cx: &mut Context<Self>) {
-        // 主の Phpactor は、索引を待たずに分かるところから答えさせる。
-        let waits = kind == ServerKind::Intelephense || self.is_backup(kind);
-        if !waits && !matches!(kind, ServerKind::Php | ServerKind::RustAnalyzer) {
+    /// 起動した rust-analyzer が、読み込みを始めたと知らせてくるのを待つ。知らせてこなくても待ち
+    /// 続けないよう、時間で打ち切る。
+    ///
+    /// php-taso-lsp は、索引ができるまで答えを待たせるので、待たなくてよい。
+    fn await_loading(&mut self, kind: ServerKind, cx: &mut Context<Self>) {
+        if kind != ServerKind::RustAnalyzer {
             return;
         }
         let Some(Server::Running(running)) = self.servers.get_mut(&kind) else {
             return;
         };
-        running.loading = waits;
         running.unreported = true;
         let waited = Rc::downgrade(&running.server);
-        let grace = cx.background_executor().timer(INDEXING_GRACE);
-        running.grace = Some(cx.spawn(async move |this, cx| {
+        let grace = cx.background_executor().timer(LOADING_GRACE);
+        cx.spawn(async move |this, cx| {
             grace.await;
             this.update(cx, |this, cx| {
                 // 待っている間に起動し直したサーバーには触れない。
@@ -1286,19 +1114,15 @@ impl LanguageServers {
                     && waited.ptr_eq(&Rc::downgrade(&running.server))
                 {
                     running.unreported = false;
-                    // rust-analyzer では、読み込んでいる間を表す。
-                    if waits {
-                        running.loading = false;
-                    }
                     this.readiness_changed(cx);
                 }
             })
             .ok();
-        }));
+        })
+        .detach();
     }
 
-    /// PHP のサーバーの索引の作成を追う。終わったら、開いているファイルを調べ直させる
-    /// （Phpactor は、編集されるまで調べ直さない）。
+    /// PHP のサーバーの索引の作成を追う。
     fn track_indexing(&mut self, kind: ServerKind, params: ProgressParams, cx: &mut Context<Self>) {
         let Some(Server::Running(running)) = self.servers.get_mut(&kind) else {
             return;
@@ -1307,13 +1131,10 @@ impl LanguageServers {
         match progress {
             WorkDoneProgress::Begin(begin) if kind.is_indexing_title(&begin.title) => {
                 running.indexing = Some(params.token);
-                running.loading = false;
-                running.unreported = false;
                 self.readiness_changed(cx);
             }
             WorkDoneProgress::End(_) if running.indexing.as_ref() == Some(&params.token) => {
                 running.indexing = None;
-                self.resend_documents(kind, cx);
                 self.readiness_changed(cx);
             }
             _ => {}
@@ -1353,19 +1174,6 @@ impl LanguageServers {
         cx.notify();
     }
 
-    /// `kind` のサーバーが、これから索引を作り始めるものとして待たせる。
-    fn expect_indexing(&mut self, kind: ServerKind, cx: &mut Context<Self>) {
-        if let Some(Server::Running(running)) = self.servers.get_mut(&kind) {
-            running.unreported = true;
-            running.grace = None;
-            self.readiness_changed(cx);
-        }
-    }
-
-    fn is_unreported(&self, kind: ServerKind) -> bool {
-        matches!(self.servers.get(&kind), Some(Server::Running(running)) if running.unreported)
-    }
-
     /// サーバーの準備の状態が変わると終わる。
     fn wait_for_readiness(&mut self) -> oneshot::Receiver<()> {
         let (sender, receiver) = oneshot::channel();
@@ -1392,52 +1200,12 @@ impl LanguageServers {
         text: &Rope,
         offset: usize,
     ) -> Option<definitions::Asked> {
-        self.ask_definition_of(editor, text, offset, |this, kind| !this.is_backup(kind))
-    }
-
-    /// ほかのサーバーが見つけられなかった定義を、補助の Phpactor に尋ねる。控えていれば
-    /// 起動する。尋ねても仕方がなければ `None`。
-    fn ask_backup_definition(
-        &mut self,
-        editor: EntityId,
-        text: &Rope,
-        offset: usize,
-        cx: &mut Context<Self>,
-    ) -> Option<definitions::Asked> {
-        let kind = ServerKind::Php;
-        let shown = self
-            .documents
-            .iter()
-            .find(|document| document.editor.entity_id() == editor)?
-            .views
-            .iter()
-            .any(|view| view.kind == kind);
-        // コメントや空白のために、起動して索引を作らせない。
-        if !shown || !self.is_backup(kind) || !providers::has_name(text, offset) {
-            return None;
-        }
-        match self.servers.get(&kind)? {
-            Server::Standby => self.run_phpactor(false, cx),
-            Server::Starting | Server::Running(_) => {}
-            Server::Downloading | Server::Offered(_) | Server::Unavailable => return None,
-        }
-        self.ask_definition_of(editor, text, offset, |_, asked| asked == kind)
-    }
-
-    fn ask_definition_of(
-        &mut self,
-        editor: EntityId,
-        text: &Rope,
-        offset: usize,
-        asks: impl Fn(&Self, ServerKind) -> bool,
-    ) -> Option<definitions::Asked> {
         let views: Vec<_> = self
             .documents
             .iter()
             .find(|document| document.editor.entity_id() == editor)?
             .views
             .iter()
-            .filter(|view| asks(self, view.kind))
             .collect();
         let preparing = views.iter().any(|view| {
             self.servers
@@ -1457,38 +1225,6 @@ impl LanguageServers {
         ))
     }
 
-    /// 開いているファイルの全体を `kind` のサーバーに送り直し、診断を調べ直させる。
-    fn resend_documents(&mut self, kind: ServerKind, cx: &App) {
-        let Some(Server::Running(running)) = self.servers.get(&kind) else {
-            return;
-        };
-        for document in &mut self.documents {
-            let text = document.editor.read(cx).text().clone();
-            let uri = document.uri.clone();
-            let Some(view) = document
-                .view_mut(kind)
-                .filter(|view| view.provider.is_some())
-            else {
-                continue;
-            };
-            view.version += 1;
-            running
-                .server
-                .notify::<DidChangeTextDocument>(&DidChangeTextDocumentParams {
-                    text_document: VersionedTextDocumentIdentifier {
-                        uri,
-                        version: view.version,
-                    },
-                    content_changes: vec![TextDocumentContentChangeEvent {
-                        range: None,
-                        range_length: None,
-                        text: text.to_string(),
-                    }],
-                });
-            view.synced = text;
-        }
-    }
-
     /// `kind` のサーバーが答えた、`uri` のファイルの診断（位置はサーバーの単位）を出す。
     fn set_diagnostics(
         &mut self,
@@ -1497,9 +1233,6 @@ impl LanguageServers {
         diagnostics: &[Diagnostic],
         cx: &mut Context<Self>,
     ) {
-        if self.is_backup(kind) {
-            return;
-        }
         let Some(Server::Running(running)) = self.servers.get(&kind) else {
             return;
         };
@@ -1514,11 +1247,6 @@ impl LanguageServers {
             };
             view.diagnostics = diagnostics
                 .iter()
-                // 索引ができるまでは、実在するものも見つからないと答える。
-                .filter(|diagnostic| {
-                    running.indexing.is_none()
-                        || diagnostic.code != Some(NumberOrString::String(UNRESOLVED_NAME.into()))
-                })
                 .cloned()
                 .map(|mut diagnostic| {
                     diagnostic.range = lsp_types::Range::new(
@@ -1536,9 +1264,6 @@ impl LanguageServers {
     /// 編集が続く間は尋ねず、止まってから尋ねる。ほかのファイルの変更で診断が変わることが
     /// あるので、そのサーバーに見せているファイルをすべて尋ね直す。
     fn pull_diagnostics(&mut self, kind: ServerKind, cx: &mut Context<Self>) {
-        if self.is_backup(kind) {
-            return;
-        }
         let Some(Server::Running(running)) = self.servers.get(&kind) else {
             return;
         };
@@ -1611,7 +1336,6 @@ fn running(
         indexing: None,
         loading: false,
         unreported: false,
-        grace: None,
         will_rename: capabilities
             .workspace
             .as_ref()
@@ -1622,8 +1346,7 @@ fn running(
     }
 }
 
-/// サーバーが利用者に見せるよう求めた文を知らせる。Intelephense の規約は、知らせを隠すことを
-/// 禁じている。
+/// サーバーが利用者に見せるよう求めた文を知らせる。
 fn show_message(kind: ServerKind, params: Value, cx: &mut Context<LanguageServers>) {
     // 選択肢の付いたもの（`ShowMessageRequestParams`）も、ほかの項目は同じ。
     let Ok(params) = serde_json::from_value::<ShowMessageParams>(params) else {
@@ -1637,37 +1360,13 @@ fn show_message(kind: ServerKind, params: Value, cx: &mut Context<LanguageServer
     cx.emit(notice.title(kind.name()));
 }
 
-/// Node.js・PHP（2 つ目の値）が見つからず使えないサーバーの知らせ。一緒に使うサーバーは
-/// 同じ理由で使えないので、1 つにまとめる。
-fn runtime_notice(missing: &[(ServerKind, &str)]) -> Option<Notice> {
-    let lacks = |kind| missing.iter().any(|(missing, _)| *missing == kind);
-    match (lacks(ServerKind::Intelephense), lacks(ServerKind::Php)) {
-        (true, true) => Some(
-            Notice::warning(
-                "Node.js と PHP が見つかりません（PATH を探しました）。Node.js を入れると \
-                 Intelephense を、PHP を入れると Phpactor を使えます。",
-            )
-            .title("PHP の言語サーバーを使えません"),
-        ),
-        (true, false) => Some(
-            Notice::info(
-                "Node.js を入れると、型をより詳しく追える Intelephense を使えます\
-                 （無料。PATH に Node.js が見つかりませんでした）。",
-            )
-            .title("PHP には Phpactor を使います"),
-        ),
-        // Phpactor は補助なので、それだけがなくても知らせない。
-        _ => missing
-            .iter()
-            .find(|(kind, _)| *kind != ServerKind::Php)
-            .map(|(kind, runtime)| {
-                let name = kind.name();
-                Notice::warning(format!(
-                    "{runtime} が見つかりません（PATH を探しました）。{name} を使うには {runtime} を入れてください"
-                ))
-                .title(format!("{name} を使えません"))
-            }),
-    }
+/// 動かすのに要るもの（`runtime`）が見つからず、`kind` のサーバーを使えないという知らせ。
+fn runtime_notice(kind: ServerKind, runtime: &str) -> Notice {
+    let name = kind.name();
+    Notice::warning(format!(
+        "{runtime} が見つかりません（PATH を探しました）。{name} を使うには {runtime} を入れてください"
+    ))
+    .title(format!("{name} を使えません"))
 }
 
 fn clear_language_features(editor: &mut EditorState) {
@@ -1681,8 +1380,27 @@ fn clear_language_features(editor: &mut EditorState) {
     }
 }
 
+/// `initialize`。`lsp-types` の型にない項目も渡すので、パラメータは JSON で持つ。
+enum Initialize {}
+
+impl Request for Initialize {
+    type Params = Value;
+    type Result = InitializeResult;
+    const METHOD: &'static str = "initialize";
+}
+
+fn initialize_params(kind: ServerKind, root: &Path, initialization_options: Value) -> Value {
+    let mut params = json!(typed_initialize_params(kind, root, initialization_options));
+    // 索引が変わったら、診断を尋ね直すよう頼んでもらう。`lsp-types` 0.97 は、この項目の名前を
+    // 仕様の `diagnostics` でなく `diagnostic` としている。
+    if kind == ServerKind::Php {
+        params["capabilities"]["workspace"]["diagnostics"] = json!({"refreshSupport": true});
+    }
+    params
+}
+
 #[allow(deprecated)]
-fn initialize_params(
+fn typed_initialize_params(
     kind: ServerKind,
     root: &Path,
     initialization_options: Value,
@@ -1789,7 +1507,7 @@ pub(crate) mod tests {
     const CONFIG_ENV: &str = "TASO_FAKE_LSP_CONFIG";
 
     /// 偽のサーバーがログに残すメソッド。
-    const RECORDED: [&str; 15] = [
+    const RECORDED: [&str; 14] = [
         "initialize",
         "textDocument/didOpen",
         "textDocument/didChange",
@@ -1802,7 +1520,6 @@ pub(crate) mod tests {
         "textDocument/rename",
         "workspace/willRenameFiles",
         "workspace/executeCommand",
-        "phpactor/indexer/reindex",
         "workspace/didChangeWatchedFiles",
         "$/cancelRequest",
     ];
@@ -1830,7 +1547,7 @@ pub(crate) mod tests {
                     "message": "fake error"
                 }]
             }),
-            "shutdown" | "phpactor/indexer/reindex" => Value::Null,
+            "shutdown" => Value::Null,
             "textDocument/definition" if message["params"]["position"]["line"] == json!(0) => {
                 json!({
                     "uri": message["params"]["textDocument"]["uri"],
@@ -1979,21 +1696,19 @@ pub(crate) mod tests {
         log.with_extension("hold")
     }
 
-    /// 偽の `php` で動く Phpactor。`PATH` に Node.js がないので、主のサーバーになる。
-    /// このモジュールの外（E2E）で使う。
-    pub(crate) struct FakePhpactor(super::multi_server_tests::Fixture);
+    /// インストール先に偽の php-taso-lsp を置いたもの。このモジュールの外（E2E）で使う。
+    pub(crate) struct FakePhpServer(super::multi_server_tests::Fixture);
 
-    impl FakePhpactor {
+    impl FakePhpServer {
         /// ふるまいは `config`（[`fake_language_server`]）で変える。
         pub(crate) fn new(config: &Value) -> Self {
             let fixture = super::multi_server_tests::Fixture::empty();
-            fixture.add_php(config);
-            fixture.install_phpactor();
+            fixture.install_php_server(config);
             Self(fixture)
         }
 
         pub(crate) fn log(&self) -> &Path {
-            &self.0.phpactor_log
+            &self.0.php_log
         }
 
         /// 利用者の `PATH` やダウンロードしたサーバーの代わりに、これを使わせる。サーバーを

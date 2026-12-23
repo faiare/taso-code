@@ -14,7 +14,8 @@ use serde_json::{Value, json};
 use super::{
     Dir, Win, keep_restricted, open_trusted, secondary, start, wait_for, wait_for_project_window,
 };
-use crate::lsp::tests::{FakePhpactor, Project, logged, project};
+use crate::lsp::tests::{FakePhpServer, Project, logged, project};
+use crate::test_wait;
 use crate::windows;
 use crate::workbench::tests::language_servers;
 
@@ -236,69 +237,136 @@ fn in_restricted_mode_a_rename_only_moves_the_file(cx: &mut TestAppContext) {
     assert!(!project.log.exists());
 }
 
-/// ログに残った、索引の更新と参照の問い合わせ。
-fn asked(log: &Path) -> Vec<String> {
-    read(log)
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter_map(|message| message["method"].as_str().map(str::to_owned))
-        .filter(|method| {
-            method == "phpactor/indexer/reindex" || method == "workspace/willRenameFiles"
-        })
-        .collect()
-}
+const A: &str = "<?php\nnamespace App;\n";
+const B: &str = "<?php\nnamespace App;\n";
+const INDEX: &str = "<?php\nuse App\\A;\nuse App\\B;\n";
+const NAMESPACE_AFTER: &str = "<?php\nnamespace Dom;\n";
+const INDEX_AFTER: &str = "<?php\nuse Dom\\A;\nuse Dom\\B;\n";
 
-#[gpui_kit::test]
-fn renaming_a_php_directory_asks_twice_and_one_undo_restores_everything(cx: &mut TestAppContext) {
-    const A: &str = "<?php\nnamespace App;\n// App\n// App\n";
-    const B: &str = "<?php\nnamespace App;\n";
-    const INDEX: &str = "<?php\nuse App\\A;\nuse App\\B;\n";
+/// PHP のプロジェクトを開き、`src` を `domain` に改名すると参照を書き換える偽のサーバーを使わせる。
+fn php_project(cx: &mut TestAppContext) -> (Dir, Dir, FakePhpServer, Win) {
     let project = Dir::with_files(&[("src/A.php", A), ("src/B.php", B), ("index.php", INDEX)]);
-    let change = |name: &str, line: u32, start: u32| {
-        let mut changes = serde_json::Map::new();
-        changes.insert(
-            uri(&project.join(name)),
-            json!([replace(line, start, start + 3, "Dom")]),
-        );
-        json!({ "changes": changes })
-    };
-    // 1 回の問い合わせは、ファイルごとに 1 つ。2 回目は、同じファイルの別の所も見つかる。
-    let phpactor = FakePhpactor::new(&json!({"answers": {"workspace/willRenameFiles": [
-        change("domain/A.php", 2, 3),
-        change("index.php", 1, 4),
-        change("domain/A.php", 3, 3),
-        change("index.php", 2, 4)
-    ]}}));
+    // 移す前に尋ねるので、編集は移す前のパスで答える。
+    let mut changes = serde_json::Map::new();
+    for name in ["src/A.php", "src/B.php"] {
+        changes.insert(uri(&project.join(name)), json!([replace(1, 10, 13, "Dom")]));
+    }
+    changes.insert(
+        uri(&project.join("index.php")),
+        json!([replace(1, 4, 7, "Dom"), replace(2, 4, 7, "Dom")]),
+    );
+    let php = FakePhpServer::new(&json!({"results": {
+        "workspace/willRenameFiles": {"changes": changes}
+    }}));
     let data = Dir::empty();
     start(cx, &data.path);
     let window = open_trusted(cx, &project.path);
     let servers = language_servers(cx, window.0);
-    cx.update(|cx| servers.update(cx, |servers, _| phpactor.serve(servers)));
+    cx.update(|cx| servers.update(cx, |servers, _| php.serve(servers)));
+    (project, data, php, window)
+}
+
+fn renamed(project: &Dir) -> bool {
+    project.read("domain/A.php") == NAMESPACE_AFTER
+        && project.read("domain/B.php") == NAMESPACE_AFTER
+        && project.read("index.php") == INDEX_AFTER
+}
+
+fn restored(project: &Dir) -> bool {
+    project.read("src/A.php") == A
+        && project.read("src/B.php") == B
+        && project.read("index.php") == INDEX
+        && !project.join("domain").exists()
+}
+
+#[gpui_kit::test]
+fn renaming_a_php_directory_asks_once_and_one_undo_restores_everything(cx: &mut TestAppContext) {
+    let (project, _data, php, window) = php_project(cx);
 
     window.click(cx, &project.row("src"));
     window.wait(cx, &project.row("src/A.php"));
     window.press(cx, "f2");
     answer_name(cx, window, "domain");
 
-    let a_after = "<?php\nnamespace App;\n// Dom\n// Dom\n";
-    let index_after = "<?php\nuse Dom\\A;\nuse Dom\\B;\n";
-    wait_for(cx, "2 回の書き換え", |_| {
-        project.read("domain/A.php") == a_after && project.read("index.php") == index_after
-    });
-    wait_notice(cx, window, "2 個のファイルの参照を書き換えました");
-    let (reindex, will) = ("phpactor/indexer/reindex", "workspace/willRenameFiles");
+    wait_for(cx, "移動と書き換え", |_| renamed(&project));
+    assert!(!project.join("src").exists());
+    wait_notice(cx, window, "3 個のファイルの参照を書き換えました");
+    let asked = logged(php.log(), "workspace/willRenameFiles");
+    assert_eq!(asked.len(), 1, "{asked:?}");
     assert_eq!(
-        asked(phpactor.log()),
-        [reindex, will, will, reindex, will, will]
+        asked[0]["params"]["files"],
+        json!([{
+            "oldUri": uri(&project.join("src")),
+            "newUri": uri(&project.join("domain"))
+        }])
     );
 
     window.click(cx, &project.row("domain"));
     window.press(cx, &secondary("z"));
 
-    wait_for(cx, "取り消し", |_| {
-        project.read("src/A.php") == A
-            && project.read("src/B.php") == B
-            && project.read("index.php") == INDEX
-            && !project.join("domain").exists()
-    });
+    wait_for(cx, "取り消し", |_| restored(&project));
+}
+
+/// ツリーの `src` を `domain` に改名する。時計は進めない（ファイルの見張りは、時計が進むまで
+/// 知らせをまとめたまま持つ）。
+#[track_caller]
+fn rename_src_without_advancing(cx: &mut TestAppContext, window: Win, project: &Dir) {
+    window.click(cx, &project.row("src"));
+    window.press(cx, "f2");
+    test_wait::wait_until(cx, |cx| window.has(cx, "ok"));
+    window.input(cx, "domain");
+    window.press(cx, "enter");
+}
+
+#[gpui_kit::test]
+fn the_php_server_is_told_about_moved_files_before_it_is_asked_again(cx: &mut TestAppContext) {
+    let (project, _data, php, window) = php_project(cx);
+    window.wait(cx, &project.row("src"));
+
+    // ここからは時計を進めないので、ファイルの見張りからの知らせは届かない。
+    rename_src_without_advancing(cx, window, &project);
+    test_wait::wait_until(cx, |_| renamed(&project) && !project.join("src").exists());
+
+    window.click(cx, &project.row("domain"));
+    window.press(cx, &secondary("z"));
+    test_wait::wait_until(cx, |_| restored(&project));
+
+    rename_src_without_advancing(cx, window, &project);
+    let asked = "workspace/willRenameFiles";
+    test_wait::wait_until(cx, |_| logged(php.log(), asked).len() == 2);
+
+    // 2 回の問い合わせの間に知らせた変更を、順に並べる。
+    let told: Vec<(String, u64)> = read(php.log())
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .skip_while(|message| message["method"] != asked)
+        .skip(1)
+        .take_while(|message| message["method"] != asked)
+        .filter(|message| message["method"] == "workspace/didChangeWatchedFiles")
+        .flat_map(|message| message["params"]["changes"].as_array().cloned().unwrap())
+        .map(|change| {
+            (
+                change["uri"].as_str().unwrap().to_owned(),
+                change["type"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    let kinds = |name: &str| -> Vec<u64> {
+        let uri = uri(&project.join(name));
+        told.iter()
+            .filter(|(told, _)| *told == uri)
+            .map(|(_, kind)| *kind)
+            .collect()
+    };
+    let (created, changed, deleted) = (1, 2, 3);
+    // 移したときと、取り消したとき。
+    assert_eq!(kinds("src"), [deleted, created], "{told:?}");
+    assert_eq!(kinds("domain"), [created, deleted], "{told:?}");
+    assert!(kinds("index.php").len() >= 2, "{told:?}");
+    assert!(
+        kinds("index.php").iter().all(|kind| *kind == changed),
+        "{told:?}"
+    );
+
+    test_wait::wait_until(cx, |_| renamed(&project));
 }

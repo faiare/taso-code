@@ -190,50 +190,20 @@ impl Workbench {
         cx.spawn_in(window, async move |this, cx| {
             saved.await;
             let mut warnings = Vec::new();
-            let mut php = Vec::new();
             let mut planned = operations;
             if let Some(servers) = &servers {
                 let plan = servers
                     .update(cx, |servers, cx| servers.plan_move(moves, cx))
                     .await;
                 warnings = plan.warnings;
-                php = plan.php;
                 match Self::operations(&this, plan.edit, cx).await {
                     Ok(operations) => planned = operations,
                     Err(error) => warnings.push(first_line(&error)),
                 }
             }
-            let mut done = tree
+            let done = tree
                 .update(cx, |_, cx| FileTree::run_step(planned, cx))
                 .await;
-            // 移せなかったものの参照は書き換えない。
-            php.retain(|step| was_moved(&done, &step.from));
-            if let Some(servers) = &servers {
-                // 一緒に移したファイルの中の参照は、書き換えた後でないと見つからない。
-                let rounds = php.len().min(2);
-                for round in 0..rounds {
-                    let (edit, failed) = servers
-                        .update(cx, |servers, cx| {
-                            servers.references_after_move(php.clone(), round > 0, cx)
-                        })
-                        .await;
-                    for warning in failed {
-                        if !warnings.contains(&warning) {
-                            warnings.push(warning);
-                        }
-                    }
-                    match Self::operations(&this, edit, cx).await {
-                        Ok(operations) => {
-                            let run = tree.update(cx, |_, cx| FileTree::run_step(operations, cx));
-                            done.extend(run.await);
-                        }
-                        Err(error) => {
-                            warnings.push(first_line(&error));
-                            break;
-                        }
-                    }
-                }
-            }
             drop(waiting);
             tree.update(cx, |tree, _| tree.end_step(label, &done));
             this.update_in(cx, |this, window, cx| {
@@ -328,12 +298,6 @@ fn rewritten(done: &Done) -> usize {
         })
         .collect();
     paths.len()
-}
-
-fn was_moved(done: &Done, path: &Path) -> bool {
-    done.iter().any(|(operation, _)| {
-        matches!(operation, FileOperation::Rename { from, .. } if path.starts_with(from))
-    })
 }
 
 /// エラーの文の 1 行目。サーバーによっては、内部の詳細が続く。

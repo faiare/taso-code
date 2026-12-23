@@ -1,7 +1,7 @@
 //! 名前の変更と、移すときの参照の書き換えを、サーバーに尋ねる結合テスト。
 //!
 //! 偽のサーバー（`super::tests::fake_language_server`）を動かす。TypeScript は `node_modules` の
-//! 偽の `tsc`、PHP は偽の `php` と `node`、rust-analyzer は偽の実行ファイルを通す。
+//! 偽の `tsc`、PHP はインストール先の偽の php-taso-lsp、rust-analyzer は偽の実行ファイルを通す。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -18,15 +18,15 @@ use super::multi_server_tests::{
 };
 use super::refactoring::MovePlan;
 use super::tests::{Project, hold, logged, new_editor, open_window, project, wait_until};
-use super::{LanguageServers, Move, ProjectEdit, ServerKind, uri};
+use super::{LanguageServers, Move, ProjectEdit, uri};
 use crate::file_ops::run_all;
+use crate::test_wait;
 
 const RENAME: &str = "textDocument/rename";
 const WILL_RENAME: &str = "workspace/willRenameFiles";
 const EXECUTE: &str = "workspace/executeCommand";
 const CLOSE: &str = "textDocument/didClose";
 const SAVE: &str = "textDocument/didSave";
-const REINDEX: &str = "phpactor/indexer/reindex";
 
 /// `willRenameFiles` に答えると宣言するサーバーの能力。
 fn will_rename() -> Value {
@@ -237,48 +237,24 @@ async fn names_can_be_taken_only_from_languages_whose_server_renames(cx: &mut Te
 }
 
 #[gpui_kit::test]
-async fn a_php_rename_drops_the_dollar_and_starts_the_standby_phpactor(cx: &mut TestAppContext) {
-    let fixture = Fixture::empty();
-    let file = fixture.root.join("a.php");
-    let text = "<?php\n$count = 1;\n";
-    write(&file, text);
-    fixture.add_node(&json!({}));
-    fixture.install_intelephense();
-    fixture.add_php(&json!({
-        "results": {RENAME: changes(&[(&file, replace(1, 1, 6, "total"))])},
-        "send": {REINDEX: [[
-            begin("index", "Indexing workspace"),
-            end("index")
-        ]]}
-    }));
-    fixture.install_phpactor();
+async fn a_php_rename_drops_the_dollar(cx: &mut TestAppContext) {
     let window = open_window(cx).await;
-    let session = fixture.start(cx);
-    let editor = session.open(cx, window, &file, text);
-    wait_until(cx, |cx| {
-        !opened(&fixture.intelephense_log).is_empty() && preparing(cx, &session).is_empty()
-    });
-    // Phpactor は控えている。
-    assert!(!fixture.phpactor_log.exists());
+    let (fixture, session, editor) = php(
+        cx,
+        window,
+        |file| json!({"results": {RENAME: changes(&[(file, replace(2, 1, 6, "total"))])}}),
+    );
+    let file = fixture.root.join("a.php");
 
-    let task = ask_rename(cx, window, &session.servers, &editor, (1, 3), "$total");
+    let task = ask_rename(cx, window, &session.servers, &editor, (2, 3), "$total");
     let edit = finish(cx, task).unwrap();
 
-    let asked = params(&fixture.phpactor_log, RENAME);
+    let asked = params(&fixture.php_log, RENAME);
     assert_eq!(asked.len(), 1);
     assert_eq!(asked[0]["newName"], "total");
-    assert_eq!(asked[0]["position"], json!({"line": 1, "character": 1}));
-    assert_eq!(
-        params(&fixture.intelephense_log, RENAME),
-        Vec::<Value>::new()
-    );
-    assert!(session.uses(cx, ServerKind::Php));
-    assert_eq!(
-        sequence(&fixture.phpactor_log, &[REINDEX, RENAME]),
-        [REINDEX, RENAME]
-    );
+    assert_eq!(asked[0]["position"], json!({"line": 2, "character": 1}));
     apply(edit);
-    assert_eq!(read(&file), "<?php\n$total = 1;\n");
+    assert_eq!(read(&file), "<?php\nnamespace App;\n$total = 1;\n");
 }
 
 #[gpui_kit::test]
@@ -678,81 +654,128 @@ fn without_a_server_the_plan_only_moves_and_warns_for_each_language(cx: &mut Tes
     assert_eq!(languages, ["TypeScript", "Rust", "PHP"]);
     assert_eq!(plan.edit.renames(), moves);
     assert_eq!(plan.edit.paths().count(), 0);
-    assert_eq!(plan.php, Vec::<Move>::new());
     // 使えないサーバーは、ダウンロードを尋ねる。
     assert!(session.count(|seen| matches!(seen, Seen::Offer(_))) > 0);
 }
 
 #[gpui_kit::test]
-fn namespaced_php_files_are_asked_about_after_they_have_moved(cx: &mut TestAppContext) {
+fn a_php_directory_is_asked_about_as_it_is_before_it_moves(cx: &mut TestAppContext) {
     let fixture = Fixture::empty();
     let user = fixture.root.join("app/User.php");
     let index = fixture.root.join("index.php");
     write(&user, "<?php\nnamespace App;\nclass User {}\n");
     write(&fixture.root.join("app/helpers.php"), "<?php\n");
     write(&index, "<?php\nuse App\\User;\n");
-    fixture.add_php(&json!({"results": {WILL_RENAME: changes(&[
-        (&index, replace(1, 4, 12, "Domain\\User"))
+    // 答えは、移す前のパスで書かれる。
+    fixture.install_php_server(&json!({"results": {WILL_RENAME: changes(&[
+        (&index, replace(1, 4, 12, "Domain\\User")),
+        (&user, replace(1, 10, 13, "Domain"))
     ])}}));
-    fixture.install_phpactor();
     let session = fixture.start(cx);
     let (app, domain) = (fixture.root.join("app"), fixture.root.join("domain"));
-    let moved = domain.join("User.php");
 
     let task = plan(cx, &session.servers, &[step(app.clone(), domain.clone())]);
     let plan = finish(cx, task);
 
     assert_eq!(plan.warnings, Vec::<String>::new());
-    assert_eq!(plan.php, [step(user.clone(), moved.clone())]);
-    assert_eq!(plan.edit.paths().count(), 0);
-    // 移す前は尋ねない。
+    let asked = params(&fixture.php_log, WILL_RENAME);
+    assert_eq!(asked.len(), 1);
     assert_eq!(
-        params(&fixture.phpactor_log, WILL_RENAME),
-        Vec::<Value>::new()
+        asked[0]["files"],
+        json!([{"oldUri": uri_of(&app), "newUri": uri_of(&domain)}])
     );
-
-    fs::rename(&app, &domain).unwrap();
-    let task = cx.update(|cx| {
-        session.servers.update(cx, |servers, cx| {
-            servers.references_after_move(plan.php, false, cx)
-        })
-    });
-    let (edit, warnings) = finish(cx, task);
-
-    assert_eq!(warnings, Vec::<String>::new());
-    assert_eq!(
-        params(&fixture.phpactor_log, WILL_RENAME)[0]["files"],
-        json!([{"oldUri": uri_of(&user), "newUri": uri_of(&moved)}])
-    );
-    apply(edit);
+    // 尋ねるだけで、ディスクは変えない。
+    assert!(user.exists() && !domain.exists());
+    apply(plan.edit);
     assert_eq!(read(&index), "<?php\nuse Domain\\User;\n");
+    assert_eq!(
+        read(&domain.join("User.php")),
+        "<?php\nnamespace Domain;\nclass User {}\n"
+    );
+    assert!(!app.exists());
 }
 
 #[gpui_kit::test]
-fn a_php_file_whose_references_cannot_be_asked_is_reported_in_one_line(cx: &mut TestAppContext) {
+fn php_files_moved_together_are_asked_about_in_one_request(cx: &mut TestAppContext) {
     let fixture = Fixture::empty();
-    fixture.add_php(&json!({"results": {WILL_RENAME: failure("indexing failed\ninternal trace")}}));
-    fixture.install_phpactor();
+    let root = &fixture.root;
+    for (name, text) in [
+        ("A.php", "<?php\n"),
+        ("sub/B.php", "<?php\n"),
+        ("sub/C.php", "<?php\n"),
+        ("notes.txt", ""),
+        ("home.blade.php", "<div>\n"),
+    ] {
+        write(&root.join(name), text);
+    }
+    fixture.install_php_server(&json!({"results": {WILL_RENAME: null}}));
     let session = fixture.start(cx);
-    let moved = fixture.root.join("B.php");
-    write(&moved, "<?php\nnamespace App;\nclass A {}\n");
-    let steps = vec![step(fixture.root.join("A.php"), moved)];
+    let moves = ["A.php", "sub", "notes.txt", "home.blade.php"]
+        .map(|name| step(root.join(name), root.join("lib").join(name)));
 
-    let task = cx.update(|cx| {
-        session.servers.update(cx, |servers, cx| {
-            servers.references_after_move(steps, false, cx)
-        })
-    });
-    let (edit, warnings) = finish(cx, task);
+    let task = plan(cx, &session.servers, &moves);
+    let plan = finish(cx, task);
 
-    assert_eq!(edit.paths().count(), 0);
-    assert_eq!(warnings.len(), 1);
-    assert!(warnings[0].starts_with("B.php: "), "{warnings:?}");
-    assert!(warnings[0].contains("indexing failed"), "{warnings:?}");
-    assert!(!warnings[0].contains("internal trace"), "{warnings:?}");
+    assert_eq!(plan.warnings, Vec::<String>::new());
+    assert_eq!(plan.edit.renames(), moves);
+    let asked = params(&fixture.php_log, WILL_RENAME);
+    assert_eq!(asked.len(), 1);
+    // PHP のファイルを含むものだけを、移すものの単位で渡す。
+    let expected: Vec<Value> = moves[..2]
+        .iter()
+        .map(|step| json!({"oldUri": uri_of(&step.from), "newUri": uri_of(&step.to)}))
+        .collect();
+    assert_eq!(asked[0]["files"], Value::Array(expected));
 }
 
-/// 主の Phpactor だけがある、`a.php` を開いたプロジェクト。
+#[gpui_kit::test]
+fn moving_only_blade_files_asks_nothing(cx: &mut TestAppContext) {
+    let fixture = Fixture::empty();
+    let from = fixture.root.join("views/home.blade.php");
+    write(&from, "<div>\n");
+    fixture.install_php_server(&json!({}));
+    let session = fixture.start(cx);
+    let moves = [
+        step(from.clone(), fixture.root.join("views/top.blade.php")),
+        step(fixture.root.join("views"), fixture.root.join("templates")),
+    ];
+
+    for step in moves {
+        let task = plan(cx, &session.servers, std::slice::from_ref(&step));
+        let plan = finish(cx, task);
+
+        assert_eq!(plan.warnings, Vec::<String>::new());
+        assert_eq!(plan.edit.renames(), [step]);
+        assert_eq!(plan.edit.paths().count(), 0);
+    }
+    // 尋ねるものがないので、起動もしない。
+    assert!(!fixture.php_log.exists());
+}
+
+#[gpui_kit::test]
+fn a_failed_question_about_php_files_leaves_a_plan_that_only_moves(cx: &mut TestAppContext) {
+    let fixture = Fixture::empty();
+    let from = fixture.root.join("A.php");
+    write(&from, "<?php\n");
+    fixture.install_php_server(&json!({"results": {WILL_RENAME: failure("indexing failed")}}));
+    let session = fixture.start(cx);
+    let moves = [step(from, fixture.root.join("B.php"))];
+
+    let task = plan(cx, &session.servers, &moves);
+    let plan = finish(cx, task);
+
+    assert_eq!(plan.warnings.len(), 1);
+    assert!(plan.warnings[0].starts_with("PHP: "), "{:?}", plan.warnings);
+    assert!(
+        plan.warnings[0].contains("indexing failed"),
+        "{:?}",
+        plan.warnings
+    );
+    assert_eq!(plan.edit.renames(), moves);
+    assert_eq!(plan.edit.paths().count(), 0);
+}
+
+/// php-taso-lsp に `a.php` を見せたプロジェクト。
 fn php(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
@@ -762,177 +785,78 @@ fn php(
     let file = fixture.root.join("a.php");
     let text = "<?php\nnamespace App;\n$count = 1;\n";
     write(&file, text);
-    fixture.add_php(&config(&file));
-    fixture.install_phpactor();
+    fixture.install_php_server(&config(&file));
     let session = fixture.start(cx);
     let editor = session.open(cx, window, &file, text);
-    wait_until(cx, |cx| {
-        !opened(&fixture.phpactor_log).is_empty() && preparing(cx, &session).is_empty()
-    });
+    // 時計を進めずに待つ。
+    test_wait::wait_until(cx, |_| !opened(&fixture.php_log).is_empty());
     (fixture, session, editor)
 }
 
-/// 索引の更新を頼むと作り始め、ファイルの保存で作り終える。
-fn indexing(mut config: Value) -> Value {
-    config["send"] = json!({
-        REINDEX: [[begin("index", "Indexing workspace")]],
-        SAVE: [[end("index")]]
-    });
-    config
-}
+#[gpui_kit::test]
+async fn a_move_of_php_files_is_asked_about_as_soon_as_the_server_runs(cx: &mut TestAppContext) {
+    let window = open_window(cx).await;
+    let (fixture, session, _editor) = php(cx, window, |_| json!({"results": {WILL_RENAME: null}}));
+    let (from, to) = (fixture.root.join("a.php"), fixture.root.join("b.php"));
 
-/// 索引を作っている間、要求を送らないことを確かめてから、作り終えさせる。
-fn finish_indexing(
-    cx: &mut TestAppContext,
-    session: &Session,
-    editor: &Entity<EditorState>,
-    log: &Path,
-) {
-    wait_until(cx, |cx| {
-        !params(log, REINDEX).is_empty() && !preparing(cx, session).is_empty()
-    });
-    // 知らせを待つ上限を過ぎても、索引を作っている間は待つ。
-    cx.executor().advance_clock(Duration::from_secs(10));
-    cx.run_until_parked();
-    // 保存の知らせより前に送ったものは、ログでも前に並ぶ。
-    session.saved(cx, editor);
+    let task = plan(cx, &session.servers, &[step(from, to)]);
+    // 索引を作り始めるのを待つ猶予はないので、時計を進めなくても尋ねる。
+    test_wait::wait_until(cx, |_| task.is_ready());
+
+    assert_eq!(params(&fixture.php_log, WILL_RENAME).len(), 1);
 }
 
 #[gpui_kit::test]
-async fn a_php_rename_updates_the_index_and_waits_until_it_is_built(cx: &mut TestAppContext) {
+async fn a_php_rename_waits_while_the_index_is_built(cx: &mut TestAppContext) {
     let window = open_window(cx).await;
     let (fixture, session, editor) = php(cx, window, |file| {
-        indexing(json!({"results": {RENAME: changes(&[
-            (file, replace(2, 1, 6, "total"))
-        ])}}))
-    });
-    let log = &fixture.phpactor_log;
-
-    let task = ask_rename(cx, window, &session.servers, &editor, (2, 2), "total");
-    finish_indexing(cx, &session, &editor, log);
-    let edit = finish(cx, task).unwrap();
-
-    assert_eq!(params(log, REINDEX), [json!({"soft": true})]);
-    assert_eq!(
-        sequence(log, &[REINDEX, SAVE, RENAME]),
-        [REINDEX, SAVE, RENAME]
-    );
-    assert_eq!(edit.paths().count(), 1);
-}
-
-#[gpui_kit::test]
-async fn a_move_of_php_files_waits_for_the_index_before_moving(cx: &mut TestAppContext) {
-    let window = open_window(cx).await;
-    let (fixture, session, editor) = php(cx, window, |_| indexing(json!({})));
-    let log = &fixture.phpactor_log;
-    let (from, to) = (fixture.root.join("a.php"), fixture.root.join("b.php"));
-
-    let task = plan(cx, &session.servers, &[step(from.clone(), to.clone())]);
-    wait_until(cx, |cx| {
-        !params(log, REINDEX).is_empty() && !preparing(cx, &session).is_empty()
-    });
-    cx.executor().advance_clock(Duration::from_secs(10));
-    cx.run_until_parked();
-    // 計画ができるまで、呼び出し側は移さない。
-    assert!(!task.is_ready());
-    finish_indexing(cx, &session, &editor, log);
-    let plan = finish(cx, task);
-
-    assert_eq!(plan.warnings, Vec::<String>::new());
-    assert_eq!(plan.php, [step(from.clone(), to)]);
-    assert_eq!(params(log, REINDEX), [json!({"soft": true})]);
-    assert!(from.exists());
-}
-
-#[gpui_kit::test]
-async fn a_reindex_answered_without_progress_does_not_block_the_question(cx: &mut TestAppContext) {
-    let window = open_window(cx).await;
-    let (fixture, session, editor) = php(
-        cx,
-        window,
-        |file| json!({"results": {RENAME: changes(&[(file, replace(2, 1, 6, "total"))])}}),
-    );
-    let log = &fixture.phpactor_log;
-
-    let task = ask_rename(cx, window, &session.servers, &editor, (2, 2), "total");
-    let edit = finish(cx, task).unwrap();
-
-    assert_eq!(sequence(log, &[REINDEX, RENAME]), [REINDEX, RENAME]);
-    assert_eq!(edit.paths().count(), 1);
-}
-
-#[gpui_kit::test]
-async fn a_failed_reindex_stops_the_rename_and_the_references(cx: &mut TestAppContext) {
-    let window = open_window(cx).await;
-    let (fixture, session, editor) = php(
-        cx,
-        window,
-        |_| json!({"results": {REINDEX: failure("no index")}}),
-    );
-    let log = &fixture.phpactor_log;
-    let (from, to) = (fixture.root.join("a.php"), fixture.root.join("b.php"));
-
-    let task = ask_rename(cx, window, &session.servers, &editor, (2, 2), "total");
-    let error = finish(cx, task).map(drop).unwrap_err();
-    assert!(
-        format!("{error:#}").starts_with("索引を更新できません"),
-        "{error:#}"
-    );
-
-    let task = plan(cx, &session.servers, &[step(from.clone(), to.clone())]);
-    let plan = finish(cx, task);
-    assert!(
-        plan.warnings[0].starts_with("PHP: 索引を更新できません"),
-        "{:?}",
-        plan.warnings
-    );
-    assert_eq!(plan.php, Vec::<Move>::new());
-
-    let moves = vec![step(to, from)];
-    let task = cx.update(|cx| {
-        session.servers.update(cx, |servers, cx| {
-            servers.references_after_move(moves, true, cx)
+        json!({
+            "results": {RENAME: changes(&[(file, replace(2, 1, 6, "total"))])},
+            "send": {
+                "textDocument/didOpen": [[begin("index", "Indexing workspace")]],
+                SAVE: [[end("index")]]
+            }
         })
     });
-    let (edit, warnings) = finish(cx, task);
-    assert_eq!(edit.paths().count(), 0);
-    assert_eq!(warnings.len(), 1);
-    assert!(warnings[0].contains("索引を更新できません"), "{warnings:?}");
-    assert!(params(log, RENAME).is_empty() && params(log, WILL_RENAME).is_empty());
+    let log = &fixture.php_log;
+    wait_until(cx, |cx| !preparing(cx, &session).is_empty());
+
+    let task = ask_rename(cx, window, &session.servers, &editor, (2, 2), "total");
+    cx.executor().advance_clock(Duration::from_secs(10));
+    cx.run_until_parked();
+    assert!(!task.is_ready());
+    // 保存の知らせより前に送ったものは、ログでも前に並ぶ。
+    session.saved(cx, &editor);
+    let edit = finish(cx, task).unwrap();
+
+    assert_eq!(sequence(log, &[SAVE, RENAME]), [SAVE, RENAME]);
+    assert_eq!(edit.paths().count(), 1);
 }
 
 #[gpui_kit::test]
-async fn references_after_a_move_update_the_index_only_when_asked_to(cx: &mut TestAppContext) {
-    for (reindex, expected) in [
-        (false, vec![WILL_RENAME, WILL_RENAME]),
-        (true, vec![REINDEX, WILL_RENAME, WILL_RENAME]),
-    ] {
-        let window = open_window(cx).await;
-        let (fixture, session, _editor) =
-            php(cx, window, |_| json!({"results": {WILL_RENAME: null}}));
-        let moves = ["a", "b"]
-            .map(|name| {
-                step(
-                    fixture.root.join(format!("old/{name}.php")),
-                    fixture.root.join(format!("{name}.php")),
-                )
-            })
-            .to_vec();
+async fn rust_analyzer_is_asked_only_once_it_could_have_reported_loading(cx: &mut TestAppContext) {
+    let (fixture, log) = rust(|_| json!({"results": {WILL_RENAME: null}}));
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    session.open(cx, window, &fixture.root.join("src/lib.rs"), "mod a;\n");
+    // 時計を進めずに待つ。
+    test_wait::wait_until(cx, |_| !opened(&log).is_empty());
+    let src = fixture.root.join("src");
 
-        let task = cx.update(|cx| {
-            session.servers.update(cx, |servers, cx| {
-                servers.references_after_move(moves, reindex, cx)
-            })
-        });
-        let (_, warnings) = finish(cx, task);
+    let task = plan(
+        cx,
+        &session.servers,
+        &[step(src.join("a.rs"), src.join("b.rs"))],
+    );
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(2900));
+    cx.run_until_parked();
+    assert!(!task.is_ready());
+    assert_eq!(params(&log, WILL_RENAME), Vec::<Value>::new());
 
-        assert_eq!(warnings, Vec::<String>::new());
-        assert_eq!(
-            sequence(&fixture.phpactor_log, &[REINDEX, WILL_RENAME]),
-            expected,
-            "{reindex}"
-        );
-    }
+    cx.executor().advance_clock(Duration::from_millis(200));
+    test_wait::wait_until(cx, |_| task.is_ready());
+    assert_eq!(params(&log, WILL_RENAME).len(), 1);
 }
 
 #[gpui_kit::test]
