@@ -481,7 +481,7 @@ async fn a_backup_phpactor_is_also_waited_for_while_it_indexes(cx: &mut TestAppC
             "textDocument/didOpen": [[begin("index", "Indexing workspace")]],
             "textDocument/didSave": [[end("index")]],
         },
-        "answers": {"textDocument/definition": [null, first_line(&target)]},
+        "answers": {"textDocument/definition": [null, null, first_line(&target)]},
     }));
     let window = open_window(cx).await;
     let session = fixture.start(cx);
@@ -493,7 +493,9 @@ async fn a_backup_phpactor_is_also_waited_for_while_it_indexes(cx: &mut TestAppC
         &fixture.intelephense_log,
     );
     let answer = ask_definition(cx, window, &editor, NAME);
-    wait_until(cx, |_| logged(&fixture.phpactor_log, DEFINITION).len() == 1);
+    // 起動したときと、索引を作り始めたと知らせてきたときに尋ねる。時計を進めると、知らせが届く前に
+    // 索引を待つ時間が過ぎることがある。
+    test_wait::wait_until(cx, |_| logged(&fixture.phpactor_log, DEFINITION).len() == 2);
     // 索引を待つ時間が過ぎても、作り終えるまでは答えない。
     cx.executor().advance_clock(Duration::from_secs(10));
     cx.run_until_parked();
