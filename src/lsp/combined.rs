@@ -1,7 +1,7 @@
 //! 1 つのファイルを見せている、すべての言語サーバーの答えをまとめる。
 //!
-//! エディタの補完・ホバー・定義の受け口は 1 つずつしかないので、サーバーごとの
-//! [`DocumentProvider`] をここで束ねる。
+//! エディタの補完・ホバーの受け口は 1 つずつしかないので、サーバーごとの [`DocumentProvider`] を
+//! ここで束ねる。定義は、準備を待つので [`super::definitions`] が束ねる。
 
 use std::future::Future;
 use std::rc::Rc;
@@ -10,11 +10,9 @@ use anyhow::{Result, anyhow};
 use futures::StreamExt as _;
 use futures::future::join_all;
 use futures::stream::FuturesUnordered;
-use gpui_kit::component::input::{CompletionProvider, DefinitionProvider, HoverProvider, Rope};
+use gpui_kit::component::input::{CompletionProvider, HoverProvider, Rope};
 use gpui_kit::{App, AppContext as _, Task, Window};
-use lsp_types::{
-    CompletionContext, CompletionItem, CompletionResponse, Hover, LocationLink, ShowDocumentParams,
-};
+use lsp_types::{CompletionContext, CompletionItem, CompletionResponse, Hover, ShowDocumentParams};
 
 use super::position::Encoding;
 use super::providers::DocumentProvider;
@@ -40,7 +38,7 @@ impl CombinedProvider {
 
 /// 最初に届いた、中身のある（`found`）答え。残りの要求は捨てて取りやめる。
 /// どれにも中身がなければ、失敗していない答えを優先して返す。
-async fn first_found<T>(
+pub async fn first_found<T>(
     requests: impl IntoIterator<Item = impl Future<Output = Result<T>>>,
     found: impl Fn(&T) -> bool,
 ) -> Result<T> {
@@ -121,23 +119,6 @@ impl HoverProvider for CombinedProvider {
             .map(|provider| provider.hover(text, offset, window, cx))
             .collect();
         cx.background_spawn(first_found(requests, Option::is_some))
-    }
-}
-
-impl DefinitionProvider for CombinedProvider {
-    fn definitions(
-        &self,
-        text: &Rope,
-        offset: usize,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Task<Result<Vec<LocationLink>>> {
-        let requests: Vec<_> = self
-            .providers
-            .iter()
-            .map(|provider| provider.definitions(text, offset, window, cx))
-            .collect();
-        cx.background_spawn(first_found(requests, |links: &Vec<_>| !links.is_empty()))
     }
 }
 

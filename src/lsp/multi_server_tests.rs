@@ -15,7 +15,7 @@ use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, Subscription, TestAppCo
 use lsp_types::{CompletionContext, CompletionResponse, CompletionTriggerKind, Position};
 use serde_json::{Value, json};
 
-use super::tests::{logged, new_editor, open_tabs_window, open_window, wait_until};
+use super::tests::{hold, logged, new_editor, open_tabs_window, open_window, wait_until};
 use super::{Encoding, LanguageServers, LanguageServersEvent, Package, ServerKind, download, uri};
 use crate::editor_scroll::tests::assert_centered;
 use crate::file_watcher::FileChanges;
@@ -40,12 +40,14 @@ fn script(path: &Path, log: &Path, config: &Value) {
     fs::write(
         path,
         format!(
-            "#!/bin/sh\nexport TASO_FAKE_LSP=1\nexport TASO_FAKE_LSP_LOG='{}'\n\
+            "#!/bin/sh\nwhile [ -e '{}' ]; do sleep 0.02; done\n\
+             export TASO_FAKE_LSP=1\nexport TASO_FAKE_LSP_LOG='{}'\n\
              export TASO_FAKE_LSP_CONFIG='{config}'\n\
              printf '%s' \"${{XDG_CACHE_HOME-}}\" > '{}'\n\
              printf '%s' \"${{XDG_CONFIG_HOME-}}\" > '{}'\n\
              printf '%s' \"${{1-}}\" > '{}'\n\
              exec '{}' --exact lsp::tests::fake_language_server --nocapture -q\n",
+            hold(log).display(),
             log.display(),
             cache_home_file(log).display(),
             config_home_file(log).display(),
@@ -1157,4 +1159,176 @@ async fn a_php_project_without_laravel_keeps_the_config_of_the_user(cx: &mut Tes
     );
     let script = fs::read_to_string(argument_file(&fixture.phpactor_log)).unwrap();
     assert!(script.ends_with("/phpactor.phar"), "{script}");
+}
+
+/// `path` の先頭を定義とする答え。
+fn first_line(path: &Path) -> Value {
+    json!({
+        "uri": uri::from_path(path).unwrap().as_str(),
+        "range": {
+            "start": {"line": 0, "character": 0},
+            "end": {"line": 0, "character": 2}
+        }
+    })
+}
+
+fn preparing(cx: &mut TestAppContext, session: &Session) -> Vec<&'static str> {
+    cx.read(|cx| session.servers.read(cx).preparing())
+}
+
+#[gpui_kit::test]
+async fn a_definition_asked_while_the_servers_start_is_answered_when_one_is_ready(
+    cx: &mut TestAppContext,
+) {
+    let fixture = Fixture::laravel(&json!({}), &pushing(&[]));
+    fs::write(hold(&fixture.phpactor_log), "").unwrap();
+    fs::write(hold(&fixture.laravel_log), "").unwrap();
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    let editor = session.open(cx, window, &fixture.root.join("web.php"), "<?php\n");
+    assert_eq!(preparing(cx, &session), ["Laravel LSP", "PHP"]);
+    cx.read(|cx| {
+        let lsp = editor.read(cx).lsp();
+        // 待たせるのは定義だけ。
+        assert!(lsp.completion_provider.is_none());
+        assert!(lsp.hover_provider.is_none());
+    });
+    cx.executor().allow_parking();
+    let answer = ask_definition(cx, window, &editor, 3);
+
+    // 残りのサーバーの起動は待たない。
+    fs::remove_file(hold(&fixture.phpactor_log)).unwrap();
+    wait_until(cx, |_| answer.is_ready());
+    assert_eq!(answer.await.unwrap().len(), 1);
+    assert_eq!(preparing(cx, &session), ["Laravel LSP"]);
+
+    fs::remove_file(hold(&fixture.laravel_log)).unwrap();
+    wait_until(cx, |cx| preparing(cx, &session).is_empty());
+}
+
+#[gpui_kit::test]
+async fn a_definition_asked_while_the_server_starts_ends_if_it_fails(cx: &mut TestAppContext) {
+    let fixture = Fixture::empty();
+    fixture.add_php(&json!({"exitOn": "initialize"}));
+    fixture.install_phpactor();
+    fs::write(hold(&fixture.phpactor_log), "").unwrap();
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    let editor = session.open(cx, window, &fixture.root.join("web.php"), "<?php\n");
+    cx.executor().allow_parking();
+    let answer = ask_definition(cx, window, &editor, 3);
+
+    fs::remove_file(hold(&fixture.phpactor_log)).unwrap();
+    wait_until(cx, |_| answer.is_ready());
+    assert!(answer.await.is_err());
+    assert_eq!(preparing(cx, &session), [] as [&str; 0]);
+    cx.read(|cx| assert!(editor.read(cx).lsp().definition_provider.is_none()));
+}
+
+/// ファイルを開くと `busy` を知らせて定義を 1 度だけ「ない」と答え、保存すると `ready` を知らせる
+/// サーバーに、準備が終わる前から定義を尋ねる。
+async fn asks_again_when_ready(
+    cx: &mut TestAppContext,
+    fixture: &Fixture,
+    (program, log): (&Path, &Path),
+    (file, name): (&str, &str),
+    busy: Value,
+    ready: Value,
+) {
+    let path = fixture.root.join(file);
+    let config = json!({
+        "capabilities": {"textDocumentSync": 2},
+        "send": {"textDocument/didOpen": [[busy]], "textDocument/didSave": [[ready]]},
+        "answers": {"textDocument/definition": [null, first_line(&path)]},
+    });
+    script(program, log, &config);
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    let editor = session.open(cx, window, &path, "ab cd\n");
+    wait_until(cx, |cx| {
+        !opened(log).is_empty() && preparing(cx, &session) == [name]
+    });
+    cx.executor().allow_parking();
+    let answer = ask_definition(cx, window, &editor, 4);
+    wait_until(cx, |_| logged(log, "textDocument/definition").len() == 1);
+    cx.run_until_parked();
+    assert!(!answer.is_ready());
+
+    session.saved(cx, &editor);
+    wait_until(cx, |_| answer.is_ready());
+    assert_eq!(answer.await.unwrap().len(), 1);
+    assert_eq!(preparing(cx, &session), [] as [&str; 0]);
+    assert_eq!(logged(log, "textDocument/definition").len(), 2);
+}
+
+#[gpui_kit::test]
+async fn an_empty_definition_is_asked_again_when_phpactor_finishes_indexing(
+    cx: &mut TestAppContext,
+) {
+    let fixture = Fixture::empty();
+    fixture.install_phpactor();
+    asks_again_when_ready(
+        cx,
+        &fixture,
+        (&fixture.bin.join("php"), &fixture.phpactor_log),
+        ("web.php", "PHP"),
+        begin("index", "Indexing workspace"),
+        end("index"),
+    )
+    .await;
+}
+
+#[gpui_kit::test]
+async fn an_empty_definition_is_asked_again_when_rust_analyzer_has_loaded_the_project(
+    cx: &mut TestAppContext,
+) {
+    let fixture = Fixture::empty();
+    let status = |quiescent: bool| {
+        json!({
+            "method": "experimental/serverStatus",
+            "params": {"health": "ok", "quiescent": quiescent}
+        })
+    };
+    asks_again_when_ready(
+        cx,
+        &fixture,
+        (
+            &fixture.bin.join("rust-analyzer"),
+            &fixture.root.with_file_name("rust.log"),
+        ),
+        ("main.rs", "rust-analyzer"),
+        status(false),
+        status(true),
+    )
+    .await;
+}
+
+#[gpui_kit::test]
+async fn a_definition_is_asked_again_when_the_content_was_modified_meanwhile(
+    cx: &mut TestAppContext,
+) {
+    let fixture = Fixture::empty();
+    let path = fixture.root.join("web.php");
+    let modified = json!({"error": {"code": -32801, "message": "content modified"}});
+    let failed = json!({"error": {"code": -32603, "message": "internal error"}});
+    fixture.add_php(&json!({
+        "answers": {"textDocument/definition": [modified, first_line(&path), failed]},
+    }));
+    fixture.install_phpactor();
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    let editor = session.open(cx, window, &path, "ab cd\n");
+    wait_until(cx, |cx| preparing(cx, &session).is_empty());
+    cx.executor().allow_parking();
+
+    assert_eq!(
+        ask_definition(cx, window, &editor, 4).await.unwrap().len(),
+        1
+    );
+    // ほかの失敗では、尋ね直さない。
+    assert!(ask_definition(cx, window, &editor, 1).await.is_err());
+    assert_eq!(
+        logged(&fixture.phpactor_log, "textDocument/definition").len(),
+        3
+    );
 }

@@ -40,6 +40,23 @@ type Pending = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value>>>>>;
 /// サーバーが、診断を問い合わせ直すよう頼む要求。応えたうえで、UI にも知らせる。
 pub const DIAGNOSTIC_REFRESH: &str = "workspace/diagnostic/refresh";
 
+/// 調べている間にサーバーの見ている内容が変わり、答えを出せなかった。まだ答えが要るなら、
+/// 尋ね直す（rust-analyzer は、プロジェクトを読み込み終えた直後によく返す）。
+#[derive(Debug)]
+pub struct ContentModified;
+
+impl ContentModified {
+    const CODE: i64 = -32801;
+}
+
+impl std::fmt::Display for ContentModified {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("調べている間に内容が変わりました")
+    }
+}
+
+impl std::error::Error for ContentModified {}
+
 /// 標準エラーのうち、終わったときに見せるために残す長さ。
 const STDERR_TAIL: usize = 4 * 1024;
 
@@ -336,6 +353,9 @@ fn dispatch(
                 return;
             };
             let result = match message.get("error") {
+                Some(error) if error["code"] == ContentModified::CODE => {
+                    Err(ContentModified.into())
+                }
                 Some(error) => Err(anyhow!(
                     "{}",
                     error
