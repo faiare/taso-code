@@ -70,7 +70,7 @@ pub fn init(cx: &mut App) {
     } else {
         ("ctrl-s", "ctrl-w", "ctrl-pagedown", "ctrl-pageup")
     };
-    // JetBrains 系 IDE と同じキー。⌘[ と ⌘] は、エディタの部品が字下げに使う。
+    // JetBrains 系 IDE と同じキー。
     let (back, forward) = if cfg!(target_os = "macos") {
         ("cmd-alt-left", "cmd-alt-right")
     } else {
@@ -87,6 +87,16 @@ pub fn init(cx: &mut App) {
         KeyBinding::new(back, GoBack, Some(CONTEXT)),
         KeyBinding::new(forward, GoForward, Some(CONTEXT)),
     ]);
+    if cfg!(target_os = "macos") {
+        // エディタの部品は、⌘[ と ⌘] を字下げに割り当てている。同じ深さの文脈に後から割り当てて、
+        // こちらを優先する（字下げは Tab と ⇧Tab で行う）。
+        for context in [CONTEXT, "EditorTabs > Input"] {
+            cx.bind_keys([
+                KeyBinding::new("cmd-[", GoBack, Some(context)),
+                KeyBinding::new("cmd-]", GoForward, Some(context)),
+            ]);
+        }
+    }
 }
 
 /// 開いたファイルの出来事。言語サーバーなど、ファイルの中身を見るものに知らせる。

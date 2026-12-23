@@ -97,15 +97,11 @@ fn going_to_a_definition_while_the_server_starts_jumps_when_it_is_ready(cx: &mut
     window.wait_gone(cx, "preparing-servers");
 }
 
-const BACK_KEY: &str = if cfg!(target_os = "macos") {
-    "cmd-alt-left"
+/// 戻るキーと進むキーの組。
+const HISTORY_KEYS: &[(&str, &str)] = if cfg!(target_os = "macos") {
+    &[("cmd-[", "cmd-]"), ("cmd-alt-left", "cmd-alt-right")]
 } else {
-    "ctrl-alt-left"
-};
-const FORWARD_KEY: &str = if cfg!(target_os = "macos") {
-    "cmd-alt-right"
-} else {
-    "ctrl-alt-right"
+    &[("ctrl-alt-left", "ctrl-alt-right")]
 };
 
 #[gpui_kit::test]
@@ -122,12 +118,16 @@ fn back_and_forward_keys_retrace_a_definition_jump_within_a_file(cx: &mut TestAp
     secondary_click(cx, window, 4..5);
     window.wait_label(cx, "selection-size", "3 文字、1 行を選択");
 
-    window.press(cx, BACK_KEY);
-    window.wait_label(cx, "cursor-position", "1 行、5 列");
-    window.wait_gone(cx, "selection-size");
+    for (back, forward) in HISTORY_KEYS {
+        window.press(cx, back);
+        window.wait_label(cx, "cursor-position", "1 行、5 列");
+        window.wait_gone(cx, "selection-size");
 
-    window.press(cx, FORWARD_KEY);
-    window.wait_label(cx, "cursor-position", "1 行、4 列");
+        window.press(cx, forward);
+        window.wait_label(cx, "cursor-position", "1 行、4 列");
+    }
+    // エディタの部品の割り当て（字下げ）は動かない。
+    window.wait_editor(cx, "let a = 1;\n");
 }
 
 #[gpui_kit::test]
