@@ -9,12 +9,14 @@ pub mod editorconfig;
 use std::ffi::OsString;
 use std::fs;
 use std::io::Write as _;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
+use rustix::process::{Pid, Signal, kill_process_group};
 
 /// 終わらないフォーマッタを止めるまでの時間。
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -121,6 +123,7 @@ impl Formatter {
             })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .process_group(0)
             .spawn()
             .map_err(|error| anyhow!("{} を起動できません: {error}", self.name))?;
         let stdin = child.stdin.take();
@@ -140,7 +143,8 @@ impl Formatter {
                     break status;
                 }
                 if started.elapsed() > TIMEOUT {
-                    child.kill()?;
+                    // 孫のプロセスが残ると出力が閉じず、読み終わらない。
+                    kill_process_group(Pid::from_child(&child), Signal::KILL)?;
                     child.wait()?;
                     bail!("{} が時間内に終わりませんでした", self.name);
                 }
@@ -191,7 +195,6 @@ impl Scratch {
         ));
         // すでにあれば失敗する（ほかの利用者が先に置いたものに書かない）。
         let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         builder.create(&dir)?;
         Ok(Self(dir))
