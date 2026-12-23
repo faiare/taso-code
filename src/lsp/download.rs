@@ -29,6 +29,9 @@ pub enum Package {
     Vtsls,
     /// vscode-langservers-extracted（HTML・CSS・JSON。Node で動く）。
     WebServers,
+    /// Intelephense（PHP の言語サーバー。Node で動く）。OSS ではないので、改変も再配布もせず、
+    /// 利用者が規約に同意してから、配布元の npm から取る。
+    Intelephense,
     /// Phpactor（PHP で動く）。
     Phpactor,
     /// Laravel 公式の言語サーバー。PHP を組み込んだ実行ファイル（同じ版の phar は、PHP 8.6 で
@@ -47,10 +50,22 @@ pub struct Artifact {
     pub source: &'static str,
     /// インストールした後のおおよその大きさ（MB）。確認のダイアログに出す。
     pub megabytes: u32,
+    /// 何に使うか。確認のダイアログに出す。
+    pub purpose: &'static str,
+    /// ダウンロードの前に同意が要る、独自の規約。
+    pub terms: Option<Terms>,
     fetch: Fetch,
     /// インストール先のディレクトリから見た、インストールが済んだ印になるファイル。
     /// 1 つのファイルを取るもの（`Fetch::File`）では、そのファイルの置き場所でもある。
     marker: &'static str,
+}
+
+/// OSS でないサーバーの規約。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Terms {
+    pub url: &'static str,
+    /// 利用者が同意を決めるのに要ること。
+    pub summary: &'static str,
 }
 
 enum Fetch {
@@ -92,6 +107,8 @@ pub fn artifact(package: Package) -> Option<&'static Artifact> {
         version: "0.3.0",
         source: "npm の @vtsls/language-server と依存パッケージ",
         megabytes: 29,
+        purpose: "補完・診断・定義へ移動",
+        terms: None,
         fetch: Fetch::Npm {
             manifest: include_str!("packages/vtsls/package.json"),
             lockfile: include_str!("packages/vtsls/package-lock.json"),
@@ -104,6 +121,8 @@ pub fn artifact(package: Package) -> Option<&'static Artifact> {
         version: "4.10.0",
         source: "npm の vscode-langservers-extracted と依存パッケージ",
         megabytes: 94,
+        purpose: "補完・診断",
+        terms: None,
         fetch: Fetch::Npm {
             manifest: include_str!("packages/web/package.json"),
             lockfile: include_str!("packages/web/package-lock.json"),
@@ -116,6 +135,8 @@ pub fn artifact(package: Package) -> Option<&'static Artifact> {
         version: "2026.11.22.0",
         source: "GitHub の phpactor/phpactor（phpactor.phar）",
         megabytes: 5,
+        purpose: "Intelephense で見つからない定義を補う",
+        terms: None,
         fetch: Fetch::File {
             url: "https://github.com/phpactor/phpactor/releases/download/2026.11.22.0/phpactor.phar",
             digest: Digest::Sha256(
@@ -125,11 +146,34 @@ pub fn artifact(package: Package) -> Option<&'static Artifact> {
         },
         marker: "phpactor.phar",
     };
+    static INTELEPHENSE: Artifact = Artifact {
+        name: "Intelephense",
+        slug: "intelephense",
+        version: "1.18.5",
+        source: "npm の intelephense",
+        megabytes: 26,
+        purpose: "PHP の補完・診断・ホバー・定義へ移動（普段はこれを使います）",
+        terms: Some(Terms {
+            url: "https://intelephense.com/eula",
+            summary: "Intelephense は、開発元が独自の規約で提供している製品です。\
+                      無料の機能だけを使うので、購入やライセンスキーは要りません。",
+        }),
+        // 依存パッケージは要らない（本体の 1 つのファイルにまとまっている）。
+        fetch: Fetch::File {
+            url: "https://registry.npmjs.org/intelephense/-/intelephense-1.18.5.tgz",
+            digest: Digest::Sha512(
+                "76a087d583424651c604b343fa25058c12651b0338a4f8a65f68e6f0068fffa2b659934cd8adbe13c74e5820f765830fdb30b6202043f52a1eda8c4ab54f5df4",
+            ),
+            format: Format::TarGz,
+        },
+        marker: "package/lib/intelephense.js",
+    };
     match package {
         Package::RustAnalyzer => rust_analyzer(),
         Package::Tsc => typescript(),
         Package::Vtsls => Some(&VTSLS),
         Package::WebServers => Some(&WEB_SERVERS),
+        Package::Intelephense => Some(&INTELEPHENSE),
         Package::Phpactor => Some(&PHPACTOR),
         Package::LaravelLsp => laravel_lsp(),
     }
@@ -152,6 +196,8 @@ macro_rules! rust_analyzer_artifact {
             },
             source: concat!("GitHub の rust-lang/rust-analyzer（rust-analyzer-", $target, ".gz）"),
             megabytes: $megabytes,
+            purpose: "補完・診断・定義へ移動",
+            terms: None,
             marker: "rust-analyzer",
         }
     };
@@ -176,6 +222,8 @@ macro_rules! typescript_artifact {
             },
             source: concat!("npm の @typescript/typescript-", $platform),
             megabytes: $megabytes,
+            purpose: "補完・診断・定義へ移動",
+            terms: None,
             marker: "package/lib/tsc",
         }
     };
@@ -197,6 +245,8 @@ macro_rules! laravel_lsp_artifact {
             },
             source: concat!("GitHub の laravel/lsp（server-v0.0.32-", $target, "）"),
             megabytes: $megabytes,
+            purpose: "ルート・設定・ビューなどの補完と診断",
+            terms: None,
             marker: "laravel-lsp",
         }
     };
@@ -601,14 +651,48 @@ mod tests {
         unpack, verify,
     };
 
-    const PACKAGES: [Package; 6] = [
+    const PACKAGES: [Package; 7] = [
         Package::RustAnalyzer,
         Package::Tsc,
         Package::Vtsls,
         Package::WebServers,
+        Package::Intelephense,
         Package::Phpactor,
         Package::LaravelLsp,
     ];
+
+    #[test]
+    fn only_intelephense_has_terms_and_it_comes_from_the_npm_registry() {
+        if !matches!(
+            (std::env::consts::OS, std::env::consts::ARCH),
+            ("macos" | "linux", "aarch64" | "x86_64")
+        ) {
+            return;
+        }
+        for package in PACKAGES {
+            let artifact = artifact(package).unwrap();
+            assert_eq!(
+                artifact.terms.is_some(),
+                package == Package::Intelephense,
+                "{package:?}"
+            );
+        }
+        let intelephense = artifact(Package::Intelephense).unwrap();
+        let Fetch::File { url, .. } = &intelephense.fetch else {
+            panic!("配布元のファイルを、そのまま取っていない");
+        };
+        assert!(
+            url.starts_with("https://registry.npmjs.org/intelephense/-/"),
+            "{url}"
+        );
+        assert!(url.contains(intelephense.version), "{url}");
+        let terms = intelephense.terms.unwrap();
+        assert!(
+            terms.url.starts_with("https://intelephense.com/"),
+            "{}",
+            terms.url
+        );
+    }
 
     #[test]
     fn every_supported_platform_has_pinned_artifacts() {

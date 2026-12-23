@@ -4,6 +4,7 @@ mod appearance;
 mod assets;
 mod diff_view;
 mod document;
+mod download_dialog;
 #[cfg(test)]
 mod e2e;
 mod editor_scroll;

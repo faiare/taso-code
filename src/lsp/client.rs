@@ -40,6 +40,9 @@ type Pending = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value>>>>>;
 /// サーバーが、診断を問い合わせ直すよう頼む要求。応えたうえで、UI にも知らせる。
 pub const DIAGNOSTIC_REFRESH: &str = "workspace/diagnostic/refresh";
 
+/// サーバーが、選択肢を付けて利用者に見せる文。選択は返さず、文だけを見せる。
+pub const SHOW_MESSAGE_REQUEST: &str = "window/showMessageRequest";
+
 /// 調べている間にサーバーの見ている内容が変わり、答えを出せなかった。まだ答えが要るなら、
 /// 尋ね直す（rust-analyzer は、プロジェクトを読み込み終えた直後によく返す）。
 #[derive(Debug)]
@@ -369,11 +372,11 @@ fn dispatch(
         }
         // サーバーからの要求。応えないと待ち続けるサーバーがあるので、必ず応える。
         (Some(method), Some(id)) => {
-            if method == DIAGNOSTIC_REFRESH {
+            if matches!(method, DIAGNOSTIC_REFRESH | SHOW_MESSAGE_REQUEST) {
                 incoming
                     .unbounded_send(ServerMessage::Notification {
                         method: method.to_owned(),
-                        params: Value::Null,
+                        params: message.get("params").cloned().unwrap_or(Value::Null),
                     })
                     .ok();
             }

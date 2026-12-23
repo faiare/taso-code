@@ -1,8 +1,11 @@
 //! 1 つのファイルを複数の言語サーバー（Phpactor と Laravel LSP）に見せる結合テスト。
+//! `node` を置かないので、Intelephense は使えず、Phpactor が主として動く。Intelephense との
+//! 併用は `super::php_servers_tests` で確かめる。
 //!
-//! どちらも偽のサーバー（`super::tests::fake_language_server`）を動かす。Phpactor は偽の `php` を、
-//! Laravel LSP はインストール先に置いたスクリプトを通す。ネットワークは使わない。
-//! どちらのスクリプトも、受け取った `XDG_CACHE_HOME`・`XDG_CONFIG_HOME`・最初の引数をログの隣のファイルに書く。
+//! どれも偽のサーバー（`super::tests::fake_language_server`）を動かす。Phpactor は偽の `php` を、
+//! Intelephense は偽の `node` を、Laravel LSP はインストール先に置いたスクリプトを通す。
+//! ネットワークは使わない。どのスクリプトも、受け取った `XDG_CACHE_HOME`・`XDG_CONFIG_HOME`・
+//! 引数をログの隣のファイルに書く。
 
 use std::cell::RefCell;
 use std::fs;
@@ -21,20 +24,21 @@ use crate::editor_scroll::tests::assert_centered;
 use crate::file_watcher::FileChanges;
 use crate::notifications::Notice;
 
-const OPEN: &str = "textDocument/didOpen";
+pub(super) const OPEN: &str = "textDocument/didOpen";
 
-struct Fixture {
+pub(super) struct Fixture {
     /// 消えないよう持っておく。
     _dir: tempfile::TempDir,
     /// プロジェクトのルート。
-    root: PathBuf,
-    bin: PathBuf,
-    servers_dir: PathBuf,
-    phpactor_log: PathBuf,
-    laravel_log: PathBuf,
+    pub(super) root: PathBuf,
+    pub(super) bin: PathBuf,
+    pub(super) servers_dir: PathBuf,
+    pub(super) phpactor_log: PathBuf,
+    pub(super) laravel_log: PathBuf,
+    pub(super) intelephense_log: PathBuf,
 }
 
-fn script(path: &Path, log: &Path, config: &Value) {
+pub(super) fn script(path: &Path, log: &Path, config: &Value) {
     use std::os::unix::fs::PermissionsExt as _;
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(
@@ -46,12 +50,14 @@ fn script(path: &Path, log: &Path, config: &Value) {
              printf '%s' \"${{XDG_CACHE_HOME-}}\" > '{}'\n\
              printf '%s' \"${{XDG_CONFIG_HOME-}}\" > '{}'\n\
              printf '%s' \"${{1-}}\" > '{}'\n\
+             printf '%s\\n' \"$@\" > '{}'\n\
              exec '{}' --exact lsp::tests::fake_language_server --nocapture -q\n",
             hold(log).display(),
             log.display(),
             cache_home_file(log).display(),
             config_home_file(log).display(),
             argument_file(log).display(),
+            arguments_file(log).display(),
             std::env::current_exe().unwrap().display()
         ),
     )
@@ -65,16 +71,21 @@ fn cache_home_file(log: &Path) -> PathBuf {
 }
 
 /// `log` のサーバーが受け取った `XDG_CONFIG_HOME` を書くファイル。
-fn config_home_file(log: &Path) -> PathBuf {
+pub(super) fn config_home_file(log: &Path) -> PathBuf {
     log.with_extension("config-home")
 }
 
 /// `log` のサーバーが受け取った最初の引数を書くファイル。
-fn argument_file(log: &Path) -> PathBuf {
+pub(super) fn argument_file(log: &Path) -> PathBuf {
     log.with_extension("argument")
 }
 
-fn make_app(dir: &Path) {
+/// `log` のサーバーが受け取った引数を、1 行 1 件で書くファイル。
+pub(super) fn arguments_file(log: &Path) -> PathBuf {
+    log.with_extension("arguments")
+}
+
+pub(super) fn make_app(dir: &Path) {
     fs::create_dir_all(dir).unwrap();
     fs::write(dir.join("artisan"), "#!/usr/bin/env php\n").unwrap();
     fs::write(
@@ -86,7 +97,7 @@ fn make_app(dir: &Path) {
 
 impl Fixture {
     /// サーバーも PHP もない、空のプロジェクト。
-    fn empty() -> Self {
+    pub(super) fn empty() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().canonicalize().unwrap();
         let root = base.join("project");
@@ -99,12 +110,13 @@ impl Fixture {
             servers_dir: base.join("servers"),
             phpactor_log: base.join("phpactor.log"),
             laravel_log: base.join("laravel.log"),
+            intelephense_log: base.join("intelephense.log"),
             _dir: dir,
         }
     }
 
     /// ルートが Laravel のアプリで、両方のサーバーをインストールしたプロジェクト。
-    fn laravel(phpactor: &Value, laravel: &Value) -> Self {
+    pub(super) fn laravel(phpactor: &Value, laravel: &Value) -> Self {
         let fixture = Self::empty();
         make_app(&fixture.root);
         fixture.add_php(phpactor);
@@ -114,27 +126,42 @@ impl Fixture {
     }
 
     /// 偽の `php`。引数（`phpactor.phar` など）は読まずに、偽のサーバーになる。
-    fn add_php(&self, phpactor: &Value) {
+    pub(super) fn add_php(&self, phpactor: &Value) {
         script(&self.bin.join("php"), &self.phpactor_log, phpactor);
     }
 
-    fn installed_file(&self, package: Package, slug: &str, marker: &str) -> PathBuf {
+    pub(super) fn installed_file(&self, package: Package, slug: &str, marker: &str) -> PathBuf {
         let version = download::artifact(package).unwrap().version;
         self.servers_dir.join(slug).join(version).join(marker)
     }
 
-    fn install_phpactor(&self) {
+    pub(super) fn install_phpactor(&self) {
         let phar = self.installed_file(Package::Phpactor, "phpactor", "phpactor.phar");
         fs::create_dir_all(phar.parent().unwrap()).unwrap();
         fs::write(phar, "").unwrap();
     }
 
-    fn install_laravel(&self, config: &Value) {
+    pub(super) fn install_laravel(&self, config: &Value) {
         let program = self.installed_file(Package::LaravelLsp, "laravel-lsp", "laravel-lsp");
         script(&program, &self.laravel_log, config);
     }
 
-    fn start(&self, cx: &mut TestAppContext) -> Session {
+    /// 偽の `node`。引数（`intelephense.js` など）は読まずに、偽のサーバーになる。
+    pub(super) fn add_node(&self, intelephense: &Value) {
+        script(&self.bin.join("node"), &self.intelephense_log, intelephense);
+    }
+
+    pub(super) fn install_intelephense(&self) {
+        let script = self.installed_file(
+            Package::Intelephense,
+            "intelephense",
+            "package/lib/intelephense.js",
+        );
+        fs::create_dir_all(script.parent().unwrap()).unwrap();
+        fs::write(script, "").unwrap();
+    }
+
+    pub(super) fn start(&self, cx: &mut TestAppContext) -> Session {
         let servers = cx.update(|cx| {
             cx.new(|_| {
                 let mut servers =
@@ -145,17 +172,23 @@ impl Fixture {
             })
         });
         let events = Rc::new(RefCell::new(Vec::new()));
+        let shown = Rc::new(RefCell::new(Vec::new()));
+        let ready = Rc::new(RefCell::new(Vec::new()));
         let notices = cx.update(|cx| {
             let events = events.clone();
+            let shown = shown.clone();
             cx.subscribe(&servers, move |_, notice: &Notice, _| {
+                shown.borrow_mut().push(format!("{notice:?}"));
                 events.borrow_mut().push(Seen::Notice(notice.text()));
             })
         });
         let subscription = cx.update(|cx| {
             let events = events.clone();
+            let ready = ready.clone();
             cx.subscribe(&servers, move |_, event: &LanguageServersEvent, _| {
                 events.borrow_mut().push(match event {
                     LanguageServersEvent::OfferDownload(offer) => {
+                        ready.borrow_mut().push(offer.phpactor_ready);
                         Seen::Offer(offer.items.iter().map(|item| item.package).collect())
                     }
                     LanguageServersEvent::OpenLocation { path, encoding, .. } => {
@@ -167,27 +200,33 @@ impl Fixture {
         Session {
             servers,
             events,
+            shown,
+            ready,
             _subscriptions: [notices, subscription],
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq)]
-enum Seen {
+pub(super) enum Seen {
     Offer(Vec<Package>),
     /// 「題: 本文」
     Notice(String),
     Open(PathBuf, Encoding),
 }
 
-struct Session {
-    servers: Entity<LanguageServers>,
-    events: Rc<RefCell<Vec<Seen>>>,
+pub(super) struct Session {
+    pub(super) servers: Entity<LanguageServers>,
+    pub(super) events: Rc<RefCell<Vec<Seen>>>,
+    /// 知らせの種類を含む表示（`Debug`）。
+    pub(super) shown: Rc<RefCell<Vec<String>>>,
+    /// ダウンロードの確認ごとの `phpactor_ready`。
+    pub(super) ready: Rc<RefCell<Vec<bool>>>,
     _subscriptions: [Subscription; 2],
 }
 
 impl Session {
-    fn open(
+    pub(super) fn open(
         &self,
         cx: &mut TestAppContext,
         window: AnyWindowHandle,
@@ -203,22 +242,22 @@ impl Session {
         editor
     }
 
-    fn saved(&self, cx: &mut TestAppContext, editor: &Entity<EditorState>) {
+    pub(super) fn saved(&self, cx: &mut TestAppContext, editor: &Entity<EditorState>) {
         cx.update(|cx| self.servers.update(cx, |servers, _| servers.saved(editor)));
     }
 
-    fn files_changed(&self, cx: &mut TestAppContext, changes: &FileChanges) {
+    pub(super) fn files_changed(&self, cx: &mut TestAppContext, changes: &FileChanges) {
         cx.update(|cx| {
             self.servers
                 .update(cx, |servers, cx| servers.files_changed(changes, cx));
         });
     }
 
-    fn uses(&self, cx: &mut TestAppContext, kind: ServerKind) -> bool {
+    pub(super) fn uses(&self, cx: &mut TestAppContext, kind: ServerKind) -> bool {
         cx.update(|cx| self.servers.read(cx).servers.contains_key(&kind))
     }
 
-    fn count(&self, matches: impl Fn(&Seen) -> bool) -> usize {
+    pub(super) fn count(&self, matches: impl Fn(&Seen) -> bool) -> usize {
         self.events
             .borrow()
             .iter()
@@ -226,18 +265,27 @@ impl Session {
             .count()
     }
 
-    fn laravel_enabled(&self) -> usize {
+    pub(super) fn laravel_enabled(&self) -> usize {
         self.count(is_laravel_enabled)
     }
 }
 
+/// `node` がないプロジェクトで出る、Phpactor を使うという知らせ。
+fn uses_phpactor_instead() -> Seen {
+    Seen::Notice(
+        "PHP には Phpactor を使います: Node.js を入れると、型をより詳しく追える Intelephense を使えます\
+         （無料。PATH に Node.js が見つかりませんでした）。"
+            .to_owned(),
+    )
+}
+
 /// Laravel LSP が使えるようになった知らせか。
-fn is_laravel_enabled(seen: &Seen) -> bool {
+pub(super) fn is_laravel_enabled(seen: &Seen) -> bool {
     matches!(seen, Seen::Notice(text) if text.starts_with("Laravel LSP を有効にしました: "))
 }
 
 /// `log` のサーバーに開いたと知らせたファイルの名前。
-fn opened(log: &Path) -> Vec<String> {
+pub(super) fn opened(log: &Path) -> Vec<String> {
     logged(log, OPEN)
         .iter()
         .map(|message| {
@@ -248,7 +296,10 @@ fn opened(log: &Path) -> Vec<String> {
 }
 
 /// エディタに出ている診断の文と行（出ている順）。
-fn diagnostics(cx: &mut TestAppContext, editor: &Entity<EditorState>) -> Vec<(u32, String)> {
+pub(super) fn diagnostics(
+    cx: &mut TestAppContext,
+    editor: &Entity<EditorState>,
+) -> Vec<(u32, String)> {
     cx.update(|cx| {
         editor.read(cx).diagnostics().map_or_else(Vec::new, |set| {
             set.iter()
@@ -258,7 +309,7 @@ fn diagnostics(cx: &mut TestAppContext, editor: &Entity<EditorState>) -> Vec<(u3
     })
 }
 
-fn diagnostic(line: u32, message: &str) -> Value {
+pub(super) fn diagnostic(line: u32, message: &str) -> Value {
     json!({
         "range": {
             "start": {"line": line, "character": 0},
@@ -270,23 +321,23 @@ fn diagnostic(line: u32, message: &str) -> Value {
 }
 
 /// 診断を問い合わせて `items` を答える、UTF-16 のサーバー（Phpactor の役）。
-fn pulling(items: &[Value]) -> Value {
+pub(super) fn pulling(items: &[Value]) -> Value {
     json!({"results": {"textDocument/diagnostic": {"kind": "full", "items": items}}})
 }
 
 /// 列の数え方を宣言せず、診断を送ってくるサーバー（Laravel LSP の役）。
-fn pushing(items: &[Value]) -> Value {
+pub(super) fn pushing(items: &[Value]) -> Value {
     json!({"capabilities": {"textDocumentSync": 2}, "publish": items})
 }
 
 /// 補完（`label`）・ホバーにも答える設定にする。
-fn answering(mut config: Value, label: &str) -> Value {
+pub(super) fn answering(mut config: Value, label: &str) -> Value {
     config["results"]["textDocument/completion"] = json!([{"label": label}]);
     config["results"]["textDocument/hover"] = json!({"contents": label});
     config
 }
 
-fn completions(
+pub(super) fn completions(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
     editor: &Entity<EditorState>,
@@ -304,7 +355,7 @@ fn completions(
     .unwrap()
 }
 
-async fn completion_labels(
+pub(super) async fn completion_labels(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
     editor: &Entity<EditorState>,
@@ -316,7 +367,7 @@ async fn completion_labels(
 }
 
 /// `offset` の定義を尋ねる。答えは待たない。
-fn ask_definition(
+pub(super) fn ask_definition(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
     editor: &Entity<EditorState>,
@@ -485,9 +536,10 @@ async fn when_one_server_exits_the_other_keeps_serving_the_file(cx: &mut TestApp
             _ => None,
         })
         .collect();
-    let [notice] = notices.as_slice() else {
+    let [instead, notice] = notices.as_slice() else {
         panic!("{notices:?}");
     };
+    assert_eq!(Seen::Notice(instead.clone()), uses_phpactor_instead());
     assert!(notice.starts_with("Laravel LSP を使えません: "), "{notice}");
     assert!(notice.contains("fake server crashed"), "{notice}");
 
@@ -674,15 +726,19 @@ async fn missing_servers_are_offered_for_download_together_and_both_start_after_
     let window = open_window(cx).await;
     let session = fixture.start(cx);
     session.open(cx, window, &fixture.root.join("routes/web.php"), "<?php\n");
-    wait_until(cx, |_| !session.events.borrow().is_empty());
+    wait_until(cx, |_| session.events.borrow().len() == 2);
     // 尋ねている間に開いたファイルでは、重ねて尋ねない。
     session.open(cx, window, &fixture.root.join("routes/api.php"), "<?php\n");
     cx.run_until_parked();
 
     assert_eq!(
         *session.events.borrow(),
-        [Seen::Offer(vec![Package::Phpactor, Package::LaravelLsp])]
+        [
+            uses_phpactor_instead(),
+            Seen::Offer(vec![Package::Phpactor, Package::LaravelLsp])
+        ]
     );
+    assert_eq!(*session.ready.borrow(), [false]);
 
     // インストール済みのものは取得しないので、置いてから許可すると、ネットワークを使わない。
     fixture.install_phpactor();
@@ -714,13 +770,17 @@ async fn only_the_missing_server_is_offered_while_the_installed_one_starts(
     let session = fixture.start(cx);
     session.open(cx, window, &fixture.root.join("routes/web.php"), "<?php\n");
     wait_until(cx, |_| {
-        !session.events.borrow().is_empty() && !opened(&fixture.phpactor_log).is_empty()
+        session.events.borrow().len() == 2 && !opened(&fixture.phpactor_log).is_empty()
     });
 
     assert_eq!(
         *session.events.borrow(),
-        [Seen::Offer(vec![Package::LaravelLsp])]
+        [
+            uses_phpactor_instead(),
+            Seen::Offer(vec![Package::LaravelLsp])
+        ]
     );
+    assert_eq!(*session.ready.borrow(), [true]);
     assert_eq!(opened(&fixture.phpactor_log), ["web.php"]);
 }
 
@@ -809,7 +869,7 @@ async fn an_installed_laravel_lsp_is_not_announced_and_told_only_about_relevant_
 }
 
 /// 多すぎて、どこが変わったかを言えない変更。
-fn too_many_changes(root: &Path) -> FileChanges {
+pub(super) fn too_many_changes(root: &Path) -> FileChanges {
     let changes = FileChanges::of((0..3_000).map(|ix| root.join(format!("app/{ix}.php"))));
     assert!(changes.needs_rescan());
     changes
@@ -842,7 +902,7 @@ async fn too_many_changes_restart_laravel_lsp_without_announcing_it(cx: &mut Tes
     assert_eq!(logged(&fixture.phpactor_log, "initialize").len(), 1);
     assert_eq!(opened(&fixture.phpactor_log), ["web.php"]);
     // 起動し直したことも、古いサーバーを止めたことも知らせない。
-    assert_eq!(*session.events.borrow(), [] as [Seen; 0]);
+    assert_eq!(*session.events.borrow(), [uses_phpactor_instead()]);
 }
 
 #[gpui_kit::test]
@@ -921,12 +981,15 @@ async fn opening_a_template_first_still_asks_for_both_downloads_at_once(cx: &mut
     let window = open_window(cx).await;
     let session = fixture.start(cx);
     session.open(cx, window, &fixture.root.join("home.blade.php"), "<div>\n");
-    wait_until(cx, |_| !session.events.borrow().is_empty());
+    wait_until(cx, |_| session.events.borrow().len() == 2);
     session.open(cx, window, &fixture.root.join("routes/web.php"), "<?php\n");
     cx.run_until_parked();
     assert_eq!(
         *session.events.borrow(),
-        [Seen::Offer(vec![Package::Phpactor, Package::LaravelLsp])]
+        [
+            uses_phpactor_instead(),
+            Seen::Offer(vec![Package::Phpactor, Package::LaravelLsp])
+        ]
     );
 }
 
@@ -937,19 +1000,19 @@ fn unresolved(line: u32, message: &str) -> Value {
     diagnostic
 }
 
-fn publish(items: &[Value]) -> Value {
+pub(super) fn publish(items: &[Value]) -> Value {
     json!({"method": "textDocument/publishDiagnostics", "params": {"diagnostics": items}})
 }
 
-fn progress(token: &str, value: &Value) -> Value {
+pub(super) fn progress(token: &str, value: &Value) -> Value {
     json!({"method": "$/progress", "params": {"token": token, "value": value}})
 }
 
-fn begin(token: &str, title: &str) -> Value {
+pub(super) fn begin(token: &str, title: &str) -> Value {
     progress(token, &json!({"kind": "begin", "title": title}))
 }
 
-fn end(token: &str) -> Value {
+pub(super) fn end(token: &str) -> Value {
     progress(token, &json!({"kind": "end"}))
 }
 
@@ -1192,7 +1255,7 @@ async fn a_php_project_without_laravel_keeps_the_config_of_the_user(cx: &mut Tes
 }
 
 /// `path` の先頭を定義とする答え。
-fn first_line(path: &Path) -> Value {
+pub(super) fn first_line(path: &Path) -> Value {
     json!({
         "uri": uri::from_path(path).unwrap().as_str(),
         "range": {
@@ -1202,7 +1265,7 @@ fn first_line(path: &Path) -> Value {
     })
 }
 
-fn preparing(cx: &mut TestAppContext, session: &Session) -> Vec<&'static str> {
+pub(super) fn preparing(cx: &mut TestAppContext, session: &Session) -> Vec<&'static str> {
     cx.read(|cx| session.servers.read(cx).preparing())
 }
 
@@ -1216,7 +1279,10 @@ async fn a_definition_asked_while_the_servers_start_is_answered_when_one_is_read
     let window = open_window(cx).await;
     let session = fixture.start(cx);
     let editor = session.open(cx, window, &fixture.root.join("web.php"), "<?php\n");
-    assert_eq!(preparing(cx, &session), ["Laravel LSP", "PHP"]);
+    assert_eq!(
+        preparing(cx, &session),
+        ["Intelephense", "Laravel LSP", "Phpactor"]
+    );
     cx.read(|cx| {
         let lsp = editor.read(cx).lsp();
         // 待たせるのは定義だけ。
@@ -1257,7 +1323,7 @@ async fn a_definition_asked_while_the_server_starts_ends_if_it_fails(cx: &mut Te
 
 /// ファイルを開くと `busy` を知らせて定義を 1 度だけ「ない」と答え、保存すると `ready` を知らせる
 /// サーバーに、準備が終わる前から定義を尋ねる。
-async fn asks_again_when_ready(
+pub(super) async fn asks_again_when_ready(
     cx: &mut TestAppContext,
     fixture: &Fixture,
     (program, log): (&Path, &Path),
@@ -1301,7 +1367,7 @@ async fn an_empty_definition_is_asked_again_when_phpactor_finishes_indexing(
         cx,
         &fixture,
         (&fixture.bin.join("php"), &fixture.phpactor_log),
-        ("web.php", "PHP"),
+        ("web.php", "Phpactor"),
         begin("index", "Indexing workspace"),
         end("index"),
     )

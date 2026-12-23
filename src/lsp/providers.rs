@@ -297,7 +297,7 @@ fn link_to_editor(
 }
 
 /// `offset` に PHP の名前があるか。名前の前に付く `$` と `\` の上も含める。
-fn has_name(text: &Rope, offset: usize) -> bool {
+pub fn has_name(text: &Rope, offset: usize) -> bool {
     text.word_range(offset).is_some() || matches!(text.char_at(offset), Some('$' | '\\'))
 }
 
