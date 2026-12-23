@@ -126,11 +126,15 @@ cargo fmt                   # 整形
   - エディタは列を文字で、サーバーは UTF-16 など（`positionEncoding`）で数えるので、位置は `lsp/position.rs` で必ず変換する。エディタはスニペットを展開できないので、補完ではスニペットを求めない。
   - 送るパラメータの最上位の `null` は除く（`null` を拒むサーバーがある）。
   - 応答を待っている要求は、待つ側が捨てるとサーバーに取りやめを知らせる（`client.rs` の `InFlight`）。要らなくなった要求の Future を持ち続けない。
-  - 定義へ移動した先の行は、中央に寄せる（`editor_scroll::center_cursor`。部品は、ぎりぎり見えるところまでしかスクロールしない）。同じファイルの中の移動は部品が、ほかのファイルへの移動は `EditorTabs::open_at` が行うので、両方から呼ぶ。
+  - 定義へ移動した先の行は、中央に寄せる（`editor_scroll::center_cursor`。部品は、ぎりぎり見えるところまでしかスクロールしない）。同じファイルの中の移動は `lsp.rs` が、ほかのファイルへの移動は `EditorTabs::open_at` が行うので、両方から呼ぶ。
   - 定義へ移動は、⌘ クリックも `editor_tabs.rs` の `go_to_clicked_definition` でキーと同じアクションに渡す（部品に任せると、マウスを重ねて尋ねた答えが届く前のクリックは捨てられる）。定義の問い合わせは、同じ単語の間は `DocumentProvider` が使い回す。
     - 語に重ねて出る説明のカードは、近くの行を覆ってクリックを遮る。⌘ を押したら `Workbench` が閉じる（`EditorTabs::close_hover`）。
     - 準備中のサーバー（`Server::is_preparing`）があれば、空の答えを返さずに待ち、準備が進むたびに尋ね直す（`lsp/definitions.rs`）。読み込み中のサーバーは、実在する定義も「ない」と即座に答えるため。`content modified` のエラーも尋ね直す（rust-analyzer が、読み込み終えた直後に返す）。定義の受け口は、サーバーの起動前からエディタに付ける。
     - 準備の状態（`servers`・`indexing`・`loading`）を変えたら、必ず `readiness_changed` を呼ぶ（呼ばないと、待っている移動が進まず、ステータスバーの表示も残る）。rust-analyzer の読み込みは、進み具合でなく `experimental/serverStatus` の `quiescent` で知る。
+  - 戻る・進む（`GoBack`・`GoForward`。⌘[・⌘] と ⌘⌥←・⌘⌥→、タイトルバーのボタン、「移動」メニュー、マウスのサイドボタン）は、定義へ移動した跡（`editor_tabs/history.rs`）を行き来する。タブは閉じず、閉じたタブは開き直す。
+    - ⌘[・⌘] は、エディタの部品が字下げに割り当てているので、`EditorTabs > Input` の文脈にも割り当てて優先する（`EditorTabs` だけでは、より深い部品の割り当てが勝つ）。
+    - 移動は `EditorTabs::jump_to`（ほかのファイル）か `jumped_within`（同じファイル）で記録する。`open_at` は記録しない。
+    - 同じファイルの中の移動も、部品に任せずに `lsp.rs` の `open_location` が行う（部品に任せると、移動する前の位置が分からない）。
 - ターミナルは `src/terminal_tabs.rs` の `TerminalTabs`（下パネル。タブごとに `src/terminal.rs` の `TerminalView`）。⌥F12（`ToggleTerminal`）で開いてフォーカスを移し、フォーカスがあれば閉じる。シェルが終わるとタブを閉じ、最後のタブが閉じるとパネルも閉じる。
   - PTY は `terminal/pty.rs` が rustix で開き、利用者のログインシェルを新しいセッションで起動する（アプリの `unsafe` は、ここの `pre_exec` と `resource_usage.rs` のメモリの読み取りだけ）。アプリがシグナルを無視する状態で起動されても Ctrl+C が効くよう、シェルのシグナルの扱いは既定に戻す。出力はバックグラウンドのスレッドで読み、解釈は main スレッドで行う（libghostty-vt の端末は `Send` でない）。
   - エミュレーションは `terminal/emulator.rs` が libghostty-vt を包む。描く内容（`Frame`）・キーやマウスの符号化・貼り付け・選択は、ここで GPUI に依存しない純粋なロジックとして単体テストする。描画は `terminal/element.rs`。

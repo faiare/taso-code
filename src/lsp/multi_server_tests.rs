@@ -194,6 +194,7 @@ impl Fixture {
                     LanguageServersEvent::OpenLocation { path, encoding, .. } => {
                         Seen::Open(path.clone(), *encoding)
                     }
+                    LanguageServersEvent::MovedWithin { from, .. } => Seen::MovedWithin(*from),
                 });
             })
         });
@@ -213,6 +214,8 @@ pub(super) enum Seen {
     /// 「題: 本文」
     Notice(String),
     Open(PathBuf, Encoding),
+    /// 同じファイルの中で移動した。移動する前の位置。
+    MovedWithin(Position),
 }
 
 pub(super) struct Session {
@@ -714,6 +717,11 @@ async fn going_to_a_definition_in_the_same_file_centers_its_line(cx: &mut TestAp
     assert_centered(cx, &editor);
     // ほかのファイルを開く扱いにはしない。
     assert_eq!(session.count(|seen| matches!(seen, Seen::Open(..))), 0);
+    // 移動する前の位置を、戻る先として知らせる。
+    assert_eq!(
+        session.count(|seen| *seen == Seen::MovedWithin(Position::new(1, 0))),
+        1
+    );
 }
 
 #[gpui_kit::test]

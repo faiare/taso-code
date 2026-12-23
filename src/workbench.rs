@@ -25,14 +25,15 @@ use gpui_kit::component::{
 use gpui_kit::{
     AnyElement, App, AppContext as _, Axis, Context, DragMoveEvent, Empty, Entity, EventEmitter,
     FocusHandle, Focusable as _, InteractiveElement as _, IntoElement, ModifiersChangedEvent,
-    ParentElement as _, Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, Window, div, prelude::FluentBuilder as _, px,
+    MouseButton, NavigationDirection, ParentElement as _, Pixels, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 
 use std::path::{Path, PathBuf};
 
 use crate::download_dialog;
-use crate::editor_tabs::{CloseTab, EditorTabs, EditorTabsEvent};
+use crate::editor_tabs::{CloseTab, EditorTabs, EditorTabsEvent, GoBack, GoForward};
 use crate::file_tree::{FileTree, FileTreeEvent};
 use crate::file_watcher::{FileChanges, FileWatcher};
 use crate::git::{Head, Repository};
@@ -488,15 +489,17 @@ impl Workbench {
                 } => {
                     let (position, encoding) = (*position, *encoding);
                     this.editor.update(cx, |editor, cx| {
-                        editor.open_at(
+                        editor.jump_to(
                             path.clone(),
-                            Some(Box::new(move |text| {
-                                lsp::to_editor_position(text, position, encoding)
-                            })),
+                            Box::new(move |text| lsp::to_editor_position(text, position, encoding)),
                             window,
                             cx,
                         );
                     });
+                }
+                LanguageServersEvent::MovedWithin { editor, from } => {
+                    this.editor
+                        .update(cx, |tabs, cx| tabs.jumped_within(editor, *from, cx));
                 }
             },
         );
@@ -721,12 +724,49 @@ impl Workbench {
         }
     }
 
-    /// タイトルバー。プロジェクトの名前と、Git のリポジトリならブランチのメニューを出す。
+    fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor
+            .update(cx, |editor, cx| editor.go_back(window, cx));
+    }
+
+    fn go_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor
+            .update(cx, |editor, cx| editor.go_forward(window, cx));
+    }
+
+    /// 定義へ移動した跡を行き来するボタン。
+    fn render_history_buttons(&self, cx: &Context<Self>) -> impl IntoElement {
+        let editor = self.editor.read(cx);
+        h_flex()
+            .flex_none()
+            .child(
+                Button::new("go-back")
+                    .ghost()
+                    .small()
+                    .icon(IconName::ArrowLeft)
+                    .tooltip("戻る")
+                    .disabled(!editor.can_go_back())
+                    .on_click(cx.listener(|this, _, window, cx| this.go_back(window, cx))),
+            )
+            .child(
+                Button::new("go-forward")
+                    .ghost()
+                    .small()
+                    .icon(IconName::ArrowRight)
+                    .tooltip("進む")
+                    .disabled(!editor.can_go_forward())
+                    .on_click(cx.listener(|this, _, window, cx| this.go_forward(window, cx))),
+            )
+    }
+
+    /// タイトルバー。戻る・進むのボタンとプロジェクトの名前と、Git のリポジトリならブランチの
+    /// メニューを出す。
     fn render_title_bar(&self, cx: &Context<Self>) -> impl IntoElement {
         let mut content = h_flex()
             .gap_1()
             .min_w_0()
             .text_sm()
+            .child(self.render_history_buttons(cx))
             .child(div().px_2().font_semibold().child(self.name.clone()));
         if let GitIntegration::Repository { state, .. } = &self.git {
             let git = state.read(cx);
@@ -1090,6 +1130,18 @@ impl Render for Workbench {
             .on_action(cx.listener(Self::revoke_trust))
             .on_action(cx.listener(Self::toggle_terminal))
             .on_action(cx.listener(Self::select_open_file))
+            .on_action(cx.listener(|this, _: &GoBack, window, cx| this.go_back(window, cx)))
+            .on_action(cx.listener(|this, _: &GoForward, window, cx| {
+                this.go_forward(window, cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(|this, _, window, cx| this.go_back(window, cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Forward),
+                cx.listener(|this, _, window, cx| this.go_forward(window, cx)),
+            )
             .child(self.render_title_bar(cx))
             .children(self.render_restricted_banner(cx))
             .child(body)
