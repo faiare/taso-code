@@ -1,6 +1,7 @@
 //! 中央のペイン。開いたファイルをタブに並べ、前面のタブをエディタで編集する。
 //! ファイルの新旧の比較（`DiffView`）も、同じ並びのタブに出す。
 
+mod history;
 mod revision;
 mod saved_tabs;
 
@@ -36,6 +37,7 @@ use crate::notifications::Notice;
 use crate::tabs::Tabs;
 use crate::unsaved_dialog;
 use crate::{document, languages};
+use history::{History, Place};
 use revision::Revision;
 pub use saved_tabs::{EditorView, SavedTab, SavedTabs};
 
@@ -49,7 +51,11 @@ actions!(
         /// 右のタブを前面に出す。
         NextTab,
         /// 左のタブを前面に出す。
-        PreviousTab
+        PreviousTab,
+        /// 定義へ移動する前の場所に戻る。プロジェクトのウィンドウが受ける。
+        GoBack,
+        /// 戻る前の場所に進む。プロジェクトのウィンドウが受ける。
+        GoForward
     ]
 );
 
@@ -64,6 +70,12 @@ pub fn init(cx: &mut App) {
     } else {
         ("ctrl-s", "ctrl-w", "ctrl-pagedown", "ctrl-pageup")
     };
+    // JetBrains 系 IDE と同じキー。⌘[ と ⌘] は、エディタの部品が字下げに使う。
+    let (back, forward) = if cfg!(target_os = "macos") {
+        ("cmd-alt-left", "cmd-alt-right")
+    } else {
+        ("ctrl-alt-left", "ctrl-alt-right")
+    };
     // エディタにフォーカスがある間は、ウィンドウではなくタブを閉じる。プロジェクトの
     // ウィンドウのほかの場所でも同じにする（`windows::init` が `Workbench` に割り当てる）。
     cx.bind_keys([
@@ -72,6 +84,8 @@ pub fn init(cx: &mut App) {
         // ターミナルのタブと同じキー。フォーカスのある側のタブに効く。
         KeyBinding::new(next, NextTab, Some(CONTEXT)),
         KeyBinding::new(previous, PreviousTab, Some(CONTEXT)),
+        KeyBinding::new(back, GoBack, Some(CONTEXT)),
+        KeyBinding::new(forward, GoForward, Some(CONTEXT)),
     ]);
 }
 
@@ -102,6 +116,7 @@ pub struct EditorTabs {
     loading: Vec<PathBuf>,
     /// 次に作る `UnloadedFile` の番号。
     next_unloaded: u64,
+    history: History,
     focus_handle: FocusHandle,
 }
 
@@ -186,6 +201,7 @@ impl EditorTabs {
             tabs: Tabs::new(),
             loading: Vec::new(),
             next_unloaded: 0,
+            history: History::default(),
             focus_handle: cx.focus_handle(),
         }
     }
@@ -250,6 +266,82 @@ impl EditorTabs {
             .ok();
         })
         .detach();
+    }
+
+    /// 定義へ移動する。`open_at` と同じく開き、いまの場所を戻る先として覚える。
+    pub fn jump_to(
+        &mut self,
+        path: PathBuf,
+        placement: Placement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(from) = self.current_place(cx) {
+            self.history.record(from);
+        }
+        self.open_at(path, Some(placement), window, cx);
+        cx.notify();
+    }
+
+    /// `state` のファイルの中で、`from` から定義へ移動した。`from` を戻る先として覚える。
+    pub fn jumped_within(
+        &mut self,
+        state: &Entity<EditorState>,
+        from: Position,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(file) = self.file_of(state) else {
+            return;
+        };
+        let path = file.path.clone();
+        self.history.record(Place { path, cursor: from });
+        cx.notify();
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        self.history.can_go_back()
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        self.history.can_go_forward()
+    }
+
+    /// 定義へ移動する前の場所に戻る。離れるファイルのタブは開いたままにする。
+    pub fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.travel(History::go_back, window, cx);
+    }
+
+    /// 戻る前の場所に進む。
+    pub fn go_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.travel(History::go_forward, window, cx);
+    }
+
+    fn travel(
+        &mut self,
+        step: impl FnOnce(&mut History, Option<Place>) -> Option<Place>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // ファイルを読んでいる間は、いまの場所が決まらない。続けて動くと、後から読み終えた
+        // ファイルが前面に出てしまう。
+        if !self.loading.is_empty() || matches!(self.tabs.active_item(), Some(OpenTab::Unloaded(_)))
+        {
+            return;
+        }
+        let current = self.current_place(cx);
+        if let Some(Place { path, cursor }) = step(&mut self.history, current) {
+            self.open_at(path, Some(Box::new(move |_| cursor)), window, cx);
+        }
+        cx.notify();
+    }
+
+    /// 前面のエディタのカーソルの場所。
+    fn current_place(&self, cx: &App) -> Option<Place> {
+        let file = self.tabs.active_item()?.file()?;
+        Some(Place {
+            path: file.path.clone(),
+            cursor: file.state.read(cx).cursor_position(),
+        })
     }
 
     /// `comparison` の新旧の比較を開いて前面に出す。開いていればそのタブを前面に出す。
@@ -716,15 +808,19 @@ impl EditorTabs {
 
     /// `from` が `to` に移った。`from` か、その中のファイルのタブを新しいパスに合わせる。
     pub fn path_renamed(&mut self, from: &Path, to: &Path, cx: &mut Context<Self>) {
-        for tab in self.tabs.iter_mut() {
-            let Some(relative) = tab.path().and_then(|path| path.strip_prefix(from).ok()) else {
-                continue;
-            };
+        let renamed = |path: &Path| {
+            let relative = path.strip_prefix(from).ok()?;
             // 空のパスをつなぐと、末尾に `/` が付いてしまう。
-            let path = if relative.as_os_str().is_empty() {
+            Some(if relative.as_os_str().is_empty() {
                 to.to_path_buf()
             } else {
                 to.join(relative)
+            })
+        };
+        self.history.rename(renamed);
+        for tab in self.tabs.iter_mut() {
+            let Some(path) = tab.path().and_then(renamed) else {
+                continue;
             };
             let file = match tab {
                 OpenTab::File(file) => file,
@@ -757,6 +853,12 @@ impl EditorTabs {
         if self.remove_where(removed, cx) {
             self.show_active(true, window, cx);
         }
+        // 残したタブには、戻れるようにしておく。
+        let tabs = &self.tabs;
+        self.history.forget(|place| {
+            place.starts_with(path) && tabs.position(|tab| tab.path() == Some(place)).is_none()
+        });
+        cx.notify();
     }
 
     /// 開いているファイルが外で変えられていたら読み直す。未保存の変更があるファイルは、
@@ -2539,5 +2641,258 @@ mod tests {
         scroll_to_y(cx, handle, &editor, px(0.));
 
         assert_eq!(scroll_y(cx, &editor), px(0.));
+    }
+
+    // ---- 定義へ移動した跡を戻る・進む ----
+
+    /// 前面のファイルとカーソルの位置。
+    fn front(cx: &TestAppContext, tabs: &Entity<EditorTabs>) -> (PathBuf, Position) {
+        let editor = active_editor(cx, tabs);
+        let cursor = cx.read(|cx| editor.read(cx).cursor_position());
+        (active_path(cx, tabs).expect("active file"), cursor)
+    }
+
+    fn set_cursor(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        editor: &Entity<EditorState>,
+        position: Position,
+    ) {
+        cx.update_window(handle, |_, window, cx| {
+            editor.update(cx, |state, cx| {
+                state.set_cursor_position(position, window, cx);
+            });
+        })
+        .unwrap();
+        settle(cx, handle);
+    }
+
+    /// `path` が読み終わって前面に出るまで待ち、寄せる処理まで進める。
+    fn wait_front(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        tabs: &Entity<EditorTabs>,
+        path: &Path,
+    ) {
+        wait_until(cx, |cx| {
+            cx.read(|cx| {
+                let tabs = tabs.read(cx);
+                tabs.loading.is_empty()
+                    && tabs.active_path() == Some(path)
+                    && tabs.active_editor().is_some()
+            })
+        });
+        settle(cx, handle);
+    }
+
+    fn jump(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        tabs: &Entity<EditorTabs>,
+        path: &Path,
+        position: Position,
+    ) {
+        cx.update_window(handle, |_, window, cx| {
+            tabs.update(cx, |tabs, cx| {
+                let placement = Box::new(move |_: &Rope| position);
+                tabs.jump_to(path.to_path_buf(), placement, window, cx);
+            });
+        })
+        .unwrap();
+        wait_front(cx, handle, tabs, path);
+    }
+
+    fn go_back(cx: &mut TestAppContext, handle: AnyWindowHandle, tabs: &Entity<EditorTabs>) {
+        cx.update_window(handle, |_, window, cx| {
+            tabs.update(cx, |tabs, cx| tabs.go_back(window, cx));
+        })
+        .unwrap();
+        settle(cx, handle);
+    }
+
+    fn go_forward(cx: &mut TestAppContext, handle: AnyWindowHandle, tabs: &Entity<EditorTabs>) {
+        cx.update_window(handle, |_, window, cx| {
+            tabs.update(cx, |tabs, cx| tabs.go_forward(window, cx));
+        })
+        .unwrap();
+        settle(cx, handle);
+    }
+
+    fn can_travel(cx: &TestAppContext, tabs: &Entity<EditorTabs>) -> (bool, bool) {
+        cx.read(|cx| {
+            let tabs = tabs.read(cx);
+            (tabs.can_go_back(), tabs.can_go_forward())
+        })
+    }
+
+    const ORIGIN: Position = Position {
+        line: 1,
+        character: 2,
+    };
+    const TARGET: Position = Position {
+        line: 2,
+        character: 1,
+    };
+
+    /// `a.txt` の `ORIGIN` から、`b.txt` の `TARGET` に移動した状態を作る。
+    async fn jumped(
+        cx: &mut TestAppContext,
+    ) -> (
+        tempfile::TempDir,
+        Vec<PathBuf>,
+        AnyWindowHandle,
+        Entity<EditorTabs>,
+    ) {
+        let (dir, paths) = files(&["a.txt", "b.txt"]);
+        let (handle, tabs) = setup(cx).await;
+        open_file(cx, handle, &tabs, &paths[0]);
+        let editor = active_editor(cx, &tabs);
+        set_cursor(cx, handle, &editor, ORIGIN);
+        jump(cx, handle, &tabs, &paths[1], TARGET);
+        (dir, paths, handle, tabs)
+    }
+
+    #[gpui_kit::test]
+    async fn going_back_and_forward_moves_between_the_files_of_a_jump(cx: &mut TestAppContext) {
+        let (_dir, paths, handle, tabs) = jumped(cx).await;
+        assert_eq!(can_travel(cx, &tabs), (true, false));
+
+        go_back(cx, handle, &tabs);
+
+        assert_eq!(front(cx, &tabs), (paths[0].clone(), ORIGIN));
+        assert_eq!(open_paths(cx, &tabs), paths);
+        assert_eq!(can_travel(cx, &tabs), (false, true));
+
+        go_forward(cx, handle, &tabs);
+
+        assert_eq!(front(cx, &tabs), (paths[1].clone(), TARGET));
+        assert_eq!(can_travel(cx, &tabs), (true, false));
+    }
+
+    #[gpui_kit::test]
+    async fn a_jump_within_a_file_can_be_retraced_with_each_line_centered(cx: &mut TestAppContext) {
+        let (_dir, path) = long_file();
+        let (handle, tabs) = setup(cx).await;
+        let editor = open_at_line(cx, handle, &tabs, &path, 100);
+        let from = Position::new(100, 0);
+        // 言語サーバーの側と同じく、移動してから元の位置を知らせる。
+        set_cursor(cx, handle, &editor, Position::new(220, 0));
+        cx.update(|cx| {
+            tabs.update(cx, |tabs, cx| tabs.jumped_within(&editor, from, cx));
+        });
+
+        go_back(cx, handle, &tabs);
+
+        assert_eq!(cursor_line(cx, &editor), 100);
+        assert_centered(cx, &editor);
+
+        go_forward(cx, handle, &tabs);
+
+        assert_eq!(cursor_line(cx, &editor), 220);
+        assert_centered(cx, &editor);
+    }
+
+    #[gpui_kit::test]
+    async fn going_back_reopens_a_closed_file(cx: &mut TestAppContext) {
+        let (_dir, paths, handle, tabs) = jumped(cx).await;
+        click(cx, handle, close_button(&paths[0]));
+        assert_eq!(open_paths(cx, &tabs), [paths[1].clone()]);
+
+        go_back(cx, handle, &tabs);
+        wait_front(cx, handle, &tabs, &paths[0]);
+
+        assert_eq!(front(cx, &tabs), (paths[0].clone(), ORIGIN));
+    }
+
+    #[gpui_kit::test]
+    async fn going_back_while_a_file_is_loading_does_nothing_and_keeps_the_history(
+        cx: &mut TestAppContext,
+    ) {
+        let (dir, paths, handle, tabs) = jumped(cx).await;
+        let slow = dir.path().join("c.txt");
+        fs::write(&slow, "c").unwrap();
+
+        // 同じ更新の中で続けて呼び、読み終える前に戻ろうとする。
+        cx.update_window(handle, |_, window, cx| {
+            tabs.update(cx, |tabs, cx| {
+                tabs.open(slow.clone(), window, cx);
+                assert_eq!(tabs.loading, std::slice::from_ref(&slow));
+                tabs.go_back(window, cx);
+                assert_eq!(tabs.active_path(), Some(paths[1].as_path()));
+                assert!(tabs.can_go_back());
+                assert!(!tabs.can_go_forward());
+            });
+        })
+        .unwrap();
+        wait_front(cx, handle, &tabs, &slow);
+
+        go_back(cx, handle, &tabs);
+
+        assert_eq!(front(cx, &tabs), (paths[0].clone(), ORIGIN));
+    }
+
+    #[gpui_kit::test]
+    async fn going_back_after_a_rename_opens_the_new_path(cx: &mut TestAppContext) {
+        let (dir, paths, handle, tabs) = jumped(cx).await;
+        // タブが閉じていても、履歴のパスが付け替わる。
+        click(cx, handle, close_button(&paths[0]));
+        let to = dir.path().join("renamed.txt");
+        fs::rename(&paths[0], &to).unwrap();
+        cx.update(|cx| tabs.update(cx, |tabs, cx| tabs.path_renamed(&paths[0], &to, cx)));
+
+        go_back(cx, handle, &tabs);
+        wait_front(cx, handle, &tabs, &to);
+
+        assert_eq!(front(cx, &tabs), (to, ORIGIN));
+    }
+
+    #[gpui_kit::test]
+    async fn a_removed_file_is_no_longer_a_place_to_go_back_to(cx: &mut TestAppContext) {
+        let (_dir, paths, handle, tabs) = jumped(cx).await;
+        fs::remove_file(&paths[0]).unwrap();
+
+        cx.update_window(handle, |_, window, cx| {
+            tabs.update(cx, |tabs, cx| tabs.path_removed(&paths[0], window, cx));
+        })
+        .unwrap();
+
+        assert_eq!(can_travel(cx, &tabs), (false, false));
+    }
+
+    #[gpui_kit::test]
+    async fn a_removed_file_kept_for_its_unsaved_changes_can_be_gone_back_to(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, paths) = files(&["a.txt", "b.txt"]);
+        let (handle, tabs) = setup(cx).await;
+        open_file(cx, handle, &tabs, &paths[0]);
+        type_text(cx, handle, "X");
+        let edited = front(cx, &tabs);
+        jump(cx, handle, &tabs, &paths[1], TARGET);
+        assert_eq!(unsaved(cx, &tabs), 1);
+        fs::remove_file(&paths[0]).unwrap();
+
+        cx.update_window(handle, |_, window, cx| {
+            tabs.update(cx, |tabs, cx| tabs.path_removed(&paths[0], window, cx));
+        })
+        .unwrap();
+        go_back(cx, handle, &tabs);
+
+        assert_eq!(front(cx, &tabs), edited);
+    }
+
+    #[gpui_kit::test]
+    async fn without_history_going_back_and_forward_does_nothing(cx: &mut TestAppContext) {
+        let (_dir, paths) = files(&["a.txt"]);
+        let (handle, tabs) = setup(cx).await;
+        open_file(cx, handle, &tabs, &paths[0]);
+        let editor = active_editor(cx, &tabs);
+        set_cursor(cx, handle, &editor, ORIGIN);
+
+        go_back(cx, handle, &tabs);
+        go_forward(cx, handle, &tabs);
+
+        assert_eq!(front(cx, &tabs), (paths[0].clone(), ORIGIN));
+        assert_eq!(can_travel(cx, &tabs), (false, false));
     }
 }
