@@ -16,6 +16,7 @@ mod php_servers_tests;
 mod phpactor_stubs;
 mod position;
 mod providers;
+mod rust_files;
 mod servers;
 mod transport;
 mod uri;
@@ -38,17 +39,18 @@ use lsp_types::notification::{
 use lsp_types::request::{DocumentDiagnosticRequest, Initialize};
 use lsp_types::{
     ClientCapabilities, ClientInfo, CompletionClientCapabilities, CompletionItemCapability,
-    Diagnostic, DidChangeTextDocumentParams, DidChangeWatchedFilesParams,
-    DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
-    DocumentDiagnosticParams, DocumentDiagnosticReport, DocumentDiagnosticReportResult,
-    FileChangeType, FileEvent, GeneralClientCapabilities, GotoCapability, HoverClientCapabilities,
-    InitializeParams, InitializeResult, MarkupKind, MessageType, NumberOrString,
-    PartialResultParams, Position, PositionEncodingKind, ProgressParams, ProgressParamsValue,
-    ProgressToken, PublishDiagnosticsClientCapabilities, PublishDiagnosticsParams,
-    ShowMessageParams, TextDocumentClientCapabilities, TextDocumentContentChangeEvent,
-    TextDocumentIdentifier, TextDocumentItem, TextDocumentSyncCapability,
-    TextDocumentSyncClientCapabilities, TextDocumentSyncKind, Uri, VersionedTextDocumentIdentifier,
-    WindowClientCapabilities, WorkDoneProgress, WorkDoneProgressParams, WorkspaceFolder,
+    Diagnostic, DidChangeTextDocumentParams, DidChangeWatchedFilesClientCapabilities,
+    DidChangeWatchedFilesParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
+    DidSaveTextDocumentParams, DocumentDiagnosticParams, DocumentDiagnosticReport,
+    DocumentDiagnosticReportResult, FileChangeType, FileEvent, GeneralClientCapabilities,
+    GotoCapability, HoverClientCapabilities, InitializeParams, InitializeResult, MarkupKind,
+    MessageType, NumberOrString, PartialResultParams, Position, PositionEncodingKind,
+    ProgressParams, ProgressParamsValue, ProgressToken, PublishDiagnosticsClientCapabilities,
+    PublishDiagnosticsParams, ShowMessageParams, TextDocumentClientCapabilities,
+    TextDocumentContentChangeEvent, TextDocumentIdentifier, TextDocumentItem,
+    TextDocumentSyncCapability, TextDocumentSyncClientCapabilities, TextDocumentSyncKind, Uri,
+    VersionedTextDocumentIdentifier, WindowClientCapabilities, WorkDoneProgress,
+    WorkDoneProgressParams, WorkspaceFolder,
 };
 
 use serde_json::{Value, json};
@@ -63,6 +65,7 @@ use definitions::DefinitionSource;
 pub use download::{Package, Progress as DownloadProgress, Terms};
 pub use position::{Encoding, to_editor as to_editor_position};
 use providers::DocumentProvider;
+use rust_files::RustFiles;
 use servers::Located;
 pub use servers::ServerKind;
 
@@ -185,6 +188,8 @@ struct Running {
     /// rust-analyzer がプロジェクトを読み込んでいる（`SERVER_STATUS`）。または、PHP の
     /// サーバーが索引を作り始めるのを待っている（`INDEXING_GRACE`）。
     loading: bool,
+    /// ファイルの変更の渡し先（`report_rust_files`）。rust-analyzer だけ。
+    rust_changes: Option<async_mpsc::UnboundedSender<FileChanges>>,
     _messages: Task<()>,
 }
 
@@ -849,7 +854,7 @@ impl LanguageServers {
         };
         cx.spawn(async move |this, cx| {
             let initialized = server
-                .request::<Initialize>(&initialize_params(&root, initialization_options))
+                .request::<Initialize>(&initialize_params(kind, &root, initialization_options))
                 .await;
             let result = match initialized {
                 Ok(result) => result,
@@ -880,6 +885,7 @@ impl LanguageServers {
                     kind,
                     Server::Running(running(kind, server, &result, receive)),
                 );
+                this.report_rust_files(kind, cx);
                 this.await_indexing(kind, cx);
                 for ix in 0..this.documents.len() {
                     this.open_on_server(ix, kind, cx);
@@ -903,9 +909,50 @@ impl LanguageServers {
         .detach();
     }
 
-    /// プロジェクトのファイルが変わった。自分で見張らないサーバー（Intelephense・Laravel LSP）に
-    /// 知らせる。ほかのサーバーは、自分で見張るか、開いているファイルだけで足りる。
+    /// rust-analyzer に、渡された変更を順に知らせ続ける。サーバーを外すと終わる。
+    fn report_rust_files(&mut self, kind: ServerKind, cx: &mut Context<Self>) {
+        if kind != ServerKind::RustAnalyzer {
+            return;
+        }
+        let root = self.root.clone();
+        let Some(Server::Running(running)) = self.servers.get_mut(&kind) else {
+            return;
+        };
+        let (sender, mut received) = async_mpsc::unbounded::<FileChanges>();
+        running.rust_changes = Some(sender);
+        let server = Rc::downgrade(&running.server);
+        cx.spawn(async move |_, cx| {
+            let mut files = cx
+                .background_spawn(async move { RustFiles::scan(root) })
+                .await;
+            while let Some(batch) = received.next().await {
+                let changes;
+                (files, changes) = cx
+                    .background_spawn(async move {
+                        let changes = files.update(&batch);
+                        (files, changes)
+                    })
+                    .await;
+                let Some(server) = server.upgrade() else {
+                    break;
+                };
+                if !changes.is_empty() {
+                    server
+                        .notify::<DidChangeWatchedFiles>(&DidChangeWatchedFilesParams { changes });
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// プロジェクトのファイルが変わった。自分で見張らないサーバー（rust-analyzer・Intelephense・
+    /// Laravel LSP）に知らせる。ほかのサーバーは、自分で見張るか、開いているファイルだけで足りる。
     pub fn files_changed(&mut self, changes: &FileChanges, cx: &mut Context<Self>) {
+        if let Some(Server::Running(running)) = self.servers.get(&ServerKind::RustAnalyzer)
+            && let Some(sender) = &running.rust_changes
+        {
+            sender.unbounded_send(changes.clone()).ok();
+        }
         for kind in [ServerKind::Intelephense, ServerKind::Laravel] {
             let Some(Server::Running(running)) = self.servers.get(&kind) else {
                 continue;
@@ -1524,6 +1571,7 @@ fn running(
             .unwrap_or_default(),
         indexing: None,
         loading: false,
+        rust_changes: None,
         _messages: receive,
     }
 }
@@ -1588,7 +1636,11 @@ fn clear_language_features(editor: &mut EditorState) {
 }
 
 #[allow(deprecated)]
-fn initialize_params(root: &Path, initialization_options: Value) -> InitializeParams {
+fn initialize_params(
+    kind: ServerKind,
+    root: &Path,
+    initialization_options: Value,
+) -> InitializeParams {
     let root_uri = uri::from_path(root);
     let name = root
         .file_name()
@@ -1614,6 +1666,13 @@ fn initialize_params(root: &Path, initialization_options: Value) -> InitializePa
             // 設定を尋ねられたら答える（vtsls は、これがないと設定を尋ねない）。
             workspace: Some(lsp_types::WorkspaceClientCapabilities {
                 configuration: Some(true),
+                // 引き受けると、rust-analyzer は自分で見張らない（`rust_files`）。
+                did_change_watched_files: (kind == ServerKind::RustAnalyzer).then_some(
+                    DidChangeWatchedFilesClientCapabilities {
+                        dynamic_registration: Some(true),
+                        relative_pattern_support: Some(true),
+                    },
+                ),
                 ..Default::default()
             }),
             // PHP のサーバーの索引の終わりを知るため（`track_indexing`）。
