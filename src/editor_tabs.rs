@@ -3,6 +3,7 @@
 
 mod commands;
 mod history;
+mod recent;
 mod revision;
 mod saved_tabs;
 
@@ -40,9 +41,10 @@ use crate::{document, languages};
 pub use commands::{
     CompleteStatement, DeleteLine, DuplicateLine, GoToLine, JoinLines, MoveLineDown, MoveLineUp,
     ReformatCode, StartNewLine, StartNewLineBefore, ToggleBlockComment, ToggleCase,
-    ToggleLineComment,
+    ToggleLineComment, parse_position,
 };
 use history::{History, Place};
+use recent::RecentFiles;
 use revision::Revision;
 pub use saved_tabs::{EditorView, SavedTab, SavedTabs};
 
@@ -138,6 +140,7 @@ pub struct EditorTabs {
     /// 次に作る `UnloadedFile` の番号。
     next_unloaded: u64,
     history: History,
+    recent: RecentFiles,
     focus_handle: FocusHandle,
 }
 
@@ -224,6 +227,7 @@ impl EditorTabs {
             loading: Vec::new(),
             next_unloaded: 0,
             history: History::default(),
+            recent: RecentFiles::default(),
             focus_handle: cx.focus_handle(),
         }
     }
@@ -614,6 +618,9 @@ impl EditorTabs {
             Some(OpenTab::Unloaded(_)) | None if focus => self.focus_handle.focus(window, cx),
             _ => {}
         }
+        if let Some(path) = self.active_path().map(Path::to_path_buf) {
+            self.recent.used(path);
+        }
         if let Some(ix) = self.tabs.active() {
             self.load_unloaded(ix, window, cx);
         }
@@ -623,6 +630,19 @@ impl EditorTabs {
     /// 開いているファイルのタブのパス。
     pub fn paths(&self) -> impl Iterator<Item = &Path> {
         self.tabs.iter().filter_map(OpenTab::path)
+    }
+
+    /// 前面のほかの、最近前面に出したファイル。新しい順。まだ前面に出していないタブを後ろに並べる。
+    pub fn recent_files(&self) -> Vec<PathBuf> {
+        let active = self.active_path();
+        let mut files: Vec<PathBuf> = self.recent.iter().cloned().collect();
+        for path in self.paths() {
+            if !files.iter().any(|file| file == path) {
+                files.push(path.to_path_buf());
+            }
+        }
+        files.retain(|file| Some(file.as_path()) != active);
+        files
     }
 
     /// 開いているファイルのタブを、後で `restore` で戻せる形にしたもの。
@@ -860,6 +880,7 @@ impl EditorTabs {
     pub fn path_renamed(&mut self, from: &Path, to: &Path, cx: &mut Context<Self>) {
         let renamed = |path: &Path| rebase(path, from, to);
         self.history.rename(renamed);
+        self.recent.rename(renamed);
         for tab in self.tabs.iter_mut() {
             let Some(path) = tab.path().and_then(renamed) else {
                 continue;

@@ -1,0 +1,114 @@
+//! どこでも検索と最近のファイルを、画面に重ねて出す。
+
+use gpui_kit::{
+    Action, AppContext as _, Context, Entity, FocusHandle, Focusable as _, Subscription, Window,
+};
+
+use super::{GitIntegration, Workbench};
+use crate::lsp;
+use crate::quick_search::{QuickSearch, QuickSearchEvent, Scope, Sources};
+
+/// 開いている検索。
+pub(super) struct OpenSearch {
+    pub(super) view: Entity<QuickSearch>,
+    /// 閉じたときにフォーカスを戻すところ。
+    previous: Option<FocusHandle>,
+    _events: Subscription,
+}
+
+impl Workbench {
+    /// 検索を開く。開いていれば、開き直す。
+    pub(super) fn open_search(
+        &mut self,
+        scope: Scope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let previous = match self.search.take() {
+            Some(open) => open.previous,
+            None => window.focused(cx),
+        };
+        let tabs = self.editor.read(cx);
+        let sources = Sources {
+            root: self.root.clone(),
+            recent: tabs.recent_files(),
+            repository: match &self.git {
+                GitIntegration::Repository { state, .. } => {
+                    Some(state.read(cx).repository().clone())
+                }
+                _ => None,
+            },
+            servers: self.servers(),
+            editor: tabs.active_editor().map(|editor| editor.focus_handle(cx)),
+        };
+        let view = cx.new(|cx| QuickSearch::new(scope, sources, window, cx));
+        let events = cx.subscribe_in(&view, window, Self::search_event);
+        self.search = Some(OpenSearch {
+            view,
+            previous,
+            _events: events,
+        });
+        cx.notify();
+    }
+
+    /// 検索を閉じて、フォーカスを戻す。開いていなければ `false`。
+    pub(super) fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(open) = self.search.take() else {
+            return false;
+        };
+        open.previous
+            .unwrap_or_else(|| self.focus_handle.clone())
+            .focus(window, cx);
+        cx.notify();
+        true
+    }
+
+    fn search_event(
+        &mut self,
+        _: &Entity<QuickSearch>,
+        event: &QuickSearchEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_search(window, cx);
+        match event {
+            QuickSearchEvent::Dismiss => {}
+            QuickSearchEvent::OpenFile(path, position) => {
+                let position = *position;
+                self.editor.update(cx, |tabs, cx| {
+                    if let Some(position) = position {
+                        tabs.jump_to(path.clone(), Box::new(move |_| position), window, cx);
+                    } else {
+                        tabs.open(path.clone(), window, cx);
+                    }
+                });
+            }
+            QuickSearchEvent::OpenSymbol(symbol) => {
+                let (position, encoding) = (symbol.position, symbol.encoding);
+                self.editor.update(cx, |tabs, cx| {
+                    tabs.jump_to(
+                        symbol.path.clone(),
+                        Box::new(move |text| lsp::to_editor_position(text, position, encoding)),
+                        window,
+                        cx,
+                    );
+                });
+            }
+            QuickSearchEvent::Run(action) => self.run_command(action.as_ref(), window, cx),
+        }
+    }
+
+    /// 前面のエディタ（なければこのウィンドウ）に、`action` を送る。
+    fn run_command(&mut self, action: &dyn Action, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.editor.read(cx).active_editor().map_or_else(
+            || self.focus_handle.clone(),
+            |editor| editor.focus_handle(cx),
+        );
+        target.focus(window, cx);
+        let action = action.boxed_clone();
+        // アクションはこのビューにも届くので、更新が終わってから送る。
+        window.defer(cx, move |window, cx| {
+            target.dispatch_action(action.as_ref(), window, cx);
+        });
+    }
+}

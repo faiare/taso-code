@@ -24,6 +24,7 @@ mod lsp;
 mod name_dialog;
 mod notifications;
 mod project_states;
+mod quick_search;
 mod recent_projects;
 mod resource_usage;
 mod rewrite;

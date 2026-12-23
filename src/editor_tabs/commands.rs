@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use gpui_kit::component::input::{
-    EditorState, GoToDefinition, ShowCompletions, ShowHover, TabSize,
+    EditorState, GoToDefinition, Position, ShowCompletions, ShowHover, TabSize,
 };
 use gpui_kit::{
     App, Context, Entity, Focusable as _, InteractiveElement, KeyBinding, Window, actions,
@@ -266,5 +266,15 @@ fn indent_unit(tab_size: TabSize) -> String {
         "\t".to_owned()
     } else {
         " ".repeat(tab_size.tab_size)
+    }
+}
+
+/// `行` か `行:列`（どちらも 1 から数える）の位置。
+pub fn parse_position(text: &str) -> Option<Position> {
+    let number = |text: &str| text.trim().parse::<u32>().ok()?.checked_sub(1);
+    match text.split_once(':') {
+        Some((line, "")) => Some(Position::new(number(line)?, 0)),
+        Some((line, column)) => Some(Position::new(number(line)?, number(column)?)),
+        None => Some(Position::new(number(text)?, 0)),
     }
 }

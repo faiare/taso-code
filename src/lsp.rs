@@ -20,6 +20,7 @@ mod refactoring;
 mod refactoring_tests;
 mod rust_files;
 mod servers;
+mod symbols;
 mod transport;
 mod uri;
 mod workspace_edit;
@@ -73,6 +74,7 @@ pub use refactoring::Symbol;
 use rust_files::RustFiles;
 use servers::Located;
 pub use servers::ServerKind;
+pub use symbols::SymbolLocation;
 pub use workspace_edit::{Move, ProjectEdit};
 
 /// 言語サーバーからウィンドウに頼むこと。
@@ -184,6 +186,8 @@ struct Running {
     will_rename: bool,
     /// ファイルを整形できる（`textDocument/formatting`）。
     formats: bool,
+    /// シンボルを名前で探せる（`workspace/symbol`）。
+    finds_symbols: bool,
     /// ファイルの変更の渡し先（`report_rust_files`）。rust-analyzer だけ。
     rust_changes: Option<async_mpsc::UnboundedSender<FileChanges>>,
     _messages: Task<()>,
@@ -1351,6 +1355,10 @@ fn running(
             .is_some_and(|operations| operations.will_rename.is_some()),
         formats: capabilities
             .document_formatting_provider
+            .as_ref()
+            .is_some_and(|provider| !matches!(provider, OneOf::Left(false))),
+        finds_symbols: capabilities
+            .workspace_symbol_provider
             .as_ref()
             .is_some_and(|provider| !matches!(provider, OneOf::Left(false))),
         rust_changes: None,

@@ -5,7 +5,7 @@
 //! 開いても、読み込み・描画・メモリが開いた分にしか比例しない。
 
 mod actions;
-mod file_icon;
+pub mod file_icon;
 mod listing;
 mod menu;
 mod rows;

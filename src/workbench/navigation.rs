@@ -1,10 +1,9 @@
 //! 行へ移動。
 
-use gpui_kit::component::input::Position;
 use gpui_kit::{AppContext as _, Context, SharedString, Window};
 
 use super::Workbench;
-use crate::editor_tabs::GoToLine;
+use crate::editor_tabs::{GoToLine, parse_position};
 use crate::name_dialog::{self, NamePrompt};
 
 impl Workbench {
@@ -33,15 +32,5 @@ impl Workbench {
             window,
             cx,
         );
-    }
-}
-
-/// `行` か `行:列`（どちらも 1 から数える）の位置。
-pub fn parse_position(text: &str) -> Option<Position> {
-    let number = |text: &str| text.trim().parse::<u32>().ok()?.checked_sub(1);
-    match text.split_once(':') {
-        Some((line, "")) => Some(Position::new(number(line)?, 0)),
-        Some((line, column)) => Some(Position::new(number(line)?, number(column)?)),
-        None => Some(Position::new(number(text)?, 0)),
     }
 }

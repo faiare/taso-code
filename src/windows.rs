@@ -52,7 +52,17 @@ actions!(
         /// プロジェクトのウィンドウが受ける。
         ToggleTerminal,
         /// 前面のタブのファイルを、ファイルツリーで選んで見せる。プロジェクトのウィンドウが受ける。
-        SelectOpenFile
+        SelectOpenFile,
+        /// ファイルツリーを開いてフォーカスを移す。フォーカスがあれば閉じる。
+        /// プロジェクトのウィンドウが受ける。
+        ToggleProject,
+        /// Git のツールウィンドウを開いてフォーカスを移す。フォーカスがあれば閉じる。
+        /// プロジェクトのウィンドウが受ける。
+        ToggleGit,
+        /// ファイル・シンボル・操作を探す。プロジェクトのウィンドウが受ける。
+        SearchEverywhere,
+        /// 最近のファイルを選んで開く。プロジェクトのウィンドウが受ける。
+        RecentFiles
     ]
 );
 
@@ -108,6 +118,18 @@ pub fn init(shell: Program, cx: &mut App) {
         KeyBinding::new("alt-f12", ToggleTerminal, Some(workbench::CONTEXT)),
         KeyBinding::new(quit, Quit, None),
     ]);
+    // ターミナルのシェルに渡すキー（Ctrl の組み合わせ）と重ならないものだけを割り当てる。
+    if cfg!(target_os = "macos") {
+        let context = Some(workbench::CONTEXT);
+        cx.bind_keys([
+            KeyBinding::new("cmd-1", ToggleProject, context),
+            KeyBinding::new("cmd-9", ToggleGit, context),
+            KeyBinding::new("cmd-e", RecentFiles, context),
+            // JetBrains ではファイルと操作で画面が分かれるが、ここでは 1 つの検索で探せる。
+            KeyBinding::new("cmd-shift-a", SearchEverywhere, context),
+            KeyBinding::new("cmd-shift-o", SearchEverywhere, context),
+        ]);
+    }
     cx.on_action(|_: &OpenProject, cx| prompt_for_project(cx));
     // アクションはウィンドウの更新の中で届き、その間はそのウィンドウを読み書きできない。
     // 確認を出すのも保存するのも、更新が終わってから行う。
@@ -124,9 +146,14 @@ pub fn init(shell: Program, cx: &mut App) {
         ]),
         Menu::new("表示").items([
             MenuItem::action("開いているファイルをツリーで表示", SelectOpenFile),
+            MenuItem::action("プロジェクト", ToggleProject),
+            MenuItem::action("Git", ToggleGit),
             MenuItem::action("ターミナル", ToggleTerminal),
         ]),
         Menu::new("移動").items([
+            MenuItem::action("どこでも検索", SearchEverywhere),
+            MenuItem::action("最近のファイル", RecentFiles),
+            MenuItem::separator(),
             MenuItem::action("戻る", GoBack),
             MenuItem::action("進む", GoForward),
             MenuItem::separator(),
