@@ -32,6 +32,7 @@ use gpui_kit::{
 
 use std::path::{Path, PathBuf};
 
+use crate::download_dialog;
 use crate::editor_tabs::{CloseTab, EditorTabs, EditorTabsEvent, GoBack, GoForward};
 use crate::file_tree::{FileTree, FileTreeEvent};
 use crate::file_watcher::{FileChanges, FileWatcher};
@@ -39,7 +40,7 @@ use crate::git::{Head, Repository};
 use crate::git_log::{GitLog, GitLogEvent, LogPaneSizes};
 use crate::git_menus;
 use crate::git_state::GitState;
-use crate::lsp::{self, DownloadOffer, LanguageServers, LanguageServersEvent};
+use crate::lsp::{self, LanguageServers, LanguageServersEvent};
 use crate::notifications::{Notice, Notifications};
 use crate::status_bar::StatusBar;
 use crate::terminal::Program;
@@ -87,28 +88,6 @@ pub struct Workbench {
 struct LanguageIntegration {
     servers: Entity<LanguageServers>,
     _subscriptions: [Subscription; 2],
-}
-
-/// ダウンロードを尋ねるダイアログの説明。
-fn describe_offer(offer: &DownloadOffer) -> String {
-    let mut lines =
-        vec!["見つからない言語サーバーがあります。ダウンロードして使いますか？".to_owned()];
-    for item in &offer.items {
-        lines.push(format!(
-            "{}: {}（{}、約 {} MB）",
-            item.name, item.source, item.version, item.megabytes
-        ));
-    }
-    if offer.items.len() > 1 {
-        let total: u32 = offer.items.iter().map(|item| item.megabytes).sum();
-        lines.push(format!("合計: 約 {total} MB"));
-    }
-    lines.push(format!("保存先: {}", offer.destination.display()));
-    lines.push(
-        "ダウンロードしたファイルは、アプリに組み込んだハッシュと一致するときだけ使います。"
-            .to_owned(),
-    );
-    lines.join("\n")
 }
 
 /// プロジェクトが Git のリポジトリかどうかと、そうなら Git の状態とツールウィンドウ。
@@ -476,45 +455,6 @@ impl Workbench {
         });
     }
 
-    /// 見つからない言語サーバーを、ダウンロードしてよいかを尋ねる。
-    fn offer_download(
-        servers: gpui_kit::WeakEntity<LanguageServers>,
-        offer: &DownloadOffer,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        let packages: Vec<_> = offer.items.iter().map(|item| item.package).collect();
-        let names = offer
-            .items
-            .iter()
-            .map(|item| item.name)
-            .collect::<Vec<_>>()
-            .join(" と ");
-        let description = describe_offer(offer);
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let servers = servers.clone();
-            let packages = packages.clone();
-            let names = names.clone();
-            alert
-                .title(format!("{names} をダウンロードしますか？"))
-                .description(description.clone())
-                .confirm()
-                .ok_text("ダウンロード")
-                .cancel_text("使わない")
-                .on_ok(move |_, _, cx| {
-                    servers
-                        .update(cx, |servers, cx| {
-                            cx.emit(Notice::info(format!("{names} をダウンロードしています…")));
-                            for package in &packages {
-                                servers.download(*package, cx);
-                            }
-                        })
-                        .ok();
-                    true
-                })
-        });
-    }
-
     fn trust(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.trusted {
             return;
@@ -540,7 +480,7 @@ impl Workbench {
             window,
             |this, servers, event: &LanguageServersEvent, window, cx| match event {
                 LanguageServersEvent::OfferDownload(offer) => {
-                    Self::offer_download(servers.downgrade(), offer, window, cx);
+                    download_dialog::open(servers.downgrade(), offer, window, cx);
                 }
                 LanguageServersEvent::OpenLocation {
                     path,
@@ -1248,45 +1188,7 @@ mod tests {
 
     use super::{
         DockSide, PaneStateStore, Program, SessionStore, ToolWindow, TrustStore, Workbench,
-        describe_offer,
     };
-    use crate::lsp::{DownloadItem, DownloadOffer, Package};
-
-    fn offer(items: Vec<DownloadItem>) -> DownloadOffer {
-        DownloadOffer {
-            items,
-            destination: PathBuf::from("/data/servers"),
-        }
-    }
-
-    fn item(package: Package, name: &'static str, megabytes: u32) -> DownloadItem {
-        DownloadItem {
-            package,
-            name,
-            source: "取得元",
-            version: "1.0",
-            megabytes,
-        }
-    }
-
-    #[test]
-    fn an_offer_of_one_server_has_no_total() {
-        let description = describe_offer(&offer(vec![item(Package::Phpactor, "Phpactor", 5)]));
-        assert!(description.contains("Phpactor: 取得元（1.0、約 5 MB）"));
-        assert!(description.contains("保存先: /data/servers"));
-        assert!(!description.contains("合計"), "{description}");
-    }
-
-    #[test]
-    fn an_offer_of_two_servers_lists_both_and_their_total_size() {
-        let description = describe_offer(&offer(vec![
-            item(Package::Phpactor, "Phpactor", 5),
-            item(Package::LaravelLsp, "Laravel LSP", 56),
-        ]));
-        assert!(description.contains("Phpactor: 取得元（1.0、約 5 MB）"));
-        assert!(description.contains("Laravel LSP: 取得元（1.0、約 56 MB）"));
-        assert!(description.contains("合計: 約 61 MB"), "{description}");
-    }
 
     async fn open(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<Workbench>) {
         open_at(cx, PathBuf::from(env!("CARGO_MANIFEST_DIR"))).await

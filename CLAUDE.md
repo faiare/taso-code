@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## プロジェクトの現状と目標
 
-- 現状: `gpui-kit`（GPUI と UI コンポーネント集 `gpui-component` をまとめたクレート）で作った、JetBrains 系 IDE に倣う画面がある。起動するとウェルカム画面（プロジェクトを開く・Git でクローンする入口と最近のプロジェクト）が出て、プロジェクトを開くと画面の骨組み（タイトルバー、左右のアイコンストリップ、左・中央・右のペイン、下パネル、ステータスバー）のウィンドウになる。ツールウィンドウのうち中身があるのはプロジェクトのファイルツリー（Git の状態の表示・ファイルの作成や移動などの操作を含む）と Git（ブランチとタグの一覧・グラフ付きのログ・絞り込みと検索・コミットの詳細・コミットしていない変更の一覧とステージ・ファイルごとの履歴）・ターミナル・通知（出した知らせの一覧）で、「問題」だけがサンプル。タイトルバーには現在のブランチと、そのメニュー（プル・プッシュ・ブランチの操作など）を出す。中央のペインはタブで開くエディタ（ハイライト・自動保存、言語サーバーによる診断・補完・ホバー・定義へ移動）と、ファイルの新旧の比較。下パネルのターミナルもタブで開く。言語サーバーは rust-analyzer、TypeScript 7 の `tsc --lsp`、vtsls（TypeScript 6 以前）、HTML・CSS・JSON（vscode-langservers-extracted）、Phpactor、Laravel LSP（公式の `laravel/lsp`）。信頼していないプロジェクトは制限モードで開く。Rust edition 2024。
+- 現状: `gpui-kit`（GPUI と UI コンポーネント集 `gpui-component` をまとめたクレート）で作った、JetBrains 系 IDE に倣う画面がある。起動するとウェルカム画面（プロジェクトを開く・Git でクローンする入口と最近のプロジェクト）が出て、プロジェクトを開くと画面の骨組み（タイトルバー、左右のアイコンストリップ、左・中央・右のペイン、下パネル、ステータスバー）のウィンドウになる。ツールウィンドウのうち中身があるのはプロジェクトのファイルツリー（Git の状態の表示・ファイルの作成や移動などの操作を含む）と Git（ブランチとタグの一覧・グラフ付きのログ・絞り込みと検索・コミットの詳細・コミットしていない変更の一覧とステージ・ファイルごとの履歴）・ターミナル・通知（出した知らせの一覧）で、「問題」だけがサンプル。タイトルバーには現在のブランチと、そのメニュー（プル・プッシュ・ブランチの操作など）を出す。中央のペインはタブで開くエディタ（ハイライト・自動保存、言語サーバーによる診断・補完・ホバー・定義へ移動）と、ファイルの新旧の比較。下パネルのターミナルもタブで開く。言語サーバーは rust-analyzer、TypeScript 7 の `tsc --lsp`、vtsls（TypeScript 6 以前）、HTML・CSS・JSON（vscode-langservers-extracted）、Intelephense、Phpactor、Laravel LSP（公式の `laravel/lsp`）。信頼していないプロジェクトは制限モードで開く。Rust edition 2024。
 - 目標: GPUI ベースの超軽量 IDE。予定している主要機能は次の 3 つ。
   - ファイルツリー
   - Git ツリー（変更ファイル・ステータスの表示）
@@ -101,7 +101,12 @@ cargo fmt                   # 整形
   - サーバーは、見張り（`client.rs` の `ProcessGroup`）をリーダーにしたプロセスグループで起動し、グループごと止める。標準入力が閉じても終わらないサーバー（Phpactor）や孫のプロセスがあり、残ると macOS が「バックグラウンドで実行中」と出す。アプリが強制終了されても、見張りがパイプの切断に気づいて止める。
   - 1 つのファイルを複数のサーバーに見せられる。送った内容・診断はサーバーごとに持ち（`ServerView`）、エディタの受け口は 1 つずつなので `lsp/combined.rs` でまとめる（補完は合わせ、ホバーと定義は先に届いた中身のある答え）。診断は位置の順に並べてからエディタに渡す。
   - TypeScript は、ファイルから最も近い `node_modules/typescript` で決める。7 以降はそのネイティブの `tsc`、6 以前は vtsls（`vtsls.autoUseWorkspaceTsdk` でプロジェクトの TypeScript を使わせる）、なければダウンロードした TypeScript 7 の `tsc`。
-  - Node.js（vtsls・HTML/CSS/JSON）と PHP（Phpactor・Laravel LSP）は利用者のものを使う。見つからなければ、ダウンロードを尋ねずに知らせる。
+  - PHP は Intelephense（`lsp/intelephense.rs`。無料の機能だけ）を主にし、Phpactor は補助にする。補助の間は、ほかのサーバーがどこにもないと答えた定義（と、Model のスタブを指す答え）だけを尋ね、そのとき初めて起動する。補完・ホバー・診断は出さない。
+    - Intelephense を使えない（Node.js がない・断られた・落ちた）ときは、Phpactor を主として動かす。役は `assign_phpactor` だけで決めるので、Intelephense の状態を変えたら呼ぶ。補助の Phpactor には診断を調べさせないので、主に替えるときは起動し直す。
+    - Intelephense は OSS ではない。規約に従い、改変（パッチ）・同梱・再配布をせず、公式の npm から利用者が同意した後に取る（`Artifact::terms`・`src/download_dialog.rs`）。サーバーが送る知らせ（`window/showMessage`）は、必ず利用者に見せる。
+    - PHP のバージョンは渡さない（渡さなければ最新として扱う。`composer.json` の下限を渡すと、使える構文にもエラーを出す）。
+    - Intelephense は Model への `@mixin` を追えないので、`@method static` を並べたスタブ（`stubs/intelephense_model.php`）を渡す。ファイルの変更は `files_changed` で知らせる（自分では見張らない）。
+  - Node.js（vtsls・HTML/CSS/JSON・Intelephense）と PHP（Phpactor・Laravel LSP）は利用者のものを使う。見つからなければ、ダウンロードを尋ねずに知らせる。
   - ダウンロードは、取得先・バージョン・ハッシュをアプリに組み込んで固定する。1 つのファイルは利用者の `curl`（https のみ）で取り（進み具合は `--progress-bar` の出力から読む。npm は割合を出さない）、ハッシュを確かめてから `gunzip`・`tar` で展開する。npm のパッケージは、依存まで固定した `lsp/packages/<名前>/package-lock.json` を組み込み、`npm ci --ignore-scripts` で入れる（ハッシュは npm が確かめる。`resolved` は registry.npmjs.org だけで、テストで確かめている）。置き場所はアプリのデータディレクトリの `servers/<名前>/<バージョン>/`。サーバーを上げるときは、全 OS・CPU 分の URL とハッシュ、または lockfile を差し替え、`cargo test -- --ignored` で実際に入れて確かめる。テストは `LanguageServers::new` に `None` を渡し、ダウンロードを使わない。
   - サーバーに渡す設定（`workspace/configuration` への答え）は `servers::installed_launch` で決める。HTML/CSS/JSON は、検証を有効にする設定を渡さないと診断を出さない。
   - Phpactor は診断を別のプロセスで調べ、そこには `--config-extra` が伝わらない。診断に効く設定は環境変数で渡す（索引の置き場所は `XDG_CACHE_HOME`。伝わらないと、ヘルパー関数などをすべて未定義と答える）。
@@ -113,7 +118,7 @@ cargo fmt                   # 整形
       - クロージャの中を尋ねると、その変数だけの解析結果をメソッド全体に使い回し、ファイルが変わるまで定義やホバーに答えなくなる（`FrameResolver`。上流は未修正）。
     - 定義は、名前のない位置（コメントの記号・空白など）では尋ねない（`ServerKind::defines_names_only`。ファイル全体を調べて数秒かかり、取りやめても止まらずに後の要求を待たせる）。
     - 索引を作っている間は「見つからない」という診断を出さず、終わったら調べ直させる（`track_indexing`）。
-  - Laravel のアプリ（`artisan` があり、`composer.json` が `laravel/framework` を求める最も近いディレクトリ。`lsp/laravel.rs`）では、Phpactor と並べて Laravel LSP を使う。1 つのウィンドウで扱うのは、最初に見つけたアプリだけ。Blade は Laravel LSP にだけ見せる（Phpactor は構文を知らない）。
+  - Laravel のアプリ（`artisan` があり、`composer.json` が `laravel/framework` を求める最も近いディレクトリ。`lsp/laravel.rs`）では、PHP のサーバーと並べて Laravel LSP を使う。1 つのウィンドウで扱うのは、最初に見つけたアプリだけ。Blade は Laravel LSP にだけ見せる（PHP のサーバーは構文を知らない）。
     - アプリを起動して情報を集めるので、信頼が前提（DB にも接続しうる）。アプリが起動できないと、実在する設定やビューにも警告を出す。
     - PHP を組み込んだ実行ファイルを使う（phar は PHP 8.6 で動かない）。列の数え方を宣言せずに UTF-8 のバイトで数えるので、`ServerKind::unstated_encoding` で決めている。
     - ファイルの変更は `files_changed` で知らせる（知らせないと、集めた情報が古いままになる）。`needs_rescan` のときは、落ち着いてから起動し直す。

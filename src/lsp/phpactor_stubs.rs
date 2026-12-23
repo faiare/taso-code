@@ -23,7 +23,7 @@ const MODEL_STUB: &str = include_str!("stubs/eloquent_model.php");
 const LAUNCHER: &str = include_str!("stubs/phpactor_launcher.php");
 
 /// 別名から、もとのクラスの完全な名前（先頭の `\` は付けない）。
-type Aliases = BTreeMap<String, String>;
+pub(super) type Aliases = BTreeMap<String, String>;
 
 /// `root` を開いた Phpactor に渡すスタブと設定を、`base` の下のプロジェクトごとの
 /// ディレクトリに書き、`XDG_CONFIG_HOME` にするディレクトリを返す。
@@ -78,7 +78,7 @@ pub fn user_config_dir() -> Option<PathBuf> {
         .or_else(|| Some(app_data::home_dir()?.join(".config")))
 }
 
-fn directory_name(root: &Path) -> String {
+pub(super) fn directory_name(root: &Path) -> String {
     Sha256::digest(root.as_os_str().as_encoded_bytes())
         .iter()
         .take(16)
@@ -89,7 +89,7 @@ fn directory_name(root: &Path) -> String {
 }
 
 /// 中身が同じなら書かない（書くと、Phpactor が索引に入れ直す）。
-fn write_if_changed(file: &Path, text: &str) -> io::Result<()> {
+pub(super) fn write_if_changed(file: &Path, text: &str) -> io::Result<()> {
     if fs::read_to_string(file).is_ok_and(|current| current == text) {
         return Ok(());
     }
@@ -138,7 +138,7 @@ fn relative_from_root(path: &Path, root: &Path) -> PathBuf {
 
 /// `app` で使える別名。Laravel の `RegisterFacades` と同じく、`config/app.php` のもの
 /// （書いていなければ Laravel の既定のもの）に、パッケージのものを重ねる。
-fn aliases(app: &Path) -> Aliases {
+pub(super) fn aliases(app: &Path) -> Aliases {
     let configured = fs::read_to_string(app.join("config/app.php")).unwrap_or_default();
     let explicit = class_map(&configured, "'aliases'", "");
     let mut aliases = if explicit.is_none() || configured.contains("defaultAliases") {
@@ -328,8 +328,8 @@ fn is_class(class: &str) -> bool {
 }
 
 /// 別名のクラスを書いた PHP のソース。
-fn alias_stub(aliases: &Aliases) -> String {
-    let mut stub = "<?php\n\n// Laravel が実行時に作る別名。Phpactor に見せるために Taso Code が書いたもの。\n\n"
+pub(super) fn alias_stub(aliases: &Aliases) -> String {
+    let mut stub = "<?php\n\n// Laravel が実行時に作る別名。言語サーバーに見せるために Taso Code が書いたもの。\n\n"
         .to_owned();
     for (alias, class) in aliases {
         writeln!(stub, "class {alias} extends \\{class} {{}}").ok();

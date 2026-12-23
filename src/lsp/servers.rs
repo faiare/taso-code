@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use super::download::{self, Package};
+use super::intelephense;
 use super::position::Encoding;
 use crate::languages;
 
@@ -22,10 +23,12 @@ pub enum ServerKind {
     Html,
     Css,
     Json,
-    /// PHP 全般（Phpactor）。
+    /// PHP 全般（Intelephense）。
+    Intelephense,
+    /// PHP 全般（Phpactor）。Intelephense を使えないときの代わりと、定義の補助に使う。
     Php,
     /// Laravel のルート・設定・ビューなど（Laravel LSP）。Laravel のアプリでだけ、
-    /// `Php` と並べて使う。
+    /// PHP のサーバーと並べて使う。
     Laravel,
 }
 
@@ -48,8 +51,10 @@ pub enum Located {
     Ready(Launch),
     /// ダウンロードすれば使える。
     Download(Package),
-    /// 使えない。利用者に知らせることがあれば、その文。
-    Unavailable(Option<String>),
+    /// 動かすのに要るもの（Node.js・PHP）が見つからない。
+    NeedsRuntime(&'static str),
+    /// この OS・CPU では使えない。
+    Unavailable,
 }
 
 impl ServerKind {
@@ -74,7 +79,8 @@ impl ServerKind {
             Self::Html => "HTML",
             Self::Css => "CSS",
             Self::Json => "JSON",
-            Self::Php => "PHP",
+            Self::Intelephense => "Intelephense",
+            Self::Php => "Phpactor",
             Self::Laravel => "Laravel LSP",
         }
     }
@@ -85,6 +91,16 @@ impl ServerKind {
             // LSP の既定の UTF-16 ではなく、バイトで数える。
             Self::Laravel => Encoding::Utf8,
             _ => Encoding::Utf16,
+        }
+    }
+
+    /// 進み具合の題 `title` が、プロジェクトの索引を作り始めた知らせか。
+    pub fn is_indexing_title(self, title: &str) -> bool {
+        match self {
+            // 題にはバージョンが入る（「Intelephense (1.18.5) indexing」）。
+            Self::Intelephense => title.contains("indexing"),
+            Self::Php => title == "Indexing workspace",
+            _ => false,
         }
     }
 
@@ -144,20 +160,16 @@ pub fn locate(
             None => Package::Tsc,
         },
         ServerKind::Html | ServerKind::Css | ServerKind::Json => Package::WebServers,
+        ServerKind::Intelephense => Package::Intelephense,
         ServerKind::Php => Package::Phpactor,
         ServerKind::Laravel => Package::LaravelLsp,
     };
     let runtime = match find_runtime(package, search_path) {
         Ok(runtime) => runtime,
-        Err(label) => {
-            return Located::Unavailable(Some(format!(
-                "{label} が見つかりません（PATH を探しました）。{} を使うには {label} を入れてください",
-                kind.name()
-            )));
-        }
+        Err(label) => return Located::NeedsRuntime(label),
     };
     let Some(artifact) = download::artifact(package) else {
-        return Located::Unavailable(None);
+        return Located::Unavailable;
     };
     match servers_dir.and_then(|dir| artifact.installed(dir)) {
         Some(dir) => Located::Ready(installed_launch(kind, package, &dir, runtime.as_deref())),
@@ -169,7 +181,7 @@ pub fn locate(
 fn runtime(package: Package) -> Option<(&'static str, &'static str)> {
     match package {
         Package::RustAnalyzer | Package::Tsc => None,
-        Package::Vtsls | Package::WebServers => Some(("node", "Node.js")),
+        Package::Vtsls | Package::WebServers | Package::Intelephense => Some(("node", "Node.js")),
         // Laravel LSP の本体は PHP なしで動くが、アプリの情報を集めるのに PHP を使う。
         Package::Phpactor | Package::LaravelLsp => Some(("php", "PHP")),
     }
@@ -226,6 +238,11 @@ pub fn installed_launch(
                 )
             }
         }
+        Package::Intelephense => Launch {
+            settings: intelephense::settings(None),
+            initialization_options: intelephense::storage(dir),
+            ..script("package/lib/intelephense.js", &["--stdio"])
+        },
         Package::Phpactor => Launch {
             // 索引の置き場所。設定（`indexer.index_path`）で変えると、診断を調べる子プロセスに
             // 伝わらず、空の索引を見て、ヘルパー関数などをすべて未定義と答える。
@@ -233,7 +250,7 @@ pub fn installed_launch(
             env: vec![("XDG_CACHE_HOME", dir.join("cache-1"))],
             ..script(
                 "phpactor.phar",
-                &["language-server", "--config-extra", &phpactor_config()],
+                &["language-server", "--config-extra", &phpactor_config(true)],
             )
         },
         Package::LaravelLsp => Launch {
@@ -256,9 +273,18 @@ pub fn find_runtime(
     }
 }
 
+/// `launch` の Phpactor を、診断を調べずに動かす。定義の補助にだけ使うとき、表示しない診断を
+/// 編集のたびに別のプロセスで調べさせないため。
+pub fn without_phpactor_diagnostics(mut launch: Launch) -> Launch {
+    if let Some(config) = launch.args.last_mut() {
+        *config = phpactor_config(false);
+    }
+    launch
+}
+
 /// Phpactor に足す設定（JSON）。プロジェクトの `.phpactor.json` の同じ項目より優先される。
-fn phpactor_config() -> String {
-    json!({
+fn phpactor_config(diagnostics: bool) -> String {
+    let mut config = json!({
         // 既定の値を置き換えるので、既定の 4 つも書く。最後のものは Laravel Idea が生成する、
         // 中身のないクラスで、本物のクラスの代わりに定義として答えてしまう。
         "indexer.exclude_patterns": [
@@ -268,8 +294,13 @@ fn phpactor_config() -> String {
             "/vendor/rector/rector/stubs-rector",
             "/vendor/_laravel_idea/**/*",
         ],
-    })
-    .to_string()
+    });
+    if !diagnostics {
+        for moment in ["open", "update", "save"] {
+            config[format!("language_server.diagnostics_on_{moment}")] = false.into();
+        }
+    }
+    config.to_string()
 }
 
 fn plain(program: PathBuf, args: &[&str]) -> Launch {
@@ -511,12 +542,10 @@ mod tests {
             ),
             Located::Download(Package::Vtsls)
         );
-        let Located::Unavailable(Some(message)) =
-            locate(ServerKind::TypeScript, &file, &root, &[], None)
-        else {
-            panic!("Node.js がないことを知らせない");
-        };
-        assert!(message.contains("Node.js"));
+        assert_eq!(
+            locate(ServerKind::TypeScript, &file, &root, &[], None),
+            Located::NeedsRuntime("Node.js")
+        );
     }
 
     #[test]
@@ -573,10 +602,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let file = root.join("index.php");
-        assert!(matches!(
+        assert_eq!(
             locate(ServerKind::Php, &file, &root, &[], None),
-            Located::Unavailable(Some(_))
-        ));
+            Located::NeedsRuntime("PHP")
+        );
         let bin = root.join("bin");
         make_executable(&bin.join("php"));
         assert_eq!(
@@ -596,12 +625,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let file = root.join("routes/web.php");
-        let Located::Unavailable(Some(message)) =
-            locate(ServerKind::Laravel, &file, &root, &[], None)
-        else {
-            panic!("PHP がないことを知らせない");
-        };
-        assert!(message.contains("PHP"));
+        assert_eq!(
+            locate(ServerKind::Laravel, &file, &root, &[], None),
+            Located::NeedsRuntime("PHP")
+        );
         let bin = root.join("bin");
         make_executable(&bin.join("php"));
         assert_eq!(
@@ -676,6 +703,87 @@ mod tests {
             launch.env,
             [("XDG_CACHE_HOME", PathBuf::from("/servers/phpactor/cache-1"))]
         );
+    }
+
+    #[test]
+    fn intelephense_needs_node_and_is_downloaded_when_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("index.php");
+        let bin = root.join("bin");
+        // PHP があっても、Node.js がなければ動かない。
+        make_executable(&bin.join("php"));
+        let search_path = std::slice::from_ref(&bin);
+        assert_eq!(
+            locate(ServerKind::Intelephense, &file, &root, search_path, None),
+            Located::NeedsRuntime("Node.js")
+        );
+        make_executable(&bin.join("node"));
+        assert_eq!(
+            locate(ServerKind::Intelephense, &file, &root, search_path, None),
+            Located::Download(Package::Intelephense)
+        );
+    }
+
+    #[test]
+    fn installed_intelephense_runs_on_node_and_keeps_its_files_in_its_directory() {
+        let dir = Path::new("/servers/intelephense/1");
+        let launch = super::installed_launch(
+            ServerKind::Intelephense,
+            Package::Intelephense,
+            dir,
+            Some(Path::new("/bin/node")),
+        );
+        assert_eq!(launch.program, Path::new("/bin/node"));
+        assert_eq!(
+            launch.args,
+            [
+                "/servers/intelephense/1/package/lib/intelephense.js",
+                "--stdio"
+            ]
+        );
+        assert_eq!(launch.settings, crate::lsp::intelephense::settings(None));
+        assert_eq!(
+            launch.initialization_options,
+            json!({
+                "storagePath": "/servers/intelephense/1/storage",
+                "globalStoragePath": "/servers/intelephense/1/storage"
+            })
+        );
+    }
+
+    #[test]
+    fn a_backup_phpactor_differs_only_in_not_making_diagnostics() {
+        let launch = super::installed_launch(
+            ServerKind::Php,
+            Package::Phpactor,
+            Path::new("/servers/phpactor"),
+            Some(Path::new("/bin/php")),
+        );
+        let backup = super::without_phpactor_diagnostics(launch.clone());
+        assert_eq!(backup.program, launch.program);
+        assert_eq!(backup.env, launch.env);
+        assert_eq!(backup.args.len(), launch.args.len());
+        assert_eq!(backup.args[..3], launch.args[..3]);
+        let parse = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+        let mut expected = parse(&launch.args[3]);
+        for moment in ["open", "update", "save"] {
+            let key = format!("language_server.diagnostics_on_{moment}");
+            assert!(expected.get(&key).is_none(), "{key}");
+            expected[key] = false.into();
+        }
+        assert_eq!(parse(&backup.args[3]), expected);
+    }
+
+    #[test]
+    fn each_php_server_has_its_own_title_for_indexing() {
+        assert!(ServerKind::Intelephense.is_indexing_title("Intelephense (1.18.5) indexing"));
+        assert!(!ServerKind::Intelephense.is_indexing_title("Intelephense (1.18.5) searching"));
+        assert!(ServerKind::Php.is_indexing_title("Indexing workspace"));
+        assert!(!ServerKind::Php.is_indexing_title("optimising index"));
+        assert!(!ServerKind::Laravel.is_indexing_title("Indexing workspace"));
+        assert_eq!(ServerKind::Intelephense.name(), "Intelephense");
+        assert_eq!(ServerKind::Php.name(), "Phpactor");
     }
 
     #[test]
