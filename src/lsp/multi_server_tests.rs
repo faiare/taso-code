@@ -1,28 +1,35 @@
-//! 1 つのファイルを複数の言語サーバー（Phpactor と Laravel LSP）に見せる結合テスト。
-//! `node` を置かないので、Intelephense は使えず、Phpactor が主として動く。Intelephense との
-//! 併用は `super::php_servers_tests` で確かめる。
+//! 偽のサーバーを通す、言語サーバーの結合テスト。PHP と Blade のファイルを php-taso-lsp と
+//! Laravel LSP に見せる流れが中心。
 //!
-//! どれも偽のサーバー（`super::tests::fake_language_server`）を動かす。Phpactor は偽の `php` を、
-//! Intelephense は偽の `node` を、Laravel LSP はインストール先に置いたスクリプトを通す。
-//! ネットワークは使わない。どのスクリプトも、受け取った `XDG_CACHE_HOME`・`XDG_CONFIG_HOME`・
-//! 引数をログの隣のファイルに書く。
+//! どれも偽のサーバー（`super::tests::fake_language_server`）を動かす。php-taso-lsp と
+//! Laravel LSP は、インストール先に置いたスクリプトを通す。Laravel LSP を動かすのに要る
+//! `php` は、`PATH` に置くだけで呼ばれない。ネットワークは使わない。どのスクリプトも、
+//! 受け取った引数をログの隣のファイルに書く。
 
 use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui_kit::component::input::{EditorState, GoToDefinition};
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, Subscription, TestAppContext};
+use gpui_kit::{
+    AnyWindowHandle, AppContext as _, Bounds, Entity, Subscription, TestAppContext, WindowBounds,
+    WindowOptions, point, px, size,
+};
 use lsp_types::{CompletionContext, CompletionResponse, CompletionTriggerKind, Position};
 use serde_json::{Value, json};
 
 use super::tests::{hold, logged, new_editor, open_tabs_window, open_window, wait_until};
-use super::{Encoding, LanguageServers, LanguageServersEvent, Package, ServerKind, download, uri};
+use super::{
+    DownloadItem, DownloadOffer, Encoding, LanguageServers, LanguageServersEvent, Package,
+    ServerKind, download, uri,
+};
 use crate::editor_scroll::tests::assert_centered;
 use crate::file_watcher::FileChanges;
 use crate::notifications::Notice;
+use crate::test_wait;
 
 pub(super) const OPEN: &str = "textDocument/didOpen";
 
@@ -33,9 +40,8 @@ pub(super) struct Fixture {
     pub(super) root: PathBuf,
     pub(super) bin: PathBuf,
     pub(super) servers_dir: PathBuf,
-    pub(super) phpactor_log: PathBuf,
+    pub(super) php_log: PathBuf,
     pub(super) laravel_log: PathBuf,
-    pub(super) intelephense_log: PathBuf,
 }
 
 pub(super) fn script(path: &Path, log: &Path, config: &Value) {
@@ -47,37 +53,16 @@ pub(super) fn script(path: &Path, log: &Path, config: &Value) {
             "#!/bin/sh\nwhile [ -e '{}' ]; do sleep 0.02; done\n\
              export TASO_FAKE_LSP=1\nexport TASO_FAKE_LSP_LOG='{}'\n\
              export TASO_FAKE_LSP_CONFIG='{config}'\n\
-             printf '%s' \"${{XDG_CACHE_HOME-}}\" > '{}'\n\
-             printf '%s' \"${{XDG_CONFIG_HOME-}}\" > '{}'\n\
-             printf '%s' \"${{1-}}\" > '{}'\n\
              printf '%s\\n' \"$@\" > '{}'\n\
              exec '{}' --exact lsp::tests::fake_language_server --nocapture -q\n",
             hold(log).display(),
             log.display(),
-            cache_home_file(log).display(),
-            config_home_file(log).display(),
-            argument_file(log).display(),
             arguments_file(log).display(),
             std::env::current_exe().unwrap().display()
         ),
     )
     .unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-}
-
-/// `log` のサーバーが受け取った `XDG_CACHE_HOME` を書くファイル。
-fn cache_home_file(log: &Path) -> PathBuf {
-    log.with_extension("cache-home")
-}
-
-/// `log` のサーバーが受け取った `XDG_CONFIG_HOME` を書くファイル。
-pub(super) fn config_home_file(log: &Path) -> PathBuf {
-    log.with_extension("config-home")
-}
-
-/// `log` のサーバーが受け取った最初の引数を書くファイル。
-pub(super) fn argument_file(log: &Path) -> PathBuf {
-    log.with_extension("argument")
 }
 
 /// `log` のサーバーが受け取った引数を、1 行 1 件で書くファイル。
@@ -108,26 +93,28 @@ impl Fixture {
             root,
             bin,
             servers_dir: base.join("servers"),
-            phpactor_log: base.join("phpactor.log"),
+            php_log: base.join("php-taso-lsp.log"),
             laravel_log: base.join("laravel.log"),
-            intelephense_log: base.join("intelephense.log"),
             _dir: dir,
         }
     }
 
-    /// ルートが Laravel のアプリで、両方のサーバーをインストールしたプロジェクト。
-    pub(super) fn laravel(phpactor: &Value, laravel: &Value) -> Self {
+    /// ルートが Laravel のアプリで、PHP があり、両方のサーバーをインストールしたプロジェクト。
+    pub(super) fn laravel(php: &Value, laravel: &Value) -> Self {
         let fixture = Self::empty();
         make_app(&fixture.root);
-        fixture.add_php(phpactor);
-        fixture.install_phpactor();
+        fixture.add_php_runtime();
+        fixture.install_php_server(php);
         fixture.install_laravel(laravel);
         fixture
     }
 
-    /// 偽の `php`。引数（`phpactor.phar` など）は読まずに、偽のサーバーになる。
-    pub(super) fn add_php(&self, phpactor: &Value) {
-        script(&self.bin.join("php"), &self.phpactor_log, phpactor);
+    /// `PATH` の `php`。Laravel LSP を使えるかを決めるだけで、偽のサーバーは呼ばない。
+    pub(super) fn add_php_runtime(&self) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let php = self.bin.join("php");
+        fs::write(&php, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(php, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     pub(super) fn installed_file(&self, package: Package, slug: &str, marker: &str) -> PathBuf {
@@ -135,30 +122,18 @@ impl Fixture {
         self.servers_dir.join(slug).join(version).join(marker)
     }
 
-    pub(super) fn install_phpactor(&self) {
-        let phar = self.installed_file(Package::Phpactor, "phpactor", "phpactor.phar");
-        fs::create_dir_all(phar.parent().unwrap()).unwrap();
-        fs::write(phar, "").unwrap();
+    pub(super) fn php_server(&self) -> PathBuf {
+        self.installed_file(Package::PhpTasoLsp, "php-taso-lsp", "php-taso-lsp")
+    }
+
+    /// 偽の php-taso-lsp を、インストール先に置く。
+    pub(super) fn install_php_server(&self, config: &Value) {
+        script(&self.php_server(), &self.php_log, config);
     }
 
     pub(super) fn install_laravel(&self, config: &Value) {
         let program = self.installed_file(Package::LaravelLsp, "laravel-lsp", "laravel-lsp");
         script(&program, &self.laravel_log, config);
-    }
-
-    /// 偽の `node`。引数（`intelephense.js` など）は読まずに、偽のサーバーになる。
-    pub(super) fn add_node(&self, intelephense: &Value) {
-        script(&self.bin.join("node"), &self.intelephense_log, intelephense);
-    }
-
-    pub(super) fn install_intelephense(&self) {
-        let script = self.installed_file(
-            Package::Intelephense,
-            "intelephense",
-            "package/lib/intelephense.js",
-        );
-        fs::create_dir_all(script.parent().unwrap()).unwrap();
-        fs::write(script, "").unwrap();
     }
 
     pub(super) fn start(&self, cx: &mut TestAppContext) -> Session {
@@ -173,7 +148,6 @@ impl Fixture {
         });
         let events = Rc::new(RefCell::new(Vec::new()));
         let shown = Rc::new(RefCell::new(Vec::new()));
-        let ready = Rc::new(RefCell::new(Vec::new()));
         let notices = cx.update(|cx| {
             let events = events.clone();
             let shown = shown.clone();
@@ -184,11 +158,9 @@ impl Fixture {
         });
         let subscription = cx.update(|cx| {
             let events = events.clone();
-            let ready = ready.clone();
             cx.subscribe(&servers, move |_, event: &LanguageServersEvent, _| {
                 events.borrow_mut().push(match event {
                     LanguageServersEvent::OfferDownload(offer) => {
-                        ready.borrow_mut().push(offer.phpactor_ready);
                         Seen::Offer(offer.items.iter().map(|item| item.package).collect())
                     }
                     LanguageServersEvent::OpenLocation { path, encoding, .. } => {
@@ -202,7 +174,6 @@ impl Fixture {
             servers,
             events,
             shown,
-            ready,
             _subscriptions: [notices, subscription],
         }
     }
@@ -223,8 +194,6 @@ pub(super) struct Session {
     pub(super) events: Rc<RefCell<Vec<Seen>>>,
     /// 知らせの種類を含む表示（`Debug`）。
     pub(super) shown: Rc<RefCell<Vec<String>>>,
-    /// ダウンロードの確認ごとの `phpactor_ready`。
-    pub(super) ready: Rc<RefCell<Vec<bool>>>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -273,15 +242,6 @@ impl Session {
     }
 }
 
-/// `node` がないプロジェクトで出る、Phpactor を使うという知らせ。
-fn uses_phpactor_instead() -> Seen {
-    Seen::Notice(
-        "PHP には Phpactor を使います: Node.js を入れると、型をより詳しく追える Intelephense を使えます\
-         （無料。PATH に Node.js が見つかりませんでした）。"
-            .to_owned(),
-    )
-}
-
 /// Laravel LSP が使えるようになった知らせか。
 pub(super) fn is_laravel_enabled(seen: &Seen) -> bool {
     matches!(seen, Seen::Notice(text) if text.starts_with("Laravel LSP を有効にしました: "))
@@ -323,7 +283,7 @@ pub(super) fn diagnostic(line: u32, message: &str) -> Value {
     })
 }
 
-/// 診断を問い合わせて `items` を答える、UTF-16 のサーバー（Phpactor の役）。
+/// 診断を問い合わせて `items` を答える、UTF-16 のサーバー（php-taso-lsp の役）。
 pub(super) fn pulling(items: &[Value]) -> Value {
     json!({"results": {"textDocument/diagnostic": {"kind": "full", "items": items}}})
 }
@@ -386,13 +346,11 @@ pub(super) fn ask_definition(
 }
 
 #[gpui_kit::test]
-async fn php_files_of_a_laravel_app_go_to_both_servers_and_blade_only_to_laravel_lsp(
-    cx: &mut TestAppContext,
-) {
+async fn php_and_blade_files_of_a_laravel_app_go_to_both_servers_as_php(cx: &mut TestAppContext) {
     let fixture = Fixture::laravel(&json!({}), &pushing(&[]));
     let window = open_window(cx).await;
     let session = fixture.start(cx);
-    let php = session.open(cx, window, &fixture.root.join("routes/web.php"), "<?php\n");
+    session.open(cx, window, &fixture.root.join("routes/web.php"), "<?php\n");
     session.open(
         cx,
         window,
@@ -400,54 +358,132 @@ async fn php_files_of_a_laravel_app_go_to_both_servers_and_blade_only_to_laravel
         "<div></div>\n",
     );
     wait_until(cx, |_| {
-        opened(&fixture.laravel_log).len() == 2 && !opened(&fixture.phpactor_log).is_empty()
-    });
-    // 保存の知らせが届けば、それより前に送ったものはすべて届いている。
-    session.saved(cx, &php);
-    wait_until(cx, |_| {
-        !logged(&fixture.phpactor_log, "textDocument/didSave").is_empty()
+        opened(&fixture.laravel_log).len() == 2 && opened(&fixture.php_log).len() == 2
     });
 
-    let mut laravel = opened(&fixture.laravel_log);
-    laravel.sort();
-    assert_eq!(laravel, ["home.blade.php", "web.php"]);
-    assert_eq!(opened(&fixture.phpactor_log), ["web.php"]);
+    for log in [&fixture.php_log, &fixture.laravel_log] {
+        let mut names = opened(log);
+        names.sort();
+        assert_eq!(names, ["home.blade.php", "web.php"]);
+        for message in logged(log, OPEN) {
+            assert_eq!(message["params"]["textDocument"]["languageId"], "php");
+        }
+    }
 }
 
 #[gpui_kit::test]
-async fn a_blade_file_alone_starts_phpactor_but_is_not_shown_to_it(cx: &mut TestAppContext) {
+async fn a_blade_file_alone_starts_both_servers_and_is_shown_to_both(cx: &mut TestAppContext) {
     let fixture = Fixture::laravel(&json!({}), &pushing(&[]));
     let window = open_window(cx).await;
     let session = fixture.start(cx);
     session.open(cx, window, &fixture.root.join("home.blade.php"), "<div>\n");
-    wait_until(cx, |cx| {
-        opened(&fixture.laravel_log).len() == 1
-            && cx.update(|cx| {
-                matches!(
-                    session.servers.read(cx).servers.get(&ServerKind::Php),
-                    Some(super::Server::Running(_))
-                )
-            })
+    wait_until(cx, |_| {
+        !opened(&fixture.laravel_log).is_empty() && !opened(&fixture.php_log).is_empty()
     });
-    assert_eq!(opened(&fixture.laravel_log), ["home.blade.php"]);
-    assert!(session.uses(cx, ServerKind::Php));
 
-    // 後から開いた PHP のファイルだけが、Phpactor に届く。
-    session.open(cx, window, &fixture.root.join("web.php"), "<?php\n");
-    wait_until(cx, |_| !opened(&fixture.phpactor_log).is_empty());
-    assert_eq!(opened(&fixture.phpactor_log), ["web.php"]);
+    assert_eq!(opened(&fixture.laravel_log), ["home.blade.php"]);
+    assert_eq!(opened(&fixture.php_log), ["home.blade.php"]);
 }
 
 #[gpui_kit::test]
-async fn a_php_project_without_laravel_uses_only_phpactor(cx: &mut TestAppContext) {
+async fn completions_of_the_same_name_are_taken_from_php_taso_lsp_only(cx: &mut TestAppContext) {
+    let answering_labels = |mut config: Value, labels: &[&str]| {
+        config["results"]["textDocument/completion"] =
+            labels.iter().map(|label| json!({"label": label})).collect();
+        config
+    };
+    let fixture = Fixture::laravel(
+        // 1 つのサーバーの中の同じ名前は、別のもの。
+        &answering_labels(json!({}), &["home", "foreach", "User", "User"]),
+        &answering_labels(pushing(&[]), &["config", "home", "@foreach(...)"]),
+    );
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    let editor = session.open(cx, window, &fixture.root.join("routes/web.php"), "<?php\n");
+    wait_until(cx, |_| {
+        !opened(&fixture.laravel_log).is_empty() && !opened(&fixture.php_log).is_empty()
+    });
+    cx.executor().allow_parking();
+
+    assert_eq!(
+        completion_labels(cx, window, &editor).await,
+        ["home", "foreach", "User", "User", "config"]
+    );
+}
+
+#[gpui_kit::test]
+async fn php_taso_lsp_runs_without_arguments_and_needs_neither_node_nor_php(
+    cx: &mut TestAppContext,
+) {
+    let fixture = Fixture::empty();
+    fixture.install_php_server(&pulling(&[diagnostic(0, "php")]));
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    let editor = session.open(cx, window, &fixture.root.join("index.php"), "<?php\n");
+    wait_until(cx, |cx| !diagnostics(cx, &editor).is_empty());
+
+    assert_eq!(diagnostics(cx, &editor), [(0, "php".to_owned())]);
+    // 引数がなければ、空の 1 行だけになる。
+    assert_eq!(
+        fs::read_to_string(arguments_file(&fixture.php_log)).unwrap(),
+        "\n"
+    );
+    assert_eq!(*session.events.borrow(), [] as [Seen; 0]);
+}
+
+#[gpui_kit::test]
+async fn only_php_taso_lsp_is_asked_to_have_diagnostics_refreshed(cx: &mut TestAppContext) {
+    let fixture = Fixture::laravel(&json!({}), &pushing(&[]));
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    session.open(cx, window, &fixture.root.join("routes/web.php"), "<?php\n");
+    wait_until(cx, |_| {
+        !opened(&fixture.laravel_log).is_empty() && !opened(&fixture.php_log).is_empty()
+    });
+
+    let workspace =
+        |log: &Path| logged(log, "initialize")[0]["params"]["capabilities"]["workspace"].clone();
+    let php = workspace(&fixture.php_log);
+    assert_eq!(php["diagnostics"], json!({"refreshSupport": true}));
+    assert_eq!(php.get("diagnostic"), None, "{php}");
+    let laravel = workspace(&fixture.laravel_log);
+    assert_eq!(laravel.get("diagnostics"), None, "{laravel}");
+}
+
+#[gpui_kit::test]
+async fn diagnostics_are_asked_again_when_php_taso_lsp_requests_it(cx: &mut TestAppContext) {
+    const PULL: &str = "textDocument/diagnostic";
+    let fixture = Fixture::empty();
+    let mut php = pulling(&[]);
+    php["send"] = json!({"textDocument/didSave": [[
+        {"id": "refresh", "method": "workspace/diagnostic/refresh"}
+    ]]});
+    fixture.install_php_server(&php);
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    let editor = session.open(cx, window, &fixture.root.join("index.php"), "<?php\n");
+    wait_until(cx, |_| !logged(&fixture.php_log, PULL).is_empty());
+    let pulled = logged(&fixture.php_log, PULL).len();
+
+    session.saved(cx, &editor);
+    wait_until(cx, |_| {
+        logged(&fixture.php_log, PULL).len() > pulled
+            && !logged(&fixture.php_log, "$response").is_empty()
+    });
+
+    assert_eq!(logged(&fixture.php_log, "$response")[0]["id"], "refresh");
+}
+
+#[gpui_kit::test]
+async fn a_php_project_without_laravel_uses_only_php_taso_lsp(cx: &mut TestAppContext) {
     let fixture = Fixture::laravel(&json!({}), &pushing(&[]));
     fs::write(fixture.root.join("composer.json"), r#"{"require":{}}"#).unwrap();
     let window = open_window(cx).await;
     let session = fixture.start(cx);
     session.open(cx, window, &fixture.root.join("index.php"), "<?php\n");
-    wait_until(cx, |_| !opened(&fixture.phpactor_log).is_empty());
+    wait_until(cx, |_| !opened(&fixture.php_log).is_empty());
 
-    assert_eq!(opened(&fixture.phpactor_log), ["index.php"]);
+    assert_eq!(opened(&fixture.php_log), ["index.php"]);
     assert!(!session.uses(cx, ServerKind::Laravel));
     assert!(!fixture.laravel_log.exists());
     assert_eq!(session.laravel_enabled(), 0);
@@ -458,7 +494,7 @@ async fn diagnostics_of_both_servers_are_shown_together_in_order_of_position(
     cx: &mut TestAppContext,
 ) {
     let fixture = Fixture::laravel(
-        &pulling(&[diagnostic(2, "phpactor")]),
+        &pulling(&[diagnostic(2, "php")]),
         &pushing(&[diagnostic(3, "laravel 3"), diagnostic(0, "laravel 0")]),
     );
     let window = open_window(cx).await;
@@ -475,10 +511,68 @@ async fn diagnostics_of_both_servers_are_shown_together_in_order_of_position(
         diagnostics(cx, &editor),
         [
             (0, "laravel 0".to_owned()),
-            (2, "phpactor".to_owned()),
+            (2, "php".to_owned()),
             (3, "laravel 3".to_owned())
         ]
     );
+}
+
+#[gpui_kit::test]
+async fn a_diagnostic_of_laravel_lsp_at_the_range_of_php_taso_lsp_is_not_shown(
+    cx: &mut TestAppContext,
+) {
+    // 2 行目の、`diagnostic` より広い範囲。
+    let mut wider = diagnostic(1, "laravel wider");
+    wider["range"]["end"]["character"] = 2.into();
+    let mut php = pulling(&[
+        diagnostic(0, "php"),
+        diagnostic(0, "php again"),
+        diagnostic(1, "php view"),
+    ]);
+    // 保存の知らせを受けたら落ちる。
+    php["exitOn"] = "textDocument/didSave".into();
+    let fixture = Fixture::laravel(
+        &php,
+        &pushing(&[
+            diagnostic(1, "laravel view"),
+            wider,
+            diagnostic(2, "laravel"),
+            diagnostic(2, "laravel again"),
+        ]),
+    );
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    let editor = session.open(
+        cx,
+        window,
+        &fixture.root.join("routes/web.php"),
+        "<?php\n$a;\n$b;\n",
+    );
+    let shown = |items: &[(u32, &str)]| -> Vec<(u32, String)> {
+        items
+            .iter()
+            .map(|(line, message)| (*line, (*message).to_owned()))
+            .collect()
+    };
+    let both = shown(&[
+        (0, "php"),
+        (0, "php again"),
+        (1, "php view"),
+        (1, "laravel wider"),
+        (2, "laravel"),
+        (2, "laravel again"),
+    ]);
+    wait_until(cx, |cx| diagnostics(cx, &editor) == both);
+
+    // 前のサーバーがいなくなれば、隠していたものも出る。
+    session.saved(cx, &editor);
+    let alone = shown(&[
+        (1, "laravel view"),
+        (1, "laravel wider"),
+        (2, "laravel"),
+        (2, "laravel again"),
+    ]);
+    wait_until(cx, |cx| diagnostics(cx, &editor) == alone);
 }
 
 #[gpui_kit::test]
@@ -487,7 +581,7 @@ async fn when_one_server_exits_the_other_keeps_serving_the_file(cx: &mut TestApp
     // 保存の知らせを受けたら落ちる。
     laravel["exitOn"] = "textDocument/didSave".into();
     let fixture = Fixture::laravel(
-        &answering(pulling(&[diagnostic(0, "phpactor")]), "from phpactor"),
+        &answering(pulling(&[diagnostic(0, "php")]), "from php"),
         &laravel,
     );
     let window = open_window(cx).await;
@@ -501,17 +595,14 @@ async fn when_one_server_exits_the_other_keeps_serving_the_file(cx: &mut TestApp
     wait_until(cx, |cx| diagnostics(cx, &editor).len() == 2);
     assert_eq!(
         completion_labels(cx, window, &editor).await,
-        ["from phpactor", "from laravel"]
+        ["from php", "from laravel"]
     );
 
     session.saved(cx, &editor);
     wait_until(cx, |cx| diagnostics(cx, &editor).len() == 1);
 
-    assert_eq!(diagnostics(cx, &editor), [(0, "phpactor".to_owned())]);
-    assert_eq!(
-        completion_labels(cx, window, &editor).await,
-        ["from phpactor"]
-    );
+    assert_eq!(diagnostics(cx, &editor), [(0, "php".to_owned())]);
+    assert_eq!(completion_labels(cx, window, &editor).await, ["from php"]);
     cx.update(|cx| {
         let lsp = editor.read(cx).lsp();
         assert!(lsp.completion_provider.is_some());
@@ -539,10 +630,9 @@ async fn when_one_server_exits_the_other_keeps_serving_the_file(cx: &mut TestApp
             _ => None,
         })
         .collect();
-    let [instead, notice] = notices.as_slice() else {
+    let [notice] = notices.as_slice() else {
         panic!("{notices:?}");
     };
-    assert_eq!(Seen::Notice(instead.clone()), uses_phpactor_instead());
     assert!(notice.starts_with("Laravel LSP を使えません: "), "{notice}");
     assert!(notice.contains("fake server crashed"), "{notice}");
 
@@ -552,12 +642,9 @@ async fn when_one_server_exits_the_other_keeps_serving_the_file(cx: &mut TestApp
     })
     .unwrap();
     wait_until(cx, |_| {
-        !logged(&fixture.phpactor_log, "textDocument/didChange").is_empty()
+        !logged(&fixture.php_log, "textDocument/didChange").is_empty()
     });
-    assert_eq!(
-        logged(&fixture.phpactor_log, "textDocument/didChange").len(),
-        1
-    );
+    assert_eq!(logged(&fixture.php_log, "textDocument/didChange").len(), 1);
 }
 
 #[gpui_kit::test]
@@ -568,7 +655,7 @@ async fn each_server_receives_positions_in_its_own_encoding(cx: &mut TestAppCont
     let text = "<?php\n$名前 = route('x');\n";
     let editor = session.open(cx, window, &fixture.root.join("routes/web.php"), text);
     wait_until(cx, |_| {
-        !opened(&fixture.laravel_log).is_empty() && !opened(&fixture.phpactor_log).is_empty()
+        !opened(&fixture.laravel_log).is_empty() && !opened(&fixture.php_log).is_empty()
     });
     cx.executor().allow_parking();
 
@@ -577,7 +664,7 @@ async fn each_server_receives_positions_in_its_own_encoding(cx: &mut TestAppCont
     let asked = ask_definition(cx, window, &editor, offset);
     wait_until(cx, |_| {
         !logged(&fixture.laravel_log, "textDocument/definition").is_empty()
-            && !logged(&fixture.phpactor_log, "textDocument/definition").is_empty()
+            && !logged(&fixture.php_log, "textDocument/definition").is_empty()
     });
     drop(asked);
 
@@ -588,7 +675,7 @@ async fn each_server_receives_positions_in_its_own_encoding(cx: &mut TestAppCont
         json!({"line": 1, "character": 10})
     );
     assert_eq!(
-        position(&fixture.phpactor_log),
+        position(&fixture.php_log),
         json!({"line": 1, "character": 6})
     );
 
@@ -602,7 +689,7 @@ async fn each_server_receives_positions_in_its_own_encoding(cx: &mut TestAppCont
     .unwrap();
     wait_until(cx, |_| {
         !logged(&fixture.laravel_log, "textDocument/didChange").is_empty()
-            && !logged(&fixture.phpactor_log, "textDocument/didChange").is_empty()
+            && !logged(&fixture.php_log, "textDocument/didChange").is_empty()
     });
     let start = |log: &Path| {
         logged(log, "textDocument/didChange")[0]["params"]["contentChanges"][0]["range"]["start"]
@@ -610,7 +697,7 @@ async fn each_server_receives_positions_in_its_own_encoding(cx: &mut TestAppCont
             .clone()
     };
     assert_eq!(start(&fixture.laravel_log), 10);
-    assert_eq!(start(&fixture.phpactor_log), 6);
+    assert_eq!(start(&fixture.php_log), 6);
 }
 
 #[gpui_kit::test]
@@ -625,8 +712,8 @@ async fn a_definition_answered_by_laravel_lsp_is_opened_with_its_encoding(cx: &m
             "end": {"line": 3, "character": 8}
         }
     });
-    fixture.add_php(&json!({"results": {"textDocument/definition": null}}));
-    fixture.install_phpactor();
+    fixture.add_php_runtime();
+    fixture.install_php_server(&json!({"results": {"textDocument/definition": null}}));
     let mut laravel = pushing(&[]);
     laravel["results"]["textDocument/definition"] = location;
     fixture.install_laravel(&laravel);
@@ -639,7 +726,7 @@ async fn a_definition_answered_by_laravel_lsp_is_opened_with_its_encoding(cx: &m
         "<?php\nconfig('app.name');\n",
     );
     wait_until(cx, |_| {
-        !opened(&fixture.laravel_log).is_empty() && !opened(&fixture.phpactor_log).is_empty()
+        !opened(&fixture.laravel_log).is_empty() && !opened(&fixture.php_log).is_empty()
     });
     cx.executor().allow_parking();
     let links = ask_definition(cx, window, &editor, 15).await.unwrap();
@@ -671,14 +758,13 @@ async fn going_to_a_definition_in_the_same_file_centers_its_line(cx: &mut TestAp
     let fixture = Fixture::empty();
     let path = fixture.root.join("long.php");
     fs::write(&path, format!("<?php\n{}", "$a;\n".repeat(300))).unwrap();
-    fixture.add_php(&json!({"results": {"textDocument/definition": {
+    fixture.install_php_server(&json!({"results": {"textDocument/definition": {
         "uri": uri::from_path(&path).unwrap().as_str(),
         "range": {
             "start": {"line": 150, "character": 0},
             "end": {"line": 150, "character": 2}
         }
     }}}));
-    fixture.install_phpactor();
     // 寄せるには描いたエディタが要るので、ウィンドウの `EditorTabs` でファイルを開く。
     let (window, tabs) = open_tabs_window(cx).await;
     let session = fixture.start(cx);
@@ -730,40 +816,98 @@ async fn missing_servers_are_offered_for_download_together_and_both_start_after_
 ) {
     let fixture = Fixture::empty();
     make_app(&fixture.root);
-    fixture.add_php(&json!({}));
+    fixture.add_php_runtime();
     let window = open_window(cx).await;
     let session = fixture.start(cx);
     session.open(cx, window, &fixture.root.join("routes/web.php"), "<?php\n");
-    wait_until(cx, |_| session.events.borrow().len() == 2);
+    wait_until(cx, |_| !session.events.borrow().is_empty());
     // 尋ねている間に開いたファイルでは、重ねて尋ねない。
     session.open(cx, window, &fixture.root.join("routes/api.php"), "<?php\n");
     cx.run_until_parked();
 
     assert_eq!(
         *session.events.borrow(),
-        [
-            uses_phpactor_instead(),
-            Seen::Offer(vec![Package::Phpactor, Package::LaravelLsp])
-        ]
+        [Seen::Offer(vec![Package::PhpTasoLsp, Package::LaravelLsp])]
     );
-    assert_eq!(*session.ready.borrow(), [false]);
 
     // インストール済みのものは取得しないので、置いてから許可すると、ネットワークを使わない。
-    fixture.install_phpactor();
+    fixture.install_php_server(&json!({}));
     fixture.install_laravel(&pushing(&[]));
     cx.update(|cx| {
         session.servers.update(cx, |servers, cx| {
-            servers.download(Package::Phpactor, cx);
+            servers.download(Package::PhpTasoLsp, cx);
             servers.download(Package::LaravelLsp, cx);
         });
     });
     wait_until(cx, |_| {
-        opened(&fixture.laravel_log).len() == 2 && opened(&fixture.phpactor_log).len() == 2
+        opened(&fixture.laravel_log).len() == 2 && opened(&fixture.php_log).len() == 2
     });
 
-    assert_eq!(opened(&fixture.phpactor_log).len(), 2);
+    assert_eq!(opened(&fixture.php_log).len(), 2);
     assert_eq!(opened(&fixture.laravel_log).len(), 2);
     assert_eq!(session.laravel_enabled(), 1);
+}
+
+#[gpui_kit::test]
+async fn the_download_button_takes_every_offered_server(cx: &mut TestAppContext) {
+    let fixture = Fixture::empty();
+    make_app(&fixture.root);
+    fixture.add_php_runtime();
+    cx.update(gpui_kit::init);
+    // ダイアログのボタンが画面に収まる大きさのウィンドウにする。
+    let window: AnyWindowHandle = cx
+        .update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(900.), px(900.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |_, cx| cx.new(crate::editor_tabs::EditorTabs::new),
+            )
+        })
+        .await
+        .expect("open test window")
+        .0;
+    let session = fixture.start(cx);
+    session.open(cx, window, &fixture.root.join("routes/web.php"), "<?php\n");
+    wait_until(cx, |_| !session.events.borrow().is_empty());
+
+    let item = |package| {
+        let artifact = download::artifact(package).unwrap();
+        DownloadItem {
+            package,
+            name: artifact.name,
+            source: artifact.source,
+            version: artifact.version,
+            megabytes: artifact.megabytes,
+            purpose: artifact.purpose,
+        }
+    };
+    let offer = DownloadOffer {
+        items: vec![item(Package::PhpTasoLsp), item(Package::LaravelLsp)],
+        destination: fixture.servers_dir.clone(),
+    };
+    // インストール済みのものは取得しないので、押してもネットワークを使わない。
+    fixture.install_php_server(&json!({}));
+    fixture.install_laravel(&pushing(&[]));
+    cx.update_window(window, |_, window, cx| {
+        crate::download_dialog::open(session.servers.downgrade(), &offer, window, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("download", cx);
+    })
+    .unwrap();
+
+    wait_until(cx, |_| {
+        !opened(&fixture.php_log).is_empty() && !opened(&fixture.laravel_log).is_empty()
+    });
 }
 
 #[gpui_kit::test]
@@ -772,47 +916,148 @@ async fn only_the_missing_server_is_offered_while_the_installed_one_starts(
 ) {
     let fixture = Fixture::empty();
     make_app(&fixture.root);
-    fixture.add_php(&json!({}));
-    fixture.install_phpactor();
+    fixture.add_php_runtime();
+    fixture.install_php_server(&json!({}));
     let window = open_window(cx).await;
     let session = fixture.start(cx);
     session.open(cx, window, &fixture.root.join("routes/web.php"), "<?php\n");
     wait_until(cx, |_| {
-        session.events.borrow().len() == 2 && !opened(&fixture.phpactor_log).is_empty()
+        !session.events.borrow().is_empty() && !opened(&fixture.php_log).is_empty()
     });
 
     assert_eq!(
         *session.events.borrow(),
-        [
-            uses_phpactor_instead(),
-            Seen::Offer(vec![Package::LaravelLsp])
-        ]
+        [Seen::Offer(vec![Package::LaravelLsp])]
     );
-    assert_eq!(*session.ready.borrow(), [true]);
-    assert_eq!(opened(&fixture.phpactor_log), ["web.php"]);
+    assert_eq!(opened(&fixture.php_log), ["web.php"]);
 }
 
 #[gpui_kit::test]
-async fn without_php_it_is_reported_only_once(cx: &mut TestAppContext) {
+async fn without_php_only_laravel_lsp_is_missed_and_it_is_said_once(cx: &mut TestAppContext) {
     let fixture = Fixture::empty();
     make_app(&fixture.root);
-    fixture.install_phpactor();
+    fixture.install_php_server(&json!({}));
     fixture.install_laravel(&pushing(&[]));
     let window = open_window(cx).await;
     let session = fixture.start(cx);
     session.open(cx, window, &fixture.root.join("routes/web.php"), "<?php\n");
-    wait_until(cx, |_| !session.events.borrow().is_empty());
+    wait_until(cx, |_| {
+        !session.events.borrow().is_empty() && !opened(&fixture.php_log).is_empty()
+    });
     session.open(cx, window, &fixture.root.join("routes/api.php"), "<?php\n");
     session.open(cx, window, &fixture.root.join("home.blade.php"), "<div>\n");
-    cx.run_until_parked();
+    wait_until(cx, |_| opened(&fixture.php_log).len() == 3);
 
-    let events = session.events.borrow();
-    let [Seen::Notice(message)] = events.as_slice() else {
-        panic!("{events:?}");
+    let shown = session.shown.borrow();
+    let [notice] = shown.as_slice() else {
+        panic!("{shown:?}");
     };
-    assert!(message.contains("PHP"), "{message}");
-    assert!(!fixture.phpactor_log.exists());
+    assert!(notice.contains("kind: Warning"), "{notice}");
+    assert!(notice.contains("Laravel LSP を使えません"), "{notice}");
+    assert!(notice.contains("PHP が見つかりません"), "{notice}");
     assert!(!fixture.laravel_log.exists());
+}
+
+#[gpui_kit::test]
+async fn messages_of_a_server_are_always_shown_under_its_name(cx: &mut TestAppContext) {
+    let fixture = Fixture::empty();
+    fixture.install_php_server(&json!({"send": {"textDocument/didOpen": [[
+        {"method": "window/showMessage", "params": {"type": 1, "message": "broken"}},
+        {"method": "window/showMessage", "params": {"type": 2, "message": "careful"}},
+        {"method": "window/showMessage", "params": {"type": 3, "message": "hello"}},
+        {
+            "id": "ask",
+            "method": "window/showMessageRequest",
+            "params": {"type": 3, "message": "upgrade?", "actions": [{"title": "Yes"}]}
+        },
+    ]]}}));
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    session.open(cx, window, &fixture.root.join("index.php"), "<?php\n");
+    wait_until(cx, |_| {
+        session.events.borrow().len() == 4 && !logged(&fixture.php_log, "$response").is_empty()
+    });
+
+    let shown = session.shown.borrow();
+    for (notice, (kind, message)) in shown.iter().zip([
+        ("Error", "broken"),
+        ("Warning", "careful"),
+        ("Info", "hello"),
+        ("Info", "upgrade?"),
+    ]) {
+        assert!(notice.contains(&format!("kind: {kind}")), "{notice}");
+        assert!(notice.contains(message), "{notice}");
+        assert!(notice.contains("php-taso-lsp"), "{notice}");
+    }
+    // 選択は返さないが、要求には応える。
+    let response = &logged(&fixture.php_log, "$response")[0];
+    assert_eq!(response["id"], "ask");
+    assert_eq!(response["result"], Value::Null);
+}
+
+#[gpui_kit::test]
+async fn php_taso_lsp_is_told_about_changed_files_that_concern_its_index(cx: &mut TestAppContext) {
+    const CHANGED: &str = "workspace/didChangeWatchedFiles";
+    let fixture = Fixture::laravel(&json!({}), &pushing(&[]));
+    let root = fixture.root.clone();
+    for file in ["app/User.php", "vendor/a/C.php", "storage/framework/v.php"] {
+        fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+        fs::write(root.join(file), "<?php\n").unwrap();
+    }
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    let editor = session.open(cx, window, &root.join("routes/web.php"), "<?php\n");
+    wait_until(cx, |_| {
+        !opened(&fixture.php_log).is_empty() && !opened(&fixture.laravel_log).is_empty()
+    });
+
+    session.files_changed(
+        cx,
+        &FileChanges::of(
+            [
+                "app",
+                "app/User.php",
+                "app/Gone.php",
+                "vendor/a/C.php",
+                "storage/framework/v.php",
+                ".git/index",
+                "node_modules/a/b.php",
+                "public/app.js",
+            ]
+            .map(|path| root.join(path)),
+        ),
+    );
+    session.saved(cx, &editor);
+    wait_until(cx, |_| {
+        !logged(&fixture.php_log, "textDocument/didSave").is_empty()
+    });
+
+    let sent = logged(&fixture.php_log, CHANGED);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    let mut changes: Vec<(String, u64)> = sent[0]["params"]["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|change| {
+            (
+                change["uri"].as_str().unwrap().to_owned(),
+                change["type"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    changes.sort();
+    let mut expected = [
+        ("app", 1),
+        ("app/User.php", 2),
+        ("app/Gone.php", 3),
+        ("vendor/a/C.php", 2),
+    ]
+    .map(|(path, kind)| {
+        let uri = uri::from_path(&root.join(path)).unwrap();
+        (uri.as_str().to_owned(), kind)
+    });
+    expected.sort();
+    assert_eq!(changes, expected);
 }
 
 #[gpui_kit::test]
@@ -825,7 +1070,7 @@ async fn an_installed_laravel_lsp_is_not_announced_and_told_only_about_relevant_
     let editor = session.open(cx, window, &fixture.root.join("routes/web.php"), "<?php\n");
     session.open(cx, window, &fixture.root.join("routes/api.php"), "<?php\n");
     wait_until(cx, |_| {
-        opened(&fixture.laravel_log).len() == 2 && opened(&fixture.phpactor_log).len() == 2
+        opened(&fixture.laravel_log).len() == 2 && opened(&fixture.php_log).len() == 2
     });
     session.open(cx, window, &fixture.root.join("app/User.php"), "<?php\n");
     wait_until(cx, |_| opened(&fixture.laravel_log).len() == 3);
@@ -860,7 +1105,7 @@ async fn an_installed_laravel_lsp_is_not_announced_and_told_only_about_relevant_
     session.saved(cx, &editor);
     wait_until(cx, |_| {
         !logged(&fixture.laravel_log, "textDocument/didSave").is_empty()
-            && !logged(&fixture.phpactor_log, "textDocument/didSave").is_empty()
+            && !logged(&fixture.php_log, "textDocument/didSave").is_empty()
     });
 
     let sent = logged(&fixture.laravel_log, "workspace/didChangeWatchedFiles");
@@ -870,10 +1115,52 @@ async fn an_installed_laravel_lsp_is_not_announced_and_told_only_about_relevant_
         .map(|path| json!({"uri": uri::from_path(&root.join(path)).unwrap().as_str(), "type": 2}))
         .collect();
     assert_eq!(sent[0]["params"]["changes"], Value::Array(expected));
-    assert_eq!(
-        logged(&fixture.phpactor_log, "workspace/didChangeWatchedFiles"),
-        [] as [Value; 0]
+}
+
+#[gpui_kit::test]
+async fn files_the_app_changed_are_told_to_php_taso_lsp_only(cx: &mut TestAppContext) {
+    const CHANGED: &str = "workspace/didChangeWatchedFiles";
+    let fixture = Fixture::laravel(&json!({}), &pushing(&[]));
+    let root = fixture.root.clone();
+    for file in ["app/User.php", "lib/a.txt", "public/app.js"] {
+        fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+        fs::write(root.join(file), "").unwrap();
+    }
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    let editor = session.open(cx, window, &root.join("routes/web.php"), "<?php\n");
+    wait_until(cx, |_| {
+        !opened(&fixture.php_log).is_empty() && !opened(&fixture.laravel_log).is_empty()
+    });
+    let operated = |cx: &mut TestAppContext, paths: &[&str]| {
+        let paths: Vec<PathBuf> = paths.iter().map(|path| root.join(path)).collect();
+        cx.update(|cx| session.servers.read(cx).files_operated(&paths));
+    };
+
+    // 索引に関わらないものだけなら、何も送らない。次の知らせより先に届くはずなので、件数で分かる。
+    operated(cx, &["public/app.js", "public/gone.css", ".git/index"]);
+    operated(
+        cx,
+        &["app/User.php", "app/Gone.php", "lib", "public/app.js"],
     );
+    session.saved(cx, &editor);
+    wait_until(cx, |_| {
+        !logged(&fixture.php_log, "textDocument/didSave").is_empty()
+            && !logged(&fixture.laravel_log, "textDocument/didSave").is_empty()
+    });
+
+    let sent = logged(&fixture.php_log, CHANGED);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    let change = |path: &str, kind: u8| json!({"uri": uri::from_path(&root.join(path)).unwrap().as_str(), "type": kind});
+    assert_eq!(
+        sent[0]["params"]["changes"],
+        json!([
+            change("app/User.php", 2),
+            change("app/Gone.php", 3),
+            change("lib", 1)
+        ])
+    );
+    assert_eq!(logged(&fixture.laravel_log, CHANGED), [] as [Value; 0]);
 }
 
 /// 多すぎて、どこが変わったかを言えない変更。
@@ -884,9 +1171,9 @@ pub(super) fn too_many_changes(root: &Path) -> FileChanges {
 }
 
 #[gpui_kit::test]
-async fn too_many_changes_restart_laravel_lsp_without_announcing_it(cx: &mut TestAppContext) {
+async fn too_many_changes_restart_both_php_servers_without_announcing_it(cx: &mut TestAppContext) {
     let fixture = Fixture::laravel(
-        &pulling(&[diagnostic(0, "phpactor")]),
+        &pulling(&[diagnostic(0, "php")]),
         &pushing(&[diagnostic(1, "laravel")]),
     );
     let window = open_window(cx).await;
@@ -901,16 +1188,17 @@ async fn too_many_changes_restart_laravel_lsp_without_announcing_it(cx: &mut Tes
 
     session.files_changed(cx, &too_many_changes(&fixture.root));
     wait_until(cx, |cx| {
-        opened(&fixture.laravel_log).len() == 2 && diagnostics(cx, &editor).len() == 2
+        opened(&fixture.laravel_log).len() == 2
+            && opened(&fixture.php_log).len() == 2
+            && diagnostics(cx, &editor).len() == 2
     });
 
-    assert_eq!(logged(&fixture.laravel_log, "initialize").len(), 2);
-    assert_eq!(opened(&fixture.laravel_log), ["web.php", "web.php"]);
-    assert_eq!(diagnostics(cx, &editor).len(), 2);
-    assert_eq!(logged(&fixture.phpactor_log, "initialize").len(), 1);
-    assert_eq!(opened(&fixture.phpactor_log), ["web.php"]);
+    for log in [&fixture.php_log, &fixture.laravel_log] {
+        assert_eq!(logged(log, "initialize").len(), 2);
+        assert_eq!(opened(log), ["web.php", "web.php"]);
+    }
     // 起動し直したことも、古いサーバーを止めたことも知らせない。
-    assert_eq!(*session.events.borrow(), [uses_phpactor_instead()]);
+    assert_eq!(*session.events.borrow(), [] as [Seen; 0]);
 }
 
 #[gpui_kit::test]
@@ -919,7 +1207,9 @@ async fn a_restart_with_no_open_file_waits_until_one_is_opened(cx: &mut TestAppC
     let window = open_window(cx).await;
     let session = fixture.start(cx);
     let editor = session.open(cx, window, &fixture.root.join("home.blade.php"), "<div>\n");
-    wait_until(cx, |_| opened(&fixture.laravel_log).len() == 1);
+    wait_until(cx, |_| {
+        opened(&fixture.laravel_log).len() == 1 && opened(&fixture.php_log).len() == 1
+    });
     cx.update(|cx| {
         session
             .servers
@@ -927,13 +1217,18 @@ async fn a_restart_with_no_open_file_waits_until_one_is_opened(cx: &mut TestAppC
     });
 
     session.files_changed(cx, &too_many_changes(&fixture.root));
-    wait_until(cx, |cx| !session.uses(cx, ServerKind::Laravel));
-    assert!(!session.uses(cx, ServerKind::Laravel));
+    wait_until(cx, |cx| {
+        !session.uses(cx, ServerKind::Laravel) && !session.uses(cx, ServerKind::Php)
+    });
     assert_eq!(logged(&fixture.laravel_log, "initialize").len(), 1);
+    assert_eq!(logged(&fixture.php_log, "initialize").len(), 1);
 
     session.open(cx, window, &fixture.root.join("home.blade.php"), "<div>\n");
-    wait_until(cx, |_| opened(&fixture.laravel_log).len() == 2);
+    wait_until(cx, |_| {
+        opened(&fixture.laravel_log).len() == 2 && opened(&fixture.php_log).len() == 2
+    });
     assert_eq!(logged(&fixture.laravel_log, "initialize").len(), 2);
+    assert_eq!(logged(&fixture.php_log, "initialize").len(), 2);
     assert_eq!(session.laravel_enabled(), 0);
 }
 
@@ -942,14 +1237,14 @@ async fn laravel_lsp_is_rooted_at_an_app_in_a_subdirectory(cx: &mut TestAppConte
     let fixture = Fixture::empty();
     let app = fixture.root.join("backend");
     make_app(&app);
-    fixture.add_php(&json!({}));
-    fixture.install_phpactor();
+    fixture.add_php_runtime();
+    fixture.install_php_server(&json!({}));
     fixture.install_laravel(&pushing(&[]));
     let window = open_window(cx).await;
     let session = fixture.start(cx);
     session.open(cx, window, &app.join("routes/web.php"), "<?php\n");
     wait_until(cx, |_| {
-        !opened(&fixture.laravel_log).is_empty() && !opened(&fixture.phpactor_log).is_empty()
+        !opened(&fixture.laravel_log).is_empty() && !opened(&fixture.php_log).is_empty()
     });
 
     let params = |log: &Path| logged(log, "initialize")[0]["params"].clone();
@@ -961,10 +1256,7 @@ async fn laravel_lsp_is_rooted_at_an_app_in_a_subdirectory(cx: &mut TestAppConte
         laravel["initializationOptions"],
         json!({"pestGenerateDocBlocks": false})
     );
-    assert_eq!(
-        params(&fixture.phpactor_log)["rootUri"],
-        uri_of(&fixture.root)
-    );
+    assert_eq!(params(&fixture.php_log)["rootUri"], uri_of(&fixture.root));
 
     // 変更が関係あるかも、アプリのディレクトリから見て決める。
     session.files_changed(
@@ -985,27 +1277,17 @@ async fn laravel_lsp_is_rooted_at_an_app_in_a_subdirectory(cx: &mut TestAppConte
 async fn opening_a_template_first_still_asks_for_both_downloads_at_once(cx: &mut TestAppContext) {
     let fixture = Fixture::empty();
     make_app(&fixture.root);
-    fixture.add_php(&json!({}));
+    fixture.add_php_runtime();
     let window = open_window(cx).await;
     let session = fixture.start(cx);
     session.open(cx, window, &fixture.root.join("home.blade.php"), "<div>\n");
-    wait_until(cx, |_| session.events.borrow().len() == 2);
+    wait_until(cx, |_| !session.events.borrow().is_empty());
     session.open(cx, window, &fixture.root.join("routes/web.php"), "<?php\n");
     cx.run_until_parked();
     assert_eq!(
         *session.events.borrow(),
-        [
-            uses_phpactor_instead(),
-            Seen::Offer(vec![Package::Phpactor, Package::LaravelLsp])
-        ]
+        [Seen::Offer(vec![Package::PhpTasoLsp, Package::LaravelLsp])]
     );
-}
-
-/// Phpactor の、クラスや関数が見つからないという診断。
-fn unresolved(line: u32, message: &str) -> Value {
-    let mut diagnostic = diagnostic(line, message);
-    diagnostic["code"] = "worse.unresolved_name".into();
-    diagnostic
 }
 
 pub(super) fn publish(items: &[Value]) -> Value {
@@ -1024,242 +1306,60 @@ pub(super) fn end(token: &str) -> Value {
     progress(token, &json!({"kind": "end"}))
 }
 
-/// 最初のファイルを開くと索引を作り始め、2 回目の保存で終える Phpactor。
-fn indexing_phpactor() -> Value {
-    let checked_again = publish(&[unresolved(1, "still unresolved")]);
-    json!({
-        "capabilities": {"textDocumentSync": 2},
-        "send": {
-            "textDocument/didOpen": [
-                [
-                    begin("index", "Indexing workspace"),
-                    publish(&[
-                        unresolved(0, "not indexed yet"),
-                        diagnostic(1, "syntax"),
-                        {
-                            let mut other = diagnostic(2, "another code");
-                            other["code"] = "worse.missing_return_type".into();
-                            other
-                        },
-                    ]),
-                ],
-                [publish(&[unresolved(0, "not indexed yet"), diagnostic(1, "syntax")])],
-            ],
-            "textDocument/didSave": [
-                // 別の進み具合が終わっても、索引はまだできていない。
-                [
-                    begin("optimise", "optimising index"),
-                    end("optimise"),
-                    end("unknown"),
-                    publish(&[unresolved(0, "not indexed yet"), diagnostic(1, "after optimising")]),
-                ],
-                [end("index")],
-            ],
-            "textDocument/didChange": [[checked_again.clone()], [checked_again]],
-        }
-    })
-}
-
 #[gpui_kit::test]
-async fn unresolved_names_are_hidden_until_indexing_ends_and_open_files_are_checked_again(
-    cx: &mut TestAppContext,
-) {
-    let phpactor = indexing_phpactor();
-    let fixture = Fixture::laravel(&phpactor, &pushing(&[]));
+async fn php_taso_lsp_is_not_waited_for_before_it_reports_indexing(cx: &mut TestAppContext) {
+    let fixture = Fixture::empty();
+    fixture.install_php_server(&json!({}));
     let window = open_window(cx).await;
     let session = fixture.start(cx);
-    let web_text = "<?php\n$a;\n$b;\n";
-    let api_text = "<?php\n$c;\n";
-    let web = session.open(cx, window, &fixture.root.join("routes/web.php"), web_text);
-    wait_until(cx, |cx| diagnostics(cx, &web).len() == 2);
-    assert_eq!(
-        diagnostics(cx, &web),
-        [(1, "syntax".to_owned()), (2, "another code".to_owned())]
-    );
-    let api = session.open(cx, window, &fixture.root.join("routes/api.php"), api_text);
-    wait_until(cx, |cx| diagnostics(cx, &api).len() == 1);
-    assert_eq!(diagnostics(cx, &api), [(1, "syntax".to_owned())]);
-    // Phpactor に見せないファイルは、送り直さない。
-    session.open(cx, window, &fixture.root.join("home.blade.php"), "<div>\n");
+    session.open(cx, window, &fixture.root.join("web.php"), "<?php\n");
+    // 時計を進めずに待つ。
+    test_wait::wait_until(cx, |_| !opened(&fixture.php_log).is_empty());
+
+    assert_eq!(preparing(cx, &session), [] as [&str; 0]);
     // 進み具合を受け取れると伝えないと、サーバーは知らせない。
     assert_eq!(
-        logged(&fixture.phpactor_log, "initialize")[0]["params"]["capabilities"]["window"]["workDoneProgress"],
+        logged(&fixture.php_log, "initialize")[0]["params"]["capabilities"]["window"]["workDoneProgress"],
         true
     );
+}
 
-    // 保存は、ファイルを見せ終えたサーバーにだけ知らせる。最後に数えるので、起動を待っておく。
-    wait_until(cx, |_| {
-        opened(&fixture.laravel_log).contains(&"web.php".to_owned())
-    });
-
-    session.saved(cx, &web);
+#[gpui_kit::test]
+async fn nothing_is_sent_again_and_no_diagnostic_is_hidden_around_indexing(
+    cx: &mut TestAppContext,
+) {
+    let mut unresolved = diagnostic(0, "not found");
+    unresolved["code"] = "worse.unresolved_name".into();
+    let fixture = Fixture::empty();
+    fixture.install_php_server(&json!({
+        "capabilities": {"textDocumentSync": 2},
+        "send": {
+            "textDocument/didOpen": [[
+                begin("index", "Indexing workspace"),
+                publish(&[unresolved]),
+            ]],
+            "textDocument/didSave": [[end("index")]],
+        }
+    }));
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    let editor = session.open(cx, window, &fixture.root.join("web.php"), "<?php\n");
     wait_until(cx, |cx| {
-        diagnostics(cx, &web) == [(1, "after optimising".to_owned())]
+        !diagnostics(cx, &editor).is_empty() && preparing(cx, &session) == ["php-taso-lsp"]
     });
-    assert_eq!(diagnostics(cx, &web), [(1, "after optimising".to_owned())]);
+    assert_eq!(diagnostics(cx, &editor), [(0, "not found".to_owned())]);
 
-    session.saved(cx, &web);
-    wait_until(cx, |cx| {
-        [&web, &api]
-            .iter()
-            .all(|editor| diagnostics(cx, editor) == [(1, "still unresolved".to_owned())])
-    });
-    assert_eq!(diagnostics(cx, &web), [(1, "still unresolved".to_owned())]);
-    assert_eq!(diagnostics(cx, &api), [(1, "still unresolved".to_owned())]);
-
-    // 保存の知らせが届けば、それより前に送ったものはすべて届いている。
-    session.saved(cx, &web);
+    session.saved(cx, &editor);
+    wait_until(cx, |cx| preparing(cx, &session).is_empty());
+    session.saved(cx, &editor);
     wait_until(cx, |_| {
-        logged(&fixture.phpactor_log, "textDocument/didSave").len() == 3
-            && logged(&fixture.laravel_log, "textDocument/didSave").len() == 3
+        logged(&fixture.php_log, "textDocument/didSave").len() == 2
     });
 
-    let log = fs::read_to_string(&fixture.phpactor_log).unwrap();
-    let methods: Vec<String> = log
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap()["method"].clone())
-        .filter_map(|method| method.as_str().map(str::to_owned))
-        .filter(|method| {
-            ["textDocument/didSave", "textDocument/didChange"].contains(&method.as_str())
-        })
-        .collect();
-    // 送り直すのは索引が終わった後（2 回目の保存の後）だけで、ファイルごとに 1 回。
     assert_eq!(
-        methods,
-        [
-            "textDocument/didSave",
-            "textDocument/didSave",
-            "textDocument/didChange",
-            "textDocument/didChange",
-            "textDocument/didSave",
-        ]
-    );
-    let resent: Vec<Value> = logged(&fixture.phpactor_log, "textDocument/didChange")
-        .iter()
-        .map(|message| message["params"].clone())
-        .collect();
-    let full = |path: &str, text: &str| {
-        let uri = uri::from_path(&fixture.root.join(path)).unwrap();
-        json!({
-            "textDocument": {"uri": uri.as_str(), "version": 2},
-            "contentChanges": [{"text": text}]
-        })
-    };
-    assert_eq!(
-        resent,
-        [
-            full("routes/web.php", web_text),
-            full("routes/api.php", api_text)
-        ]
-    );
-    assert_eq!(
-        logged(&fixture.laravel_log, "textDocument/didChange"),
+        logged(&fixture.php_log, "textDocument/didChange"),
         [] as [Value; 0]
     );
-}
-
-#[gpui_kit::test]
-async fn phpactor_is_not_asked_for_definitions_where_there_is_no_name(cx: &mut TestAppContext) {
-    let fixture = Fixture::laravel(&json!({}), &pushing(&[]));
-    let window = open_window(cx).await;
-    let session = fixture.start(cx);
-    let text = "<?php\n/** */\nroute();\n";
-    let editor = session.open(cx, window, &fixture.root.join("routes/web.php"), text);
-    wait_until(cx, |_| {
-        !opened(&fixture.phpactor_log).is_empty() && !opened(&fixture.laravel_log).is_empty()
-    });
-    let asked = |log: &Path| logged(log, "textDocument/definition").len();
-
-    // Laravel LSP には、どこでも尋ねる。
-    let comment = ask_definition(cx, window, &editor, text.find("**").unwrap());
-    wait_until(cx, |_| asked(&fixture.laravel_log) == 1);
-    let name = ask_definition(cx, window, &editor, text.find("route").unwrap());
-    wait_until(cx, |_| {
-        asked(&fixture.laravel_log) == 2 && asked(&fixture.phpactor_log) > 0
-    });
-    assert_eq!(
-        logged(&fixture.phpactor_log, "textDocument/definition")[0]["params"]["position"],
-        json!({"line": 2, "character": 0})
-    );
-    drop((comment, name));
-}
-
-#[gpui_kit::test]
-async fn only_phpactor_is_given_the_place_of_its_index(cx: &mut TestAppContext) {
-    let fixture = Fixture::laravel(&json!({}), &pushing(&[]));
-    let window = open_window(cx).await;
-    let session = fixture.start(cx);
-    session.open(cx, window, &fixture.root.join("routes/web.php"), "<?php\n");
-    wait_until(cx, |_| {
-        !opened(&fixture.phpactor_log).is_empty() && !opened(&fixture.laravel_log).is_empty()
-    });
-
-    let cache_home = |log: &Path| fs::read_to_string(cache_home_file(log)).unwrap();
-    let index = fixture.installed_file(Package::Phpactor, "phpactor", "cache-1");
-    assert_eq!(cache_home(&fixture.phpactor_log), index.to_str().unwrap());
-    // Laravel LSP には、アプリの環境のまま。
-    assert_eq!(
-        cache_home(&fixture.laravel_log),
-        std::env::var("XDG_CACHE_HOME").unwrap_or_default()
-    );
-}
-
-#[gpui_kit::test]
-async fn only_phpactor_is_given_the_stubs_for_laravel(cx: &mut TestAppContext) {
-    let fixture = Fixture::laravel(&json!({}), &pushing(&[]));
-    fs::create_dir_all(fixture.root.join("config")).unwrap();
-    fs::write(
-        fixture.root.join("config/app.php"),
-        "<?php\nreturn [\n    'aliases' => [\n        'DB' => Illuminate\\Support\\Facades\\DB::class,\n    ],\n];\n",
-    )
-    .unwrap();
-    let window = open_window(cx).await;
-    let session = fixture.start(cx);
-    session.open(cx, window, &fixture.root.join("routes/web.php"), "<?php\n");
-    wait_until(cx, |_| {
-        !opened(&fixture.phpactor_log).is_empty() && !opened(&fixture.laravel_log).is_empty()
-    });
-
-    let config_home = |log: &Path| fs::read_to_string(config_home_file(log)).unwrap();
-    let given = PathBuf::from(config_home(&fixture.phpactor_log));
-    assert!(given.starts_with(&fixture.servers_dir), "{given:?}");
-    let config = fs::read_to_string(given.join("phpactor/phpactor.json")).unwrap();
-    let config: Value = serde_json::from_str(&config).unwrap();
-    let stubs = config["indexer.stub_paths"].as_array().unwrap();
-    let index = Path::new(stubs.last().unwrap().as_str().unwrap());
-    let aliases = fs::read_to_string(index.join("aliases.php")).unwrap();
-    assert!(
-        aliases.contains("class DB extends \\Illuminate\\Support\\Facades\\DB {}"),
-        "{aliases}"
-    );
-    // 不具合を直すスクリプトを通す。
-    let script = PathBuf::from(fs::read_to_string(argument_file(&fixture.phpactor_log)).unwrap());
-    assert_eq!(script.file_name().unwrap(), "launcher.php");
-    assert!(script.with_file_name("phpactor.phar").is_file());
-    assert!(script.is_file());
-    // Laravel LSP には、アプリの環境のまま。
-    assert_eq!(
-        config_home(&fixture.laravel_log),
-        std::env::var("XDG_CONFIG_HOME").unwrap_or_default()
-    );
-}
-
-#[gpui_kit::test]
-async fn a_php_project_without_laravel_keeps_the_config_of_the_user(cx: &mut TestAppContext) {
-    let fixture = Fixture::empty();
-    fixture.add_php(&json!({}));
-    fixture.install_phpactor();
-    let window = open_window(cx).await;
-    let session = fixture.start(cx);
-    session.open(cx, window, &fixture.root.join("index.php"), "<?php\n");
-    wait_until(cx, |_| !opened(&fixture.phpactor_log).is_empty());
-    assert_eq!(
-        fs::read_to_string(config_home_file(&fixture.phpactor_log)).unwrap(),
-        std::env::var("XDG_CONFIG_HOME").unwrap_or_default()
-    );
-    let script = fs::read_to_string(argument_file(&fixture.phpactor_log)).unwrap();
-    // Laravel でなくても、不具合を直すスクリプトを通す。
-    assert!(script.ends_with("/launcher.php"), "{script}");
 }
 
 /// `path` の先頭を定義とする答え。
@@ -1282,15 +1382,12 @@ async fn a_definition_asked_while_the_servers_start_is_answered_when_one_is_read
     cx: &mut TestAppContext,
 ) {
     let fixture = Fixture::laravel(&json!({}), &pushing(&[]));
-    fs::write(hold(&fixture.phpactor_log), "").unwrap();
+    fs::write(hold(&fixture.php_log), "").unwrap();
     fs::write(hold(&fixture.laravel_log), "").unwrap();
     let window = open_window(cx).await;
     let session = fixture.start(cx);
     let editor = session.open(cx, window, &fixture.root.join("web.php"), "<?php\n");
-    assert_eq!(
-        preparing(cx, &session),
-        ["Intelephense", "Laravel LSP", "Phpactor"]
-    );
+    assert_eq!(preparing(cx, &session), ["Laravel LSP", "php-taso-lsp"]);
     cx.read(|cx| {
         let lsp = editor.read(cx).lsp();
         // 待たせるのは定義だけ。
@@ -1301,7 +1398,7 @@ async fn a_definition_asked_while_the_servers_start_is_answered_when_one_is_read
     let answer = ask_definition(cx, window, &editor, 3);
 
     // 残りのサーバーの起動は待たない。
-    fs::remove_file(hold(&fixture.phpactor_log)).unwrap();
+    fs::remove_file(hold(&fixture.php_log)).unwrap();
     wait_until(cx, |_| answer.is_ready());
     assert_eq!(answer.await.unwrap().len(), 1);
     assert_eq!(preparing(cx, &session), ["Laravel LSP"]);
@@ -1313,16 +1410,15 @@ async fn a_definition_asked_while_the_servers_start_is_answered_when_one_is_read
 #[gpui_kit::test]
 async fn a_definition_asked_while_the_server_starts_ends_if_it_fails(cx: &mut TestAppContext) {
     let fixture = Fixture::empty();
-    fixture.add_php(&json!({"exitOn": "initialize"}));
-    fixture.install_phpactor();
-    fs::write(hold(&fixture.phpactor_log), "").unwrap();
+    fixture.install_php_server(&json!({"exitOn": "initialize"}));
+    fs::write(hold(&fixture.php_log), "").unwrap();
     let window = open_window(cx).await;
     let session = fixture.start(cx);
     let editor = session.open(cx, window, &fixture.root.join("web.php"), "<?php\n");
     cx.executor().allow_parking();
     let answer = ask_definition(cx, window, &editor, 3);
 
-    fs::remove_file(hold(&fixture.phpactor_log)).unwrap();
+    fs::remove_file(hold(&fixture.php_log)).unwrap();
     wait_until(cx, |_| answer.is_ready());
     assert!(answer.await.is_err());
     assert_eq!(preparing(cx, &session), [] as [&str; 0]);
@@ -1356,6 +1452,9 @@ pub(super) async fn asks_again_when_ready(
     let answer = ask_definition(cx, window, &editor, 4);
     wait_until(cx, |_| logged(log, "textDocument/definition").len() == 1);
     cx.run_until_parked();
+    // 時間が経っても、準備が終わったと知らされるまでは答えない。
+    cx.executor().advance_clock(Duration::from_secs(10));
+    cx.run_until_parked();
     assert!(!answer.is_ready());
 
     session.saved(cx, &editor);
@@ -1366,16 +1465,15 @@ pub(super) async fn asks_again_when_ready(
 }
 
 #[gpui_kit::test]
-async fn an_empty_definition_is_asked_again_when_phpactor_finishes_indexing(
+async fn an_empty_definition_is_asked_again_when_php_taso_lsp_finishes_indexing(
     cx: &mut TestAppContext,
 ) {
     let fixture = Fixture::empty();
-    fixture.install_phpactor();
     asks_again_when_ready(
         cx,
         &fixture,
-        (&fixture.bin.join("php"), &fixture.phpactor_log),
-        ("web.php", "Phpactor"),
+        (&fixture.php_server(), &fixture.php_log),
+        ("web.php", "php-taso-lsp"),
         begin("index", "Indexing workspace"),
         end("index"),
     )
@@ -1415,10 +1513,9 @@ async fn a_definition_is_asked_again_when_the_content_was_modified_meanwhile(
     let path = fixture.root.join("web.php");
     let modified = json!({"error": {"code": -32801, "message": "content modified"}});
     let failed = json!({"error": {"code": -32603, "message": "internal error"}});
-    fixture.add_php(&json!({
+    fixture.install_php_server(&json!({
         "answers": {"textDocument/definition": [modified, first_line(&path), failed]},
     }));
-    fixture.install_phpactor();
     let window = open_window(cx).await;
     let session = fixture.start(cx);
     let editor = session.open(cx, window, &path, "ab cd\n");
@@ -1431,10 +1528,7 @@ async fn a_definition_is_asked_again_when_the_content_was_modified_meanwhile(
     );
     // ほかの失敗では、尋ね直さない。
     assert!(ask_definition(cx, window, &editor, 1).await.is_err());
-    assert_eq!(
-        logged(&fixture.phpactor_log, "textDocument/definition").len(),
-        3
-    );
+    assert_eq!(logged(&fixture.php_log, "textDocument/definition").len(), 3);
 }
 
 #[gpui_kit::test]

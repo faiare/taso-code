@@ -2,11 +2,8 @@
 //!
 //! 起動・初期化の間は尋ねる相手がなく、プロジェクトを読み込んでいる間のサーバーは、実在する
 //! 定義も「ない」と答える。そのまま返すと移動の操作が黙って捨てられるので、準備が進むたびに
-//! 尋ね直す。どこにもなければ、最後に補助のサーバー（Phpactor）に尋ねる。待つのをやめるとき
-//! （カーソルが動いたなど）は、部品が Future を捨てる。
+//! 尋ね直す。待つのをやめるとき（カーソルが動いたなど）は、部品が Future を捨てる。
 
-use std::cell::RefCell;
-use std::path::PathBuf;
 use std::rc::Rc;
 
 use anyhow::{Result, anyhow};
@@ -19,7 +16,6 @@ use super::LanguageServers;
 use super::client::ContentModified;
 use super::combined::first_found;
 use super::providers::{Definition, DocumentProvider};
-use super::{intelephense, uri};
 
 /// [`ContentModified`] が続くときに、尋ね直す回数。
 const RETRIES: usize = 3;
@@ -28,8 +24,6 @@ const RETRIES: usize = 3;
 pub struct DefinitionSource {
     pub servers: WeakEntity<LanguageServers>,
     pub editor: WeakEntity<EditorState>,
-    /// ダウンロードしたサーバーを置くディレクトリ。スタブもこの下にある。
-    pub servers_dir: Option<PathBuf>,
 }
 
 /// いま使えるサーバーに尋ねた定義。
@@ -65,27 +59,6 @@ impl DefinitionSource {
             .ok()
             .flatten()
     }
-
-    fn ask_backup(&self, text: &Rope, offset: usize, cx: &mut App) -> Option<Asked> {
-        let editor = self.editor.entity_id();
-        self.servers
-            .update(cx, |servers, cx| {
-                servers.ask_backup_definition(editor, text, offset, cx)
-            })
-            .ok()
-            .flatten()
-    }
-
-    /// 本物のコードではなく、Intelephense に渡した Model のスタブだけを指す答えか。
-    fn is_provisional(&self, links: &[LocationLink]) -> bool {
-        self.servers_dir.as_deref().is_some_and(|dir| {
-            !links.is_empty()
-                && links.iter().all(|link| {
-                    uri::to_path(&link.target_uri)
-                        .is_some_and(|path| intelephense::is_model_stub(&path, dir))
-                })
-        })
-    }
 }
 
 impl DefinitionProvider for DefinitionSource {
@@ -101,12 +74,9 @@ impl DefinitionProvider for DefinitionSource {
         let source = Self {
             servers: self.servers.clone(),
             editor: self.editor.clone(),
-            servers_dir: self.servers_dir.clone(),
         };
         cx.spawn(async move |cx| {
             let mut retries = RETRIES;
-            // 補助のサーバーに尋ねている間の、ほかのサーバーの答え。
-            let mut primary = None;
             while let Some(Asked { requests, changed }) = asked {
                 let requests = requests.into_iter().map(|links| async {
                     links.await.map_err(|error| {
@@ -117,55 +87,19 @@ impl DefinitionProvider for DefinitionSource {
                         }
                     })
                 });
-                let asks_backup = primary.is_some();
-                // スタブだけを指す答えでは、ほかのサーバーの答えを待つのをやめない。
-                let stub = RefCell::new(None);
-                let mut answer = first_found(requests, |links: &Vec<_>| {
-                    if !asks_backup && source.is_provisional(links) {
-                        *stub.borrow_mut() = Some(links.clone());
-                        return false;
-                    }
-                    !links.is_empty()
-                })
-                .await;
-                let stub = stub.into_inner();
+                let answer = first_found(requests, |links: &Vec<_>| !links.is_empty()).await;
                 match &answer {
-                    Ok(links)
-                        if !links.is_empty() && (asks_backup || !source.is_provisional(links)) =>
-                    {
-                        return answer;
-                    }
+                    Ok(links) if !links.is_empty() => return answer,
                     Err(error) if error.is::<ContentModified>() && retries > 0 => retries -= 1,
-                    _ => {
-                        if let Some(changed) = changed {
-                            // 知らせる側は、送らずに捨てる。
+                    _ => match changed {
+                        // 知らせる側は、送らずに捨てる。
+                        Some(changed) => {
                             changed.await.ok();
-                        } else if let Some(primary) = primary {
-                            return primary;
-                        } else {
-                            if let Some(stub) = stub {
-                                answer = Ok(stub);
-                            }
-                            asked = cx.update(|cx| source.ask_backup(&text, offset, cx));
-                            if asked.is_none() {
-                                return answer;
-                            }
-                            primary = Some(answer);
-                            continue;
                         }
-                    }
+                        None => return answer,
+                    },
                 }
-                asked = cx.update(|cx| {
-                    if primary.is_some() {
-                        source.ask_backup(&text, offset, cx)
-                    } else {
-                        source.ask(&text, offset, cx)
-                    }
-                });
-            }
-            // 補助のサーバーが使えなくなった。
-            if let Some(primary) = primary {
-                return primary;
+                asked = cx.update(|cx| source.ask(&text, offset, cx));
             }
             // 待っている間に、ファイルかプロジェクトが閉じた。
             Ok(Vec::new())

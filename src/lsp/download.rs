@@ -29,11 +29,8 @@ pub enum Package {
     Vtsls,
     /// vscode-langservers-extracted（HTML・CSS・JSON。Node で動く）。
     WebServers,
-    /// Intelephense（PHP の言語サーバー。Node で動く）。OSS ではないので、改変も再配布もせず、
-    /// 利用者が規約に同意してから、配布元の npm から取る。
-    Intelephense,
-    /// Phpactor（PHP で動く）。
-    Phpactor,
+    /// php-taso-lsp（PHP の言語サーバー）。
+    PhpTasoLsp,
     /// Laravel 公式の言語サーバー。PHP を組み込んだ実行ファイル（同じ版の phar は、PHP 8.6 で
     /// 動かない）。
     LaravelLsp,
@@ -52,20 +49,10 @@ pub struct Artifact {
     pub megabytes: u32,
     /// 何に使うか。確認のダイアログに出す。
     pub purpose: &'static str,
-    /// ダウンロードの前に同意が要る、独自の規約。
-    pub terms: Option<Terms>,
     fetch: Fetch,
     /// インストール先のディレクトリから見た、インストールが済んだ印になるファイル。
     /// 1 つのファイルを取るもの（`Fetch::File`）では、そのファイルの置き場所でもある。
     marker: &'static str,
-}
-
-/// OSS でないサーバーの規約。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Terms {
-    pub url: &'static str,
-    /// 利用者が同意を決めるのに要ること。
-    pub summary: &'static str,
 }
 
 enum Fetch {
@@ -92,6 +79,8 @@ pub enum Format {
     Gzip,
     /// tar.gz（npm のパッケージ）。
     TarGz,
+    /// 中身を 1 つのディレクトリに包んだ tar.gz。ディレクトリの名前は OS・CPU で変わるので除く。
+    WrappedTarGz,
     /// そのまま使うファイル。
     Plain,
 }
@@ -108,7 +97,6 @@ pub fn artifact(package: Package) -> Option<&'static Artifact> {
         source: "npm の @vtsls/language-server と依存パッケージ",
         megabytes: 29,
         purpose: "補完・診断・定義へ移動",
-        terms: None,
         fetch: Fetch::Npm {
             manifest: include_str!("packages/vtsls/package.json"),
             lockfile: include_str!("packages/vtsls/package-lock.json"),
@@ -122,59 +110,18 @@ pub fn artifact(package: Package) -> Option<&'static Artifact> {
         source: "npm の vscode-langservers-extracted と依存パッケージ",
         megabytes: 94,
         purpose: "補完・診断",
-        terms: None,
         fetch: Fetch::Npm {
             manifest: include_str!("packages/web/package.json"),
             lockfile: include_str!("packages/web/package-lock.json"),
         },
         marker: "node_modules/vscode-langservers-extracted/bin/vscode-html-language-server",
     };
-    static PHPACTOR: Artifact = Artifact {
-        name: "Phpactor",
-        slug: "phpactor",
-        version: "2026.11.22.0",
-        source: "GitHub の phpactor/phpactor（phpactor.phar）",
-        megabytes: 5,
-        purpose: "Intelephense で見つからない定義を補う",
-        terms: None,
-        fetch: Fetch::File {
-            url: "https://github.com/phpactor/phpactor/releases/download/2026.11.22.0/phpactor.phar",
-            digest: Digest::Sha256(
-                "1ae84e18348754a94ad28b14d3ec341aded0d2c082be61e155bc33fc42690659",
-            ),
-            format: Format::Plain,
-        },
-        marker: "phpactor.phar",
-    };
-    static INTELEPHENSE: Artifact = Artifact {
-        name: "Intelephense",
-        slug: "intelephense",
-        version: "1.18.5",
-        source: "npm の intelephense",
-        megabytes: 26,
-        purpose: "PHP の補完・診断・ホバー・定義へ移動（普段はこれを使います）",
-        terms: Some(Terms {
-            url: "https://intelephense.com/eula",
-            summary: "Intelephense は、開発元が独自の規約で提供している製品です。\
-                      無料の機能だけを使うので、購入やライセンスキーは要りません。",
-        }),
-        // 依存パッケージは要らない（本体の 1 つのファイルにまとまっている）。
-        fetch: Fetch::File {
-            url: "https://registry.npmjs.org/intelephense/-/intelephense-1.18.5.tgz",
-            digest: Digest::Sha512(
-                "76a087d583424651c604b343fa25058c12651b0338a4f8a65f68e6f0068fffa2b659934cd8adbe13c74e5820f765830fdb30b6202043f52a1eda8c4ab54f5df4",
-            ),
-            format: Format::TarGz,
-        },
-        marker: "package/lib/intelephense.js",
-    };
     match package {
         Package::RustAnalyzer => rust_analyzer(),
         Package::Tsc => typescript(),
         Package::Vtsls => Some(&VTSLS),
         Package::WebServers => Some(&WEB_SERVERS),
-        Package::Intelephense => Some(&INTELEPHENSE),
-        Package::Phpactor => Some(&PHPACTOR),
+        Package::PhpTasoLsp => php_taso_lsp(),
         Package::LaravelLsp => laravel_lsp(),
     }
 }
@@ -197,7 +144,6 @@ macro_rules! rust_analyzer_artifact {
             source: concat!("GitHub の rust-lang/rust-analyzer（rust-analyzer-", $target, ".gz）"),
             megabytes: $megabytes,
             purpose: "補完・診断・定義へ移動",
-            terms: None,
             marker: "rust-analyzer",
         }
     };
@@ -223,8 +169,34 @@ macro_rules! typescript_artifact {
             source: concat!("npm の @typescript/typescript-", $platform),
             megabytes: $megabytes,
             purpose: "補完・診断・定義へ移動",
-            terms: None,
             marker: "package/lib/tsc",
+        }
+    };
+}
+
+macro_rules! php_taso_lsp_artifact {
+    ($target:literal, $megabytes:literal, $sha256:literal) => {
+        Artifact {
+            name: "php-taso-lsp",
+            slug: "php-taso-lsp",
+            version: "0.1.0",
+            fetch: Fetch::File {
+                url: concat!(
+                    "https://github.com/faiare/php-taso-lsp/releases/download/v0.1.0/php-taso-lsp-0.1.0-",
+                    $target,
+                    ".tar.gz"
+                ),
+                digest: Digest::Sha256($sha256),
+                format: Format::WrappedTarGz,
+            },
+            source: concat!(
+                "GitHub の faiare/php-taso-lsp（php-taso-lsp-0.1.0-",
+                $target,
+                ".tar.gz）"
+            ),
+            megabytes: $megabytes,
+            purpose: "PHP の補完・診断・ホバー・定義へ移動・名前の変更",
+            marker: "php-taso-lsp",
         }
     };
 }
@@ -246,7 +218,6 @@ macro_rules! laravel_lsp_artifact {
             source: concat!("GitHub の laravel/lsp（server-v0.0.32-", $target, "）"),
             megabytes: $megabytes,
             purpose: "ルート・設定・ビューなどの補完と診断",
-            terms: None,
             marker: "laravel-lsp",
         }
     };
@@ -272,6 +243,36 @@ fn rust_analyzer() -> Option<&'static Artifact> {
         "x86_64-unknown-linux-gnu",
         16,
         "44c2436c03cc11c5d937bcb6724f7af28ee82912bc8dfd40d93d552b4f683584"
+    );
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => Some(&AARCH64_MACOS),
+        ("macos", "x86_64") => Some(&X86_64_MACOS),
+        ("linux", "aarch64") => Some(&AARCH64_LINUX),
+        ("linux", "x86_64") => Some(&X86_64_LINUX),
+        _ => None,
+    }
+}
+
+fn php_taso_lsp() -> Option<&'static Artifact> {
+    static AARCH64_MACOS: Artifact = php_taso_lsp_artifact!(
+        "aarch64-apple-darwin",
+        6,
+        "a7518314f564a8fc6fde85bd1196318616286f5068b885681e709cd6593559fb"
+    );
+    static X86_64_MACOS: Artifact = php_taso_lsp_artifact!(
+        "x86_64-apple-darwin",
+        6,
+        "c46d03052a553875095dbe45e1695b42bee691b11b82d8587a95344d8c308d20"
+    );
+    static AARCH64_LINUX: Artifact = php_taso_lsp_artifact!(
+        "aarch64-unknown-linux-gnu",
+        6,
+        "5e96aeca94f662d78e1481bafc791bd0f867913d914f7287eb5ce0c693b34da6"
+    );
+    static X86_64_LINUX: Artifact = php_taso_lsp_artifact!(
+        "x86_64-unknown-linux-gnu",
+        6,
+        "e43b1866decd4980d97c18012d878788f4d9ca5ba110f7cf26d843406ca5b632"
     );
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("macos", "aarch64") => Some(&AARCH64_MACOS),
@@ -608,12 +609,14 @@ fn unpack(download: &Path, format: &Format, file: &str, staging: &Path) -> Resul
                 bail!("展開できません（gunzip）");
             }
         }
-        Format::TarGz => {
+        Format::TarGz | Format::WrappedTarGz => {
+            let wrapped = matches!(format, Format::WrappedTarGz);
             let output = Command::new("tar")
                 .arg("-xzf")
                 .arg(download)
                 .arg("-C")
                 .arg(staging)
+                .args(wrapped.then_some("--strip-components=1"))
                 .stdin(Stdio::null())
                 .output()
                 .context("tar を実行できません")?;
@@ -651,47 +654,43 @@ mod tests {
         unpack, verify,
     };
 
-    const PACKAGES: [Package; 7] = [
+    const PACKAGES: [Package; 6] = [
         Package::RustAnalyzer,
         Package::Tsc,
         Package::Vtsls,
         Package::WebServers,
-        Package::Intelephense,
-        Package::Phpactor,
+        Package::PhpTasoLsp,
         Package::LaravelLsp,
     ];
 
     #[test]
-    fn only_intelephense_has_terms_and_it_comes_from_the_npm_registry() {
-        if !matches!(
-            (std::env::consts::OS, std::env::consts::ARCH),
-            ("macos" | "linux", "aarch64" | "x86_64")
-        ) {
+    fn php_taso_lsp_is_taken_from_the_release_of_its_version() {
+        let Some(artifact) = artifact(Package::PhpTasoLsp) else {
             return;
-        }
-        for package in PACKAGES {
-            let artifact = artifact(package).unwrap();
-            assert_eq!(
-                artifact.terms.is_some(),
-                package == Package::Intelephense,
-                "{package:?}"
-            );
-        }
-        let intelephense = artifact(Package::Intelephense).unwrap();
-        let Fetch::File { url, .. } = &intelephense.fetch else {
-            panic!("配布元のファイルを、そのまま取っていない");
         };
+        let version = artifact.version;
+        let Fetch::File {
+            url,
+            digest,
+            format,
+        } = &artifact.fetch
+        else {
+            panic!("リリースのファイルを取っていない");
+        };
+        let release =
+            format!("https://github.com/faiare/php-taso-lsp/releases/download/v{version}/");
+        let file = url.strip_prefix(&release).expect(url);
         assert!(
-            url.starts_with("https://registry.npmjs.org/intelephense/-/"),
+            file.starts_with(&format!("php-taso-lsp-{version}-")),
             "{url}"
         );
-        assert!(url.contains(intelephense.version), "{url}");
-        let terms = intelephense.terms.unwrap();
-        assert!(
-            terms.url.starts_with("https://intelephense.com/"),
-            "{}",
-            terms.url
-        );
+        assert!(file.contains(std::env::consts::ARCH), "{url}");
+        assert!(file.ends_with(".tar.gz"), "{url}");
+        assert!(artifact.source.contains(file), "{}", artifact.source);
+        assert!(matches!(digest, Digest::Sha256(_)));
+        assert!(matches!(format, Format::WrappedTarGz));
+        assert_eq!(artifact.slug, "php-taso-lsp");
+        assert_eq!(artifact.marker, "php-taso-lsp");
     }
 
     #[test]
@@ -836,7 +835,39 @@ mod tests {
         );
     }
 
-    /// ネットワークから実際にダウンロードする（npm のパッケージには Node.js、Phpactor には PHP が要る）。
+    #[test]
+    fn unpacks_a_wrapped_tar_gz_without_its_top_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let wrapper = dir.path().join("server-1.0-target");
+        fs::create_dir_all(wrapper.join("docs")).unwrap();
+        fs::write(wrapper.join("server"), "bin").unwrap();
+        fs::write(wrapper.join("docs/LICENSE"), "license").unwrap();
+        let tarball = dir.path().join("p.tar.gz");
+        assert!(
+            Command::new("tar")
+                .arg("-czf")
+                .arg(&tarball)
+                .arg("-C")
+                .arg(dir.path())
+                .arg("server-1.0-target")
+                .status()
+                .unwrap()
+                .success()
+        );
+        let staging = dir.path().join("staging");
+        fs::create_dir(&staging).unwrap();
+
+        unpack(&tarball, &Format::WrappedTarGz, "server", &staging).unwrap();
+
+        assert_eq!(fs::read_to_string(staging.join("server")).unwrap(), "bin");
+        assert_eq!(
+            fs::read_to_string(staging.join("docs/LICENSE")).unwrap(),
+            "license"
+        );
+        assert!(!staging.join("server-1.0-target").exists());
+    }
+
+    /// ネットワークから実際にダウンロードする（npm のパッケージには Node.js が要る）。
     /// `cargo test -- --ignored` で実行する。
     #[test]
     #[ignore = "ネットワークを使う"]
@@ -867,37 +898,6 @@ mod tests {
                     .output()
                     .unwrap();
                 assert!(output.status.success(), "{package:?}");
-            }
-            if package == Package::Phpactor {
-                // 起動スクリプトが、この版の Phpactor に修正を当てられるか。
-                let phar = installed.join(artifact.marker);
-                let launcher = crate::lsp::phpactor_stubs::write_launcher(&phar).unwrap();
-                let output = Command::new("php")
-                    .arg(&launcher)
-                    .arg("--version")
-                    .output()
-                    .unwrap();
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                assert!(output.status.success(), "{stderr}");
-                assert!(!stderr.contains("Taso Code"), "{stderr}");
-                // クロージャの中を尋ねた後も、外の変数から呼ぶメソッドの定義に答えるか。
-                let project = tempfile::tempdir().unwrap();
-                fs::write(
-                    project.path().join("check.php"),
-                    include_str!("stubs/phpactor_closure_check.php"),
-                )
-                .unwrap();
-                let output = Command::new("php")
-                    .arg(project.path().join("check.php"))
-                    .arg(&launcher)
-                    .output()
-                    .unwrap();
-                assert!(
-                    output.status.success(),
-                    "{}{}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
-                );
             }
         }
     }

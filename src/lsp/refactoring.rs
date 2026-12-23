@@ -7,8 +7,8 @@
 //!   `willRenameFiles` に答えないので、中の tsserver に直接尋ねる。
 //! - rust-analyzer: 移す前に尋ねる。モジュールのファイルの名前の変更だけに答え、別の
 //!   ディレクトリへの移動には答えない。
-//! - Phpactor: 移した後に尋ねる（移した先のファイルを読む）。参照は索引から探し、索引にない
-//!   ファイルは黙って飛ばすので、尋ねる前に索引を更新させる。
+//! - php-taso-lsp: 移す前に、移すものすべてを 1 度に尋ねる（一緒に移すファイルの間の参照も
+//!   書き換えるため）。書き換えられない参照は、サーバーが `window/showMessage` で知らせてくる。
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -28,14 +28,14 @@ use lsp_types::{
     Position, Range, RenameFilesParams, RenameParams, TextDocumentIdentifier, TextDocumentItem,
     TextDocumentPositionParams, TextEdit, Uri, WorkDoneProgressParams,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::json;
 
 use super::client::{ContentModified, LanguageServer};
 use super::moved_imports::{self, FileEdits};
 use super::position::{self, Encoding};
-use super::workspace_edit::{Move, ProjectEdit, destination, text_edits};
-use super::{LanguageServers, Server, ServerKind, servers, uri};
+use super::workspace_edit::{Move, ProjectEdit, text_edits};
+use super::{LanguageServers, Server, ServerKind, laravel, servers, uri};
 use crate::document;
 use crate::file_ops::display_name;
 use crate::languages;
@@ -66,8 +66,6 @@ pub struct Symbol {
 pub struct MovePlan {
     /// 移すのと一緒に行う編集。
     pub edit: ProjectEdit,
-    /// 移した後に、[`LanguageServers::references_after_move`] に渡すもの。
-    pub php: Vec<Move>,
     /// 参照を書き換えられない理由。
     pub warnings: Vec<String>,
 }
@@ -91,8 +89,7 @@ struct Survey {
     /// 移すものの番号と、その中の 1 つのファイル。
     typescript: Vec<(usize, PathBuf)>,
     rust: Vec<(usize, PathBuf)>,
-    /// 名前空間のある PHP のファイルすべて。
-    php: Vec<PathBuf>,
+    php: Vec<(usize, PathBuf)>,
 }
 
 impl LanguageServers {
@@ -137,7 +134,7 @@ impl LanguageServers {
                     .map(|document| document.path.clone())
             })?;
             let path = path.context("ファイルが閉じられました")?;
-            let connection = Self::connect_fresh(&this, kind, &path, cx).await?;
+            let connection = Self::connect(&this, kind, &path, cx).await?;
             let (versions, position, root) = this
                 .update(cx, |this, cx| {
                     let text = symbol.editor.read(cx).text();
@@ -200,7 +197,6 @@ impl LanguageServers {
                 .await;
             let mut plan = MovePlan {
                 edit: ProjectEdit::new(root, moves.clone()),
-                php: Vec::new(),
                 warnings: Vec::new(),
             };
             if !survey.typescript.is_empty()
@@ -215,68 +211,13 @@ impl LanguageServers {
             {
                 plan.warnings.push(format!("Rust: {error:#}"));
             }
-            if let Some(first) = survey.php.first() {
-                // 移す前のクラスを索引に入れておく。
-                match Self::connect_fresh(&this, ServerKind::Php, first, cx).await {
-                    Ok(_) => {
-                        plan.php = survey
-                            .php
-                            .into_iter()
-                            .map(|from| Move {
-                                to: destination(&moves, &from),
-                                from,
-                            })
-                            .collect();
-                    }
-                    Err(error) => plan.warnings.push(format!("PHP: {error:#}")),
-                }
+            if !survey.php.is_empty()
+                && let Err(error) =
+                    Self::add_php(&this, &moves, &survey.php, &mut plan.edit, cx).await
+            {
+                plan.warnings.push(format!("PHP: {error:#}"));
             }
             plan
-        })
-    }
-
-    /// 移し終えた PHP のファイル `moves` への参照の書き換えと、尋ねられなかった理由。
-    ///
-    /// 一緒に移したファイルの中の参照は、索引では移す前のパスにあるので見つからない。答えを
-    /// 書き込んだ後に、`reindex` を立ててもう一度呼ぶと見つかる。
-    pub fn references_after_move(
-        &mut self,
-        moves: Vec<Move>,
-        reindex: bool,
-        cx: &mut Context<Self>,
-    ) -> Task<(ProjectEdit, Vec<String>)> {
-        let root = self.root.clone();
-        cx.spawn(async move |this, cx| {
-            let mut edit = ProjectEdit::new(root, Vec::new());
-            let mut warnings = Vec::new();
-            let kind = ServerKind::Php;
-            if reindex
-                && let Some(first) = moves.first()
-                && let Err(error) = Self::connect_fresh(&this, kind, &first.to, cx).await
-            {
-                warnings.push(format!("PHP: {error:#}"));
-                return (edit, warnings);
-            }
-            for step in &moves {
-                let result: Result<()> = async {
-                    let connection = Self::connect(&this, kind, &step.to, cx).await?;
-                    let versions = this.update(cx, |this, _| this.versions(kind))?;
-                    let params = rename_files(std::slice::from_ref(step))?;
-                    let answer = ask::<WillRenameFiles>(&connection.server, &params, cx).await?;
-                    if let Some(answer) = answer {
-                        edit.add(answer, connection.encoding)?;
-                    }
-                    this.update(cx, |this, _| this.check_unedited(kind, &versions, &edit))?
-                }
-                .await;
-                if let Err(error) = result {
-                    // エラーの文には、サーバーの内部のパスなどの長い詳細が続くことがある。
-                    let error = format!("{error:#}");
-                    let reason = error.lines().next().unwrap_or_default();
-                    warnings.push(format!("{}: {reason}", display_name(&step.to)));
-                }
-            }
-            (edit, warnings)
         })
     }
 
@@ -383,17 +324,8 @@ impl LanguageServers {
             .partition(|(ix, _)| moves[*ix].from.parent() == moves[*ix].to.parent());
         if let Some((_, first)) = in_place.first() {
             let connection = Self::connect(this, kind, first, cx).await?;
-            let versions = this.update(cx, |this, _| this.versions(kind))?;
             let asked: Vec<Move> = in_place.iter().map(|(ix, _)| moves[*ix].clone()).collect();
-            let params = rename_files(&asked)?;
-            let answer = ask::<WillRenameFiles>(&connection.server, &params, cx).await?;
-            let mut found =
-                ProjectEdit::new(this.update(cx, |this, _| this.root.clone())?, Vec::new());
-            if let Some(answer) = answer {
-                found.add(answer, connection.encoding)?;
-            }
-            this.update(cx, |this, _| this.check_unedited(kind, &versions, &found))??;
-            edit.absorb(found);
+            Self::add_will_rename(this, kind, &connection, &asked, edit, cx).await?;
         }
         if !elsewhere.is_empty() {
             bail!(
@@ -403,30 +335,37 @@ impl LanguageServers {
         Ok(())
     }
 
-    /// [`Self::connect`] と同じ。Phpactor には、いまのディスクの中身で索引を更新させる。
-    ///
-    /// Phpactor は間を置いてファイルを見張るので、書き換えた直後に尋ねると、古い索引から参照を
-    /// 探し、見つからなかったものを知らせずに一部だけの編集を答える。
-    async fn connect_fresh(
+    async fn add_php(
+        this: &WeakEntity<Self>,
+        moves: &[Move],
+        files: &[(usize, PathBuf)],
+        edit: &mut ProjectEdit,
+        cx: &mut AsyncApp,
+    ) -> Result<()> {
+        let connection = Self::connect(this, ServerKind::Php, &files[0].1, cx).await?;
+        let asked: Vec<Move> = files.iter().map(|(ix, _)| moves[*ix].clone()).collect();
+        Self::add_will_rename(this, ServerKind::Php, &connection, &asked, edit, cx).await
+    }
+
+    /// `asked` を移す前に行う編集を 1 度に尋ね、`edit` に足す。
+    async fn add_will_rename(
         this: &WeakEntity<Self>,
         kind: ServerKind,
-        file: &Path,
+        connection: &Connection,
+        asked: &[Move],
+        edit: &mut ProjectEdit,
         cx: &mut AsyncApp,
-    ) -> Result<Connection> {
-        let connection = Self::connect(this, kind, file, cx).await?;
-        if kind != ServerKind::Php {
-            return Ok(connection);
+    ) -> Result<()> {
+        let versions = this.update(cx, |this, _| this.versions(kind))?;
+        let params = rename_files(asked)?;
+        let answer = ask::<WillRenameFiles>(&connection.server, &params, cx).await?;
+        let mut found = ProjectEdit::new(this.update(cx, |this, _| this.root.clone())?, Vec::new());
+        if let Some(answer) = answer {
+            found.add(answer, connection.encoding)?;
         }
-        this.update(cx, |this, cx| this.expect_indexing(kind, cx))?;
-        let asked = ask::<Reindex>(&connection.server, &ReindexParams { soft: true }, cx).await;
-        // 答えの前に索引を作り始めていなければ、始めるのを待つ。始めなくても、待ち続けはしない。
-        this.update(cx, |this, cx| {
-            if this.is_unreported(kind) {
-                this.await_indexing(kind, cx);
-            }
-        })?;
-        asked.context("索引を更新できません")?;
-        Self::connect(this, kind, file, cx).await
+        this.update(cx, |this, _| this.check_unedited(kind, &versions, &found))??;
+        edit.absorb(found);
+        Ok(())
     }
 
     /// `kind` のサーバーを使えるようになるまで待つ。起動していなければ、`file` を見せるときと
@@ -461,16 +400,6 @@ impl LanguageServers {
                     return Readiness::Unavailable;
                 }
                 self.start(kinds, file.to_path_buf(), cx);
-            }
-            Some(Server::Standby) => {
-                // Intelephense を使えないと分かると、主として起動し直す。決まるまで待つ。
-                let undecided = matches!(
-                    self.servers.get(&ServerKind::Intelephense),
-                    Some(Server::Starting | Server::Downloading)
-                );
-                if !undecided {
-                    self.run_phpactor(false, cx);
-                }
             }
             Some(Server::Running(running))
                 if !running.loading && !running.unreported && running.indexing.is_none() =>
@@ -520,21 +449,6 @@ impl LanguageServers {
     }
 }
 
-/// Phpactor に索引を作り直させる独自の要求。`soft` なら、変わったファイルだけを調べる。進み具合は
-/// 起動したときと同じように知らせてくる。
-enum Reindex {}
-
-#[derive(Serialize, Deserialize)]
-struct ReindexParams {
-    soft: bool,
-}
-
-impl Request for Reindex {
-    type Params = ReindexParams;
-    type Result = Option<serde_json::Value>;
-    const METHOD: &'static str = "phpactor/indexer/reindex";
-}
-
 /// 名前を変える Rust のモジュールのファイル（`foo.rs`）に、子のモジュールのディレクトリ（`foo/`）の
 /// 名前の変更を足す。残すと、子のモジュールが見つからなくなる。
 fn with_module_dirs(moves: Vec<Move>) -> Vec<Move> {
@@ -569,8 +483,7 @@ fn renames_symbols(kind: ServerKind) -> bool {
         | ServerKind::Html
         | ServerKind::Css
         | ServerKind::Php => true,
-        // Intelephense の名前の変更は有料の機能。
-        ServerKind::Json | ServerKind::Intelephense | ServerKind::Laravel => false,
+        ServerKind::Json | ServerKind::Laravel => false,
     }
 }
 
@@ -756,21 +669,15 @@ fn survey(moves: &[Move]) -> Survey {
                 Some(ServerKind::RustAnalyzer) if !has(&survey.rust) => {
                     survey.rust.push((ix, path));
                 }
-                Some(ServerKind::Php) if has_namespace(&path) => survey.php.push(path),
+                // Blade にはクラスがないので、移しても参照は変わらない。
+                Some(ServerKind::Php) if !has(&survey.php) && !laravel::is_blade(&path) => {
+                    survey.php.push((ix, path));
+                }
                 _ => {}
             }
         }
     }
-    survey.php.sort();
     survey
-}
-
-/// 名前空間のある PHP のファイルか。なければ、Phpactor はパスからクラスを決められない。
-fn has_namespace(path: &Path) -> bool {
-    document::load(path).is_ok_and(|text| {
-        text.lines()
-            .any(|line| line.trim_start().starts_with("namespace "))
-    })
 }
 
 #[cfg(test)]

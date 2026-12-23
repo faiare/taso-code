@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use super::download::{self, Package};
-use super::intelephense;
 use super::position::Encoding;
 use crate::languages;
 
@@ -23,12 +22,10 @@ pub enum ServerKind {
     Html,
     Css,
     Json,
-    /// PHP 全般（Intelephense）。
-    Intelephense,
-    /// PHP 全般（Phpactor）。Intelephense を使えないときの代わりと、定義の補助に使う。
+    /// PHP と Blade（php-taso-lsp）。
     Php,
     /// Laravel のルート・設定・ビューなど（Laravel LSP）。Laravel のアプリでだけ、
-    /// PHP のサーバーと並べて使う。
+    /// php-taso-lsp と並べて使う。
     Laravel,
 }
 
@@ -37,8 +34,6 @@ pub enum ServerKind {
 pub struct Launch {
     pub program: PathBuf,
     pub args: Vec<String>,
-    /// 足す環境変数。サーバーが起動する子プロセスにも引き継がれる。
-    pub env: Vec<(&'static str, PathBuf)>,
     /// サーバーに尋ねられたときに返す設定（`workspace/configuration`）。
     pub settings: Value,
     /// 初期化のときに渡す設定（`initializationOptions`）。
@@ -66,7 +61,6 @@ impl ServerKind {
             "html" => Some(Self::Html),
             "css" => Some(Self::Css),
             "json" => Some(Self::Json),
-            // Blade を Phpactor に見せるかは、`LanguageServers::kinds_for` で決める。
             "php" | "blade" => Some(Self::Php),
             _ => None,
         }
@@ -79,8 +73,7 @@ impl ServerKind {
             Self::Html => "HTML",
             Self::Css => "CSS",
             Self::Json => "JSON",
-            Self::Intelephense => "Intelephense",
-            Self::Php => "Phpactor",
+            Self::Php => "php-taso-lsp",
             Self::Laravel => "Laravel LSP",
         }
     }
@@ -96,20 +89,7 @@ impl ServerKind {
 
     /// 進み具合の題 `title` が、プロジェクトの索引を作り始めた知らせか。
     pub fn is_indexing_title(self, title: &str) -> bool {
-        match self {
-            // 題にはバージョンが入る（「Intelephense (1.18.5) indexing」）。
-            Self::Intelephense => title.contains("indexing"),
-            Self::Php => title == "Indexing workspace",
-            _ => false,
-        }
-    }
-
-    /// 定義を、名前のある位置でだけ尋ねるか。
-    ///
-    /// Phpactor は、コメントや空白の位置を尋ねられるとファイル全体を調べ、大きなファイルでは
-    /// 数秒かかる。取りやめても途中で止まらず、後の要求を待たせる。
-    pub fn defines_names_only(self) -> bool {
-        self == Self::Php
+        self == Self::Php && title == "Indexing workspace"
     }
 }
 
@@ -127,7 +107,7 @@ pub fn language_id(path: &Path) -> &'static str {
         // コメントを書ける JSON。
         Some("jsonc" | "code-workspace") => "jsonc",
         _ if path.file_name() == Some(OsStr::new(".babelrc")) => "jsonc",
-        // Laravel LSP には、Blade も PHP として見せる。
+        // PHP のサーバーには、Blade も PHP として見せる（中では拡張子で見分ける）。
         _ if super::laravel::is_blade(path) => "php",
         // ほかは、ハイライトの言語の名前と同じ（`composer.lock` など、名前で決まるものも含む）。
         _ => languages::language_for(path),
@@ -160,8 +140,7 @@ pub fn locate(
             None => Package::Tsc,
         },
         ServerKind::Html | ServerKind::Css | ServerKind::Json => Package::WebServers,
-        ServerKind::Intelephense => Package::Intelephense,
-        ServerKind::Php => Package::Phpactor,
+        ServerKind::Php => Package::PhpTasoLsp,
         ServerKind::Laravel => Package::LaravelLsp,
     };
     let runtime = match find_runtime(package, search_path) {
@@ -180,10 +159,10 @@ pub fn locate(
 /// `package` を動かすのに要るもの（実行ファイルの名前と、知らせるときの名前）。
 fn runtime(package: Package) -> Option<(&'static str, &'static str)> {
     match package {
-        Package::RustAnalyzer | Package::Tsc => None,
-        Package::Vtsls | Package::WebServers | Package::Intelephense => Some(("node", "Node.js")),
+        Package::RustAnalyzer | Package::Tsc | Package::PhpTasoLsp => None,
+        Package::Vtsls | Package::WebServers => Some(("node", "Node.js")),
         // Laravel LSP の本体は PHP なしで動くが、アプリの情報を集めるのに PHP を使う。
-        Package::Phpactor | Package::LaravelLsp => Some(("php", "PHP")),
+        Package::LaravelLsp => Some(("php", "PHP")),
     }
 }
 
@@ -200,7 +179,6 @@ pub fn installed_launch(
         args: std::iter::once(dir.join(script).to_string_lossy().into_owned())
             .chain(args.iter().map(|arg| (*arg).to_owned()))
             .collect(),
-        env: Vec::new(),
         settings: Value::Null,
         initialization_options: Value::Null,
     };
@@ -238,21 +216,7 @@ pub fn installed_launch(
                 )
             }
         }
-        Package::Intelephense => Launch {
-            settings: intelephense::settings(None),
-            initialization_options: intelephense::storage(dir),
-            ..script("package/lib/intelephense.js", &["--stdio"])
-        },
-        Package::Phpactor => Launch {
-            // 索引の置き場所。設定（`indexer.index_path`）で変えると、診断を調べる子プロセスに
-            // 伝わらず、空の索引を見て、ヘルパー関数などをすべて未定義と答える。
-            // 除外を変えても作成済みの索引からは消えないので、除外を変えるときはこの名前も変える。
-            env: vec![("XDG_CACHE_HOME", dir.join("cache-1"))],
-            ..script(
-                "phpactor.phar",
-                &["language-server", "--config-extra", &phpactor_config(true)],
-            )
-        },
+        Package::PhpTasoLsp => plain(dir.join("php-taso-lsp"), &[]),
         Package::LaravelLsp => Launch {
             // 既定では、Pest の補完のためのファイルをプロジェクトに書く。
             initialization_options: json!({"pestGenerateDocBlocks": false}),
@@ -273,41 +237,10 @@ pub fn find_runtime(
     }
 }
 
-/// `launch` の Phpactor を、診断を調べずに動かす。定義の補助にだけ使うとき、表示しない診断を
-/// 編集のたびに別のプロセスで調べさせないため。
-pub fn without_phpactor_diagnostics(mut launch: Launch) -> Launch {
-    if let Some(config) = launch.args.last_mut() {
-        *config = phpactor_config(false);
-    }
-    launch
-}
-
-/// Phpactor に足す設定（JSON）。プロジェクトの `.phpactor.json` の同じ項目より優先される。
-fn phpactor_config(diagnostics: bool) -> String {
-    let mut config = json!({
-        // 既定の値を置き換えるので、既定の 4 つも書く。最後のものは Laravel Idea が生成する、
-        // 中身のないクラスで、本物のクラスの代わりに定義として答えてしまう。
-        "indexer.exclude_patterns": [
-            "/vendor/**/Tests/**/*",
-            "/vendor/**/tests/**/*",
-            "/vendor/composer/**/*",
-            "/vendor/rector/rector/stubs-rector",
-            "/vendor/_laravel_idea/**/*",
-        ],
-    });
-    if !diagnostics {
-        for moment in ["open", "update", "save"] {
-            config[format!("language_server.diagnostics_on_{moment}")] = false.into();
-        }
-    }
-    config.to_string()
-}
-
 fn plain(program: PathBuf, args: &[&str]) -> Launch {
     Launch {
         program,
         args: args.iter().map(|arg| (*arg).to_owned()).collect(),
-        env: Vec::new(),
         settings: Value::Null,
         initialization_options: Value::Null,
     }
@@ -598,26 +531,48 @@ mod tests {
     }
 
     #[test]
-    fn php_needs_php_on_the_search_path() {
+    fn php_taso_lsp_needs_neither_node_nor_php_and_is_downloaded_when_missing() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        let file = root.join("index.php");
-        assert_eq!(
-            locate(ServerKind::Php, &file, &root, &[], None),
-            Located::NeedsRuntime("PHP")
-        );
-        let bin = root.join("bin");
-        make_executable(&bin.join("php"));
-        assert_eq!(
-            locate(
-                ServerKind::Php,
-                &file,
-                &root,
-                std::slice::from_ref(&bin),
-                None
-            ),
-            Located::Download(Package::Phpactor)
-        );
+        let servers = root.join("servers");
+        for file in ["index.php", "home.blade.php"] {
+            assert_eq!(
+                locate(
+                    ServerKind::Php,
+                    &root.join(file),
+                    &root,
+                    &[],
+                    Some(&servers)
+                ),
+                Located::Download(Package::PhpTasoLsp),
+                "{file}"
+            );
+        }
+    }
+
+    #[test]
+    fn installed_php_taso_lsp_is_run_directly_without_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let servers = root.join("servers");
+        let program = servers
+            .join("php-taso-lsp")
+            .join(download::artifact(Package::PhpTasoLsp).unwrap().version)
+            .join("php-taso-lsp");
+        make_executable(&program);
+        let Located::Ready(launch) = locate(
+            ServerKind::Php,
+            &root.join("index.php"),
+            &root,
+            &[],
+            Some(&servers),
+        ) else {
+            panic!("インストールした php-taso-lsp を使わない");
+        };
+        assert_eq!(launch.program, program);
+        assert_eq!(launch.args, [] as [String; 0]);
+        assert_eq!(launch.settings, serde_json::Value::Null);
+        assert_eq!(launch.initialization_options, serde_json::Value::Null);
     }
 
     #[test]
@@ -680,110 +635,11 @@ mod tests {
     }
 
     #[test]
-    fn phpactor_leaves_generated_laravel_classes_out_of_its_own_index() {
-        let launch = super::installed_launch(
-            ServerKind::Php,
-            Package::Phpactor,
-            Path::new("/servers/phpactor"),
-            Some(Path::new("/bin/php")),
-        );
-        assert_eq!(launch.program, Path::new("/bin/php"));
-        let [script, command, option, config] = launch.args.as_slice() else {
-            panic!("{:?}", launch.args);
-        };
-        assert_eq!(script, "/servers/phpactor/phpactor.phar");
-        assert_eq!([command, option], ["language-server", "--config-extra"]);
-        let config: serde_json::Value = serde_json::from_str(config).unwrap();
-        let excluded = config["indexer.exclude_patterns"].as_array().unwrap();
-        assert!(excluded.contains(&"/vendor/_laravel_idea/**/*".into()));
-        assert!(excluded.contains(&"/vendor/composer/**/*".into()));
-        // 設定で変えると、診断を調べる子プロセスに伝わらない。
-        assert!(config.get("indexer.index_path").is_none());
-        assert_eq!(
-            launch.env,
-            [("XDG_CACHE_HOME", PathBuf::from("/servers/phpactor/cache-1"))]
-        );
-    }
-
-    #[test]
-    fn intelephense_needs_node_and_is_downloaded_when_missing() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let file = root.join("index.php");
-        let bin = root.join("bin");
-        // PHP があっても、Node.js がなければ動かない。
-        make_executable(&bin.join("php"));
-        let search_path = std::slice::from_ref(&bin);
-        assert_eq!(
-            locate(ServerKind::Intelephense, &file, &root, search_path, None),
-            Located::NeedsRuntime("Node.js")
-        );
-        make_executable(&bin.join("node"));
-        assert_eq!(
-            locate(ServerKind::Intelephense, &file, &root, search_path, None),
-            Located::Download(Package::Intelephense)
-        );
-    }
-
-    #[test]
-    fn installed_intelephense_runs_on_node_and_keeps_its_files_in_its_directory() {
-        let dir = Path::new("/servers/intelephense/1");
-        let launch = super::installed_launch(
-            ServerKind::Intelephense,
-            Package::Intelephense,
-            dir,
-            Some(Path::new("/bin/node")),
-        );
-        assert_eq!(launch.program, Path::new("/bin/node"));
-        assert_eq!(
-            launch.args,
-            [
-                "/servers/intelephense/1/package/lib/intelephense.js",
-                "--stdio"
-            ]
-        );
-        assert_eq!(launch.settings, crate::lsp::intelephense::settings(None));
-        assert_eq!(
-            launch.initialization_options,
-            json!({
-                "storagePath": "/servers/intelephense/1/storage",
-                "globalStoragePath": "/servers/intelephense/1/storage"
-            })
-        );
-    }
-
-    #[test]
-    fn a_backup_phpactor_differs_only_in_not_making_diagnostics() {
-        let launch = super::installed_launch(
-            ServerKind::Php,
-            Package::Phpactor,
-            Path::new("/servers/phpactor"),
-            Some(Path::new("/bin/php")),
-        );
-        let backup = super::without_phpactor_diagnostics(launch.clone());
-        assert_eq!(backup.program, launch.program);
-        assert_eq!(backup.env, launch.env);
-        assert_eq!(backup.args.len(), launch.args.len());
-        assert_eq!(backup.args[..3], launch.args[..3]);
-        let parse = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
-        let mut expected = parse(&launch.args[3]);
-        for moment in ["open", "update", "save"] {
-            let key = format!("language_server.diagnostics_on_{moment}");
-            assert!(expected.get(&key).is_none(), "{key}");
-            expected[key] = false.into();
-        }
-        assert_eq!(parse(&backup.args[3]), expected);
-    }
-
-    #[test]
-    fn each_php_server_has_its_own_title_for_indexing() {
-        assert!(ServerKind::Intelephense.is_indexing_title("Intelephense (1.18.5) indexing"));
-        assert!(!ServerKind::Intelephense.is_indexing_title("Intelephense (1.18.5) searching"));
+    fn only_php_taso_lsp_reports_indexing() {
         assert!(ServerKind::Php.is_indexing_title("Indexing workspace"));
         assert!(!ServerKind::Php.is_indexing_title("optimising index"));
         assert!(!ServerKind::Laravel.is_indexing_title("Indexing workspace"));
-        assert_eq!(ServerKind::Intelephense.name(), "Intelephense");
-        assert_eq!(ServerKind::Php.name(), "Phpactor");
+        assert_eq!(ServerKind::Php.name(), "php-taso-lsp");
     }
 
     #[test]
