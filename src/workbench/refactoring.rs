@@ -31,7 +31,7 @@ const UNDO_HINT: &str = if cfg!(target_os = "macos") {
 };
 
 impl Workbench {
-    fn notify_user(&self, notice: Notice, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn notify_user(&self, notice: Notice, window: &mut Window, cx: &mut Context<Self>) {
         self.notifications.update(cx, |notifications, cx| {
             notifications.push(notice, window, cx);
         });
@@ -244,14 +244,14 @@ impl Workbench {
         }
     }
 
-    fn servers(&self) -> Option<Entity<LanguageServers>> {
+    pub(super) fn servers(&self) -> Option<Entity<LanguageServers>> {
         self.language_servers
             .as_ref()
             .map(|language| language.servers.clone())
     }
 
     /// `PATIENCE` が過ぎても捨てられなければ、`message` を知らせる。
-    fn tell_when_slow(
+    pub(super) fn tell_when_slow(
         message: &'static str,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -301,7 +301,7 @@ fn rewritten(done: &Done) -> usize {
 }
 
 /// エラーの文の 1 行目。サーバーによっては、内部の詳細が続く。
-fn first_line(error: &anyhow::Error) -> String {
+pub(super) fn first_line(error: &anyhow::Error) -> String {
     let text = format!("{error:#}");
     text.lines().next().unwrap_or_default().to_owned()
 }

@@ -8,7 +8,9 @@
 //! ウィンドウの下端にはステータスバーを出す。
 
 mod dock_sizes;
+mod formatting;
 mod layout;
+mod navigation;
 mod refactoring;
 mod saved_panes;
 mod session;
@@ -1161,6 +1163,8 @@ impl Render for Workbench {
             .on_action(cx.listener(Self::toggle_terminal))
             .on_action(cx.listener(Self::select_open_file))
             .on_action(cx.listener(Self::rename_symbol))
+            .on_action(cx.listener(Self::go_to_line))
+            .on_action(cx.listener(Self::reformat_code))
             .on_action(cx.listener(|this, _: &GoBack, window, cx| this.go_back(window, cx)))
             .on_action(cx.listener(|this, _: &GoForward, window, cx| {
                 this.go_forward(window, cx);

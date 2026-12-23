@@ -530,7 +530,7 @@ fn complete_name(kind: ServerKind, old: &str, new: &str) -> String {
 }
 
 /// 要求を送る。内容が変わったと断られたら、尋ね直す。
-async fn ask<R: Request>(
+pub(super) async fn ask<R: Request>(
     server: &LanguageServer,
     params: &R::Params,
     cx: &AsyncApp,

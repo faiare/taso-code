@@ -7,11 +7,13 @@ mod document;
 mod download_dialog;
 #[cfg(test)]
 mod e2e;
+mod editing;
 mod editor_scroll;
 mod editor_tabs;
 mod file_ops;
 mod file_tree;
 mod file_watcher;
+mod formatter;
 mod git;
 mod git_dialogs;
 mod git_log;

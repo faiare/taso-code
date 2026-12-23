@@ -1,6 +1,7 @@
 //! 中央のペイン。開いたファイルをタブに並べ、前面のタブをエディタで編集する。
 //! ファイルの新旧の比較（`DiffView`）も、同じ並びのタブに出す。
 
+mod commands;
 mod history;
 mod revision;
 mod saved_tabs;
@@ -36,6 +37,11 @@ use crate::notifications::Notice;
 use crate::tabs::Tabs;
 use crate::unsaved_dialog;
 use crate::{document, languages};
+pub use commands::{
+    CompleteStatement, DeleteLine, DuplicateLine, GoToLine, JoinLines, MoveLineDown, MoveLineUp,
+    ReformatCode, StartNewLine, StartNewLineBefore, ToggleBlockComment, ToggleCase,
+    ToggleLineComment,
+};
 use history::{History, Place};
 use revision::Revision;
 pub use saved_tabs::{EditorView, SavedTab, SavedTabs};
@@ -101,6 +107,7 @@ pub fn init(cx: &mut App) {
             ]);
         }
     }
+    commands::bind_keys(cx);
 }
 
 /// 開いたファイルの出来事。言語サーバーなど、ファイルの中身を見るものに知らせる。
@@ -187,6 +194,7 @@ struct OpenFile {
     path: PathBuf,
     name: SharedString,
     state: Entity<EditorState>,
+    tab_size: TabSize,
     revision: Revision,
     /// 最後に読むか書いたときの、ディスク上の中身の指紋。外で変えられたかを見分ける。
     on_disk: u64,
@@ -309,6 +317,16 @@ impl EditorTabs {
         };
         let path = file.path.clone();
         self.history.record(Place { path, cursor: from });
+        cx.notify();
+    }
+
+    /// 前面のエディタの中で `position` へ移動し、いまの場所を戻る先として覚える。
+    pub fn go_to(&mut self, position: Position, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(ix), Some(from)) = (self.tabs.active(), self.current_place(cx)) else {
+            return;
+        };
+        self.history.record(from);
+        self.place_cursor(ix, Some(Box::new(move |_| position)), window, cx);
         cx.notify();
     }
 
@@ -494,6 +512,7 @@ impl EditorTabs {
             name: display_name(&path).into(),
             path,
             state,
+            tab_size,
             revision: Revision::default(),
             on_disk,
             disk: Arc::default(),
@@ -813,6 +832,16 @@ impl EditorTabs {
     /// 前面のタブのファイル。比較のタブなら `None`。
     pub fn active_path(&self) -> Option<&Path> {
         self.tabs.active_item()?.path()
+    }
+
+    /// 前面のタブで編集しているファイル。
+    fn active_file(&self) -> Option<&OpenFile> {
+        self.tabs.active_item()?.file()
+    }
+
+    /// 前面のエディタの字下げの書き方。
+    pub fn active_tab_size(&self) -> Option<TabSize> {
+        Some(self.active_file()?.tab_size)
     }
 
     /// 前面のタブのエディタ。まだ読んでいないファイルと、比較のタブなら `None`。
@@ -1220,8 +1249,7 @@ impl Focusable for EditorTabs {
 
 impl Render for EditorTabs {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = v_flex()
-            .id("editor-tabs")
+        let content = Self::on_edit_actions(v_flex().id("editor-tabs"), cx)
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::save))

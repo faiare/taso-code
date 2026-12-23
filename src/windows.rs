@@ -18,9 +18,14 @@ use gpui_kit::{
 };
 
 use gpui_kit::component::TitleBar;
+use gpui_kit::component::input::{GoToDefinition, ShowCompletions, ShowHover};
 
 use crate::appearance;
-use crate::editor_tabs::{CloseTab, GoBack, GoForward, RenameSymbol};
+use crate::editor_tabs::{
+    CloseTab, CompleteStatement, DeleteLine, DuplicateLine, GoBack, GoForward, GoToLine, JoinLines,
+    MoveLineDown, MoveLineUp, ReformatCode, RenameSymbol, StartNewLine, StartNewLineBefore,
+    ToggleBlockComment, ToggleCase, ToggleLineComment,
+};
 use crate::recent_projects::RecentProjectsStore;
 use crate::terminal::Program;
 use crate::unsaved_dialog;
@@ -124,6 +129,28 @@ pub fn init(shell: Program, cx: &mut App) {
         Menu::new("移動").items([
             MenuItem::action("戻る", GoBack),
             MenuItem::action("進む", GoForward),
+            MenuItem::separator(),
+            MenuItem::action("宣言へ移動", GoToDefinition),
+            MenuItem::action("行へ移動…", GoToLine),
+        ]),
+        Menu::new("コード").items([
+            MenuItem::action("ステートメントを補完", CompleteStatement),
+            MenuItem::action("候補を表示", ShowCompletions),
+            MenuItem::action("説明を表示", ShowHover),
+            MenuItem::separator(),
+            MenuItem::action("コードを整形", ReformatCode),
+            MenuItem::separator(),
+            MenuItem::action("行コメントの切り替え", ToggleLineComment),
+            MenuItem::action("ブロックコメントの切り替え", ToggleBlockComment),
+            MenuItem::separator(),
+            MenuItem::action("行を複製", DuplicateLine),
+            MenuItem::action("行を削除", DeleteLine),
+            MenuItem::action("行を上へ移動", MoveLineUp),
+            MenuItem::action("行を下へ移動", MoveLineDown),
+            MenuItem::action("行を連結", JoinLines),
+            MenuItem::action("下に新しい行", StartNewLine),
+            MenuItem::action("上に新しい行", StartNewLineBefore),
+            MenuItem::action("大文字・小文字の切り替え", ToggleCase),
         ]),
         Menu::new("リファクタリング").items([MenuItem::action("名前を変更…", RenameSymbol)]),
     ]);

@@ -1,5 +1,6 @@
 //! ファイルの名前から、ハイライトする言語と字下げの幅を決める。
 
+pub mod comments;
 pub mod grammars;
 #[cfg(test)]
 mod tests;

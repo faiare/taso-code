@@ -1,0 +1,203 @@
+//! 括弧の対応と、文字列・コメントの中かどうかだけを追う、簡単な読み取り。
+//!
+//! 書きかけのコードを読むので、構文木は使わない（閉じていない括弧の後ろが、誤りとして
+//! まとめられてしまう）。
+
+use std::ops::Range;
+
+/// 文字列とコメントの書き方が同じ言語のまとまり。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Family {
+    Rust,
+    /// JavaScript と TypeScript。
+    Script,
+    Php,
+    Css,
+    Json,
+}
+
+impl Family {
+    pub fn of(language: &str) -> Option<Self> {
+        Some(match language {
+            "rust" => Self::Rust,
+            "typescript" | "tsx" | "javascript" => Self::Script,
+            "php" => Self::Php,
+            "css" => Self::Css,
+            "json" => Self::Json,
+            _ => return None,
+        })
+    }
+
+    fn is_quote(self, ch: char) -> bool {
+        match self {
+            Self::Rust | Self::Json => ch == '"',
+            Self::Script => matches!(ch, '"' | '\'' | '`'),
+            Self::Php | Self::Css => matches!(ch, '"' | '\''),
+        }
+    }
+
+    /// `quote` で始まる文字列が、行をまたげるか。
+    fn spans_lines(self, quote: char) -> bool {
+        match self {
+            Self::Rust | Self::Php => true,
+            Self::Script => quote == '`',
+            Self::Css | Self::Json => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Code,
+    /// `start` の位置から始まった文字列。Rust の生文字列なら、終わりに付く `#` の数を持つ。
+    String {
+        quote: char,
+        start: usize,
+        raw: Option<usize>,
+    },
+    LineComment {
+        start: usize,
+    },
+    BlockComment,
+}
+
+#[derive(Clone)]
+pub struct Scanner {
+    family: Family,
+    pub state: State,
+    /// 閉じていない括弧の位置と文字。
+    pub open: Vec<(usize, char)>,
+}
+
+pub fn closer(open: char) -> char {
+    match open {
+        '(' => ')',
+        '[' => ']',
+        _ => '}',
+    }
+}
+
+impl Scanner {
+    pub fn new(family: Family) -> Self {
+        Self {
+            family,
+            state: State::Code,
+            open: Vec::new(),
+        }
+    }
+
+    /// `text` の `range` を読み進める。
+    pub fn advance(&mut self, text: &str, range: Range<usize>) {
+        let mut at = range.start;
+        while let Some(ch) = text[at..range.end].chars().next() {
+            at += self.step(text, at, ch);
+        }
+    }
+
+    /// `at` の文字 `ch` を読み、読んだ長さ（バイト）を返す。
+    pub fn step(&mut self, text: &str, at: usize, ch: char) -> usize {
+        let rest = &text[at..];
+        match self.state {
+            State::Code => return self.step_code(rest, at, ch),
+            State::LineComment { .. } => {
+                if ch == '\n' {
+                    self.state = State::Code;
+                }
+            }
+            State::BlockComment => {
+                if rest.starts_with("*/") {
+                    self.state = State::Code;
+                    return 2;
+                }
+            }
+            State::String {
+                quote,
+                raw: Some(hashes),
+                ..
+            } => {
+                let end = rest[ch.len_utf8()..].bytes().take_while(|b| *b == b'#');
+                if ch == quote && end.count() >= hashes {
+                    self.state = State::Code;
+                    return 1 + hashes;
+                }
+            }
+            State::String { quote, .. } => {
+                if ch == '\\' {
+                    // 行の終わりの `\` は、次の行も読むので飛ばさない。
+                    let next = rest[1..].chars().next().filter(|next| *next != '\n');
+                    return 1 + next.map_or(0, char::len_utf8);
+                }
+                if ch == quote || (ch == '\n' && !self.family.spans_lines(quote)) {
+                    self.state = State::Code;
+                }
+            }
+        }
+        ch.len_utf8()
+    }
+
+    fn step_code(&mut self, rest: &str, at: usize, ch: char) -> usize {
+        let family = self.family;
+        let line_comment = (family != Family::Css && rest.starts_with("//"))
+            || (family == Family::Php && ch == '#' && !rest.starts_with("#["));
+        if line_comment {
+            self.state = State::LineComment { start: at };
+        } else if rest.starts_with("/*") {
+            self.state = State::BlockComment;
+            return 2;
+        } else if family == Family::Rust && ch == '\'' {
+            return char_literal(rest);
+        } else if family == Family::Rust
+            && let Some(hashes) = raw_string(rest)
+        {
+            self.state = State::String {
+                quote: '"',
+                start: at,
+                raw: Some(hashes),
+            };
+            return 2 + hashes;
+        } else if family.is_quote(ch) {
+            self.state = State::String {
+                quote: ch,
+                start: at,
+                raw: None,
+            };
+        } else if matches!(ch, '(' | '[' | '{') {
+            self.open.push((at, ch));
+        } else if matches!(ch, ')' | ']' | '}') {
+            // 対応しない括弧の始まりは、閉じ忘れとして捨てる。
+            if let Some(ix) = self.open.iter().rposition(|(_, open)| closer(*open) == ch) {
+                self.open.truncate(ix);
+            }
+        }
+        if ch.is_alphanumeric() || ch == '_' {
+            // 名前の終わりの `r` を、生文字列の始まりと取り違えないよう、語はまとめて読む。
+            return rest
+                .find(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+                .unwrap_or(rest.len());
+        }
+        ch.len_utf8()
+    }
+}
+
+/// `'` で始まる Rust の文字の長さ。ライフタイムなら 1。
+fn char_literal(rest: &str) -> usize {
+    let mut chars = rest.char_indices().skip(1);
+    match chars.next() {
+        Some((_, '\\')) => rest[3.min(rest.len())..]
+            .find(['\'', '\n'])
+            .filter(|ix| rest[3 + ix..].starts_with('\''))
+            .map_or(1, |ix| 3 + ix + 1),
+        Some(_) => match chars.next() {
+            Some((ix, '\'')) => ix + 1,
+            _ => 1,
+        },
+        None => 1,
+    }
+}
+
+/// `rest` が Rust の生文字列（`r"`・`r#"`）で始まれば、`#` の数。
+fn raw_string(rest: &str) -> Option<usize> {
+    let rest = rest.strip_prefix('r')?;
+    let body = rest.trim_start_matches('#');
+    body.starts_with('"').then_some(rest.len() - body.len())
+}
