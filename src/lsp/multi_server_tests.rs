@@ -1436,3 +1436,47 @@ async fn a_definition_is_asked_again_when_the_content_was_modified_meanwhile(
         3
     );
 }
+
+#[gpui_kit::test]
+async fn rust_analyzer_is_told_about_changed_files_and_is_not_restarted(cx: &mut TestAppContext) {
+    const CHANGED: &str = "workspace/didChangeWatchedFiles";
+    let fixture = Fixture::empty();
+    let log = fixture.root.with_file_name("rust.log");
+    script(&fixture.bin.join("rust-analyzer"), &log, &json!({}));
+    let main = fixture.root.join("main.rs");
+    let old = fixture.root.join("old.rs");
+    fs::write(&main, "").unwrap();
+    fs::write(&old, "").unwrap();
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    session.open(cx, window, &main, "");
+    wait_until(cx, |_| opened(&log) == ["main.rs"]);
+    // 引き受けると伝えないと、rust-analyzer が自分で見張り、準備に時間がかかる。
+    assert_eq!(
+        logged(&log, "initialize")[0]["params"]["capabilities"]["workspace"]["didChangeWatchedFiles"]
+            ["dynamicRegistration"],
+        true
+    );
+
+    session.files_changed(
+        cx,
+        &FileChanges::of([main.clone(), fixture.root.join("logo.png")]),
+    );
+    wait_until(cx, |_| logged(&log, CHANGED).len() == 1);
+    session.files_changed(cx, &too_many_changes(&fixture.root));
+    wait_until(cx, |_| logged(&log, CHANGED).len() == 2);
+
+    let sent: Vec<Vec<String>> = logged(&log, CHANGED)
+        .iter()
+        .map(|message| {
+            let changes = message["params"]["changes"].as_array().unwrap();
+            changes
+                .iter()
+                .map(|change| change["uri"].as_str().unwrap().to_owned())
+                .collect()
+        })
+        .collect();
+    let uri = |path: &Path| uri::from_path(path).unwrap().as_str().to_owned();
+    assert_eq!(sent, [vec![uri(&main)], vec![uri(&main), uri(&old)]]);
+    assert_eq!(logged(&log, "initialize").len(), 1);
+}
