@@ -29,32 +29,25 @@ pub struct Welcome {
 }
 
 impl Welcome {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// `error` は、開いたときから出しておく知らせ。
+    pub fn new(error: Option<SharedString>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         // ウィンドウのアクション（閉じるなど）は、フォーカスがこのビューの中にあるときに届く。
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
         Self {
             focus_handle,
-            error: None,
+            error,
             home: home_dir(),
         }
     }
 
-    /// 最近のプロジェクトを開く。開けなければ一覧から外して知らせる。
     fn open_recent(&mut self, root: &Path, cx: &mut Context<Self>) {
-        self.error = match windows::open_project(root, cx) {
-            Ok(()) => None,
-            Err(error) => {
-                RecentProjectsStore::remove(root, cx);
-                Some(
-                    format!(
-                        "{} を開けません（{error}）。最近のプロジェクトから外しました",
-                        display_path(root, self.home.as_deref())
-                    )
-                    .into(),
-                )
-            }
-        };
+        self.error = windows::open_recent(root, cx).err();
+        cx.notify();
+    }
+
+    pub fn show_error(&mut self, error: SharedString, cx: &mut Context<Self>) {
+        self.error = Some(error);
         cx.notify();
     }
 
@@ -173,8 +166,8 @@ impl Render for Welcome {
     }
 }
 
-/// 一覧に出すパス。ホームディレクトリの下なら `~` で始める。
-fn display_path(path: &Path, home: Option<&Path>) -> String {
+/// 利用者に見せるパス。ホームディレクトリの下なら `~` で始める。
+pub fn display_path(path: &Path, home: Option<&Path>) -> String {
     match home.and_then(|home| path.strip_prefix(home).ok()) {
         Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
         Some(rest) => format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display()),

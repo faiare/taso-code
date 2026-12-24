@@ -4,6 +4,7 @@
 //! - プロジェクトを開かずにウェルカム画面を閉じると、アプリを終える。
 //! - メニューやショートカットで終了を選んだときは、ウィンドウの状態にかかわらずそのまま終える。
 
+mod dock_menu;
 mod placement;
 mod registry;
 
@@ -20,6 +21,7 @@ use gpui_kit::{
 use gpui_kit::component::TitleBar;
 use gpui_kit::component::input::{GoToDefinition, ShowCompletions, ShowHover};
 
+use crate::app_data::home_dir;
 use crate::appearance;
 use crate::editor_tabs::{
     CloseTab, CompleteStatement, DeleteLine, DuplicateLine, GoBack, GoForward, GoToLine, JoinLines,
@@ -82,6 +84,8 @@ struct Windows {
     registry: WindowRegistry,
     /// プロジェクトのウィンドウのビュー。終了の前に未保存の変更を確かめるのに使う。
     workbenches: HashMap<WindowId, WeakEntity<Workbench>>,
+    /// 開いているウェルカム画面のビュー。開けなかったプロジェクトを知らせるのに使う。
+    welcome: Option<WeakEntity<Welcome>>,
     /// プロジェクトのターミナルで動かすシェル。
     shell: Program,
 }
@@ -97,6 +101,7 @@ pub fn init(shell: Program, cx: &mut App) {
     cx.set_global(Windows {
         registry: WindowRegistry::default(),
         workbenches: HashMap::new(),
+        welcome: None,
         shell,
     });
 
@@ -182,6 +187,8 @@ pub fn init(shell: Program, cx: &mut App) {
         Menu::new("リファクタリング").items([MenuItem::action("名前を変更…", RenameSymbol)]),
     ]);
 
+    dock_menu::init(cx);
+
     // Dock などから終了したときも、閉じていくウィンドウに反応しない。
     cx.on_app_quit(|cx| {
         registry(cx).start_quitting();
@@ -208,7 +215,7 @@ fn after_close(window: WindowId, cx: &mut App) {
         // ウィンドウを片付けている最中なので、開くのは後に回す。
         AfterClose::ShowWelcome => cx.defer(move |cx| {
             let display = display.and_then(|uuid| display_by_uuid(&uuid, cx));
-            open_welcome_on(display, cx);
+            open_welcome_on(display, None, cx);
         }),
         AfterClose::Quit => cx.quit(),
     }
@@ -313,13 +320,17 @@ fn save_all_and_quit(unsaved: &[(AnyWindowHandle, Entity<Workbench>)], cx: &mut 
 
 /// ウェルカム画面を開く。開いていれば前面に出す。
 pub fn open_welcome(cx: &mut App) {
-    open_welcome_on(None, cx);
+    open_welcome_on(None, None, cx);
 }
 
 /// ウェルカム画面を `display`（`None` ならメインのディスプレイ）の中央に開く。
-/// 開いていれば前面に出す。
-fn open_welcome_on(display: Option<DisplayId>, cx: &mut App) {
+/// 開いていれば前面に出す。`error` があれば、画面の中で知らせる。
+fn open_welcome_on(display: Option<DisplayId>, error: Option<SharedString>, cx: &mut App) {
     if let Some(welcome) = registry(cx).welcome() {
+        let view = cx.global::<Windows>().welcome.clone();
+        if let (Some(view), Some(error)) = (view, error) {
+            view.update(cx, |view, cx| view.show_error(error, cx)).ok();
+        }
         activate(welcome, cx);
         return;
     }
@@ -331,7 +342,9 @@ fn open_welcome_on(display: Option<DisplayId>, cx: &mut App) {
     gpui_kit::open_window(options, cx, |window, cx| {
         registry(cx).set_welcome(window.window_handle().window_id());
         appearance::follow_system_appearance(window, cx);
-        cx.new(|cx| Welcome::new(window, cx))
+        let welcome = cx.new(|cx| Welcome::new(error, window, cx));
+        cx.global_mut::<Windows>().welcome = Some(welcome.downgrade());
+        welcome
     })
     .detach_and_log_err(cx);
 }
@@ -371,6 +384,18 @@ pub fn open_project(root: &Path, cx: &mut App) -> io::Result<()> {
     })
     .detach();
     Ok(())
+}
+
+/// 最近のプロジェクト `root` を開く。開けなければ一覧から外し、利用者に見せる文言を返す。
+pub fn open_recent(root: &Path, cx: &mut App) -> Result<(), SharedString> {
+    open_project(root, cx).map_err(|error| {
+        RecentProjectsStore::remove(root, cx);
+        format!(
+            "{} を開けません（{error}）。最近のプロジェクトから外しました",
+            welcome::display_path(root, home_dir().as_deref())
+        )
+        .into()
+    })
 }
 
 fn open_project_window(root: PathBuf, cx: &mut App) -> Task<anyhow::Result<()>> {
@@ -562,7 +587,7 @@ mod tests {
     use crate::terminal::Program;
     use crate::window_state::{SavedWindow, WindowMode, WindowStateStore};
 
-    fn setup(cx: &mut TestAppContext) {
+    pub(super) fn setup(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         cx.update(crate::file_tree::init);
         // 実際のユーザーデータには触れない。
@@ -575,19 +600,19 @@ mod tests {
     }
 
     /// ディレクトリを作り、正規化したパスを返す（macOS の一時ディレクトリはシンボリックリンクの先にある）。
-    fn project_dir(parent: &Path, name: &str) -> PathBuf {
+    pub(super) fn project_dir(parent: &Path, name: &str) -> PathBuf {
         let dir = parent.join(name);
         fs::create_dir(&dir).unwrap();
         dir.canonicalize().unwrap()
     }
 
-    fn windows(cx: &mut TestAppContext) -> Vec<AnyWindowHandle> {
+    pub(super) fn windows(cx: &mut TestAppContext) -> Vec<AnyWindowHandle> {
         cx.run_until_parked();
         cx.update(|cx| cx.windows())
     }
 
     /// ウェルカム画面（「開く」ボタンがある）かどうか。
-    fn is_welcome(cx: &mut TestAppContext, handle: AnyWindowHandle) -> bool {
+    pub(super) fn is_welcome(cx: &mut TestAppContext, handle: AnyWindowHandle) -> bool {
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             window.try_find("open-project").is_some()
@@ -595,7 +620,7 @@ mod tests {
         .unwrap()
     }
 
-    fn recent(cx: &mut TestAppContext) -> Vec<PathBuf> {
+    pub(super) fn recent(cx: &mut TestAppContext) -> Vec<PathBuf> {
         cx.update(|cx| RecentProjectsStore::recent(cx).paths().to_vec())
     }
 
