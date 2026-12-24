@@ -154,6 +154,19 @@ pub fn run_all(operations: Vec<FileOperation>) -> (Done, Failed) {
     (done, failed)
 }
 
+/// 互いに関わりのない `operations` を順に行う。1 つが失敗しても、ほかは行ったままにする。
+pub fn run_each(operations: Vec<FileOperation>) -> (Done, Failed) {
+    let mut done = Done::new();
+    let mut failed = Failed::new();
+    for operation in operations {
+        match operation.run() {
+            Ok(result) => done.push((operation, result)),
+            Err(error) => failed.push((operation, error.to_string())),
+        }
+    }
+    (done, failed)
+}
+
 /// `done` を新しいものから順に戻し、戻せなかったものを返す。
 fn roll_back(done: Done, failed: &mut Failed) -> Done {
     let mut left: Done = done
@@ -408,7 +421,7 @@ mod tests {
     use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
 
-    use super::{FileOperation, check_name, describe_paths, rebase, run_all};
+    use super::{FileOperation, check_name, describe_paths, rebase, run_all, run_each};
     use crate::rewrite::Rewrite;
 
     /// ```text
@@ -810,6 +823,27 @@ mod tests {
         assert!(!root.join("moved.txt").exists());
         assert!(root.join("dir").exists());
         assert!(!root.join("dir2").exists());
+    }
+
+    #[test]
+    fn unrelated_rewrites_are_kept_when_another_fails() {
+        let dir = project();
+        let root = dir.path();
+        fs::write(root.join("b.txt"), "b").unwrap();
+        fs::write(root.join("c.txt"), "c").unwrap();
+        let operations = vec![
+            rewrite(root.join("a.txt"), "a", "A"),
+            rewrite(root.join("b.txt"), "other", "B"),
+            rewrite(root.join("c.txt"), "c", "C"),
+        ];
+
+        let (done, failed) = run_each(operations.clone());
+
+        assert_eq!(done.len(), 2);
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].0, operations[1]);
+        let contents = ["a.txt", "b.txt", "c.txt"].map(|name| read(&root.join(name)));
+        assert_eq!(contents, ["A", "b", "C"]);
     }
 
     #[test]

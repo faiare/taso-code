@@ -63,8 +63,8 @@ use crate::trust::TrustStore;
 use crate::usages::{self, OpenUsage, Usages};
 use crate::window_closing;
 use crate::windows::{
-    CloseProject, CloseWindow, RecentFiles, RevokeTrust, SearchEverywhere, SelectOpenFile,
-    ToggleGit, ToggleProject, ToggleTerminal,
+    CloseProject, CloseWindow, RevokeTrust, SearchEverywhere, SelectOpenFile, ToggleGit,
+    ToggleProject, ToggleTerminal,
 };
 use dock_sizes::DockSizes;
 use double_shift::DoubleShift;
@@ -189,7 +189,7 @@ impl Workbench {
             let (editor, exclusions) = (editor.clone(), exclusions.clone());
             TextSearch::new(root.clone(), trusted, editor, exclusions, window, cx)
         });
-        let open_match = cx.subscribe_in(&text_search, window, Self::open_match);
+        let text_search_events = Self::watch_text_search(&text_search, window, cx);
         let notices = (
             Self::show_notices(&file_tree, window, cx),
             Self::show_notices(&editor, window, cx),
@@ -241,7 +241,7 @@ impl Workbench {
                 keystrokes,
                 open_problem,
                 open_usage,
-                open_match,
+                text_search_events,
             ],
         }
     }
@@ -1367,12 +1367,11 @@ impl Render for Workbench {
             .on_action(cx.listener(Self::toggle_project))
             .on_action(cx.listener(Self::toggle_git))
             .on_action(cx.listener(Self::find_in_files))
+            .on_action(cx.listener(Self::replace_in_files))
             .on_action(cx.listener(|this, _: &SearchEverywhere, window, cx| {
                 this.open_search(Scope::Everywhere, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &RecentFiles, window, cx| {
-                this.open_search(Scope::Recent, window, cx);
-            }))
+            .on_action(cx.listener(Self::recent_files))
             .capture_any_mouse_down(cx.listener(|this, _, _, _| this.double_shift.interrupt()))
             .on_action(cx.listener(Self::rename_symbol))
             .capture_action(cx.listener(Self::before_code_actions))
