@@ -395,47 +395,47 @@ impl Operation {
         match self {
             Self::Checkout { branch } => tr_format!(
                 "{branch} をチェックアウトできませんでした",
-                "Couldn’t check out {branch}",
+                "Couldn't check out {branch}",
                 "{branch}을(를) 체크아웃할 수 없습니다"
             ),
             Self::CheckoutRemote { remote_branch, .. } => tr_format!(
                 "{remote_branch} をチェックアウトできませんでした",
-                "Couldn’t check out {remote_branch}",
+                "Couldn't check out {remote_branch}",
                 "{remote_branch}을(를) 체크아웃할 수 없습니다"
             ),
             Self::CheckoutRevision { rev } => {
                 let rev = short_rev(rev);
                 tr_format!(
                     "{rev} をチェックアウトできませんでした",
-                    "Couldn’t check out {rev}",
+                    "Couldn't check out {rev}",
                     "{rev}을(를) 체크아웃할 수 없습니다"
                 )
             }
             Self::CreateBranch { name, .. } => tr_format!(
-                "Git の操作に失敗しました",
-                "Couldn’t create branch {name}",
+                "ブランチ {name} を作れませんでした",
+                "Couldn't create branch {name}",
                 "브랜치 {name}을(를) 만들 수 없습니다"
             ),
             Self::RenameBranch { from, .. } => tr_format!(
-                "Git の操作に失敗しました",
-                "Couldn’t rename {from}",
+                "{from} の名前を変えられませんでした",
+                "Couldn't rename {from}",
                 "{from}의 이름을 변경할 수 없습니다"
             ),
             Self::DeleteBranch { name, .. } => tr_format!(
                 "{name} を削除できませんでした",
-                "Couldn’t delete {name}",
+                "Couldn't delete {name}",
                 "{name}을(를) 삭제할 수 없습니다"
             ),
             Self::DeleteRemoteBranch { remote, name } => tr_format!(
                 "{remote}/{name} を削除できませんでした",
-                "Couldn’t delete {remote}/{name}",
+                "Couldn't delete {remote}/{name}",
                 "{remote}/{name}을(를) 삭제할 수 없습니다"
             ),
             Self::Merge { rev } => {
                 let rev = short_rev(rev);
                 tr_format!(
                     "{rev} をマージできませんでした",
-                    "Couldn’t merge {rev}",
+                    "Couldn't merge {rev}",
                     "{rev}을(를) 병합할 수 없습니다"
                 )
             }
@@ -443,42 +443,42 @@ impl Operation {
                 let onto = short_rev(onto);
                 tr_format!(
                     "{onto} にリベースできませんでした",
-                    "Couldn’t rebase onto {onto}",
+                    "Couldn't rebase onto {onto}",
                     "{onto}(으)로 리베이스할 수 없습니다"
                 )
             }
             Self::Push { branch, .. } => tr_format!(
                 "{branch} をプッシュできませんでした",
-                "Couldn’t push {branch}",
+                "Couldn't push {branch}",
                 "{branch}을(를) 푸시할 수 없습니다"
             ),
             Self::Pull => {
-                tr!("プルできませんでした", "Couldn’t pull", "풀할 수 없습니다").to_owned()
+                tr!("プルできませんでした", "Couldn't pull", "풀할 수 없습니다").to_owned()
             }
             Self::Fetch => tr!(
                 "フェッチできませんでした",
-                "Couldn’t fetch",
+                "Couldn't fetch",
                 "페치할 수 없습니다"
             )
             .to_owned(),
             Self::CreateTag { name, .. } => tr_format!(
-                "Git の操作に失敗しました",
-                "Couldn’t create tag {name}",
+                "タグ {name} を作れませんでした",
+                "Couldn't create tag {name}",
                 "태그 {name}을(를) 만들 수 없습니다"
             ),
             Self::CherryPick { rev } => {
                 let rev = short_rev(rev);
                 tr_format!(
                     "{rev} をチェリーピックできませんでした",
-                    "Couldn’t cherry-pick {rev}",
+                    "Couldn't cherry-pick {rev}",
                     "{rev}을(를) 체리픽할 수 없습니다"
                 )
             }
             Self::Revert { rev } => {
                 let rev = short_rev(rev);
                 tr_format!(
-                    "{rev} を元に戻できませんでした",
-                    "Couldn’t revert {rev}",
+                    "{rev} を元に戻せませんでした",
+                    "Couldn't revert {rev}",
                     "{rev}을(를) 되돌릴 수 없습니다"
                 )
             }
@@ -486,7 +486,7 @@ impl Operation {
                 let rev = short_rev(rev);
                 tr_format!(
                     "{rev} にリセットできませんでした",
-                    "Couldn’t reset to {rev}",
+                    "Couldn't reset to {rev}",
                     "{rev}(으)로 재설정할 수 없습니다"
                 )
             }
@@ -494,7 +494,7 @@ impl Operation {
                 let files = summarize(paths);
                 tr_format!(
                     "{files}をステージできませんでした",
-                    "Couldn’t stage {files}",
+                    "Couldn't stage {files}",
                     "{files}을(를) 스테이지할 수 없습니다"
                 )
             }
@@ -502,7 +502,7 @@ impl Operation {
                 let files = summarize(paths);
                 tr_format!(
                     "{files}をアンステージできませんでした",
-                    "Couldn’t unstage {files}",
+                    "Couldn't unstage {files}",
                     "{files}을(를) 스테이지 해제할 수 없습니다"
                 )
             }
@@ -510,7 +510,7 @@ impl Operation {
                 let files = summarize(paths);
                 tr_format!(
                     "{files}の変更を破棄できませんでした",
-                    "Couldn’t discard changes to {files}",
+                    "Couldn't discard changes to {files}",
                     "{files}의 변경 사항을 버릴 수 없습니다"
                 )
             }

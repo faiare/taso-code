@@ -285,7 +285,7 @@ impl BranchList {
         } else {
             tr!(
                 "このブランチのログだけを表示",
-                "Show only this branch’s log",
+                "Show only this branch's log",
                 "이 브랜치의 로그만 보기"
             )
         };

@@ -307,7 +307,7 @@ impl GitState {
                 if let Err(error) = result {
                     cx.emit(Notice::error(error.to_string()).title(tr!(
                         ".gitignore に書き足せませんでした",
-                        "Couldn’t add to .gitignore",
+                        "Couldn't add to .gitignore",
                         ".gitignore에 추가할 수 없습니다"
                     )));
                 }

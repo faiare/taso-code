@@ -328,7 +328,7 @@ fn ref_actions(menu: PopupMenu, target: &Target, r: &Ref, snapshot: &Snapshot) -
             tr_format!(
                 "「{name}」から新しいブランチ…",
                 "New branch from “{name}”…",
-                "“{name}”에서 새 브랜치…"
+                "‘{name}’에서 새 브랜치…"
             ),
             move |state, window, cx| {
                 git_dialogs::new_branch(state, start.clone(), window, cx);
@@ -341,7 +341,7 @@ fn ref_actions(menu: PopupMenu, target: &Target, r: &Ref, snapshot: &Snapshot) -
                 tr_format!(
                     "「{name}」を「{current}」にマージ",
                     "Merge “{name}” into “{current}”",
-                    "“{name}”을(를) “{current}”에 병합"
+                    "‘{name}’을(를) ‘{current}’에 병합"
                 ),
                 Operation::Merge { rev: name.clone() },
             ))
@@ -349,7 +349,7 @@ fn ref_actions(menu: PopupMenu, target: &Target, r: &Ref, snapshot: &Snapshot) -
                 tr_format!(
                     "「{current}」を「{name}」にリベース",
                     "Rebase “{current}” onto “{name}”",
-                    "“{current}”을(를) “{name}”(으)로 리베이스"
+                    "‘{current}’을(를) ‘{name}’(으)로 리베이스"
                 ),
                 Operation::Rebase { onto: name.clone() },
             ));
@@ -388,7 +388,7 @@ fn kind_actions(
             menu = menu.item({
                 let from = name.clone();
                 target.open(
-                    tr!("名前を変更…", "Rename…", "이름 변경…"),
+                    tr!("名前を変更…", "Rename…", "이름 바꾸기…"),
                     move |state, window, cx| {
                         git_dialogs::rename_branch(state, from.clone(), window, cx);
                     },
@@ -452,7 +452,7 @@ fn delete_confirmation(name: &str) -> Confirmation {
         title: tr_format!(
             "ブランチ「{name}」を削除しますか？",
             "Delete the branch “{name}”?",
-            "브랜치 “{name}”을(를) 삭제하시겠습니까?"
+            "브랜치 ‘{name}’을(를) 삭제하시겠습니까?"
         ),
         description: tr!(
             "マージされていないときは、もう一度確かめます。",
@@ -827,7 +827,7 @@ fn discard_confirmation(paths: &[String]) -> Confirmation {
         tr_format!(
             "「{path}」の変更を破棄しますか？",
             "Discard changes to “{path}”?",
-            "“{path}”의 변경 사항을 버리시겠습니까?"
+            "‘{path}’의 변경 사항을 버리시겠습니까?"
         )
     } else {
         let count = paths.len();
@@ -842,7 +842,7 @@ fn discard_confirmation(paths: &[String]) -> Confirmation {
         description: tr!(
             "ステージしていない変更は失われ、元に戻せません。ステージ済みの変更と、\
              追跡していないファイルは残ります。",
-            "Unstaged changes will be lost and can’t be recovered. Staged changes and \
+            "Unstaged changes will be lost and can't be recovered. Staged changes and \
              untracked files are kept.",
             "스테이지되지 않은 변경 사항은 사라지며 복구할 수 없습니다. 스테이지된 변경 사항과 \
              추적되지 않는 파일은 유지됩니다."

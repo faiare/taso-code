@@ -37,7 +37,7 @@ impl Method {
 /// 使えるものだけを並べる。
 pub const LANGUAGES: [(&str, &str); 14] = [
     ("blade", "Blade"),
-    ("css", "CSS・SCSS・Less"),
+    ("css", "CSS / SCSS / Less"),
     ("go", "Go"),
     ("graphql", "GraphQL"),
     ("html", "HTML"),

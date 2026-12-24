@@ -74,7 +74,7 @@ impl Nothing {
             ),
             Self::Binary => tr!(
                 "バイナリファイルの中身は比較できません",
-                "The contents of a binary file can’t be compared",
+                "The contents of a binary file can't be compared",
                 "바이너리 파일의 내용은 비교할 수 없습니다"
             ),
             Self::SameContent => tr!(
@@ -355,7 +355,7 @@ fn parse(patch: &str, name: &str, language: &'static str) -> Result<Parsed, Stri
         DiffFile::parse(patch).map_err(|error| {
             tr_format!(
                 "比較を読み取れません: {error}",
-                "Couldn’t read the diff: {error}",
+                "Couldn't read the diff: {error}",
                 "차이를 읽을 수 없습니다: {error}"
             )
         })?

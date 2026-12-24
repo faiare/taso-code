@@ -2117,8 +2117,7 @@ pub(crate) mod tests {
             (log.clone(), comparison)
         });
         let file_tab = gpui_kit::ElementId::Name(format!("close:{}", readme.display()).into());
-        let diff_tab =
-            gpui_kit::ElementId::Name("close:diff:README.md（未ステージ）:README.md".into());
+        let diff_tab = gpui_kit::ElementId::Name("close:diff:Unstaged:README.md".into());
 
         cx.update_window(handle, |_, window, cx| {
             let editor = workbench.read(cx).editor.clone();

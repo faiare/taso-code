@@ -360,7 +360,7 @@ impl Repository {
             (None, None) => {
                 return Err(GitError::new(tr!(
                     "HEAD を読めません",
-                    "Couldn’t read HEAD",
+                    "Couldn't read HEAD",
                     "HEAD를 읽을 수 없습니다"
                 )));
             }
@@ -373,7 +373,7 @@ impl Repository {
         let mut details = log::parse_details(&header).ok_or_else(|| {
             GitError::new(tr_format!(
                 "コミット {oid} を読めません",
-                "Couldn’t read commit {oid}",
+                "Couldn't read commit {oid}",
                 "커밋 {oid}을(를) 읽을 수 없습니다"
             ))
         })?;
@@ -442,7 +442,7 @@ impl Repository {
         if file.kind() == ChangeKind::Untracked && self.workdir.join(file.path()).is_dir() {
             return Err(GitError::new(tr!(
                 "ディレクトリの中身は比較できません",
-                "The contents of a directory can’t be compared",
+                "The contents of a directory can't be compared",
                 "디렉터리의 내용은 비교할 수 없습니다"
             )));
         }
@@ -550,7 +550,7 @@ impl Repository {
         let pattern = ignore_pattern(&tree_status::compose(path), is_dir).ok_or_else(|| {
             GitError::new(tr!(
                 "改行を含む名前は .gitignore に書けません",
-                "A name with a line break can’t be written to .gitignore",
+                "A name with a line break can't be written to .gitignore",
                 "줄바꿈이 포함된 이름은 .gitignore에 쓸 수 없습니다"
             ))
         })?;
@@ -706,7 +706,7 @@ fn finished(output: &Output) -> Result<String> {
 fn cannot_run(error: &impl std::fmt::Display) -> GitError {
     GitError::new(tr_format!(
         "git を実行できません: {error}",
-        "Couldn’t run git: {error}",
+        "Couldn't run git: {error}",
         "git을 실행할 수 없습니다: {error}"
     ))
 }

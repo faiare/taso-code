@@ -1207,7 +1207,7 @@ fn only_by_label(author: &str) -> String {
     tr_format!(
         "「{author}」のコミットだけを表示",
         "Show only commits by “{author}”",
-        "“{author}”의 커밋만 보기"
+        "‘{author}’의 커밋만 보기"
     )
 }
 

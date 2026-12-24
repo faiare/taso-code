@@ -1483,7 +1483,10 @@ impl EditorTabs {
             OpenTab::Diff(view) => {
                 let view = view.read(cx);
                 let title = view.title();
-                let key = format!("diff:{title}:{}", view.comparison().file().path());
+                let comparison = view.comparison();
+                // 題は言語で変わるので、版で見分ける。
+                let revisions = comparison.revisions();
+                let key = format!("diff:{revisions:?}:{}", comparison.file().path());
                 (title, key)
             }
         };

@@ -45,7 +45,7 @@ fn prompt_name(
             if name.contains(char::is_whitespace) {
                 return Err(tr!(
                     "名前に空白は使えません",
-                    "A name can’t contain spaces",
+                    "A name can't contain spaces",
                     "이름에 공백을 사용할 수 없습니다"
                 )
                 .into());
@@ -89,9 +89,13 @@ pub fn new_branch(state: Entity<GitState>, start: String, window: &mut Window, c
 
 pub fn rename_branch(state: Entity<GitState>, from: String, window: &mut Window, cx: &mut App) {
     prompt_name(
-        tr_format!("{from} の名前を変える", "Rename {from}", "{from} 이름 변경"),
+        tr_format!(
+            "{from} の名前を変える",
+            "Rename {from}",
+            "{from} 이름 바꾸기"
+        ),
         &from.clone(),
-        tr!("名前を変更", "Rename", "이름 변경"),
+        tr!("名前を変更", "Rename", "이름 바꾸기"),
         None,
         move |to, _, cx| {
             state.update(cx, |state, cx| {
@@ -192,7 +196,7 @@ pub fn force_delete_branch(
             title: tr_format!(
                 "「{name}」はマージされていません。それでも削除しますか？",
                 "“{name}” is not merged. Delete it anyway?",
-                "“{name}”이(가) 병합되지 않았습니다. 그래도 삭제하시겠습니까?"
+                "‘{name}’이(가) 병합되지 않았습니다. 그래도 삭제하시겠습니까?"
             ),
             description: lost_commits_text(lost_commits),
             ok_label: tr!("強制的に削除", "Force delete", "강제 삭제"),
@@ -241,7 +245,7 @@ pub fn delete_remote_branch(
                 .label(tr_format!(
                     "ローカルブランチ「{local}」も削除する",
                     "Also delete the local branch “{local}”",
-                    "로컬 브랜치 “{local}”도 삭제"
+                    "로컬 브랜치 ‘{local}’도 삭제"
                 ))
                 .checked(delete_local.get())
                 .on_click(move |checked, window, _| {
@@ -257,7 +261,7 @@ pub fn delete_remote_branch(
             .title(tr_format!(
                 "リモートのブランチ「{branch}」を削除しますか？",
                 "Delete the remote branch “{branch}”?",
-                "원격 브랜치 “{branch}”을(를) 삭제하시겠습니까?"
+                "원격 브랜치 ‘{branch}’을(를) 삭제하시겠습니까?"
             ))
             .description(tr!(
                 "ほかの人もこのブランチを使えなくなります。",
