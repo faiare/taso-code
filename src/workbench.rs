@@ -12,6 +12,7 @@ mod dock_sizes;
 mod double_shift;
 mod find_in_files;
 mod formatting;
+mod indexes;
 mod layout;
 mod navigation;
 mod refactoring;
@@ -105,6 +106,8 @@ pub struct Workbench {
     /// 開いているどこでも検索か、最近のファイル。
     search: Option<OpenSearch>,
     double_shift: DoubleShift,
+    /// 残っている索引を調べて、消してよいかを確かめるまでの処理。
+    index_search: Option<Task<()>>,
     /// プロジェクトのディレクトリの見張り。
     _watcher: Entity<FileWatcher>,
     _subscriptions: [Subscription; 14],
@@ -221,6 +224,7 @@ impl Workbench {
             language_servers: None,
             search: None,
             double_shift: DoubleShift::default(),
+            index_search: None,
             _watcher: watcher,
             _subscriptions: [
                 activation,
@@ -1426,6 +1430,8 @@ impl Render for Workbench {
                 }
             }))
             .on_action(cx.listener(Self::revoke_trust))
+            .on_action(cx.listener(Self::clear_project_indexes))
+            .on_action(cx.listener(Self::clear_all_indexes))
             .on_action(cx.listener(Self::toggle_terminal))
             .on_action(cx.listener(Self::select_open_file))
             .on_action(cx.listener(Self::toggle_project))
