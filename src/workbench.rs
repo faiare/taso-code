@@ -38,7 +38,7 @@ use gpui_kit::{
 use std::path::{Path, PathBuf};
 
 use crate::download_dialog;
-use crate::editor_tabs::{CloseTab, EditorTabs, EditorTabsEvent, GoBack, GoForward};
+use crate::editor_tabs::{CloseTab, EditorTabs, EditorTabsEvent, FindUsages, GoBack, GoForward};
 use crate::file_tree::{FileTree, FileTreeEvent};
 use crate::file_watcher::{FileChanges, FileWatcher};
 use crate::git::{Head, Repository, UnmergedBranch};
@@ -55,6 +55,7 @@ use crate::terminal::Program;
 use crate::terminal_tabs::{TerminalTabs, TerminalTabsEvent};
 use crate::trust::TrustStore;
 use crate::unsaved_dialog;
+use crate::usages::{self, OpenUsage, Usages};
 use crate::windows::{
     CloseProject, CloseWindow, RecentFiles, RevokeTrust, SearchEverywhere, SelectOpenFile,
     ToggleGit, ToggleProject, ToggleTerminal,
@@ -91,6 +92,7 @@ pub struct Workbench {
     status_bar: Entity<StatusBar>,
     notifications: Entity<Notifications>,
     problems: Entity<Problems>,
+    usages: Entity<Usages>,
     git: GitIntegration,
     /// 信頼したプロジェクトでだけ持つ。
     language_servers: Option<LanguageIntegration>,
@@ -99,7 +101,7 @@ pub struct Workbench {
     double_shift: DoubleShift,
     /// プロジェクトのディレクトリの見張り。
     _watcher: Entity<FileWatcher>,
-    _subscriptions: [Subscription; 12],
+    _subscriptions: [Subscription; 13],
 }
 
 struct LanguageIntegration {
@@ -181,6 +183,8 @@ impl Workbench {
         let notifications_changed = cx.observe(&notifications, |_, _, cx| cx.notify());
         let problems = cx.new(|cx| Problems::new(root.clone(), &editor, cx));
         let open_problem = cx.subscribe_in(&problems, window, Self::open_problem);
+        let usages = cx.new(|_| Usages::new(root.clone(), editor.clone()));
+        let open_usage = cx.subscribe_in(&usages, window, Self::open_usage);
         let notices = (
             Self::show_notices(&file_tree, window, cx),
             Self::show_notices(&editor, window, cx),
@@ -205,6 +209,7 @@ impl Workbench {
             status_bar,
             notifications,
             problems,
+            usages,
             git: if trusted {
                 GitIntegration::Discovering
             } else {
@@ -227,6 +232,7 @@ impl Workbench {
                 notices.2,
                 keystrokes,
                 open_problem,
+                open_usage,
             ],
         }
     }
@@ -606,6 +612,32 @@ impl Workbench {
         self.jump_to(&event.path, event.position, event.encoding, window, cx);
     }
 
+    fn open_usage(
+        &mut self,
+        _: &Entity<Usages>,
+        event: &OpenUsage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.jump_to(&event.path, event.position, event.encoding, window, cx);
+    }
+
+    /// ⌥F7。前面のエディタのカーソルの位置にある名前の使用箇所を、ツールウィンドウに一覧で出す。
+    fn find_usages(&mut self, _: &FindUsages, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor.read(cx).active_editor().cloned() else {
+            return;
+        };
+        if !self.layout.is_open(ToolWindow::Usages) {
+            self.toggle_tool(ToolWindow::Usages, window, cx);
+        }
+        // 制限モードで使えないことは、開いたツールウィンドウが知らせる。
+        if let Some(language) = &self.language_servers {
+            self.usages.update(cx, |usages, cx| {
+                usages.search(&language.servers, &editor, cx);
+            });
+        }
+    }
+
     /// `path` の、`encoding` で数えた `position` へ移動する。いまの場所には「戻る」で戻れる。
     fn jump_to(
         &mut self,
@@ -644,6 +676,7 @@ impl Workbench {
             self.problems.update(cx, |problems, cx| {
                 problems.set_language_servers(None, cx);
             });
+            self.usages.update(cx, Usages::clear);
         }
         cx.notify();
     }
@@ -1089,9 +1122,13 @@ impl Workbench {
             ToolWindow::Problems if !self.trusted => problems::message(
                 "制限モードでは言語サーバーが動かないので、問題を調べられません",
                 cx,
-            )
-            .into_any_element(),
+            ),
             ToolWindow::Problems => unless_changed(&self.problems),
+            ToolWindow::Usages if !self.trusted => usages::message(
+                "制限モードでは言語サーバーが動かないので、使用箇所を調べられません",
+                cx,
+            ),
+            ToolWindow::Usages => unless_changed(&self.usages),
         }
     }
 
@@ -1345,6 +1382,7 @@ impl Render for Workbench {
             .capture_any_mouse_down(cx.listener(|this, _, _, _| this.double_shift.interrupt()))
             .on_action(cx.listener(Self::rename_symbol))
             .on_action(cx.listener(Self::go_to_line))
+            .on_action(cx.listener(Self::find_usages))
             .on_action(cx.listener(Self::reformat_code))
             .on_action(cx.listener(|this, _: &GoBack, window, cx| this.go_back(window, cx)))
             .on_action(cx.listener(|this, _: &GoForward, window, cx| {
@@ -1529,7 +1567,7 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 layout.tools(DockSide::Bottom).collect::<Vec<_>>(),
-                [ToolWindow::Git, ToolWindow::Terminal]
+                [ToolWindow::Git, ToolWindow::Terminal, ToolWindow::Usages]
             );
         });
     }

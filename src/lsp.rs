@@ -22,6 +22,9 @@ mod providers;
 mod refactoring;
 #[cfg(test)]
 mod refactoring_tests;
+mod references;
+#[cfg(test)]
+mod references_tests;
 mod rust_files;
 mod servers;
 mod snippet;
@@ -79,6 +82,7 @@ pub use problems::{DiagnosticsChanged, Problem};
 use problems::{EDITOR_ENCODING, Unopened};
 use providers::DocumentProvider;
 pub use refactoring::Symbol;
+pub use references::Reference;
 use rust_files::RustFiles;
 use servers::Located;
 pub use servers::ServerKind;
@@ -199,6 +203,8 @@ struct Running {
     formats: bool,
     /// シンボルを名前で探せる（`workspace/symbol`）。
     finds_symbols: bool,
+    /// 使用箇所を探せる（`textDocument/references`）。
+    finds_references: bool,
     /// ファイルの変更の渡し先（`report_rust_files`）。rust-analyzer だけ。
     rust_changes: Option<async_mpsc::UnboundedSender<FileChanges>>,
     _messages: Task<()>,
@@ -1483,6 +1489,10 @@ fn running(
             .workspace_symbol_provider
             .as_ref()
             .is_some_and(|provider| !matches!(provider, OneOf::Left(false))),
+        finds_references: capabilities
+            .references_provider
+            .as_ref()
+            .is_some_and(|provider| !matches!(provider, OneOf::Left(false))),
         rust_changes: None,
         _messages: receive,
     }
@@ -1650,7 +1660,7 @@ pub(crate) mod tests {
     const CONFIG_ENV: &str = "TASO_FAKE_LSP_CONFIG";
 
     /// 偽のサーバーがログに残すメソッド。
-    const RECORDED: [&str; 17] = [
+    const RECORDED: [&str; 18] = [
         "initialize",
         "textDocument/didOpen",
         "textDocument/didChange",
@@ -1660,6 +1670,7 @@ pub(crate) mod tests {
         "textDocument/hover",
         "textDocument/definition",
         "textDocument/diagnostic",
+        "textDocument/references",
         "textDocument/rename",
         "textDocument/formatting",
         "workspace/willRenameFiles",

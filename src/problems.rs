@@ -8,22 +8,18 @@ use gpui_kit::component::list::ListItem;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
-};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, Context, ElementId, Entity, EventEmitter, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, Role, ScrollStrategy, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
-    UniformListScrollHandle, Window, div, px, uniform_list,
+    StatefulInteractiveElement as _, Styled as _, Subscription, UniformListScrollHandle, Window,
+    div, px, uniform_list,
 };
 use lsp_types::{DiagnosticSeverity, Position};
 
 use crate::editor_tabs::EditorTabs;
+use crate::grouped_rows::{self, ROW_HEIGHT, file_row};
 use crate::lsp::{DiagnosticsChanged, Encoding, LanguageServers, Problem};
-
-/// 1 行の高さ。
-const ROW_HEIGHT: f32 = 24.;
 
 /// 選んだ問題の位置へ移動する。
 pub struct OpenProblem {
@@ -176,48 +172,10 @@ impl Problems {
         range
             .filter_map(|ix| Some((ix, rows.get(ix)?)))
             .map(|(ix, row)| match row {
-                Row::File { path, count } => self.render_file(ix, path, *count, cx),
+                Row::File { path, count } => file_row(row_id(ix), &self.root, path, *count, cx),
                 Row::Problem { path, problem } => Self::render_problem(ix, path, problem, cx),
             })
             .collect()
-    }
-
-    fn render_file(&self, ix: usize, path: &Path, count: usize, cx: &App) -> AnyElement {
-        let shown = path.strip_prefix(&self.root).unwrap_or(path);
-        let name = shown
-            .file_name()
-            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-        let dir = shown
-            .parent()
-            .map_or_else(String::new, |dir| dir.display().to_string());
-        let muted = cx.theme().muted_foreground;
-        h_flex()
-            .id(row_id(ix))
-            .role(Role::ListItem)
-            .test_support()
-            .aria_label(format!("{}、{count} 件", shown.display()))
-            .h(px(ROW_HEIGHT))
-            .w_full()
-            .px_2()
-            .gap_2()
-            .text_sm()
-            .child(div().flex_none().font_semibold().child(name))
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_xs()
-                    .text_color(muted)
-                    .child(dir),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .text_xs()
-                    .text_color(muted)
-                    .child(format!("{count} 件")),
-            )
-            .into_any_element()
     }
 
     fn render_problem(
@@ -281,18 +239,8 @@ impl Problems {
 }
 
 /// 一覧の代わりに出す文。
-pub fn message(text: &'static str, cx: &App) -> impl IntoElement {
-    v_flex()
-        .id("problems-message")
-        .role(Role::Status)
-        .test_support()
-        .aria_label(text)
-        .size_full()
-        .items_center()
-        .justify_center()
-        .text_sm()
-        .text_color(cx.theme().muted_foreground)
-        .child(text)
+pub fn message(text: &'static str, cx: &App) -> AnyElement {
+    grouped_rows::message("problems-message", text, cx)
 }
 
 fn row_id(ix: usize) -> ElementId {
@@ -319,7 +267,7 @@ impl Render for Problems {
         }
         let count = self.rows.as_ref().map_or(0, Vec::len);
         let list = if count == 0 {
-            message(self.empty_message(), cx).into_any_element()
+            message(self.empty_message(), cx)
         } else {
             div()
                 .id("problems-list")
