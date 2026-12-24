@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use super::{GitError, git_command};
+use super::{GitError, PathFilter, git_command};
 use crate::child_process::ProcessGroup;
 use crate::exclusions::ExcludedDirs;
 
@@ -64,6 +64,8 @@ pub struct GrepQuery {
     pub whole_word: bool,
     /// `text` を正規表現（Perl と互換の方言）として読む。
     pub regex: bool,
+    /// 対象にするファイル。
+    pub paths: PathFilter,
 }
 
 /// 見つかった 1 行。
@@ -189,12 +191,8 @@ fn arguments(root: &Path, query: &GrepQuery, excluded: &ExcludedDirs) -> Vec<OsS
     if query.whole_word {
         args.push("--word-regexp".into());
     }
-    args.extend([
-        "-e".into(),
-        query.text.as_str().into(),
-        "--".into(),
-        ".".into(),
-    ]);
+    args.extend(["-e".into(), query.text.as_str().into(), "--".into()]);
+    args.extend(query.paths.pathspecs().into_iter().map(OsString::from));
     args.extend(exclude_pathspecs(root, excluded, MAX_EXCLUDE_ARGS));
     args
 }
@@ -489,7 +487,7 @@ mod tests {
     use std::process::Command;
 
     use super::{
-        ExcludedDirs, GrepCancel, GrepError, GrepLine, GrepQuery, GrepResult, MAX_LINE,
+        ExcludedDirs, GrepCancel, GrepError, GrepLine, GrepQuery, GrepResult, MAX_LINE, PathFilter,
         exclude_pathspecs, grep, read_result, run,
     };
     use crate::child_process::tests::{wait_for_pids, wait_until_gone};
@@ -616,6 +614,93 @@ mod tests {
         if !rustix::process::geteuid().is_root() {
             assert!(warnings(&ExcludedDirs::default()).contains("deep/target"));
         }
+    }
+
+    /// `needle` を、`filter` に合うファイルから探す。
+    fn filtered(filter: &str) -> GrepQuery {
+        GrepQuery {
+            paths: PathFilter::parse(filter).unwrap(),
+            ..query("needle")
+        }
+    }
+
+    #[test]
+    fn only_files_that_match_the_filter_are_searched() {
+        let odd = " a*b, !c?{d [x]";
+        let odd_file = format!("{odd}/a.rs");
+        let names = [
+            "a.rs",
+            "a.test.ts",
+            "other/src/b.ts",
+            "src/B.RS",
+            "src/deep/c.ts",
+            "src/deep/c.test.ts",
+            "src2/a.txt",
+            "target/a.rs",
+            " aXb, !c?{d [x]/a.rs",
+            // 分けた形の「ガ」。
+            "\u{30ab}\u{3099}/a.txt",
+            &odd_file,
+        ];
+        let dir = project(&names.map(|name| (name, &b"needle"[..])));
+        let root = dir.path();
+        let excluded = ExcludedDirs::of([root.join("target")]);
+        let found = |filter: &str| {
+            let query = filtered(filter);
+            let cancel = GrepCancel::default();
+            files(root, &grep(root, &query, &excluded, 100, &cancel).unwrap())
+        };
+        assert_eq!(found("").len(), names.len() - 1);
+        assert_eq!(found("b.*"), ["other/src/b.ts", "src/B.RS"]);
+        assert_eq!(
+            found("*.ts, !*.test.ts"),
+            ["other/src/b.ts", "src/deep/c.ts"]
+        );
+        assert_eq!(
+            found("SRC/"),
+            ["src/B.RS", "src/deep/c.test.ts", "src/deep/c.ts"]
+        );
+        assert_eq!(found("src/deep"), ["src/deep/c.test.ts", "src/deep/c.ts"]);
+        assert_eq!(found("src/*"), ["src/B.RS"]);
+        assert_eq!(found("src/**/*.ts, !src/**/*.test.ts"), ["src/deep/c.ts"]);
+        assert_eq!(found("\u{30ac}/"), ["\u{30ab}\u{3099}/a.txt"]);
+        // 除外したディレクトリは、名指ししても探さない。
+        assert_eq!(found("target/, src2/"), ["src2/a.txt"]);
+        assert_eq!(found("target/**/*.rs"), [""; 0]);
+        // 特別な記法は効かない。
+        assert_eq!(found(":(top)a.rs, :!src/, :/"), [""; 0]);
+        // ツリーで選んだディレクトリは、名前に記号があってもそこだけを探す。
+        assert_eq!(found(&PathFilter::text_for_dir(Path::new(odd))), [odd_file]);
+    }
+
+    #[test]
+    fn git_does_not_go_into_directories_outside_the_filter() {
+        use std::os::unix::fs::PermissionsExt as _;
+        // root で動かすと何でも開けるので、確かめられない。
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let dir = project(&[
+            ("src/a.rs", b"needle"),
+            ("*[x]/a.rs", b"needle"),
+            ("closed/a.rs", b"needle"),
+        ]);
+        let closed = dir.path().join("closed");
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+        // 降りていれば、開けないディレクトリを標準エラーで知らせてくる。
+        let warned = ["*.rs", "src/", "SRC/**/*.rs", r"\*[x]/", "!closed/"].map(|filter| {
+            let output = super::git_command(dir.path())
+                .args(super::arguments(
+                    dir.path(),
+                    &filtered(filter),
+                    &ExcludedDirs::default(),
+                ))
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&output.stderr).contains("closed")
+        });
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(warned, [true, false, false, false, false]);
     }
 
     #[test]

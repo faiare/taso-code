@@ -4,9 +4,9 @@ use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::{Action, App, Context, Entity, Window};
 
 use super::actions::{
-    CollapseAll, Copy, CopyPath, CopyRelativePath, Cut, Duplicate, Exclude, Include, MoveToTrash,
-    NewDirectory, NewFile, OpenInTerminal, OpenWithSystem, Paste, Reload, Rename,
-    RevealInFileManager, Undo, can_paste,
+    CollapseAll, Copy, CopyPath, CopyRelativePath, Cut, Duplicate, Exclude, FindInDirectory,
+    Include, MoveToTrash, NewDirectory, NewFile, OpenInTerminal, OpenWithSystem, Paste, Reload,
+    Rename, RevealInFileManager, Undo, can_paste,
 };
 use super::{FileTree, FileTreeEvent, ToggleSelected};
 use crate::git::{ChangedFile, HistoryTarget, PathStatus, Stage};
@@ -72,6 +72,7 @@ pub fn build(
     }
     menu = menu.item(item("ターミナルで開く", OpenInTerminal));
     if is_dir {
+        menu = menu.item(item("この中を検索", FindInDirectory));
         menu = exclusion_items(menu, tree, cx).submenu("ツリー", window, cx, |menu, _, _| {
             menu.item(item("すべて折りたたむ", CollapseAll))
                 .item(item("ディスクから読み直す", Reload))
@@ -169,29 +170,28 @@ fn git_submenu(
         return menu;
     }
     let tree = tree.downgrade();
-    menu.separator()
-        .submenu("Git", window, cx, move |menu, _, cx| {
-            let compare_tree = tree.clone();
-            let mut menu = menu;
-            if let Some(target) = history.clone() {
-                let tree = tree.clone();
-                menu = menu.item(PopupMenuItem::new("履歴を表示").on_click(move |_, _, cx| {
-                    let event = FileTreeEvent::ShowHistory(target.clone());
-                    tree.update(cx, |_, cx| cx.emit(event)).ok();
-                }));
-            }
-            git_menus::file_items(
-                menu,
-                &state,
-                &paths,
-                move |comparison, cx| {
-                    compare_tree
-                        .update(cx, |_, cx| cx.emit(FileTreeEvent::Compare(comparison)))
-                        .ok();
-                },
-                cx,
-            )
-        })
+    menu.submenu("Git", window, cx, move |menu, _, cx| {
+        let compare_tree = tree.clone();
+        let mut menu = menu;
+        if let Some(target) = history.clone() {
+            let tree = tree.clone();
+            menu = menu.item(PopupMenuItem::new("履歴を表示").on_click(move |_, _, cx| {
+                let event = FileTreeEvent::ShowHistory(target.clone());
+                tree.update(cx, |_, cx| cx.emit(event)).ok();
+            }));
+        }
+        git_menus::file_items(
+            menu,
+            &state,
+            &paths,
+            move |comparison, cx| {
+                compare_tree
+                    .update(cx, |_, cx| cx.emit(FileTreeEvent::Compare(comparison)))
+                    .ok();
+            },
+            cx,
+        )
+    })
 }
 
 /// `path` の履歴として調べるもの。まだコミットにないものと無視しているものなら `None`。

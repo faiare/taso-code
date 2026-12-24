@@ -1,5 +1,7 @@
 //! ファイルの中身の検索。
 
+use std::path::Path;
+
 use gpui_kit::{App, Context, Entity, Focusable as _, Window};
 use lsp_types::Position;
 
@@ -25,12 +27,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let open = self.layout.is_open(ToolWindow::Search);
-        if !self.trusted {
-            // 使えない理由を見せるだけなので、フォーカスは移さない。
-            if !open {
-                self.toggle_tool(ToolWindow::Search, window, cx);
-            }
+        if !self.show_text_search(window, cx) {
             return;
         }
         // 検索の入力欄にいるときは、打った文を残す。
@@ -45,12 +42,38 @@ impl Workbench {
             .as_ref()
             .and_then(|text| text.lines().next())
             .filter(|line| !line.trim().is_empty());
-        if !open {
-            self.layout.toggle(ToolWindow::Search);
-        }
         self.text_search
             .update(cx, |search, cx| search.open(text, window, cx));
-        cx.notify();
+    }
+
+    /// 検索のツールウィンドウを開いて、`dir` の中だけを探す。
+    pub(super) fn find_in_directory(
+        &mut self,
+        dir: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.show_text_search(window, cx) {
+            self.text_search
+                .update(cx, |search, cx| search.open_in(dir, window, cx));
+        }
+    }
+
+    /// 検索のツールウィンドウを開き、検索できるかを返す。
+    fn show_text_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let open = self.layout.is_open(ToolWindow::Search);
+        if !self.trusted {
+            // 使えない理由を見せるだけなので、フォーカスは移さない。
+            if !open {
+                self.toggle_tool(ToolWindow::Search, window, cx);
+            }
+            return false;
+        }
+        if !open {
+            self.layout.toggle(ToolWindow::Search);
+            cx.notify();
+        }
+        true
     }
 
     pub(super) fn open_match(
