@@ -29,6 +29,7 @@ use crate::editor_tabs::{
     ShrinkSelection, StartNewLine, StartNewLineBefore, ToggleBlockComment, ToggleCase,
     ToggleLineComment, TogglePreview,
 };
+use crate::lsp::LanguageServers;
 use crate::recent_projects::RecentProjectsStore;
 use crate::terminal::Program;
 use crate::unsaved_dialog;
@@ -51,6 +52,12 @@ actions!(
         Quit,
         /// 開いているプロジェクトの信頼を取り消して、制限モードに戻す。プロジェクトのウィンドウが受ける。
         RevokeTrust,
+        /// 開いているプロジェクトの言語サーバーを起動し直して、索引を作り直す。プロジェクトの
+        /// ウィンドウが受ける。
+        ClearProjectIndexes,
+        /// 残っている索引をすべて消し、開いているすべてのプロジェクトの索引を作り直す。
+        /// プロジェクトのウィンドウが受ける。
+        ClearAllIndexes,
         /// ターミナルを開いてフォーカスを移す。フォーカスがターミナルにあれば閉じる。
         /// プロジェクトのウィンドウが受ける。
         ToggleTerminal,
@@ -148,6 +155,12 @@ fn menus() -> [Menu; 6] {
             MenuItem::action("ウィンドウを閉じる", CloseWindow),
             MenuItem::separator(),
             MenuItem::action("このプロジェクトの信頼を取り消す", RevokeTrust),
+            MenuItem::separator(),
+            MenuItem::action(
+                "このプロジェクトの索引を消して作り直す",
+                ClearProjectIndexes,
+            ),
+            MenuItem::action("すべての索引を消す…", ClearAllIndexes),
         ]),
         view_menu(),
         Menu::new("移動").items([
@@ -261,6 +274,15 @@ fn after_close(window: WindowId, cx: &mut App) {
 fn quit(cx: &mut App) {
     registry(cx).start_quitting();
     cx.quit();
+}
+
+/// 開いているすべてのプロジェクトの言語サーバー。制限モードのプロジェクトにはない。
+pub fn language_servers(cx: &App) -> Vec<Entity<LanguageServers>> {
+    cx.global::<Windows>()
+        .workbenches
+        .values()
+        .filter_map(|workbench| workbench.upgrade()?.read(cx).servers())
+        .collect()
 }
 
 /// 未保存の変更があるプロジェクトのウィンドウ。

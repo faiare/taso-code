@@ -92,7 +92,7 @@ pub(super) fn wait_first_result(cx: &mut TestAppContext, window: Win, name: &str
 
 /// `name` を含む知らせが出るまで待つ。
 #[track_caller]
-fn wait_notice(cx: &mut TestAppContext, window: Win, text: &str) {
+pub(super) fn wait_notice(cx: &mut TestAppContext, window: Win, text: &str) {
     if !window.tool_open(cx, "notifications") {
         window.toggle_tool(cx, "notifications");
     }

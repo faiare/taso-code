@@ -12,6 +12,7 @@ mod completion_items;
 mod definitions;
 mod download;
 mod formatting;
+mod index_dirs;
 mod laravel;
 mod moved_imports;
 #[cfg(test)]
@@ -22,6 +23,9 @@ mod problems;
 #[cfg(test)]
 mod problems_tests;
 mod providers;
+mod rebuild;
+#[cfg(test)]
+mod rebuild_tests;
 mod refactoring;
 #[cfg(test)]
 mod refactoring_tests;
@@ -82,6 +86,7 @@ use code_actions::{ActionSource, ActionSupport, Offers};
 use combined::CombinedProvider;
 use definitions::DefinitionSource;
 pub use download::{Package, Progress as DownloadProgress};
+pub use index_dirs::{IndexDir, Unremoved, find as find_indexes, remove as remove_indexes};
 pub use position::{Encoding, to_editor as to_editor_position};
 pub use problems::{DiagnosticsChanged, Problem};
 use problems::{EDITOR_ENCODING, Unopened};
@@ -163,6 +168,10 @@ pub struct LanguageServers {
     /// 準備が進むのを待っている、定義の問い合わせ。捨てると知らせになる。
     waiting: Vec<oneshot::Sender<()>>,
     offers: Offers,
+    /// `pause` で止めている数。0 でなければ、サーバーを起動しない。
+    pauses: usize,
+    /// `pause` のたびに増やす。前の世代で始めた起動は、続きをしない。
+    generation: usize,
 }
 
 /// 編集が止まってから、診断を問い合わせるまでの時間。
@@ -365,6 +374,8 @@ impl LanguageServers {
             pulls: HashMap::new(),
             waiting: Vec::new(),
             offers: Offers::default(),
+            pauses: 0,
+            generation: 0,
         }
     }
 
@@ -555,6 +566,11 @@ impl LanguageServers {
             self.servers.insert(*kind, Server::Starting);
         }
         self.accept_definitions(&kinds, cx);
+        // 止めている間は、準備中のままにする。`resume` が起動する。
+        if self.pauses > 0 {
+            return;
+        }
+        let generation = self.generation;
         let root = self.root.clone();
         let search_path = self.search_path.clone();
         let servers_dir = self.servers_dir.clone();
@@ -577,6 +593,9 @@ impl LanguageServers {
                 })
                 .await;
             this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
                 let mut downloads = Vec::new();
                 let mut updates: HashMap<Package, Vec<ServerKind>> = HashMap::new();
                 for (kind, located) in located {
@@ -739,7 +758,9 @@ impl LanguageServers {
                         for (kind, launch) in launches {
                             this.servers.insert(kind, Server::Starting);
                             this.readiness_changed(cx);
-                            this.run(kind, launch, cx);
+                            if this.pauses == 0 {
+                                this.run(kind, launch, cx);
+                            }
                         }
                     }
                     Err(error) => {
@@ -784,6 +805,7 @@ impl LanguageServers {
             }
         };
         self.processes.insert(kind, StopOnDrop(Rc::clone(&server)));
+        let generation = self.generation;
         cx.spawn(async move |this, cx| {
             let initialized = server
                 .request::<Initialize>(&initialize_params(kind, &root, initialization_options))
@@ -792,7 +814,9 @@ impl LanguageServers {
                 Ok(result) => result,
                 Err(error) => {
                     this.update(cx, |this, cx| {
-                        this.unavailable(kind, Some(error.to_string()), cx);
+                        if this.generation == generation {
+                            this.unavailable(kind, Some(error.to_string()), cx);
+                        }
                     })
                     .ok();
                     return;
@@ -813,6 +837,9 @@ impl LanguageServers {
                 }
             });
             this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
                 this.servers.insert(
                     kind,
                     Server::Running(running(kind, server, &result, receive)),
@@ -943,12 +970,7 @@ impl LanguageServers {
             return;
         }
         self.processes.remove(&kind);
-        let Some(file) = self
-            .documents
-            .iter()
-            .find(|document| document.views.iter().any(|view| view.kind == kind))
-            .map(|document| document.path.clone())
-        else {
+        let Some(file) = self.file_shown_to(kind) else {
             // 見せているファイルがなければ、次に開いたときに起動する。
             self.servers.remove(&kind);
             self.disconnect(kind, cx);
@@ -957,6 +979,14 @@ impl LanguageServers {
         };
         self.disconnect(kind, cx);
         self.start(vec![kind], file, cx);
+    }
+
+    /// `kind` のサーバーに見せるファイルの 1 つ。
+    fn file_shown_to(&self, kind: ServerKind) -> Option<PathBuf> {
+        self.documents
+            .iter()
+            .find(|document| document.views.iter().any(|view| view.kind == kind))
+            .map(|document| document.path.clone())
     }
 
     /// `kind` のサーバーの診断と補完などを、エディタから外す。ほかのサーバーの機能は残す。

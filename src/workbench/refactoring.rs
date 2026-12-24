@@ -244,7 +244,7 @@ impl Workbench {
         }
     }
 
-    pub(super) fn servers(&self) -> Option<Entity<LanguageServers>> {
+    pub fn servers(&self) -> Option<Entity<LanguageServers>> {
         self.language_servers
             .as_ref()
             .map(|language| language.servers.clone())

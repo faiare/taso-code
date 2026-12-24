@@ -11,6 +11,7 @@ mod completion;
 mod editing;
 mod excluding;
 mod idle;
+mod indexes;
 mod markdown;
 mod projects;
 mod refactoring;
