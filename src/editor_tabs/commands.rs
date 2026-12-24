@@ -175,7 +175,7 @@ impl EditorTabs {
     }
 
     /// 編集操作を受ける、前面のファイル。
-    fn editable_file(&self, window: &Window, cx: &App) -> Option<&OpenFile> {
+    pub(super) fn editable_file(&self, window: &Window, cx: &App) -> Option<&OpenFile> {
         // エディタの中の検索欄で打ったキーは、検索欄に任せる。変換中の文字は、確定するまで触らない。
         self.active_file().filter(|file| {
             file.state.focus_handle(cx).is_focused(window) && !file.state.read(cx).is_composing()
@@ -335,7 +335,7 @@ pub(super) fn apply(
     cx.notify();
 }
 
-fn indent_unit(tab_size: TabSize) -> String {
+pub(super) fn indent_unit(tab_size: TabSize) -> String {
     if tab_size.hard_tabs {
         "\t".to_owned()
     } else {

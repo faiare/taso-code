@@ -9,6 +9,7 @@ paths:
 # キーマップ
 
 - 割り当ては、組（`KeymapScheme`）と `settings.json` の `keys`（操作の `id` ごとのキー）から `src/keymap.rs` が作る。設定が変わると `clear_key_bindings` で全部を消し、起動時に写しておいた部品の割り当てから作り直す。そのため `keymap::init` は、`gpui_kit::init` の後、ほかの割り当てより先に呼ぶ。
+- vim の組（`KeymapScheme::Vim`）は、`JetBrains` と同じ割り当てに、エディタの中のモードを足したもの。モードのキーは割り当てにせず、`vim.md` のとおりに受ける。
 - 操作は `keymap/operations.rs` の表に足す（JetBrains と VS Code の両方のキーを書く）。`id` は保存に使うので変えない。
   - VS Code のキーは公式の資料で確かめる。公式にキーのない操作は、VS Code の組の中で重ならなければ JetBrains のキーを残し、重なるなら空にする。
   - 部品のアクションを操作にすると、部品が入れたそのアクションの割り当ては外れる（外さないと、利用者が外せない）。残すキーは表に書く。

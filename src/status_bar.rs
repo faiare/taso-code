@@ -25,6 +25,8 @@ pub const SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
 
 pub struct StatusBar {
     editor: Option<ObservedEditor>,
+    /// vim の組での、エディタのモード。
+    vim: Option<SharedString>,
     language_servers: Option<ObservedServers>,
     usage: Usage,
     /// ウィンドウが前面にある間だけ動かす、使用量の計測。
@@ -47,12 +49,18 @@ struct ObservedServers {
 impl StatusBar {
     pub fn new(tabs: &Entity<EditorTabs>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let front_tab = cx.observe(tabs, |this, tabs, cx| {
+            let vim = tabs.read(cx).vim_label(cx);
+            if this.vim != vim {
+                this.vim = vim;
+                cx.notify();
+            }
             let state = tabs.read(cx).active_editor().cloned();
             this.follow(state, cx);
         });
         let activation = cx.observe_window_activation(window, Self::sample_while_active);
         let mut this = Self {
             editor: None,
+            vim: None,
             language_servers: None,
             usage: Usage::default(),
             sampling: None,
@@ -135,6 +143,9 @@ impl Render for StatusBar {
                 .build(window, cx)
             }),
         );
+        if let Some(vim) = &self.vim {
+            bar = bar.left(item("vim-mode", vim.clone()));
+        }
         if let Some(language) = &self.language_servers {
             let servers = language.servers.read(cx);
             for (ix, download) in servers.downloads().iter().enumerate() {

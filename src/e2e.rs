@@ -23,6 +23,7 @@ mod settings;
 mod shortcuts;
 mod tools;
 mod unsaved;
+mod vim;
 
 use std::fmt::Write as _;
 use std::fs;

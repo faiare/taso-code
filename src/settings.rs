@@ -87,16 +87,19 @@ pub enum KeymapScheme {
     #[default]
     JetBrains,
     VsCode,
+    /// エディタの中は vim のモードで動かし、ほかのキーは `JetBrains` と同じにする。
+    Vim,
 }
 
 impl KeymapScheme {
-    pub const ALL: [Self; 2] = [Self::JetBrains, Self::VsCode];
+    pub const ALL: [Self; 3] = [Self::JetBrains, Self::VsCode, Self::Vim];
 
     /// ファイルでの値。
     fn key(self) -> &'static str {
         match self {
             Self::JetBrains => "jetbrains",
             Self::VsCode => "vscode",
+            Self::Vim => "vim",
         }
     }
 }

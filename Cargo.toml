@@ -43,6 +43,8 @@ similar = "2"
 # OS の言語。
 sys-locale = "0.3"
 sha2 = { version = "0.11", default-features = false }
+# vim のカーソルを、見た目の 1 文字ずつ動かす。
+unicode-segmentation = "1"
 # ターミナルの PTY と、使った CPU 時間の読み取り（すでに入っているクレートに、フィーチャーを足すだけ）。
 rustix = { version = "1", features = ["pty", "termios", "process", "stdio", "time"] }
 
