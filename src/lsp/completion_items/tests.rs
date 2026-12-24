@@ -3,9 +3,9 @@
 use std::ops::Range as ByteRange;
 
 use gpui_kit::component::input::Rope;
-use lsp_types::{CompletionItem, CompletionTextEdit, Position, Range, TextEdit};
+use lsp_types::{CompletionItem, CompletionTextEdit, InsertTextFormat, Position, Range, TextEdit};
 
-use super::{arrange, highlight, in_server_order, with_edit};
+use super::{arrange, highlight, in_server_order, with_edit, without_snippet};
 
 fn item(label: &str) -> CompletionItem {
     CompletionItem {
@@ -261,4 +261,125 @@ fn the_painted_ranges_are_byte_ranges_of_the_label() {
 fn nothing_is_painted_when_the_label_does_not_match() {
     assert_eq!(highlighted("xyz", "foo"), ranges([]));
     assert_eq!(highlighted("", "foo"), ranges([]));
+}
+
+// ---- スニペット ----
+
+/// 1 行目の `from` 列目から `to` 列目までを `snippet` にする候補。
+fn snippet_item(from: u32, to: u32, snippet: &str) -> CompletionItem {
+    CompletionItem {
+        insert_text_format: Some(InsertTextFormat::SNIPPET),
+        text_edit: Some(edit(0, from, to, snippet)),
+        ..item("snippet")
+    }
+}
+
+/// 1 行目の `column` 列目への挿入。
+fn insertion(column: u32, new_text: &str) -> TextEdit {
+    let at = Position::new(0, column);
+    TextEdit::new(Range::new(at, at), new_text.into())
+}
+
+#[test]
+fn an_item_that_is_not_a_snippet_is_left_as_it_is() {
+    for format in [None, Some(InsertTextFormat::PLAIN_TEXT)] {
+        let given = CompletionItem {
+            insert_text_format: format,
+            ..snippet_item(0, 0, "a($0)")
+        };
+        assert_eq!(without_snippet(given.clone(), &Rope::from("")), given);
+    }
+}
+
+#[test]
+fn the_text_after_the_cursor_is_inserted_at_the_end_of_the_replaced_range() {
+    let text = Rope::from("align-it");
+    let given = without_snippet(snippet_item(0, 8, "align-items: $0;"), &text);
+    assert_eq!(given.text_edit, Some(edit(0, 0, 8, "align-items: ")));
+    assert_eq!(given.additional_text_edits, Some(vec![insertion(8, ";")]));
+    assert_eq!(given.insert_text_format, None);
+}
+
+#[test]
+fn nothing_is_added_when_nothing_follows_the_cursor() {
+    let text = Rope::from("co");
+    let given = without_snippet(snippet_item(0, 2, "color: $0"), &text);
+    assert_eq!(given.text_edit, Some(edit(0, 0, 2, "color: ")));
+    assert_eq!(given.additional_text_edits, None);
+    assert_eq!(given.insert_text_format, None);
+}
+
+#[test]
+fn the_additional_edits_of_the_server_are_kept() {
+    let text = Rope::from("x va");
+    let given = without_snippet(
+        CompletionItem {
+            additional_text_edits: Some(vec![insertion(0, "import;")]),
+            ..snippet_item(2, 4, "var($1)")
+        },
+        &text,
+    );
+    assert_eq!(
+        given.additional_text_edits,
+        Some(vec![insertion(0, "import;"), insertion(4, ")")])
+    );
+}
+
+#[test]
+fn the_previous_character_is_replaced_too_when_the_range_is_empty() {
+    let text = Rope::from("a { color: ");
+    let given = without_snippet(snippet_item(11, 11, "var($1)"), &text);
+    assert_eq!(given.text_edit, Some(edit(0, 10, 11, " var(")));
+    assert_eq!(given.additional_text_edits, Some(vec![insertion(11, ")")]));
+}
+
+#[test]
+fn a_multibyte_previous_character_is_replaced_as_one_character() {
+    let text = Rope::from("あ値");
+    let given = without_snippet(snippet_item(2, 2, "var($1)"), &text);
+    assert_eq!(given.text_edit, Some(edit(0, 1, 2, "値var(")));
+    assert_eq!(given.additional_text_edits, Some(vec![insertion(2, ")")]));
+}
+
+#[test]
+fn the_line_break_is_the_previous_character_at_the_start_of_a_line() {
+    let text = Rope::from("a\n");
+    let at = Position::new(1, 0);
+    let given = without_snippet(
+        CompletionItem {
+            text_edit: Some(CompletionTextEdit::Edit(TextEdit::new(
+                Range::new(at, at),
+                "var($1)".into(),
+            ))),
+            ..snippet_item(0, 0, "")
+        },
+        &text,
+    );
+    assert_eq!(
+        given.text_edit,
+        Some(CompletionTextEdit::Edit(TextEdit::new(
+            Range::new(Position::new(0, 1), at),
+            "\nvar(".into(),
+        )))
+    );
+    assert_eq!(
+        given.additional_text_edits,
+        Some(vec![TextEdit::new(Range::new(at, at), ")".into())])
+    );
+}
+
+#[test]
+fn an_empty_range_is_not_widened_when_nothing_follows_the_cursor() {
+    let text = Rope::from("a { color: ");
+    let given = without_snippet(snippet_item(11, 11, "${1:red}"), &text);
+    assert_eq!(given.text_edit, Some(edit(0, 11, 11, "red")));
+    assert_eq!(given.additional_text_edits, None);
+}
+
+#[test]
+fn the_whole_text_is_inserted_at_the_start_of_the_file() {
+    let given = without_snippet(snippet_item(0, 0, "var($1)"), &Rope::from(""));
+    assert_eq!(given.text_edit, Some(edit(0, 0, 0, "var()")));
+    assert_eq!(given.additional_text_edits, None);
+    assert_eq!(given.insert_text_format, None);
 }

@@ -10,7 +10,7 @@ use gpui_kit::component::input::AnyInputState;
 use lsp_types::CompletionTextEdit;
 use serde_json::{Value, json};
 
-use super::{Dir, Win, open_file, open_trusted, start, wait_for};
+use super::{Dir, Win, open_file, open_trusted, secondary, start, wait_for};
 use crate::lsp::tests::{FakePhpServer, logged};
 use crate::workbench::tests::language_servers;
 
@@ -30,13 +30,18 @@ fn candidates(labels: &[&str]) -> Value {
 
 /// `labels` を答える偽のサーバーを使うプロジェクトで、`index.php` の 2 行目にカーソルを置く。
 fn php_editor(cx: &mut TestAppContext, labels: &[&str]) -> (Dir, Dir, FakePhpServer, Win) {
+    php_editor_answering(cx, &candidates(labels))
+}
+
+/// [`php_editor`] の、補完の要求への答えをそのまま渡す版。
+fn php_editor_answering(cx: &mut TestAppContext, answer: &Value) -> (Dir, Dir, FakePhpServer, Win) {
     let php = FakePhpServer::new(&json!({
         "capabilities": {
             "positionEncoding": "utf-16",
             "textDocumentSync": 2,
             "completionProvider": {"triggerCharacters": [">", "$"]}
         },
-        "results": {REQUEST: candidates(labels)}
+        "results": {REQUEST: answer}
     }));
     let project = Dir::with_files(&[("index.php", SOURCE)]);
     let data = Dir::empty();
@@ -248,4 +253,54 @@ fn a_number_being_typed_is_not_completed(cx: &mut TestAppContext) {
         }),
         "{requests:?}"
     );
+}
+
+/// スニペットを求めていないのに返す、置き換える範囲のない候補。
+fn snippet_candidate(label: &str, snippet: &str) -> Value {
+    json!([{"label": label, "insertText": snippet, "insertTextFormat": 2}])
+}
+
+#[gpui_kit::test]
+fn a_snippet_is_inserted_as_plain_text_with_the_cursor_at_its_first_stop(cx: &mut TestAppContext) {
+    let answer = snippet_candidate("var", "var(${1:--a}, $2);$0");
+    let (_project, _data, _php, window) = php_editor_answering(cx, &answer);
+
+    type_chars(cx, window, "va");
+    wait_menu(cx, window, &["var"]);
+    window.press(cx, "tab");
+
+    window.wait_editor(cx, "<?php\nvar(--a, );");
+    wait_menu_closed(cx, window);
+    window.input(cx, "x");
+    window.wait_editor(cx, "<?php\nvar(--ax, );");
+}
+
+#[gpui_kit::test]
+fn a_snippet_that_replaces_nothing_keeps_the_cursor_at_its_stop(cx: &mut TestAppContext) {
+    let answer = snippet_candidate("name", "name($0);");
+    let (_project, _data, _php, window) = php_editor_answering(cx, &answer);
+
+    type_chars(cx, window, "->");
+    wait_menu(cx, window, &["name"]);
+    window.press(cx, "tab");
+
+    window.wait_editor(cx, "<?php\n->name();");
+    wait_menu_closed(cx, window);
+    window.input(cx, "x");
+    window.wait_editor(cx, "<?php\n->name(x);");
+}
+
+#[gpui_kit::test]
+fn one_undo_reverts_the_whole_accepted_snippet(cx: &mut TestAppContext) {
+    let answer = snippet_candidate("name", "name($0);");
+    let (_project, _data, _php, window) = php_editor_answering(cx, &answer);
+
+    type_chars(cx, window, "->");
+    wait_menu(cx, window, &["name"]);
+    window.press(cx, "tab");
+    window.wait_editor(cx, "<?php\n->name();");
+    wait_menu_closed(cx, window);
+    window.press(cx, &secondary("z"));
+
+    window.wait_editor(cx, "<?php\n->");
 }

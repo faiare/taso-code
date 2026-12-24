@@ -24,7 +24,7 @@ use lsp_types::{
 };
 
 use super::client::LanguageServer;
-use super::completion_items::{in_server_order, is_word, with_edit, word_before};
+use super::completion_items::{in_server_order, is_word, with_edit, without_snippet, word_before};
 use super::position::{self, Encoding};
 
 /// 1 つのファイルの、サーバーへの問い合わせ。
@@ -153,7 +153,10 @@ impl DocumentProvider {
             };
             Ok(in_server_order(items)
                 .into_iter()
-                .map(|item| with_edit(completion_to_editor(item, &text, encoding), &text, offset))
+                .map(|item| {
+                    let item = completion_to_editor(item, &text, encoding);
+                    without_snippet(with_edit(item, &text, offset), &text)
+                })
                 .collect())
         }
     }
