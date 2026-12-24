@@ -56,6 +56,14 @@ impl std::error::Error for GitError {}
 
 pub type Result<T> = std::result::Result<T, GitError>;
 
+/// マージされていないので、強制しなければ消せないローカルブランチ。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnmergedBranch {
+    pub name: String,
+    /// ほかのブランチとタグのどれからもたどれず、消すと失われるコミットの数。
+    pub lost_commits: usize,
+}
+
 /// ある時点のリポジトリの様子。ブランチ・タグ、ログ、コミットしていない変更をまとめて読む。
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
@@ -450,6 +458,55 @@ impl Repository {
         self.run(operation.args())
     }
 
+    /// ローカルブランチ `name` がマージされていなければ、消すと失われるものを調べる。
+    ///
+    /// `git` の文は利用者の言語で変わるので読まず、`git branch -d` と同じ相手（上流。なければ
+    /// HEAD）と比べる。チェックアウト中のブランチは強制しても消せないので `None`。
+    pub fn unmerged_branch(&self, name: &str) -> Option<UnmergedBranch> {
+        let branch = format!("refs/heads/{name}");
+        let output = self
+            .run([
+                "for-each-ref",
+                "--format=%(worktreepath)%00%(upstream)",
+                &branch,
+            ])
+            .ok()?;
+        let (worktree, upstream) = output.trim_end_matches('\n').split_once('\0')?;
+        if !worktree.is_empty() {
+            return None;
+        }
+        let exists = |rev: &str| {
+            self.run_allowing_failure(["rev-parse", "--verify", "-q", &format!("{rev}^{{commit}}")])
+                .is_some()
+        };
+        let base = [upstream, "HEAD"]
+            .into_iter()
+            .find(|rev| !rev.is_empty() && exists(rev));
+        if let Some(base) = base
+            && self.count_commits(&[&branch, "--not", base])? == 0
+        {
+            return None;
+        }
+        let exclude = format!("--exclude={name}");
+        let lost_commits = self.count_commits(&[
+            &branch,
+            "--not",
+            &exclude,
+            "--branches",
+            "--remotes",
+            "--tags",
+        ])?;
+        Some(UnmergedBranch {
+            name: name.to_owned(),
+            lost_commits,
+        })
+    }
+
+    fn count_commits(&self, revisions: &[&str]) -> Option<usize> {
+        let args = ["rev-list", "--count"].iter().chain(revisions);
+        self.run_allowing_failure(args)?.trim().parse().ok()
+    }
+
     /// `path`（最上位からの相対パス）を無視するよう、最上位の `.gitignore` に書き足す。
     pub fn ignore(&self, path: &str, is_dir: bool) -> Result<()> {
         // `git` はディレクトリへのリンクをファイルとして扱うので、`/` を付けると一致しない。
@@ -647,7 +704,8 @@ mod tests {
     use super::test_repo::{commit, git, init};
     use super::{
         ChangeKind, Commit, Comparison, Head, HistoryTarget, LogScope, MAX_PATCH_BYTES, Operation,
-        PathHistory, RefKind, Reload, Repository, Revisions, Snapshot, repository_name,
+        PathHistory, RefKind, Reload, Repository, Revisions, Snapshot, UnmergedBranch,
+        repository_name,
     };
 
     /// コミットしていない変更のうち、`path` の比較。
@@ -1074,6 +1132,106 @@ mod tests {
         assert!(matches!(snapshot.head(), Head::Branch { name, .. } if name == "main"));
         assert_eq!(snapshot.commits()[0].subject(), "Topic work");
         assert!(snapshot.local_branch("done").is_none());
+    }
+
+    fn unmerged(name: &str, lost_commits: usize) -> UnmergedBranch {
+        UnmergedBranch {
+            name: name.into(),
+            lost_commits,
+        }
+    }
+
+    /// `git branch -d` が断るかと、`unmerged_branch` の答えが合うことを確かめて、答えを返す。
+    fn try_delete(repo: &Repository, name: &str) -> Option<UnmergedBranch> {
+        let found = repo.unmerged_branch(name);
+        let deleted = repo.run_operation(&Operation::DeleteBranch {
+            name: name.into(),
+            force: false,
+        });
+        assert_eq!(deleted.is_err(), found.is_some(), "{name}: {deleted:?}");
+        found
+    }
+
+    #[test]
+    fn unmerged_branch_counts_only_the_commits_nothing_else_reaches() {
+        let dir = init();
+        let path = dir.path();
+        git(path, &["branch", "merged"]);
+        git(path, &["switch", "-q", "-c", "topic"]);
+        commit(path, "a.txt", "One");
+        git(path, &["branch", "kept"]);
+        commit(path, "b.txt", "Two");
+        commit(path, "c.txt", "Three");
+        git(path, &["switch", "-q", "main"]);
+        let repo = Repository::discover(path).unwrap();
+
+        assert_eq!(try_delete(&repo, "merged"), None);
+        assert_eq!(try_delete(&repo, "topic"), Some(unmerged("topic", 2)));
+        git(path, &["tag", "v1", "topic"]);
+        assert_eq!(try_delete(&repo, "topic"), Some(unmerged("topic", 0)));
+        assert_eq!(repo.unmerged_branch("missing"), None);
+    }
+
+    #[test]
+    fn unmerged_branch_compares_with_the_upstream_and_with_head_once_it_is_gone() {
+        let dir = init();
+        let path = dir.path();
+        git(path, &["remote", "add", "origin", "."]);
+        git(path, &["switch", "-q", "-c", "topic"]);
+        commit(path, "a.txt", "One");
+        for name in ["pushed", "gone"] {
+            git(path, &["branch", name]);
+            let remote = format!("refs/remotes/origin/{name}");
+            git(path, &["update-ref", &remote, "topic"]);
+            git(
+                path,
+                &[
+                    "branch",
+                    "-q",
+                    &format!("--set-upstream-to=origin/{name}"),
+                    name,
+                ],
+            );
+        }
+        // HEAD にはあるが、上流にはまだないブランチ。
+        git(path, &["update-ref", "refs/remotes/origin/ahead", "main"]);
+        git(path, &["branch", "-q", "ahead", "topic"]);
+        git(
+            path,
+            &["branch", "-q", "--set-upstream-to=origin/ahead", "ahead"],
+        );
+        let repo = Repository::discover(path).unwrap();
+        assert_eq!(try_delete(&repo, "ahead"), Some(unmerged("ahead", 0)));
+
+        git(path, &["switch", "-q", "main"]);
+        git(path, &["update-ref", "-d", "refs/remotes/origin/gone"]);
+        assert_eq!(try_delete(&repo, "pushed"), None);
+        assert_eq!(try_delete(&repo, "gone"), Some(unmerged("gone", 0)));
+    }
+
+    #[test]
+    fn a_branch_checked_out_in_another_work_tree_is_not_offered_for_forcing() {
+        let dir = init();
+        let other = tempfile::tempdir().unwrap();
+        let other = other.path().join("work");
+        git(
+            dir.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "topic",
+                other.to_str().unwrap(),
+            ],
+        );
+        commit(&other, "a.txt", "One");
+        let repo = Repository::discover(dir.path()).unwrap();
+
+        assert_eq!(repo.unmerged_branch("topic"), None);
+        let snapshot = repo.snapshot(10).unwrap();
+        assert!(snapshot.local_branch("topic").unwrap().checked_out());
+        assert!(snapshot.local_branch("main").unwrap().checked_out());
     }
 
     #[test]

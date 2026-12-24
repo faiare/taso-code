@@ -41,7 +41,8 @@ use crate::download_dialog;
 use crate::editor_tabs::{CloseTab, EditorTabs, EditorTabsEvent, GoBack, GoForward};
 use crate::file_tree::{FileTree, FileTreeEvent};
 use crate::file_watcher::{FileChanges, FileWatcher};
-use crate::git::{Head, Repository};
+use crate::git::{Head, Repository, UnmergedBranch};
+use crate::git_dialogs;
 use crate::git_log::{GitLog, GitLogEvent, LogPaneSizes};
 use crate::git_menus;
 use crate::git_state::GitState;
@@ -117,7 +118,7 @@ enum GitIntegration {
         log: Entity<GitLog>,
         /// `.git` がプロジェクトの外にあるときの見張り。
         _outside_watcher: Option<(Entity<FileWatcher>, Subscription)>,
-        _subscriptions: [Subscription; 3],
+        _subscriptions: [Subscription; 4],
     },
 }
 
@@ -765,6 +766,13 @@ impl Workbench {
             cx.notify();
         });
         let notices = Self::show_notices(&state, window, cx);
+        let unmerged = cx.subscribe_in(
+            &state,
+            window,
+            |_, state, branch: &UnmergedBranch, window, cx| {
+                git_dialogs::force_delete_branch(state.clone(), branch, window, cx);
+            },
+        );
         let log_events = cx.subscribe_in(&log, window, {
             let state = state.clone();
             move |this, _, event: &GitLogEvent, window, cx| match event {
@@ -786,7 +794,7 @@ impl Workbench {
             state,
             log,
             _outside_watcher: outside_watcher,
-            _subscriptions: [redraw, notices, log_events],
+            _subscriptions: [redraw, notices, unmerged, log_events],
         }
     }
 
