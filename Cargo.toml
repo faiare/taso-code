@@ -35,6 +35,9 @@ icu_normalizer = { version = "2", default-features = false, features = ["compile
 # プレビューのリンクの見出しを探す（表示の解析と同じクレート）のと、URL のパスを読むのに使う。
 markdown = "1"
 percent-encoding = "2"
+# 全文検索の置換で、一致した部分（`$1` など）を取り出す。`regex-syntax` は、`git grep` と読み方の違う書き方を見分ける。
+regex = "1"
+regex-syntax = "0.8"
 # 整形の前と後の、行ごとの比較。
 similar = "2"
 sha2 = { version = "0.11", default-features = false }

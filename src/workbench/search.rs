@@ -5,6 +5,7 @@ use gpui_kit::{Action, AppContext as _, Context, Entity, FocusHandle, Subscripti
 use super::{GitIntegration, Workbench};
 use crate::lsp;
 use crate::quick_search::{QuickSearch, QuickSearchEvent, Scope, Sources};
+use crate::windows::RecentFiles;
 
 /// 開いている検索。
 pub(super) struct OpenSearch {
@@ -51,6 +52,15 @@ impl Workbench {
             _events: events,
         });
         cx.notify();
+    }
+
+    pub(super) fn recent_files(
+        &mut self,
+        _: &RecentFiles,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_search(Scope::Recent, window, cx);
     }
 
     /// 検索を閉じて、フォーカスを戻す。開いていなければ `false`。

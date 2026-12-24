@@ -88,6 +88,8 @@ actions!(
         SearchEverywhere,
         /// プロジェクトのファイルの中身を探す。
         FindInFiles,
+        /// プロジェクトのファイルの中身を探して置き換える。
+        ReplaceInFiles,
         /// 最近のファイルを選んで開く。プロジェクトのウィンドウが受ける。
         RecentFiles,
         /// 選んでいる実行の構成を動かす。実行のツールウィンドウにフォーカスがあれば、その前面の
@@ -228,6 +230,7 @@ fn menus() -> [Menu; 8] {
         Menu::new("移動").items([
             MenuItem::action("どこでも検索", SearchEverywhere),
             MenuItem::action("ファイルの中身を検索", FindInFiles),
+            MenuItem::action("ファイルの中身を置換", ReplaceInFiles),
             MenuItem::action("最近のファイル", RecentFiles),
             MenuItem::separator(),
             MenuItem::action("戻る", GoBack),
@@ -320,6 +323,7 @@ fn bind_keys(cx: &mut App) {
             KeyBinding::new("cmd-shift-f", FindInFiles, context),
             // 入力欄の部品も同じキーを（置換に）割り当てているので、その文脈でも優先する。
             KeyBinding::new("cmd-shift-f", FindInFiles, Some("Workbench > Input")),
+            KeyBinding::new("cmd-shift-r", ReplaceInFiles, context),
             // JetBrains ではファイルと操作で画面が分かれるが、ここでは 1 つの検索で探せる。
             KeyBinding::new("cmd-shift-a", SearchEverywhere, context),
             KeyBinding::new("cmd-shift-o", SearchEverywhere, context),

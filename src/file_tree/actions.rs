@@ -16,7 +16,7 @@ use super::rows::{Row, RowKind};
 use super::undo::{Origin, Step};
 use super::{Exclusion, FileTree, FileTreeEvent};
 use crate::file_ops::{
-    self, Done, Failed, FileOperation, describe_paths, display_name, rebase, run_all,
+    self, Done, Failed, FileOperation, describe_paths, display_name, rebase, run_all, run_each,
 };
 use crate::name_dialog::{self, NamePrompt};
 use crate::notifications::Notice;
@@ -218,6 +218,26 @@ impl FileTree {
             this.update(cx, |this, cx| this.reflect(&done, &failed, cx))
                 .ok();
             done
+        })
+    }
+
+    /// [`Self::run_step`] と同じだが、互いに関わりのない操作を行う。1 つが失敗してもほかは戻さず、
+    /// 失敗は通知に出さずに返す。
+    pub fn run_independent_step(
+        operations: Vec<FileOperation>,
+        cx: &mut Context<Self>,
+    ) -> Task<(Done, Failed)> {
+        let writing = shutdown::of(cx).hold();
+        cx.spawn(async move |this, cx| {
+            let (done, failed) = cx
+                .background_spawn(async move {
+                    let _writing = writing;
+                    run_each(operations)
+                })
+                .await;
+            this.update(cx, |this, cx| this.reflect(&done, &Failed::new(), cx))
+                .ok();
+            (done, failed)
         })
     }
 

@@ -7105,6 +7105,8 @@ dependencies = [
  "notify",
  "objc2-foundation 0.3.2",
  "percent-encoding",
+ "regex",
+ "regex-syntax",
  "rustix",
  "serde",
  "serde_json",

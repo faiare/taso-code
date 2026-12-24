@@ -11,8 +11,8 @@ use crate::editor_tabs::{
 };
 use crate::windows::{
     ClearAllIndexes, ClearProjectIndexes, CloseProject, EditRunConfigurations, FindInFiles,
-    InstallCommandLineTool, OpenFiles, OpenProject, OpenSettings, RecentFiles, RunConfigured,
-    SelectOpenFile, StopRunning, ToggleGit, ToggleProject, ToggleTerminal,
+    InstallCommandLineTool, OpenFiles, OpenProject, OpenSettings, RecentFiles, ReplaceInFiles,
+    RunConfigured, SelectOpenFile, StopRunning, ToggleGit, ToggleProject, ToggleTerminal,
 };
 
 /// 操作の名前と、そのアクション。エディタにフォーカスを置いて送る。
@@ -53,6 +53,7 @@ pub fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
         ("実行の構成を編集…", Box::new(EditRunConfigurations)),
         ("プロジェクトのツリー", Box::new(ToggleProject)),
         ("ファイルの中身を検索", Box::new(FindInFiles)),
+        ("ファイルの中身を置換", Box::new(ReplaceInFiles)),
         ("Git", Box::new(ToggleGit)),
         ("ターミナル", Box::new(ToggleTerminal)),
         ("開いているファイルをツリーで表示", Box::new(SelectOpenFile)),
