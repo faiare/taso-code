@@ -169,7 +169,7 @@ impl Workbench {
             }
         });
         let file_tree = cx.new(|cx| FileTree::new(root.clone(), cx));
-        let editor = cx.new(EditorTabs::new);
+        let editor = cx.new(|cx| EditorTabs::new(cx).with_root(root.clone()));
         let open_file = cx.subscribe_in(&file_tree, window, Self::file_tree_event);
         let editor_events = cx.subscribe(&editor, Self::editor_event);
         // 見張るだけならプロジェクトの中身を実行しないので、制限モードでも使う。
@@ -1219,12 +1219,9 @@ impl Workbench {
         if self.layout.is_open(tool) && focus.contains_focused(window, cx) {
             self.layout.toggle(tool);
             // 続けて書けるよう、エディタに戻す。
-            let editor = self.editor.read(cx).active_editor();
+            let editor = self.editor.read(cx).active_focus(cx);
             editor
-                .map_or_else(
-                    || self.focus_handle.clone(),
-                    |editor| editor.focus_handle(cx),
-                )
+                .unwrap_or_else(|| self.focus_handle.clone())
                 .focus(window, cx);
         } else {
             if !self.layout.is_open(tool) {

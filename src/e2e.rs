@@ -10,6 +10,7 @@ mod code_actions;
 mod completion;
 mod editing;
 mod idle;
+mod markdown;
 mod projects;
 mod refactoring;
 mod sessions;

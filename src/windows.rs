@@ -27,7 +27,7 @@ use crate::editor_tabs::{
     CloseTab, CompleteStatement, DeleteLine, DuplicateLine, ExpandSelection, FindUsages, GoBack,
     GoForward, GoToLine, JoinLines, MoveLineDown, MoveLineUp, ReformatCode, RenameSymbol,
     ShrinkSelection, StartNewLine, StartNewLineBefore, ToggleBlockComment, ToggleCase,
-    ToggleLineComment,
+    ToggleLineComment, TogglePreview,
 };
 use crate::recent_projects::RecentProjectsStore;
 use crate::terminal::Program;
@@ -177,12 +177,7 @@ fn menus() -> [Menu; 6] {
             MenuItem::separator(),
             MenuItem::action("このプロジェクトの信頼を取り消す", RevokeTrust),
         ]),
-        Menu::new("表示").items([
-            MenuItem::action("開いているファイルをツリーで表示", SelectOpenFile),
-            MenuItem::action("プロジェクト", ToggleProject),
-            MenuItem::action("Git", ToggleGit),
-            MenuItem::action("ターミナル", ToggleTerminal),
-        ]),
+        view_menu(),
         Menu::new("移動").items([
             MenuItem::action("どこでも検索", SearchEverywhere),
             MenuItem::action("最近のファイル", RecentFiles),
@@ -219,6 +214,20 @@ fn menus() -> [Menu; 6] {
         ]),
         Menu::new("リファクタリング").items([MenuItem::action("名前を変更…", RenameSymbol)]),
     ]
+}
+
+fn view_menu() -> Menu {
+    Menu::new("表示").items([
+        MenuItem::action("開いているファイルをツリーで表示", SelectOpenFile),
+        MenuItem::action(
+            "マークダウンのエディタとプレビューの切り替え",
+            TogglePreview,
+        ),
+        MenuItem::separator(),
+        MenuItem::action("プロジェクト", ToggleProject),
+        MenuItem::action("Git", ToggleGit),
+        MenuItem::action("ターミナル", ToggleTerminal),
+    ])
 }
 
 fn after_close(window: WindowId, cx: &mut App) {
