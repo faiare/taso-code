@@ -19,6 +19,8 @@ mod git_dialogs;
 mod git_log;
 mod git_menus;
 mod git_state;
+mod image_file;
+mod image_view;
 mod languages;
 mod lsp;
 mod name_dialog;
@@ -36,6 +38,7 @@ mod terminal_tabs;
 #[cfg(test)]
 mod test_wait;
 mod trust;
+mod unopenable;
 mod unsaved_dialog;
 mod welcome;
 mod window_state;

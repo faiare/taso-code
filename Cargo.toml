@@ -21,6 +21,8 @@ gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-pre"
 # LSP のメッセージ（JSON-RPC）と型に使う。
 anyhow = "1"
 futures = "0.3"
+# 画像のタブ。画像を展開する前に大きさを確かめる（形式ごとのフィーチャーは gpui が有効にしている）。
+image = { version = "0.25", default-features = false }
 lsp-types = { version = "0.97", features = ["proposed"] }
 # 通知の時刻（利用者のタイムゾーン）。
 jiff = "1"

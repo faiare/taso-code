@@ -42,6 +42,7 @@ use actions::{
 };
 use file_icon::{directory_icon, file_icon};
 use listing::read_listing;
+pub use menu::REVEAL_LABEL;
 use rows::{DirState, Row, RowKind, VisibleRows};
 use status_color::status_color;
 use undo::UndoHistory;
