@@ -266,6 +266,19 @@ impl Settings {
         Self::value(item, cx).is_some()
     }
 
+    /// 設定のファイルを、まだ一度も書いていないか。保存先がなければ、いつも `false`。
+    pub fn is_unwritten(cx: &App) -> bool {
+        cx.try_global::<Self>()
+            .is_some_and(|this| this.file.is_some() && this.known.is_none() && !this.broken)
+    }
+
+    /// 設定のファイルがなければ、既定のまま書く。
+    pub fn write_if_missing(cx: &mut App) {
+        if Self::is_unwritten(cx) {
+            cx.update_global::<Self, _>(|this, cx| this.save(cx));
+        }
+    }
+
     /// 設定のファイルについて、利用者に知らせること。
     pub fn problem(cx: &App) -> Option<SharedString> {
         cx.try_global::<Self>()?.problem.clone()

@@ -1,6 +1,7 @@
 //! ウェルカム画面。プロジェクトを開く・クローンする入口、ファイルだけを開く入口と、最近開いたプロジェクトの一覧を出す。
 
 mod clone;
+pub mod first_run;
 
 use std::path::{Path, PathBuf};
 

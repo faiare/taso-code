@@ -1,5 +1,6 @@
 //! 設定の画面。変えた項目は、その場で効かせて保存する。
 
+pub mod choices;
 mod formatting;
 
 use std::path::{Path, PathBuf};
@@ -19,11 +20,11 @@ use gpui_kit::{
 };
 
 use super::keymap_view::KeymapView;
-use super::{Item, KeymapScheme, MAX_FONT_SIZE, MIN_FONT_SIZE, Settings, ThemeChoice, fonts};
+use super::{Item, MAX_FONT_SIZE, MIN_FONT_SIZE, Settings, fonts};
 use crate::app_data::home_dir;
 use crate::appearance::default_font_family;
 use crate::keymap;
-use crate::localization::{Language, tr, tr_format};
+use crate::localization::{tr, tr_format};
 use crate::lsp::LanguageServers;
 use crate::notifications::Notice;
 use crate::welcome::display_path;
@@ -203,85 +204,17 @@ impl SettingsView {
     }
 
     fn render_display_language(cx: &mut Context<Self>) -> impl IntoElement {
-        let current = Settings::language(cx);
-        let name = |language: Option<Language>| {
-            language.map_or_else(
-                || tr!("システムに合わせる", "Match system", "시스템 설정에 맞춤"),
-                Language::name,
-            )
-        };
-        let shown = name(current);
-        let control = Button::new("language")
-            .outline()
-            .small()
-            .label(shown)
-            .accessibility_label(tr_format!(
-                "言語: {shown}",
-                "Language: {shown}",
-                "언어: {shown}"
-            ))
-            .dropdown_caret(true)
-            .dropdown_menu(move |menu, _, _| {
-                std::iter::once(None)
-                    .chain(Language::ALL.map(Some))
-                    .fold(menu, |menu, language| {
-                        menu.item(
-                            PopupMenuItem::new(name(language))
-                                .checked(language == current)
-                                .on_click(move |_, _, cx| Settings::set_language(language, cx)),
-                        )
-                    })
-            });
+        let control = choices::language(cx);
         Self::row(Item::Language, tr!("言語", "Language", "언어"), control, cx)
     }
 
     fn render_theme(cx: &mut Context<Self>) -> impl IntoElement {
-        let current = Settings::theme(cx);
-        let shown = theme_name(current);
-        let control = Button::new("theme")
-            .outline()
-            .small()
-            .label(shown)
-            .accessibility_label(tr_format!(
-                "テーマ: {shown}",
-                "Theme: {shown}",
-                "테마: {shown}"
-            ))
-            .dropdown_caret(true)
-            .dropdown_menu(move |menu, _, _| {
-                ThemeChoice::ALL.into_iter().fold(menu, |menu, theme| {
-                    menu.item(
-                        PopupMenuItem::new(theme_name(theme))
-                            .checked(theme == current)
-                            .on_click(move |_, _, cx| Settings::set_theme(theme, cx)),
-                    )
-                })
-            });
+        let control = choices::theme(cx);
         Self::row(Item::Theme, tr!("テーマ", "Theme", "테마"), control, cx)
     }
 
     fn render_keymap(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let current = Settings::keymap(cx);
-        let shown = keymap_name(current);
-        let control = Button::new("keymap")
-            .outline()
-            .small()
-            .label(shown)
-            .accessibility_label(tr_format!(
-                "キーの組: {shown}",
-                "Keymap preset: {shown}",
-                "키맵 프리셋: {shown}"
-            ))
-            .dropdown_caret(true)
-            .dropdown_menu(move |menu, _, _| {
-                KeymapScheme::ALL.into_iter().fold(menu, |menu, scheme| {
-                    menu.item(
-                        PopupMenuItem::new(keymap_name(scheme))
-                            .checked(scheme == current)
-                            .on_click(move |_, _, cx| Settings::set_keymap(scheme, cx)),
-                    )
-                })
-            });
+        let control = choices::keymap(cx);
         v_flex()
             .gap_3()
             .child(Self::row(
@@ -471,21 +404,6 @@ fn restart_language_servers(window: &mut Window, cx: &mut App) {
         servers.update(cx, LanguageServers::rebuild_indexes);
     }
     notice.show_toast(window, cx);
-}
-
-fn theme_name(theme: ThemeChoice) -> &'static str {
-    match theme {
-        ThemeChoice::System => tr!("システムに合わせる", "Match system", "시스템 설정에 맞춤"),
-        ThemeChoice::Light => tr!("ライト", "Light", "라이트"),
-        ThemeChoice::Dark => tr!("ダーク", "Dark", "다크"),
-    }
-}
-
-fn keymap_name(scheme: KeymapScheme) -> &'static str {
-    match scheme {
-        KeymapScheme::JetBrains => "JetBrains",
-        KeymapScheme::VsCode => "VS Code",
-    }
 }
 
 fn default_font_label() -> SharedString {

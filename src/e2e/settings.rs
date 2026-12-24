@@ -1,5 +1,6 @@
 //! 設定の画面を開き、変えた項目が開いているウィンドウに効く流れ。
 
+use futures::channel::mpsc;
 use gpui_kit::component::{ActiveTheme as _, ThemeMode};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{MouseButton, ScrollDelta, TestAppContext, point, px};
@@ -408,4 +409,65 @@ fn the_saved_language_is_used_from_the_start(cx: &mut TestAppContext) {
     let window = open_trusted(cx, &project.path);
     let settings = open_settings(cx, window);
     settings.wait_label(cx, "language", "언어: 한국어");
+}
+
+/// パスを渡さずに起動し、ウェルカム画面が出るのを待つ。
+#[track_caller]
+fn launch(cx: &mut TestAppContext) -> Win {
+    let (_, receiver) = mpsc::unbounded();
+    cx.update(|cx| windows::launch(Vec::new(), receiver, cx));
+    wait_for(cx, "ウェルカム画面", |cx| {
+        welcome_window(cx).is_some()
+    });
+    welcome_window(cx).expect("welcome window")
+}
+
+#[gpui_kit::test]
+fn the_first_launch_asks_for_the_language_the_theme_and_the_keymap(cx: &mut TestAppContext) {
+    let data = Dir::empty();
+    start(cx, &data.path);
+    let welcome = launch(cx);
+    welcome.wait(cx, "start");
+    choose(cx, welcome, "keymap", "VS Code");
+    choose(cx, welcome, "theme", "ダーク");
+    choose(cx, welcome, "language", "English");
+    welcome.wait_label(cx, "theme", "Theme: Dark");
+    welcome.click(cx, "start");
+    welcome.wait_dialog_closed(cx, "start");
+    wait_for(cx, "設定の保存", |_| {
+        saved(&data) == json!({"keymap": "vscode", "theme": "dark", "language": "en"})
+    });
+}
+
+#[gpui_kit::test]
+fn the_first_launch_dialog_is_not_shown_again(
+    first: &mut TestAppContext,
+    second: &mut TestAppContext,
+) {
+    let data = Dir::empty();
+    start(first, &data.path);
+    let welcome = launch(first);
+    welcome.wait(first, "start");
+    welcome.press(first, "escape");
+    welcome.wait_dialog_closed(first, "start");
+    wait_for(first, "設定の保存", |_| {
+        data.join("settings.json").exists()
+    });
+    assert_eq!(saved(&data), json!({}));
+
+    start(second, &data.path);
+    let welcome = launch(second);
+    second.run_until_parked();
+    assert!(!welcome.has(second, "start"));
+}
+
+#[gpui_kit::test]
+fn someone_with_recent_projects_is_not_asked(cx: &mut TestAppContext) {
+    let project = Dir::with_files(&[("a.txt", "one\n")]);
+    let recent = format!("{}\n", project.path.display());
+    let data = Dir::with_files(&[("recent-projects", &recent)]);
+    start(cx, &data.path);
+    let welcome = launch(cx);
+    cx.run_until_parked();
+    assert!(!welcome.has(cx, "start"));
 }

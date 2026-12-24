@@ -28,6 +28,8 @@ impl Fixture {
         }
         let data = fixture.home().join("Library/Application Support/taso-code");
         fs::create_dir_all(&data).unwrap();
+        // 初めての起動の案内を出さない。
+        fs::write(data.join("settings.json"), "{}").unwrap();
         fs::write(
             data.join("trusted-projects"),
             format!("{}\n", fixture.project().display()),
