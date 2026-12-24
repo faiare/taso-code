@@ -9,6 +9,7 @@ mod change;
 mod comments;
 mod cursors;
 mod lines;
+mod selection;
 mod statement;
 
 /// `|` の付いたテキストを、テキストと選択範囲（1 つだけ）にする。

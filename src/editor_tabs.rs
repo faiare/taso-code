@@ -29,6 +29,7 @@ use gpui_kit::{
 
 use crate::diff_view::DiffView;
 use crate::document::{LoadError, SaveOverError, fingerprint};
+use crate::editing::selection::Expansions;
 use crate::editor_scroll::center_cursor;
 use crate::file_ops::{display_name, rebase};
 use crate::file_watcher::FileChanges;
@@ -39,9 +40,9 @@ use crate::tabs::Tabs;
 use crate::unsaved_dialog;
 use crate::{document, languages};
 pub use commands::{
-    CompleteStatement, DeleteLine, DuplicateLine, GoToLine, JoinLines, MoveLineDown, MoveLineUp,
-    ReformatCode, StartNewLine, StartNewLineBefore, ToggleBlockComment, ToggleCase,
-    ToggleLineComment, parse_position,
+    CompleteStatement, DeleteLine, DuplicateLine, ExpandSelection, GoToLine, JoinLines,
+    MoveLineDown, MoveLineUp, ReformatCode, ShrinkSelection, StartNewLine, StartNewLineBefore,
+    ToggleBlockComment, ToggleCase, ToggleLineComment, parse_position,
 };
 use history::{History, Place};
 use recent::RecentFiles;
@@ -209,7 +210,10 @@ struct OpenFile {
     auto_save: Option<Task<()>>,
     /// カーソルの行を中央に寄せるために、最初に描かれるのを待っている購読。
     centering: Option<Subscription>,
+    /// 選択範囲を広げた履歴。本文か選択がほかで変わったら捨てる。
+    expansions: Expansions,
     _changes: Subscription,
+    _selections: Subscription,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -499,6 +503,7 @@ impl EditorTabs {
                 {
                     let was_dirty = file.revision.is_dirty();
                     file.revision.edited();
+                    file.expansions.clear();
                     // 止めている間も待たせる（手動の保存で再開したとき、保存中の編集を残さない）。
                     file.auto_save
                         .replace(Self::auto_save_later(state.clone(), window, cx));
@@ -508,6 +513,14 @@ impl EditorTabs {
                 }
             },
         );
+        let selections = cx.observe(&state, |this, state, cx| {
+            if let Some(file) = this.file_of(&state)
+                && !file.expansions.is_empty()
+            {
+                file.expansions
+                    .selections_changed(&state.read(cx).selections());
+            }
+        });
         cx.emit(EditorTabsEvent::Opened {
             path: path.clone(),
             editor: state.clone(),
@@ -523,7 +536,9 @@ impl EditorTabs {
             auto_save_paused: false,
             auto_save: None,
             centering: None,
+            expansions: Expansions::default(),
             _changes: changes,
+            _selections: selections,
         }
     }
 
@@ -1460,14 +1475,14 @@ mod tests {
         ElementId::Name(format!("close:{}", path.display()).into())
     }
 
-    fn press(cx: &mut TestAppContext, handle: AnyWindowHandle, key: &str) {
+    pub(super) fn press(cx: &mut TestAppContext, handle: AnyWindowHandle, key: &str) {
         cx.update_window(handle, |_, window, cx| window.press(key, cx))
             .unwrap();
         cx.run_until_parked();
         render(cx, handle);
     }
 
-    fn type_text(cx: &mut TestAppContext, handle: AnyWindowHandle, text: &str) {
+    pub(super) fn type_text(cx: &mut TestAppContext, handle: AnyWindowHandle, text: &str) {
         cx.update_window(handle, |_, window, cx| window.input(text, cx))
             .unwrap();
         cx.run_until_parked();

@@ -1,11 +1,12 @@
 //! エディタの編集操作（行の複製や移動・コメント・ステートメント補完）の、画面に依存しない部分。
 //!
-//! どれもテキストとすべてのカーソルの選択範囲（バイト）から [`TextChange`] を作るだけで、
-//! エディタに反映するのは `editor_tabs/commands.rs`。
+//! どれもテキストとすべてのカーソルの選択範囲（バイト）から [`TextChange`]（選択範囲の拡張では、
+//! 新しい選択範囲）を作るだけで、エディタに反映するのは `editor_tabs/commands.rs`。
 
 pub mod comments;
 pub mod lines;
 mod scanner;
+pub mod selection;
 pub mod statement;
 #[cfg(test)]
 mod tests;
