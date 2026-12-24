@@ -17,6 +17,7 @@ use crate::app_data::home_dir;
 use crate::editor_tabs::{self, CloseTab, EditorTabs, GoBack, GoForward, GoToLine};
 use crate::file_ops::display_name;
 use crate::file_watcher::{FileChanges, FileWatcher};
+use crate::lost_focus;
 use crate::notifications::Notice;
 use crate::status_bar::StatusBar;
 use crate::welcome::display_path;
@@ -34,7 +35,7 @@ pub struct FileWindow {
     /// 変更で起こされ続けるので、ファイルを 1 つずつ見張る。
     watchers: HashMap<PathBuf, (Entity<FileWatcher>, Subscription)>,
     title: String,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 impl FileWindow {
@@ -53,13 +54,14 @@ impl FileWindow {
         window_closing::save_before_closing(&editor, window, cx);
         let status_bar = cx.new(|cx| StatusBar::new(&editor, window, cx));
         editor.update(cx, |editor, cx| editor.open(path, window, cx));
+        let lost_focus = lost_focus::return_to_editor(&editor, &focus_handle, window, cx);
         Self {
             focus_handle,
             editor,
             status_bar,
             watchers: HashMap::new(),
             title: APP_NAME.to_owned(),
-            _subscriptions: [tabs_changed, notices],
+            _subscriptions: [tabs_changed, notices, lost_focus],
         }
     }
 

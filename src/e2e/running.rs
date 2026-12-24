@@ -2,11 +2,13 @@
 
 use std::fs;
 
-use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
+use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{ElementId, MouseButton, TestAppContext, point, px};
 
 use super::shortcuts::{macos_key, wait_notice};
-use super::{Dir, Win, keep_restricted, open_trusted, start, wait_for, wait_for_project_window};
+use super::{
+    Dir, Win, keep_restricted, open_file, open_trusted, start, wait_for, wait_for_project_window,
+};
 use crate::child_process::tests::{wait_for_pids, wait_until_gone};
 use crate::windows::{self, RunConfigured, StopRunning};
 
@@ -110,6 +112,28 @@ fn a_broken_configuration_keeps_the_dialog_open(cx: &mut TestAppContext) {
     window.click(cx, "cancel");
     window.wait_dialog_closed(cx, "ok");
     assert!(window.has(cx, "add-first-run-configuration"));
+}
+
+#[gpui_kit::test]
+fn keys_still_work_after_a_dialog_opened_from_a_menu_closes(cx: &mut TestAppContext) {
+    let project = Dir::with_files(&[("a.txt", "abc")]);
+    let data = Dir::empty();
+    let window = open(cx, &project, &data);
+    add_first(cx, window, "build", "true");
+    open_file(cx, window, &project, "a.txt");
+    window.wait_editor(cx, "abc");
+
+    window.click(cx, "run-configurations");
+    window.wait_for_label(cx, "構成を編集…");
+    window.frame(cx, |window, cx| {
+        let item = window.find_by_label("構成を編集…").bounds().center();
+        window.pointer_down(item, MouseButton::Left, cx);
+        window.pointer_up(item, MouseButton::Left, cx);
+    });
+    window.click(cx, "cancel");
+
+    // 閉じたメニューでなく、エディタにフォーカスが戻る。
+    window.wait_editor(cx, "abc");
 }
 
 #[gpui_kit::test]

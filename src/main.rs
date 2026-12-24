@@ -27,6 +27,7 @@ mod grouped_rows;
 mod image_file;
 mod image_view;
 mod languages;
+mod lost_focus;
 mod lsp;
 mod markdown_preview;
 mod name_dialog;

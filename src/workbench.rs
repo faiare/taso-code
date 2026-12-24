@@ -52,6 +52,7 @@ use crate::git_dialogs;
 use crate::git_log::{GitLog, GitLogEvent, LogPaneSizes};
 use crate::git_menus;
 use crate::git_state::GitState;
+use crate::lost_focus;
 use crate::lsp::{self, LanguageServers, LanguageServersEvent};
 use crate::notifications::{Notice, Notifications};
 use crate::problems::{self, OpenProblem, Problems};
@@ -115,7 +116,7 @@ pub struct Workbench {
     index_search: Option<Task<()>>,
     /// プロジェクトのディレクトリの見張り。
     _watcher: Entity<FileWatcher>,
-    _subscriptions: [Subscription; 14],
+    _subscriptions: [Subscription; 15],
 }
 
 struct LanguageIntegration {
@@ -153,13 +154,7 @@ impl Workbench {
         let trusted = TrustStore::is_trusted(&root, cx);
         let panes = Self::initial_panes(&root, trusted, window, cx);
         if panes.layout.is_open(ToolWindow::Terminal) {
-            // 通知を出せるよう、ウィンドウのルートができてから起動する。
-            cx.defer_in(window, |this, window, cx| {
-                this.terminal
-                    .update(cx, |terminal, cx| terminal.focus_terminal(window, cx));
-                // 開いただけなので、フォーカスはウィンドウに残す。
-                this.focus_handle.focus(window, cx);
-            });
+            Self::restore_terminal(window, cx);
         }
         // 開閉・移動・リサイズはどれも描き直しを頼むので、ここでまとめて覚える。
         let remember_panes = cx.observe_self(Self::remember_panes);
@@ -203,6 +198,7 @@ impl Workbench {
         let keystrokes = Self::watch_keystrokes(cx);
         let session = CurrentSession::new(&editor, &file_tree, cx);
         window_closing::save_before_closing(&editor, window, cx);
+        let lost_focus = lost_focus::return_to_editor(&editor, &focus_handle, window, cx);
         Self {
             focus_handle,
             root,
@@ -249,6 +245,7 @@ impl Workbench {
                 open_problem,
                 open_usage,
                 text_search_events,
+                lost_focus,
             ],
         }
     }
@@ -303,6 +300,17 @@ impl Workbench {
     pub fn show_notice(&self, notice: Notice, window: &mut Window, cx: &mut Context<Self>) {
         self.notifications.update(cx, |notifications, cx| {
             notifications.push(notice, window, cx);
+        });
+    }
+
+    /// 開いていたターミナルを起動する。
+    fn restore_terminal(window: &mut Window, cx: &mut Context<Self>) {
+        // 通知を出せるよう、ウィンドウのルートができてから起動する。
+        cx.defer_in(window, |this, window, cx| {
+            this.terminal
+                .update(cx, |terminal, cx| terminal.focus_terminal(window, cx));
+            // 開いただけなので、フォーカスはウィンドウに残す。
+            this.focus_handle.focus(window, cx);
         });
     }
 
