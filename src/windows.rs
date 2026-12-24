@@ -36,6 +36,7 @@ use crate::editor_tabs::{
 };
 use crate::file_window::FileWindow;
 use crate::keymap::{self, Keymap};
+use crate::localization;
 use crate::lsp::LanguageServers;
 use crate::notifications::Notice;
 use crate::recent_projects::RecentProjectsStore;
@@ -180,6 +181,8 @@ pub fn init(shell: Program, cx: &mut App) {
     cx.set_menus(menus());
     // メニューのキーは、渡したときの割り当てで決まる。
     cx.observe_global::<Keymap>(|cx| cx.set_menus(menus()))
+        .detach();
+    cx.observe_global::<localization::Shown>(|cx| cx.set_menus(menus()))
         .detach();
 
     dock_menu::init(cx);

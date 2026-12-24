@@ -23,6 +23,7 @@ use super::{Item, KeymapScheme, MAX_FONT_SIZE, MIN_FONT_SIZE, Settings, ThemeCho
 use crate::app_data::home_dir;
 use crate::appearance::default_font_family;
 use crate::keymap;
+use crate::localization::{Language, tr, tr_format};
 use crate::lsp::LanguageServers;
 use crate::notifications::Notice;
 use crate::welcome::display_path;
@@ -187,6 +188,39 @@ impl SettingsView {
                     .children(Self::reset_button(item, title, cx))
                     .child(control),
             )
+    }
+
+    fn render_display_language(cx: &mut Context<Self>) -> impl IntoElement {
+        let current = Settings::language(cx);
+        let name = |language: Option<Language>| {
+            language.map_or_else(
+                || tr!("システムに合わせる", "Match system", "시스템 설정에 맞춤"),
+                Language::name,
+            )
+        };
+        let shown = name(current);
+        let control = Button::new("language")
+            .outline()
+            .small()
+            .label(shown)
+            .accessibility_label(tr_format!(
+                "言語: {shown}",
+                "Language: {shown}",
+                "언어: {shown}"
+            ))
+            .dropdown_caret(true)
+            .dropdown_menu(move |menu, _, _| {
+                std::iter::once(None)
+                    .chain(Language::ALL.map(Some))
+                    .fold(menu, |menu, language| {
+                        menu.item(
+                            PopupMenuItem::new(name(language))
+                                .checked(language == current)
+                                .on_click(move |_, _, cx| Settings::set_language(language, cx)),
+                        )
+                    })
+            });
+        Self::row(Item::Language, tr!("言語", "Language", "언어"), control, cx)
     }
 
     fn render_theme(cx: &mut Context<Self>) -> impl IntoElement {
@@ -459,7 +493,13 @@ impl Render for SettingsView {
                             .when_some(problem, |this, problem| {
                                 this.child(message("settings-problem", problem, cx.theme().warning))
                             })
-                            .child(section("外観", Self::render_theme(cx)))
+                            .child(section(
+                                tr!("外観", "Appearance", "모양"),
+                                v_flex()
+                                    .gap_3()
+                                    .child(Self::render_display_language(cx))
+                                    .child(Self::render_theme(cx)),
+                            ))
                             .child(section(
                                 "エディタとターミナルのフォント",
                                 self.render_font(cx),

@@ -15,6 +15,7 @@ use crate::keymap::conflicts::{self, Conflict};
 use crate::keymap::keys::Keys;
 use crate::keymap::operations::{Operation, operations};
 use crate::keymap::{self, Keymap};
+use crate::localization::{self, tr};
 
 pub struct KeymapView {
     focus_handle: FocusHandle,
@@ -34,7 +35,11 @@ struct Waiting {
 
 impl KeymapView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("操作の名前で絞り込む"));
+        let filter = cx.new(|cx| {
+            let mut input = InputState::new(window, cx);
+            localization::set_placeholder(&mut input, filter_label, window, cx);
+            input
+        });
         let typed = cx.subscribe(&filter, |this, _, event, cx| match event {
             InputEvent::Change => cx.notify(),
             // 絞り込む文字を、割り当てるキーとして受け取らない。
@@ -273,6 +278,14 @@ impl KeymapView {
     }
 }
 
+fn filter_label() -> &'static str {
+    tr!(
+        "操作の名前で絞り込む",
+        "Filter by action name",
+        "작업 이름으로 필터링"
+    )
+}
+
 fn labels(keys: &[Keys]) -> String {
     let labels: Vec<_> = keys.iter().map(Keys::label).collect();
     labels.join("、")
@@ -312,11 +325,7 @@ impl Render for KeymapView {
         v_flex()
             .track_focus(&self.focus_handle)
             .gap_3()
-            .child(
-                Input::new(&self.filter)
-                    .small()
-                    .aria_label("操作の名前で絞り込む"),
-            )
+            .child(Input::new(&self.filter).small().aria_label(filter_label()))
             .child(
                 v_flex()
                     .rounded_md()
