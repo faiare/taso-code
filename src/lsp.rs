@@ -77,9 +77,9 @@ use serde_json::{Value, json};
 
 use crate::editor_scroll::center_cursor;
 use crate::file_watcher::FileChanges;
-use crate::languages;
 use crate::notifications::Notice;
 use crate::shutdown;
+use crate::{document, languages};
 use client::{LanguageServer, ServerMessage, StopOnDrop};
 pub use code_actions::OfferedAction;
 use code_actions::{ActionSource, ActionSupport, Offers};
@@ -393,6 +393,10 @@ impl LanguageServers {
         editor: Entity<EditorState>,
         cx: &mut Context<Self>,
     ) {
+        // 大きいファイルでは、編集のたびに数秒と、1 GB 近いメモリを使うサーバーがある。
+        if editor.read(cx).text().len() > document::LIGHT_BYTES {
+            return;
+        }
         let kinds = self.kinds_for(&path);
         self.show_to(&kinds, path, editor, cx);
     }
@@ -1720,6 +1724,7 @@ pub(crate) mod tests {
     use serde_json::{Value, json};
 
     use super::{LanguageServers, transport};
+    use crate::document::LIGHT_BYTES;
     use crate::editor_tabs::EditorTabs;
 
     const FAKE_ENV: &str = "TASO_FAKE_LSP";
@@ -2130,6 +2135,28 @@ pub(crate) mod tests {
         assert!(item["uri"].as_str().unwrap().ends_with("/src/main.ts"));
         // 問い合わせた診断（エラー 1 件）がエディタに出る。
         assert_eq!(diagnostic_count(cx, &editor), 1);
+    }
+
+    #[gpui_kit::test]
+    async fn a_large_file_is_not_shown_to_the_server(cx: &mut TestAppContext) {
+        let project = project("7.1.2");
+        let handle = open_window(cx).await;
+        let line = "let a = 1;\n";
+        let large = new_editor(cx, handle, &line.repeat(LIGHT_BYTES / line.len() + 1));
+        let small = new_editor(cx, handle, line);
+        let servers = cx.update(|cx| cx.new(|_| LanguageServers::new(project.root.clone(), None)));
+
+        cx.update(|cx| {
+            servers.update(cx, |servers, cx| {
+                servers.open_document(project.root.join("large.ts"), large.clone(), cx);
+                servers.open_document(project.file.clone(), small.clone(), cx);
+            });
+        });
+        wait_until(cx, |cx| diagnostic_count(cx, &small) > 0);
+
+        let opened = logged(&project.log, "textDocument/didOpen");
+        assert_eq!(opened.len(), 1);
+        assert_eq!(opened[0]["params"]["textDocument"]["text"], line);
     }
 
     #[gpui_kit::test]

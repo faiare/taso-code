@@ -8,8 +8,16 @@ use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::io::{self, Read, Seek as _, Write as _};
 use std::path::Path;
 
-/// 開けるファイルの大きさの上限。エディタは数万行までを想定している。
-pub const MAX_BYTES: u64 = 8 * 1024 * 1024;
+/// 開けるファイルの大きさの上限。エディタのメモリは行数に比例し、短い行ばかりだと中身の
+/// 30 倍ほどになる。
+pub const MAX_BYTES: u64 = 20 * 1024 * 1024;
+
+/// これを超えるファイルは、ハイライトと言語サーバーを使わずに開く。どちらも編集のたびに全体を
+/// 調べ直し、メモリも中身の数十倍を使う。
+pub const LIGHT_BYTES: usize = 2 * 1024 * 1024;
+
+/// これを超える行は、エディタが見えている部分だけを組めないと、描くのも編集も重い。
+const LONG_LINE_BYTES: usize = 16 * 1024;
 
 /// バイナリかどうかを判定するために見る、先頭のバイト数。
 const SNIFF_BYTES: usize = 8 * 1024;
@@ -103,6 +111,16 @@ pub fn save_over(
     file.write_all(text.as_bytes()).map_err(failed)
 }
 
+/// 折り返さないと重い行があるか。
+///
+/// エディタは、折り返さない長い行を、等幅に並ぶ文字だけなら見えている部分だけ組む。タブや日本語が
+/// 1 文字でもあると、見えない部分まで毎回組む。
+pub fn needs_wrap(text: &str) -> bool {
+    text.split('\n').any(|line| {
+        line.len() > LONG_LINE_BYTES && !line.bytes().all(|byte| matches!(byte, b' '..=b'~'))
+    })
+}
+
 /// 中身が変わったかを見分ける指紋。
 pub fn fingerprint(text: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
@@ -128,7 +146,8 @@ mod tests {
     use std::fs;
 
     use super::{
-        LoadError, MAX_BYTES, SaveOverError, decode, load, save, save_over, uses_hard_tabs,
+        LONG_LINE_BYTES, LoadError, MAX_BYTES, SaveOverError, decode, load, needs_wrap, save,
+        save_over, uses_hard_tabs,
     };
 
     #[test]
@@ -213,6 +232,20 @@ mod tests {
             "{result:?}"
         );
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn only_long_lines_off_the_character_grid_need_wrapping() {
+        let long = "a".repeat(LONG_LINE_BYTES);
+        assert!(needs_wrap(&format!("a\n{long}\tb\nc")));
+        assert!(needs_wrap(&format!("{long}日本語")));
+        // 部品は、行に \r を含めて数える。
+        assert!(needs_wrap(&format!("{long}{long}\r\n")));
+        // 見えている部分だけ組める。
+        assert!(!needs_wrap(&format!("{long}{long}\n")));
+        // 長い行と、等幅でない行が別々にある。
+        assert!(!needs_wrap(&format!("{long}{long}\n日本語\tb\n")));
+        assert!(!needs_wrap(""));
     }
 
     #[test]
