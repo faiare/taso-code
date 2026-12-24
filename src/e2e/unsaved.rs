@@ -158,3 +158,26 @@ fn quitting_with_conflicting_changes_asks_and_saves_every_window(cx: &mut TestAp
     });
     assert_quitting(cx, [first, second]);
 }
+
+#[gpui_kit::test]
+fn quitting_from_the_system_saves_what_auto_save_was_waiting_for(cx: &mut TestAppContext) {
+    let project = Dir::with_files(&[("note.txt", "one\n"), ("changed.txt", "one\n")]);
+    let data = Dir::empty();
+    start(cx, &data.path);
+    let window = open_trusted(cx, &project.path);
+    open_file(cx, window, &project, "note.txt");
+    open_file(cx, window, &project, "changed.txt");
+    window.input(cx, "two ");
+    window.click(cx, &project.row("note.txt"));
+    window.wait_editor(cx, "one\n");
+    window.input(cx, "two ");
+    project.write("changed.txt", "outside\n");
+    assert_eq!(project.read("note.txt"), "one\n");
+
+    // Dock やログアウトからの終了は、終了のアクションを通らない。
+    cx.quit();
+
+    assert_eq!(project.read("note.txt"), "two one\n");
+    // 外での変更は上書きしない。
+    assert_eq!(project.read("changed.txt"), "outside\n");
+}

@@ -69,7 +69,8 @@ use crate::editor_scroll::center_cursor;
 use crate::file_watcher::FileChanges;
 use crate::languages;
 use crate::notifications::Notice;
-use client::{LanguageServer, ServerMessage};
+use crate::shutdown;
+use client::{LanguageServer, ServerMessage, StopOnDrop};
 use combined::CombinedProvider;
 use definitions::DefinitionSource;
 pub use download::{Package, Progress as DownloadProgress};
@@ -140,6 +141,8 @@ pub struct LanguageServers {
     /// 変更が落ち着いたら起動し直すサーバー。
     restarts: HashMap<ServerKind, Task<()>>,
     servers: HashMap<ServerKind, Server>,
+    /// 起動したサーバー。初期化している間も持つ。除くと止まる。
+    processes: HashMap<ServerKind, StopOnDrop>,
     /// ダウンロードしている最中のもの。始めた順に並べる。
     downloads: Vec<Download>,
     documents: Vec<Document>,
@@ -322,6 +325,7 @@ impl LanguageServers {
             announce_laravel: false,
             restarts: HashMap::new(),
             servers: HashMap::new(),
+            processes: HashMap::new(),
             downloads: Vec::new(),
             documents: Vec::new(),
             unopened: Unopened::default(),
@@ -508,6 +512,7 @@ impl LanguageServers {
         }
         self.unopened.clear();
         self.servers.clear();
+        self.processes.clear();
         self.readiness_changed(cx);
     }
 
@@ -739,6 +744,7 @@ impl LanguageServers {
             &root,
             &self.search_path,
             incoming,
+            shutdown::of(cx),
         ) {
             Ok(server) => Rc::new(server),
             Err(error) => {
@@ -746,6 +752,7 @@ impl LanguageServers {
                 return;
             }
         };
+        self.processes.insert(kind, StopOnDrop(Rc::clone(&server)));
         cx.spawn(async move |this, cx| {
             let initialized = server
                 .request::<Initialize>(&initialize_params(kind, &root, initialization_options))
@@ -904,6 +911,7 @@ impl LanguageServers {
         if !matches!(self.servers.get(&kind), Some(Server::Running(_))) {
             return;
         }
+        self.processes.remove(&kind);
         let Some(file) = self
             .documents
             .iter()
@@ -942,6 +950,7 @@ impl LanguageServers {
 
     fn unavailable(&mut self, kind: ServerKind, message: Option<String>, cx: &mut Context<Self>) {
         self.servers.insert(kind, Server::Unavailable);
+        self.processes.remove(&kind);
         self.disconnect(kind, cx);
         self.readiness_changed(cx);
         if let Some(message) = message {
@@ -1626,7 +1635,7 @@ pub(crate) mod tests {
     const CONFIG_ENV: &str = "TASO_FAKE_LSP_CONFIG";
 
     /// 偽のサーバーがログに残すメソッド。
-    const RECORDED: [&str; 15] = [
+    const RECORDED: [&str; 17] = [
         "initialize",
         "textDocument/didOpen",
         "textDocument/didChange",
@@ -1642,6 +1651,8 @@ pub(crate) mod tests {
         "workspace/executeCommand",
         "workspace/didChangeWatchedFiles",
         "$/cancelRequest",
+        "shutdown",
+        "exit",
     ];
 
     /// 偽のサーバーの、設定（`results` など）がないときの答え。
@@ -1751,6 +1762,9 @@ pub(crate) mod tests {
                 && let Some(path) = &log_path
             {
                 record(path, &message);
+            }
+            if method == Some("exit") {
+                std::process::exit(0);
             }
             if method.is_some() && method == config["exitOn"].as_str() {
                 eprintln!("fake server crashed");

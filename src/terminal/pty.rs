@@ -9,16 +9,21 @@ use std::io::{self, Read as _, Write as _};
 use std::os::fd::OwnedFd;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
+use std::time::Instant;
 
 use futures::SinkExt as _;
 use futures::channel::mpsc as async_mpsc;
 use rustix::fs::{Mode, OFlags};
-use rustix::process::{Pid, Signal};
+use rustix::process::{
+    Pid, Signal, WaitId, WaitIdOptions, kill_process_group, test_kill_process_group, waitid,
+};
 use rustix::pty::OpenptFlags;
 use rustix::termios::Winsize;
+
+use crate::shutdown::{POLL, STOP_GRACE, Shutdown};
 
 /// 一度に読む大きさ。
 const READ_CHUNK: usize = 64 * 1024;
@@ -82,10 +87,14 @@ fn default_shell() -> &'static str {
     }
 }
 
-/// 起動したプログラムと、その PTY。落とすと、プログラムに SIGHUP を送る。
+/// 起動したプログラムと、その PTY。落とすと、プログラムに SIGHUP を送り、終わらなければ止める。
 pub struct Pty {
     master: File,
+    /// 回収（`wait`）は、ロックを持って行う。
+    child: Arc<Mutex<Child>>,
+    /// プログラムの番号。セッションのリーダーなので、プログラム自身のプロセスグループの番号でもある。
     pid: Pid,
+    shutdown: Shutdown,
     /// 書き込みのスレッドへ渡す。落とすとスレッドが終わる。
     input: mpsc::Sender<Vec<u8>>,
 }
@@ -93,10 +102,12 @@ pub struct Pty {
 impl Pty {
     /// `program` を `cwd` で、`size` の PTY につないで起動する。返す受け手には、プログラムの
     /// 出力が届く。プログラムが終わる（PTY の相手側がすべて閉じる）と、受け手は終わる。
+    /// アプリの終了は、`shutdown` でプログラムが止まるまで待たせる。
     pub fn spawn(
         program: &Program,
         cwd: &Path,
         size: PtySize,
+        shutdown: Shutdown,
     ) -> io::Result<(Self, async_mpsc::Receiver<Vec<u8>>)> {
         let master = rustix::pty::openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY)?;
         rustix::pty::grantpt(&master)?;
@@ -152,22 +163,27 @@ impl Pty {
                 Ok(())
             });
         }
-        let mut child = command.spawn()?;
+        let child = command.spawn()?;
         // `Command` が持っていた子の側の fd は、ここで閉じる（`command` を落とす）。開いたままだと、
         // 子が終わっても読み手が終わりに気づかない。
         drop(command);
         let pid = Pid::from_child(&child);
+        let child = Arc::new(Mutex::new(child));
 
         let master = File::from(master);
         let (output_tx, output_rx) = async_mpsc::channel(PENDING_CHUNKS);
         let reader = master.try_clone()?;
-        thread::Builder::new()
-            .name("pty-reader".into())
-            .spawn(move || {
+        thread::Builder::new().name("pty-reader".into()).spawn({
+            let child = child.clone();
+            move || {
                 read_output(reader, output_tx);
-                // 終わった子を回収する（ゾンビを残さない）。
-                child.wait().ok();
-            })?;
+                // 終わった子を回収する（ゾンビを残さない）。止める側が確かめられるよう、
+                // ロックを持たずに終わるのを待ってから回収する。
+                let exited = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
+                rustix::io::retry_on_intr(|| waitid(WaitId::Pid(pid), exited)).ok();
+                lock(&child).wait().ok();
+            }
+        })?;
 
         let (input_tx, input_rx) = mpsc::channel::<Vec<u8>>();
         let mut writer = master.try_clone()?;
@@ -184,7 +200,9 @@ impl Pty {
         Ok((
             Self {
                 master,
+                child,
                 pid,
+                shutdown,
                 input: input_tx,
             },
             output_rx,
@@ -208,10 +226,63 @@ impl Pty {
 
 impl Drop for Pty {
     fn drop(&mut self) {
-        // シェルはセッションとプロセスグループのリーダーなので、そのグループに送る。シェルは
-        // 終わるときに、自分のジョブにも SIGHUP を送る。
-        rustix::process::kill_process_group(self.pid, Signal::HUP).ok();
+        if has_exited(&self.child) {
+            return;
+        }
+        // シェルは終わるときに、自分のジョブにも SIGHUP を送る。フォアグラウンドのジョブには、
+        // シェルが送れない場合に備えて、こちらからも送る。バックグラウンドのジョブはシェルに任せ、
+        // 残っても追わない（`nohup` や `disown` で切り離したものと見分けられない）。
+        let mut groups = vec![self.pid];
+        if let Ok(foreground) = rustix::termios::tcgetpgrp(&self.master)
+            && foreground != self.pid
+        {
+            groups.push(foreground);
+        }
+        for group in &groups {
+            kill_process_group(*group, Signal::HUP).ok();
+        }
+        let child = self.child.clone();
+        let hold = self.shutdown.hold();
+        // スレッドを作れなければ、SIGHUP だけで済ませる。
+        thread::Builder::new()
+            .name("pty-stop".into())
+            .spawn(move || {
+                let _hold = hold;
+                kill_after_grace(&child, groups);
+            })
+            .ok();
     }
+}
+
+/// `groups` のプロセスが終わるのを待ち、猶予の後も残っていれば止める。`child` は、`groups` の
+/// 先頭のリーダー。
+fn kill_after_grace(child: &Mutex<Child>, mut groups: Vec<Pid>) {
+    let deadline = Instant::now() + STOP_GRACE;
+    loop {
+        // 回収するまでは、終わっていてもグループが残っているように見える。
+        has_exited(child);
+        groups.retain(|group| test_kill_process_group(*group).is_ok());
+        if groups.is_empty() {
+            return;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(POLL);
+    }
+    for group in groups {
+        kill_process_group(group, Signal::KILL).ok();
+    }
+    lock(child).wait().ok();
+}
+
+fn lock(child: &Mutex<Child>) -> MutexGuard<'_, Child> {
+    child.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// `child` が終わったか。終わっていれば回収する。
+fn has_exited(child: &Mutex<Child>) -> bool {
+    !matches!(lock(child).try_wait(), Ok(None))
 }
 
 fn set_cloexec(fd: &OwnedFd) -> io::Result<()> {
@@ -261,11 +332,16 @@ fn read_output(mut master: File, mut output: async_mpsc::Sender<Vec<u8>>) {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::time::Instant;
 
     use futures::StreamExt as _;
+    use futures::channel::mpsc as async_mpsc;
+    use rustix::process::{Pid, Signal};
 
     use super::{Program, Pty, PtySize};
+    use crate::child_process::tests::{is_running, wait_for, wait_for_pids, wait_until_gone};
+    use crate::shutdown::Shutdown;
 
     const SIZE: PtySize = PtySize {
         cols: 80,
@@ -285,7 +361,7 @@ mod tests {
     /// プログラムが終わるまでの出力。
     fn output_of(program: &Program, input: &[u8]) -> String {
         let cwd = tempfile::tempdir().unwrap();
-        let (pty, mut output) = Pty::spawn(program, cwd.path(), SIZE).unwrap();
+        let (pty, mut output) = Pty::spawn(program, cwd.path(), SIZE, Shutdown::default()).unwrap();
         pty.write(input);
         let deadline = Instant::now() + crate::test_wait::TIMEOUT;
         let mut bytes = Vec::new();
@@ -328,8 +404,13 @@ mod tests {
     #[test]
     fn resizing_reaches_the_program() {
         let cwd = tempfile::tempdir().unwrap();
-        let (pty, mut output) =
-            Pty::spawn(&sh("echo ready; read line; stty size"), cwd.path(), SIZE).unwrap();
+        let (pty, mut output) = Pty::spawn(
+            &sh("echo ready; read line; stty size"),
+            cwd.path(),
+            SIZE,
+            Shutdown::default(),
+        )
+        .unwrap();
         let mut bytes = Vec::new();
         futures::executor::block_on(async {
             bytes.extend(output.next().await.unwrap());
@@ -351,7 +432,13 @@ mod tests {
     #[test]
     fn dropping_the_pty_hangs_up_the_program() {
         let cwd = tempfile::tempdir().unwrap();
-        let (pty, mut output) = Pty::spawn(&sh("echo ready; sleep 120"), cwd.path(), SIZE).unwrap();
+        let (pty, mut output) = Pty::spawn(
+            &sh("echo ready; sleep 120"),
+            cwd.path(),
+            SIZE,
+            Shutdown::default(),
+        )
+        .unwrap();
         let started = Instant::now();
         futures::executor::block_on(async {
             assert!(output.next().await.is_some());
@@ -388,8 +475,13 @@ mod tests {
         }
 
         let cwd = tempfile::tempdir().unwrap();
-        let (pty, mut output) =
-            Pty::spawn(&sh("echo ready; exec sleep 60"), cwd.path(), SIZE).unwrap();
+        let (pty, mut output) = Pty::spawn(
+            &sh("echo ready; exec sleep 60"),
+            cwd.path(),
+            SIZE,
+            Shutdown::default(),
+        )
+        .unwrap();
         futures::executor::block_on(async {
             let mut bytes = Vec::new();
             while !String::from_utf8_lossy(&bytes).contains("ready") {
@@ -401,5 +493,100 @@ mod tests {
             while output.next().await.is_some() {}
             assert!(started.elapsed() < crate::test_wait::TIMEOUT);
         });
+    }
+
+    /// 対話的なシェル（ジョブ制御が効く）で `line` を打ち、`pids` に書かれた番号を待つ。
+    fn type_in_shell(cwd: &Path, line: &str) -> (Pty, async_mpsc::Receiver<Vec<u8>>, Vec<Pid>) {
+        let shell = Program {
+            path: "/bin/sh".into(),
+            arg0: "sh".into(),
+            args: vec!["-i".into()],
+        };
+        let (pty, output) = Pty::spawn(&shell, cwd, SIZE, Shutdown::default()).unwrap();
+        // 利用者のホームに履歴を書かない。
+        pty.write(format!("unset HISTFILE; {line}\n").as_bytes());
+        let pids = wait_for_pids(&cwd.join("pids"));
+        (pty, output, pids)
+    }
+
+    #[test]
+    fn a_foreground_job_that_survives_the_hangup_is_killed() {
+        let cwd = tempfile::tempdir().unwrap();
+        // 失敗しても残り続けないよう、60 秒で終わる。
+        let (pty, output, pids) = type_in_shell(
+            cwd.path(),
+            r#"sh -c 'trap "" HUP; echo "$PPID $$" > tmp; mv tmp pids; sleep 60; true'"#,
+        );
+        assert_eq!(pids.len(), 2);
+        // ジョブ制御が効いていて、シェルと別のグループにある。
+        wait_for("フォアグラウンドになるの", || {
+            (rustix::termios::tcgetpgrp(&pty.master) == Ok(pids[1])).then_some(())
+        });
+
+        // 受け手が残っていると、macOS ではシェルが出力を読み終えられるのを待って終わらない。
+        drop((pty, output));
+
+        wait_until_gone(&pids);
+    }
+
+    #[test]
+    fn a_job_detached_with_nohup_outlives_the_terminal() {
+        let cwd = tempfile::tempdir().unwrap();
+        let (pty, output, pids) = type_in_shell(
+            cwd.path(),
+            r"nohup sleep 60 >/dev/null 2>&1 & echo $! > tmp; echo $$ > shell; mv tmp pids",
+        );
+        let shell = wait_for_pids(&cwd.path().join("shell"));
+        let shutdown = pty.shutdown.clone();
+        // `nohup` が SIGHUP を無視する設定を終えて、`sleep` に替わるのを待つ。
+        wait_for("sleep の起動", || {
+            let ps = std::process::Command::new("ps")
+                .args(["-o", "comm=", "-p", &pids[0].as_raw_nonzero().to_string()])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&ps.stdout)
+                .trim()
+                .ends_with("sleep")
+                .then_some(())
+        });
+
+        drop((pty, output));
+        wait_until_gone(&shell);
+        wait_for("止める処理の終わり", || {
+            shutdown.is_idle().then_some(())
+        });
+
+        let survived = is_running(pids[0]);
+        rustix::process::kill_process(pids[0], Signal::KILL).ok();
+        assert!(survived);
+    }
+
+    #[test]
+    fn the_shell_ends_when_the_app_is_killed() {
+        // アプリの代わりに自分自身を起動し直し、シェルを開いたところで強制終了する。
+        const DIR: &str = "TASO_CODE_PTY_TEST_KILLED_APP";
+        if let Some(cwd) = std::env::var_os(DIR) {
+            let (_pty, _output, _) =
+                type_in_shell(Path::new(&cwd), "echo $$ > tmp; mv tmp pids; sleep 60");
+            std::thread::sleep(crate::test_wait::TIMEOUT);
+            return;
+        }
+        let cwd = tempfile::tempdir().unwrap();
+        let mut app = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "terminal::pty::tests::the_shell_ends_when_the_app_is_killed",
+            ])
+            .env(DIR, cwd.path())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let shell = wait_for_pids(&cwd.path().join("pids"));
+        assert!(is_running(shell[0]));
+
+        app.kill().unwrap();
+        app.wait().unwrap();
+
+        wait_until_gone(&shell);
     }
 }

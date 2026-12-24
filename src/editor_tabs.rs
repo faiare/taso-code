@@ -39,7 +39,7 @@ use crate::git_state::GitState;
 use crate::image_view::ImageView;
 use crate::notifications::Notice;
 use crate::tabs::Tabs;
-use crate::{document, languages, unopenable, unsaved_dialog};
+use crate::{document, languages, shutdown, unopenable, unsaved_dialog};
 pub use commands::{
     CompleteStatement, DeleteLine, DuplicateLine, ExpandSelection, GoToLine, JoinLines,
     MoveLineDown, MoveLineUp, ReformatCode, ShrinkSelection, StartNewLine, StartNewLineBefore,
@@ -856,7 +856,7 @@ impl EditorTabs {
         cx.spawn_in(window, async move |this, cx| {
             let _turn = disk.lock().await;
             // 順番を待つ間に、編集・名前の変更・ほかの保存がありうるので、ここで中身とパスを決める。
-            let Ok(Some((path, text, at, on_disk))) = this.update(cx, |this, cx| {
+            let Ok(Some((path, text, at, on_disk, writing))) = this.update(cx, |this, cx| {
                 let file = this.file_of(&state)?;
                 if mode == SaveMode::Auto && (file.auto_save_paused || !file.revision.is_dirty()) {
                     return None;
@@ -867,6 +867,7 @@ impl EditorTabs {
                     text,
                     file.revision.start_save(),
                     file.on_disk,
+                    shutdown::of(cx).hold(),
                 ))
             }) else {
                 return true;
@@ -874,6 +875,7 @@ impl EditorTabs {
             let written = fingerprint(&text);
             let result = cx
                 .background_spawn(async move {
+                    let _writing = writing;
                     match mode {
                         SaveMode::Explicit => document::save(&path, &text)
                             .map_err(|error| SaveOverError::Failed(LoadError::Io(error))),
@@ -1126,6 +1128,25 @@ impl EditorTabs {
         cx.background_spawn(async move {
             saves.await;
         })
+    }
+
+    /// 待っている自動保存を、返るまでに済ませる。保存するかを確かめることも、画面の更新を待つことも
+    /// できない、OS からの終了で使う。自動で保存できない変更は書かない。
+    pub fn flush_now(&self, cx: &App) {
+        for file in self.tabs.iter().filter_map(OpenTab::file) {
+            if !file.revision.is_dirty() || file.auto_save_paused {
+                continue;
+            }
+            // 保存している途中なら、それに任せる。
+            let Some(_turn) = file.disk.try_lock() else {
+                continue;
+            };
+            let text = file.state.read(cx).value();
+            let expected = |current: &str| fingerprint(current) == file.on_disk;
+            if let Err(error) = document::save_over(&file.path, &text, expected) {
+                eprintln!("{} を保存できません: {error:?}", file.path.display());
+            }
+        }
     }
 
     fn save_dirty(
