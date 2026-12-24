@@ -4,24 +4,27 @@
 //! スレッドを、待ち続ける読み込みで塞がない）。サーバーが知らせてきたことは
 //! [`ServerMessage`] としてチャンネルに流し、UI の側で受ける。
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io::{BufReader, Read as _};
-use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
+use std::time::Instant;
 
 use anyhow::{Result, anyhow};
 use futures::channel::{mpsc as async_mpsc, oneshot};
-use lsp_types::notification::{Cancel, Notification};
-use lsp_types::request::Request;
-use rustix::process::{Pid, Signal};
+use lsp_types::notification::{Cancel, Exit, Notification};
+use lsp_types::request::{Request, Shutdown};
 use serde_json::{Value, json};
 
 use super::transport::{read_message, write_message};
+use crate::child_process::ProcessGroup;
+use crate::shutdown::{self, POLL, STOP_GRACE};
 
 /// サーバーから UI に知らせること。
 pub enum ServerMessage {
@@ -69,54 +72,84 @@ pub struct LanguageServer {
     next_id: AtomicI64,
     /// 知らせを送った回数。
     notified: AtomicU64,
-    /// 落とすと、サーバーを止める。
-    _processes: ProcessGroup,
+    /// サーバーと、サーバーが起動したプロセス。止めるときに取り出す。
+    processes: Cell<Option<ProcessGroup>>,
+    shutdown: shutdown::Shutdown,
 }
 
-/// サーバーと、サーバーが起動したプロセスをまとめて止めるためのプロセスグループ。
+/// 落とすと、`LanguageServer` をほかに持っているものがあっても、サーバーを止める。
 ///
-/// 標準入力が閉じても終わらないサーバーや、サーバーだけを止めると残る子プロセスが
-/// ある。アプリが強制終了されたときは `Drop` も動かないので、グループのリーダーに見張りを置く。
-/// 見張りはアプリとつないだパイプが閉じるのを待ち、閉じたら（アプリがどう終わっても、OS が
-/// 閉じる）自分のグループごと止める。
-struct ProcessGroup {
-    watchdog: Child,
-    server: Option<Child>,
-}
+/// エディタの受け口や答えを待つ処理も `LanguageServer` を持つので、それらがなくなるのを待つと、
+/// ウィンドウを閉じてもサーバーが残りうる。
+pub struct StopOnDrop(pub Rc<LanguageServer>);
 
-impl ProcessGroup {
-    fn new() -> Result<Self> {
-        let watchdog = Command::new("/bin/sh")
-            .args(["-c", "read -r _; kill -KILL 0"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .spawn()
-            .map_err(|error| anyhow!("言語サーバーの見張りを起動できません: {error}"))?;
-        Ok(Self {
-            watchdog,
-            server: None,
-        })
-    }
-
-    /// `command` をこのグループで起動する。
-    fn spawn(&mut self, command: &mut Command) -> Result<&mut Child> {
-        let group = i32::try_from(self.watchdog.id())?;
-        let server = command.process_group(group).spawn()?;
-        Ok(self.server.insert(server))
-    }
-}
-
-impl Drop for ProcessGroup {
-    /// 片付けを待たずに止める。行儀よく終えるなら、先に `shutdown` と `exit` を送っておく。
+impl Drop for StopOnDrop {
     fn drop(&mut self) {
-        // 見張りはまだ回収していないので、この番号がほかのグループに使い回されることはない。
-        rustix::process::kill_process_group(Pid::from_child(&self.watchdog), Signal::KILL).ok();
-        if let Some(server) = &mut self.server {
-            server.wait().ok();
+        self.0.stop();
+    }
+}
+
+impl Drop for LanguageServer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl LanguageServer {
+    /// `shutdown` と `exit` で終わるよう頼み、少し待ってからグループごと止める。待つのは専用の
+    /// スレッドで行い、アプリが終わるときはそれを待たせる。止めた後に呼んでも、何もしない。
+    fn stop(&self) {
+        let Some(processes) = self.processes.take() else {
+            return;
+        };
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (sender, answer) = oneshot::channel();
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, sender);
+        self.outgoing
+            .send(
+                json!({"jsonrpc": "2.0", "id": id, "method": Shutdown::METHOD})
+                    .to_string()
+                    .into_bytes(),
+            )
+            .ok();
+        let outgoing = self.outgoing.clone();
+        let hold = self.shutdown.hold();
+        // スレッドを作れなければ、`processes` がここで落ちて、待たずに止まる。
+        thread::Builder::new()
+            .name("lsp-stop".into())
+            .spawn(move || {
+                let _hold = hold;
+                let mut processes = processes;
+                wait_for_exit(&mut processes, answer, &outgoing);
+            })
+            .ok();
+    }
+}
+
+/// `shutdown` の答えが届いたら `exit` を送り、サーバーが終わるか猶予が過ぎるまで待つ。
+fn wait_for_exit(
+    processes: &mut ProcessGroup,
+    mut answer: oneshot::Receiver<Result<Value>>,
+    outgoing: &mpsc::Sender<Vec<u8>>,
+) {
+    let deadline = Instant::now() + STOP_GRACE;
+    let mut asked = false;
+    while Instant::now() < deadline && matches!(processes.try_wait(), Ok(None)) {
+        // エラーの答えでも、`exit` は送る。
+        if !asked && !matches!(answer.try_recv(), Ok(None)) {
+            asked = true;
+            outgoing
+                .send(
+                    json!({"jsonrpc": "2.0", "method": Exit::METHOD})
+                        .to_string()
+                        .into_bytes(),
+                )
+                .ok();
         }
-        self.watchdog.wait().ok();
+        thread::sleep(POLL);
     }
 }
 
@@ -151,7 +184,8 @@ impl LanguageServer {
     /// `program` を `root` で起動する。サーバーからの知らせは `incoming` に流す。
     ///
     /// サーバーが呼ぶプログラム（`php` など）も見つかるよう、`search_path` を `PATH` にする
-    /// （GUI から起動すると、`PATH` に入っていないことが多い）。
+    /// （GUI から起動すると、`PATH` に入っていないことが多い）。アプリの終了は、`shutdown` で
+    /// サーバーが止まるまで待たせる。
     pub fn spawn(
         program: &Path,
         args: &[String],
@@ -159,6 +193,7 @@ impl LanguageServer {
         root: &Path,
         search_path: &[PathBuf],
         incoming: async_mpsc::UnboundedSender<ServerMessage>,
+        shutdown: shutdown::Shutdown,
     ) -> Result<Self> {
         let mut processes = ProcessGroup::new()?;
         let child = processes
@@ -258,7 +293,8 @@ impl LanguageServer {
             pending,
             next_id: AtomicI64::new(1),
             notified: AtomicU64::new(0),
-            _processes: processes,
+            processes: Cell::new(Some(processes)),
+            shutdown,
         })
     }
 
@@ -430,76 +466,76 @@ fn setting<'a>(settings: &'a Value, section: &str) -> Option<&'a Value> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::process::ExitStatusExt as _;
-    use std::path::PathBuf;
-    use std::process::Command;
-    use std::time::{Duration, Instant};
+    use std::fs;
+    use std::path::{Path, PathBuf};
 
     use futures::channel::mpsc as async_mpsc;
-    use rustix::process::{Pid, Signal, test_kill_process};
     use serde_json::{Value, json};
 
-    use super::{LanguageServer, ProcessGroup, answer_server_request, without_nulls};
+    use super::{LanguageServer, answer_server_request, without_nulls};
+    use crate::child_process::tests::{is_running, wait_for_pids, wait_until_gone};
+    use crate::shutdown::Shutdown;
 
-    /// `ready` が値を返すまで待つ。
-    fn wait_for<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
-        let deadline = Instant::now() + crate::test_wait::TIMEOUT;
-        loop {
-            if let Some(value) = ready() {
-                return value;
-            }
-            assert!(Instant::now() < deadline, "{what}を待ちきれません");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+    /// `script` を `dir` で動かす偽のサーバー。
+    fn spawn(dir: &Path, script: &str) -> LanguageServer {
+        let (incoming, _messages) = async_mpsc::unbounded();
+        LanguageServer::spawn(
+            "/bin/sh".as_ref(),
+            &["-c".to_owned(), script.to_owned()],
+            Value::Null,
+            dir,
+            &[PathBuf::from("/usr/bin"), PathBuf::from("/bin")],
+            incoming,
+            Shutdown::default(),
+        )
+        .unwrap()
     }
 
     #[test]
     fn dropping_a_server_also_stops_the_processes_it_started() {
         let dir = tempfile::tempdir().unwrap();
-        let pids = dir.path().join("pids");
-        // 標準入力を読まないので、閉じても終わらない偽のサーバー。書きかけを読まれないよう、
-        // 自分と孫の番号は別名で書いてから移す。失敗しても残り続けないよう、孫は 60 秒で終わる。
-        let script = r#"sleep 60 & echo "$$ $!" > pids.tmp; mv pids.tmp pids; wait"#;
-        let (incoming, _messages) = async_mpsc::unbounded();
-        let server = LanguageServer::spawn(
-            "/bin/sh".as_ref(),
-            &["-c".to_owned(), script.to_owned()],
-            Value::Null,
+        // 標準入力を読まないので、頼んでも閉じても終わらない。失敗しても残り続けないよう、
+        // 孫は 60 秒で終わる。
+        let server = spawn(
             dir.path(),
-            &[PathBuf::from("/usr/bin"), PathBuf::from("/bin")],
-            incoming,
-        )
-        .unwrap();
-        let written = wait_for("番号の書き出し", || {
-            std::fs::read_to_string(&pids).ok()
-        });
-        let pids: Vec<Pid> = written
-            .split_whitespace()
-            .map(|pid| Pid::from_raw(pid.parse().unwrap()).unwrap())
-            .collect();
+            r#"sleep 60 & echo "$$ $!" > pids.tmp; mv pids.tmp pids; wait"#,
+        );
+        let pids = wait_for_pids(&dir.path().join("pids"));
         assert_eq!(pids.len(), 2);
-        assert!(pids.iter().all(|&pid| test_kill_process(pid).is_ok()));
+        assert!(pids.iter().all(|&pid| is_running(pid)));
 
         drop(server);
 
-        wait_for("サーバーと孫の終了", || {
-            pids.iter()
-                .all(|&pid| test_kill_process(pid).is_err())
-                .then_some(())
-        });
+        wait_until_gone(&pids);
     }
 
     #[test]
-    fn a_server_is_stopped_when_the_pipe_to_the_app_closes_without_drop() {
-        let mut group = ProcessGroup::new().unwrap();
-        group.spawn(Command::new("/bin/sleep").arg("60")).unwrap();
+    fn dropping_a_server_asks_it_to_shut_down_and_then_to_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        // `shutdown` を読んだら答え、その後に届いたものを書いて終わる。
+        let script = r#"
+            receive() {
+                read -r _ length; read -r _
+                dd bs=1 count="${length%?}" 2>/dev/null
+            }
+            echo $$ > pids.tmp; mv pids.tmp pids
+            receive > first
+            answer='{"jsonrpc":"2.0","id":1,"result":null}'
+            printf 'Content-Length: %s\r\n\r\n%s' "${#answer}" "$answer"
+            receive > second
+        "#;
+        let server = spawn(dir.path(), script);
+        let pids = wait_for_pids(&dir.path().join("pids"));
 
-        // アプリが強制終了されると、OS がパイプのアプリ側を閉じる。
-        drop(group.watchdog.stdin.take());
+        drop(server);
 
-        let server = group.server.as_mut().unwrap();
-        let status = wait_for("サーバーの終了", || server.try_wait().unwrap());
-        assert_eq!(status.signal(), Some(Signal::KILL.as_raw()));
+        wait_until_gone(&pids);
+        let method = |file: &str| {
+            let body = fs::read_to_string(dir.path().join(file)).unwrap();
+            serde_json::from_str::<Value>(&body).unwrap()["method"].clone()
+        };
+        assert_eq!(method("first"), "shutdown");
+        assert_eq!(method("second"), "exit");
     }
 
     #[test]

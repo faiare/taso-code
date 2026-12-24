@@ -13,7 +13,7 @@ use crate::git::{ChangedFile, HistoryTarget, PathStatus, Stage};
 use crate::git_menus;
 use crate::git_state::GitState;
 
-const REVEAL_LABEL: &str = if cfg!(target_os = "macos") {
+pub const REVEAL_LABEL: &str = if cfg!(target_os = "macos") {
     "Finder で表示"
 } else {
     "ファイルマネージャーで表示"

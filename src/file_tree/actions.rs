@@ -20,6 +20,7 @@ use crate::file_ops::{
 };
 use crate::name_dialog::{self, NamePrompt};
 use crate::notifications::Notice;
+use crate::shutdown;
 
 actions!(
     file_tree,
@@ -164,9 +165,13 @@ impl FileTree {
             return;
         }
         self.operating += 1;
+        let writing = shutdown::of(cx).hold();
         cx.spawn_in(window, async move |this, cx| {
             let (done, failed) = cx
-                .background_spawn(async move { run_all(operations) })
+                .background_spawn(async move {
+                    let _writing = writing;
+                    run_all(operations)
+                })
                 .await;
             this.update(cx, |this, cx| {
                 this.operating -= 1;
@@ -196,9 +201,13 @@ impl FileTree {
 
     /// [`Self::begin_step`] の後の操作の一部を行い、済んだものを返す。失敗は通知に出す。
     pub fn run_step(operations: Vec<FileOperation>, cx: &mut Context<Self>) -> Task<Done> {
+        let writing = shutdown::of(cx).hold();
         cx.spawn(async move |this, cx| {
             let (done, failed) = cx
-                .background_spawn(async move { run_all(operations) })
+                .background_spawn(async move {
+                    let _writing = writing;
+                    run_all(operations)
+                })
                 .await;
             this.update(cx, |this, cx| this.reflect(&done, &failed, cx))
                 .ok();

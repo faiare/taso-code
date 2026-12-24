@@ -15,6 +15,7 @@ use crate::git::{
     Reload, Repository, Snapshot, TreeStatus, UnmergedBranch, WorkingChanges,
 };
 use crate::notifications::Notice;
+use crate::shutdown;
 
 /// 一度に読むコミットの数。続きは「さらに読み込む」で同じ数ずつ足す。
 pub const LOG_PAGE: usize = 1_000;
@@ -246,12 +247,13 @@ impl GitState {
         }
         self.running = Some(operation.progress_label());
         let repository = self.repository.clone();
+        let shutdown = shutdown::of(cx);
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn({
                     let operation = operation.clone();
                     async move {
-                        repository.run_operation(&operation).map_err(|error| {
+                        repository.perform(&operation, &shutdown).map_err(|error| {
                             let unmerged = match &operation {
                                 Operation::DeleteBranch { name, force: false } => {
                                     repository.unmerged_branch(name)

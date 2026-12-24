@@ -16,6 +16,7 @@ use gpui_kit::{
 
 use crate::app_data::home_dir;
 use crate::git;
+use crate::shutdown;
 use crate::windows;
 
 /// クローンのダイアログを開く。
@@ -124,11 +125,12 @@ impl CloneForm {
         };
         self.cloning = true;
         self.error = None;
+        let shutdown = shutdown::of(cx);
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_spawn({
                     let dest = dest.clone();
-                    async move { git::clone(&url, &dest) }
+                    async move { git::clone(&url, &dest, &shutdown) }
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {

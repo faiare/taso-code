@@ -10,8 +10,9 @@ use gpui_kit::{
     App, Context, Entity, Focusable as _, InteractiveElement, KeyBinding, Window, actions,
 };
 
-use super::EditorTabs;
+use super::{EditorTabs, OpenFile};
 use crate::editing::lines::{self, Direction};
+use crate::editing::selection::{self, Selections};
 use crate::editing::{TextChange, comments, statement};
 use crate::languages;
 use crate::languages::comments::{CommentSyntax, comment_syntax, language_at};
@@ -43,6 +44,10 @@ actions!(
         StartNewLineBefore,
         /// 大文字と小文字を切り替える。
         ToggleCase,
+        /// 選択範囲を 1 段広げる。
+        ExpandSelection,
+        /// 選択範囲を、広げる前に戻す。
+        ShrinkSelection,
         /// ファイルを整形する。プロジェクトのウィンドウが受ける。
         ReformatCode,
         /// 行の番号を尋ねて、そこへ移る。プロジェクトのウィンドウが受ける。
@@ -95,6 +100,8 @@ pub(super) fn bind_keys(cx: &mut App) {
             context,
         ),
         KeyBinding::new(key("cmd-shift-u", "ctrl-shift-u"), ToggleCase, context),
+        KeyBinding::new("alt-up", ExpandSelection, context),
+        KeyBinding::new("alt-down", ShrinkSelection, context),
         KeyBinding::new(key("cmd-l", "ctrl-g"), GoToLine, context),
     ]);
 }
@@ -192,6 +199,12 @@ impl EditorTabs {
                     lines::toggle_case(editing.text, &editing.selections)
                 });
             }))
+            .on_action(cx.listener(|this, _: &ExpandSelection, window, cx| {
+                this.expand_selection(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShrinkSelection, window, cx| {
+                this.shrink_selection(window, cx);
+            }))
     }
 
     /// 補完の候補が出ていれば、選んでいるものを入れる。出ていなければ、キーを部品（字下げ）に任せる。
@@ -214,6 +227,48 @@ impl EditorTabs {
         }
     }
 
+    /// 編集操作を受ける、前面のファイル。
+    fn editable_file(&self, window: &Window, cx: &App) -> Option<&OpenFile> {
+        // エディタの中の検索欄で打ったキーは、検索欄に任せる。変換中の文字は、確定するまで触らない。
+        self.active_file().filter(|file| {
+            file.state.focus_handle(cx).is_focused(window) && !file.state.read(cx).is_composing()
+        })
+    }
+
+    fn expand_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(file) = self.editable_file(window, cx) else {
+            cx.propagate();
+            return;
+        };
+        let state = file.state.clone();
+        let language = languages::language_for(&file.path);
+        let before = state.read(cx).selections();
+        let ranges: Vec<_> = before.iter().map(|(range, _)| range.clone()).collect();
+        let text = state.read(cx).text().to_string();
+        let Some(expanded) = selection::expand(&text, &ranges, language) else {
+            return;
+        };
+        let expanded = expanded.into_iter().map(|range| (range, false)).collect();
+        let after = select(&state, expanded, cx);
+        if let Some(file) = self.file_of(&state) {
+            file.expansions.expanded(before, after);
+        }
+    }
+
+    fn shrink_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(file) = self.editable_file(window, cx) else {
+            cx.propagate();
+            return;
+        };
+        let state = file.state.clone();
+        if let Some(selections) = self
+            .file_of(&state)
+            .and_then(|file| file.expansions.shrink())
+        {
+            select(&state, selections, cx);
+        }
+    }
+
     /// 前面のエディタに `change` の変更を行う。1 度に取り消せる。
     fn change_text(
         &mut self,
@@ -221,16 +276,11 @@ impl EditorTabs {
         cx: &mut Context<Self>,
         change: impl FnOnce(&Editing) -> Option<TextChange>,
     ) {
-        let Some(file) = self.active_file() else {
+        let Some(file) = self.editable_file(window, cx) else {
             cx.propagate();
             return;
         };
         let state = file.state.clone();
-        // エディタの中の検索欄で打ったキーは、検索欄に任せる。変換中の文字は、確定するまで触らない。
-        if !state.focus_handle(cx).is_focused(window) || state.read(cx).is_composing() {
-            cx.propagate();
-            return;
-        }
         let language = languages::language_for(&file.path);
         let unit = indent_unit(file.tab_size);
         state.update(cx, |state, cx| {
@@ -277,6 +327,16 @@ impl EditorTabs {
     }
 }
 
+/// 見えている所を動かさずに選択を変え、部品が整えた後の選択を返す。
+fn select(state: &Entity<EditorState>, selections: Selections, cx: &mut App) -> Selections {
+    state.update(cx, |state, cx| {
+        let scroll = state.scroll_offset();
+        state.set_selections(selections, cx);
+        state.set_scroll_offset(scroll, cx);
+        state.selections()
+    })
+}
+
 fn apply(
     state: &mut EditorState,
     change: TextChange,
@@ -319,13 +379,16 @@ mod tests {
     use std::fs;
 
     use gpui_kit::component::input::{EditorState, Undo};
-    use gpui_kit::{Action, AppContext as _, Entity, Focusable as _, TestAppContext};
+    use gpui_kit::{
+        Action, AnyWindowHandle, AppContext as _, Entity, Focusable as _, TestAppContext, px,
+    };
 
     use super::{
         CompleteStatement, DeleteLine, DuplicateLine, JoinLines, MoveLineDown, MoveLineUp,
         StartNewLine, StartNewLineBefore, ToggleBlockComment, ToggleCase, ToggleLineComment,
     };
-    use crate::editor_tabs::tests::{open_file, render, setup};
+    use crate::editing::selection::Selections;
+    use crate::editor_tabs::tests::{open_file, press, render, setup, type_text};
 
     const TEXT: &str = "aa\nbb\ncc\ndd\nee\n";
 
@@ -402,5 +465,104 @@ mod tests {
             let expected = (TEXT.to_owned(), CURSORS.to_vec());
             assert_eq!(state(cx, &editor), expected, "{} の取り消し", action.name());
         }
+    }
+
+    /// `text` のファイルを開き、`cursors` にカーソルを置く。先頭が、最後に置いたカーソル。
+    async fn open_with_cursors(
+        cx: &mut TestAppContext,
+        text: &str,
+        cursors: &[usize],
+    ) -> (tempfile::TempDir, AnyWindowHandle, Entity<EditorState>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("main.rs");
+        fs::write(&path, text).unwrap();
+        let (handle, tabs) = setup(cx).await;
+        open_file(cx, handle, &tabs, &path);
+        let editor = cx.read(|cx| tabs.read(cx).active_file().unwrap().state.clone());
+        cx.update_window(handle, |_, window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.focus(window, cx);
+                let selections = cursors.iter().map(|at| (*at..*at, false));
+                editor.set_selections(selections.collect(), cx);
+            });
+        })
+        .unwrap();
+        render(cx, handle);
+        (dir, handle, editor)
+    }
+
+    fn selections(cx: &TestAppContext, editor: &Entity<EditorState>) -> Selections {
+        cx.read(|cx| editor.read(cx).selections())
+    }
+
+    #[gpui_kit::test]
+    async fn shrinking_restores_every_cursor_merged_while_expanding(cx: &mut TestAppContext) {
+        let (_dir, handle, editor) = open_with_cursors(cx, "f(aa, bb);\ng();\n", &[7, 3]).await;
+        let mut steps = vec![selections(cx, &editor)];
+        for _ in 0..6 {
+            press(cx, handle, "alt-up");
+            steps.push(selections(cx, &editor));
+        }
+        assert_eq!(steps[1], [(6..8, false), (2..4, false)]);
+        assert_eq!(steps[2], [(2..8, false)]);
+        assert_eq!(steps[6], [(0..16, false)]);
+
+        // 全体まで広げた後の 1 段は、履歴に残らない。
+        press(cx, handle, "alt-up");
+        for step in steps.iter().rev().skip(1) {
+            press(cx, handle, "alt-down");
+            assert_eq!(selections(cx, &editor), *step);
+        }
+        press(cx, handle, "alt-down");
+        assert_eq!(selections(cx, &editor), steps[0]);
+    }
+
+    #[gpui_kit::test]
+    async fn moving_or_editing_forgets_the_expansions(cx: &mut TestAppContext) {
+        let (_dir, handle, editor) = open_with_cursors(cx, "f(aa, bb);\n", &[3]).await;
+        press(cx, handle, "alt-up");
+        press(cx, handle, "right");
+        press(cx, handle, "alt-down");
+        assert_eq!(selections(cx, &editor), [(4..4, false)]);
+
+        // 動かした後に同じ範囲を選び直しても、前の履歴には戻らない。
+        press(cx, handle, "shift-left");
+        press(cx, handle, "shift-left");
+        let selected = selections(cx, &editor);
+        assert_eq!(selected, [(2..4, true)]);
+        press(cx, handle, "alt-down");
+        assert_eq!(selections(cx, &editor), selected);
+
+        // 戻すときは、選択の向きも戻す。
+        press(cx, handle, "alt-up");
+        press(cx, handle, "alt-down");
+        assert_eq!(selections(cx, &editor), selected);
+
+        press(cx, handle, "alt-up");
+        type_text(cx, handle, "x");
+        let typed = selections(cx, &editor);
+        press(cx, handle, "alt-down");
+        assert_eq!(selections(cx, &editor), typed);
+    }
+
+    #[gpui_kit::test]
+    async fn expanding_to_a_long_file_keeps_the_view_in_place(cx: &mut TestAppContext) {
+        let text = "aa\n".repeat(500);
+        let (_dir, handle, editor) = open_with_cursors(cx, &text, &[750]).await;
+        render(cx, handle);
+        let scroll = |cx: &TestAppContext| cx.read(|cx| editor.read(cx).scroll_offset());
+        let before = scroll(cx);
+        assert!(before.y < px(0.), "スクロールしていない: {before:?}");
+
+        press(cx, handle, "alt-up");
+        press(cx, handle, "alt-up");
+        press(cx, handle, "alt-up");
+        render(cx, handle);
+        assert_eq!(selections(cx, &editor), [(0..text.len(), false)]);
+        assert_eq!(scroll(cx), before);
+
+        press(cx, handle, "alt-down");
+        render(cx, handle);
+        assert_eq!(scroll(cx), before);
     }
 }

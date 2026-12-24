@@ -29,6 +29,8 @@ use emulator::{Emulator, MouseButton, MouseInput};
 pub use pty::Program;
 use pty::{Pty, PtySize};
 
+use crate::shutdown;
+
 actions!(
     terminal,
     [
@@ -107,7 +109,12 @@ impl TerminalView {
         let metrics = Metrics::measure(window, cx);
         let (cols, rows) = INITIAL_SIZE;
         let emulator = Emulator::new(cols, rows, metrics.cell_size()).map_err(io::Error::other)?;
-        let (pty, output) = Pty::spawn(program, cwd, pty_size(cols, rows, &metrics))?;
+        let (pty, output) = Pty::spawn(
+            program,
+            cwd,
+            pty_size(cols, rows, &metrics),
+            shutdown::of(cx),
+        )?;
         Ok(cx.new(|cx| Self::new(emulator, pty, output, shell_name, window, cx)))
     }
 

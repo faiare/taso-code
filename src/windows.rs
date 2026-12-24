@@ -24,9 +24,9 @@ use gpui_kit::component::input::{GoToDefinition, ShowCompletions, ShowHover};
 use crate::app_data::home_dir;
 use crate::appearance;
 use crate::editor_tabs::{
-    CloseTab, CompleteStatement, DeleteLine, DuplicateLine, GoBack, GoForward, GoToLine, JoinLines,
-    MoveLineDown, MoveLineUp, ReformatCode, RenameSymbol, StartNewLine, StartNewLineBefore,
-    ToggleBlockComment, ToggleCase, ToggleLineComment,
+    CloseTab, CompleteStatement, DeleteLine, DuplicateLine, ExpandSelection, GoBack, GoForward,
+    GoToLine, JoinLines, MoveLineDown, MoveLineUp, ReformatCode, RenameSymbol, ShrinkSelection,
+    StartNewLine, StartNewLineBefore, ToggleBlockComment, ToggleCase, ToggleLineComment,
 };
 use crate::recent_projects::RecentProjectsStore;
 use crate::terminal::Program;
@@ -183,14 +183,25 @@ pub fn init(shell: Program, cx: &mut App) {
             MenuItem::action("下に新しい行", StartNewLine),
             MenuItem::action("上に新しい行", StartNewLineBefore),
             MenuItem::action("大文字・小文字の切り替え", ToggleCase),
+            MenuItem::separator(),
+            MenuItem::action("選択範囲を拡張", ExpandSelection),
+            MenuItem::action("選択範囲を縮小", ShrinkSelection),
         ]),
         Menu::new("リファクタリング").items([MenuItem::action("名前を変更…", RenameSymbol)]),
     ]);
 
     dock_menu::init(cx);
 
-    // Dock などから終了したときも、閉じていくウィンドウに反応しない。
+    // Dock やログアウトからの終了は、`Quit` を通らずにここへ届く。閉じていくウィンドウに反応せず、
+    // 待っている自動保存も済ませる。`Quit` を通っていれば、確かめた後に残る変更は書かない。
     cx.on_app_quit(|cx| {
+        if !registry(cx).is_quitting() {
+            for workbench in cx.global::<Windows>().workbenches.values() {
+                if let Some(workbench) = workbench.upgrade() {
+                    workbench.read(cx).flush_now(cx);
+                }
+            }
+        }
         registry(cx).start_quitting();
         async {}
     })

@@ -1,5 +1,6 @@
 //! ターミナル・言語サーバー・通知を、プロジェクトのウィンドウから使う流れ。
 
+use std::fs;
 use std::ops::Range;
 
 use gpui_kit::component::WindowExt as _;
@@ -10,12 +11,19 @@ use gpui_kit::{
     NavigationDirection, TestAppContext, VisualTestContext, Window,
 };
 
+use image::ImageFormat;
 use lsp_types::{Hover, HoverContents, MarkedString};
 use serde_json::json;
 
-use super::{Dir, Win, open_trusted, start, wait_for, wait_for_watcher};
+use super::{
+    Dir, Win, keep_restricted, open_trusted, start, wait_for, wait_for_project_window,
+    wait_for_watcher,
+};
+use crate::child_process::tests::{wait_for as wait_until, wait_for_pids, wait_until_gone};
 use crate::git::test_repo::{commit, git};
+use crate::image_file::tests::write_image;
 use crate::lsp::tests::{hold, logged, project as typescript_project};
+use crate::windows;
 
 #[gpui_kit::test]
 fn a_file_created_from_the_terminal_appears_in_the_tree_and_exit_closes_the_panel(
@@ -45,6 +53,50 @@ fn a_file_created_from_the_terminal_appears_in_the_tree_and_exit_closes_the_pane
 }
 
 #[gpui_kit::test]
+fn quitting_shuts_down_the_language_server_and_the_shell(cx: &mut TestAppContext) {
+    shuts_down_child_processes(cx, |cx, _| cx.quit());
+}
+
+#[gpui_kit::test]
+fn closing_a_project_shuts_down_the_language_server_and_the_shell(cx: &mut TestAppContext) {
+    shuts_down_child_processes(cx, |cx, window| {
+        window.frame(cx, |window, _| window.remove_window());
+        cx.run_until_parked();
+    });
+}
+
+/// 言語サーバーとシェルを動かしてから `end` を行い、どちらも終わることを確かめる。
+#[track_caller]
+fn shuts_down_child_processes(cx: &mut TestAppContext, end: impl FnOnce(&mut TestAppContext, Win)) {
+    let project = typescript_project("7.1.2");
+    let data = Dir::empty();
+    start(cx, &data.path);
+    let window = open_trusted(cx, &project.root);
+    window.click(cx, &project.root.join("src").display().to_string());
+    window.click(cx, &project.file.display().to_string());
+    wait_for(cx, "言語サーバーがファイルを開くの", |_| {
+        !logged(&project.log, "textDocument/didOpen").is_empty()
+    });
+    window.press(cx, "alt-f12");
+    window.wait(cx, "new-terminal");
+    window.input(cx, "unset HISTFILE; echo $$ > tmp; mv tmp pids; sleep 60");
+    window.press(cx, "enter");
+    let shell = {
+        let pids = project.root.join("pids");
+        wait_for(cx, "シェルの番号", |_| pids.exists());
+        wait_for_pids(&pids)
+    };
+
+    end(cx, window);
+
+    wait_until_gone(&shell);
+    wait_until("サーバーが `exit` を受けるの", || {
+        (logged(&project.log, "exit").len() == 1).then_some(())
+    });
+    assert_eq!(logged(&project.log, "shutdown").len(), 1);
+}
+
+#[gpui_kit::test]
 fn opening_a_typescript_file_in_a_project_shows_the_server_diagnostics(cx: &mut TestAppContext) {
     let project = typescript_project("7.1.2");
     let data = Dir::empty();
@@ -69,6 +121,68 @@ fn opening_a_typescript_file_in_a_project_shows_the_server_diagnostics(cx: &mut 
     assert_eq!(
         opened[0]["params"]["textDocument"]["languageId"],
         "typescript"
+    );
+}
+
+#[gpui_kit::test]
+fn the_problems_panel_lists_diagnostics_and_moves_to_the_one_clicked(cx: &mut TestAppContext) {
+    let project = typescript_project("7.1.2");
+    project.configure(&json!({"results": {"textDocument/diagnostic": {
+        "kind": "full",
+        "items": [{
+            "range": {
+                "start": {"line": 0, "character": 4},
+                "end": {"line": 0, "character": 5}
+            },
+            "severity": 2,
+            "message": "unused"
+        }]
+    }}}));
+    let data = Dir::empty();
+    start(cx, &data.path);
+    let window = open_trusted(cx, &project.root);
+    window.toggle_tool(cx, "problems");
+    window.wait_label(cx, "problems-message", "開いているファイルはありません");
+
+    window.click(cx, &project.root.join("src").display().to_string());
+    window.click(cx, &project.file.display().to_string());
+    window.wait_editor(cx, "let a = 1;\n");
+    window.wait_label(cx, "problem:0", "src/main.ts、1 件");
+    window.wait_label(cx, "problem:1", "警告、1 行、unused");
+
+    window.click(cx, "problem:1");
+    window.wait_label(cx, "cursor-position", "1 行、5 列");
+    // そのまま書き続けられるよう、フォーカスはエディタに移る。
+    assert_eq!(window.editor_text(cx).as_deref(), Some("let a = 1;\n"));
+
+    window.frame(cx, |window, cx| {
+        window.within("problem-scopes").click(1_usize, cx);
+    });
+    window.wait_label(cx, "problem:1", "警告、1 行、unused");
+    window.click(cx, &format!("close:{}", project.file.display()));
+    window.wait_label(
+        cx,
+        "problems-message",
+        "言語サーバーが知らせた問題はありません",
+    );
+}
+
+#[gpui_kit::test]
+fn the_problems_panel_tells_that_restricted_mode_has_no_language_servers(cx: &mut TestAppContext) {
+    let project = Dir::with_files(&[("a.ts", "")]);
+    let data = Dir::empty();
+    start(cx, &data.path);
+    cx.update(|cx| crate::windows::open_project(&project.path, cx))
+        .unwrap();
+    let window = wait_for_project_window(cx, &[]);
+    keep_restricted(cx, window);
+
+    window.toggle_tool(cx, "problems");
+
+    window.wait_label(
+        cx,
+        "problems-message",
+        "制限モードでは言語サーバーが動かないので、問題を調べられません",
     );
 }
 
@@ -262,12 +376,14 @@ fn a_definition_click_reaches_the_word_under_the_hover_card_of_the_next_line(
 
 #[gpui_kit::test]
 fn a_file_that_cannot_be_opened_stays_in_the_notifications_until_cleared(cx: &mut TestAppContext) {
-    let project = Dir::with_files(&[("blob.bin", "\0\u{1}")]);
+    let project = Dir::empty();
+    // 指す先のないリンクは、ツリーには出るが読めない。
+    std::os::unix::fs::symlink(project.join("gone"), project.join("broken.txt")).unwrap();
     let data = Dir::empty();
     start(cx, &data.path);
     let window = open_trusted(cx, &project.path);
 
-    window.click(cx, &project.row("blob.bin"));
+    window.click(cx, &project.row("broken.txt"));
 
     wait_for(cx, "失敗のトースト", |cx| {
         window.frame(cx, |window, cx| window.notifications(cx).len() == 1)
@@ -283,7 +399,7 @@ fn a_file_that_cannot_be_opened_stays_in_the_notifications_until_cleared(cx: &mu
     });
     let label = label.expect("row label");
     assert!(
-        label.starts_with("エラー blob.bin を開けません バイナリファイルは開けません "),
+        label.starts_with("エラー broken.txt を開けません "),
         "{label}"
     );
 
@@ -292,6 +408,54 @@ fn a_file_that_cannot_be_opened_stays_in_the_notifications_until_cleared(cx: &mu
     wait_for(cx, "通知の行が消えるの", |cx| {
         window.frame(cx, |window, _| window.try_find(row()).is_none())
     });
+}
+
+#[gpui_kit::test]
+fn an_image_follows_the_disk_and_other_binaries_offer_another_way(cx: &mut TestAppContext) {
+    let project = Dir::with_files(&[("tool", "\0\u{1}")]);
+    write_image(&project.join("a.png"), 30, 20, ImageFormat::Png);
+    let data = Dir::empty();
+    start(cx, &data.path);
+    let window = open_trusted(cx, &project.path);
+    wait_for_watcher(cx, window, &project);
+    let shows = |cx: &mut TestAppContext, id: &str, text: &str| {
+        window
+            .label(cx, id)
+            .is_some_and(|label| label.starts_with(text))
+    };
+
+    window.click(cx, &project.row("a.png"));
+    wait_for(cx, "画像", |cx| shows(cx, "image-info", "30 × 20 "));
+    write_image(&project.join("a.png"), 64, 48, ImageFormat::Png);
+    wait_for(cx, "読み直した画像", |cx| {
+        shows(cx, "image-info", "64 × 48 ")
+    });
+    fs::remove_file(project.join("a.png")).unwrap();
+    wait_for(cx, "消えた知らせ", |cx| {
+        shows(cx, "image-problem", "ファイルが見つかりません")
+    });
+
+    window.click(cx, &project.row("tool"));
+    window.wait(cx, "reveal");
+    window.click(cx, "open-with-default-app");
+    assert_eq!(cx.opened_path(), Some(project.join("tool")));
+}
+
+#[gpui_kit::test]
+fn a_restricted_project_also_opens_a_program_with_the_default_app(cx: &mut TestAppContext) {
+    let project = Dir::with_files(&[("run.command", "#!/bin/sh\n\0")]);
+    let data = Dir::empty();
+    start(cx, &data.path);
+    cx.update(|cx| windows::open_project(&project.path, cx))
+        .expect("open project");
+    let window = wait_for_project_window(cx, &[]);
+    keep_restricted(cx, window);
+
+    window.click(cx, &project.row("run.command"));
+    window.click(cx, "open-with-default-app");
+
+    // 利用者が自分で選ぶ操作なので、制限しない。
+    assert_eq!(cx.opened_path(), Some(project.join("run.command")));
 }
 
 /// ラベルが `label` の要素が出るのを待って、`button` で押す。

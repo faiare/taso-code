@@ -17,8 +17,13 @@ mod tree_status;
 use std::ffi::OsStr;
 use std::fmt;
 use std::io::{Read as _, Write as _};
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+
+use rustix::process::Pid;
+
+use crate::shutdown::Shutdown;
 
 pub use comparison::{Comparison, Revisions};
 pub use log::{
@@ -453,9 +458,14 @@ impl Repository {
         Ok(String::from_utf8_lossy(&patch).into_owned())
     }
 
-    /// 操作を実行する。成功したら `git` の出力を返す。
+    /// 操作を実行する。成功したら `git` の出力を返す。アプリの終了は、`shutdown` で少し待たせる。
+    pub fn perform(&self, operation: &Operation, shutdown: &Shutdown) -> Result<String> {
+        run_change(git_command(&self.workdir).args(operation.args()), shutdown)
+    }
+
+    #[cfg(test)]
     pub fn run_operation(&self, operation: &Operation) -> Result<String> {
-        self.run(operation.args())
+        self.perform(operation, &Shutdown::default())
     }
 
     /// ローカルブランチ `name` がマージされていなければ、消すと失われるものを調べる。
@@ -590,12 +600,17 @@ fn reload_for_git_file(path: &Path) -> Option<Reload> {
 }
 
 /// `url` のリポジトリを `dest` にクローンする。`dest` はまだないか、空のディレクトリ。
-pub fn clone(url: &str, dest: &Path) -> Result<()> {
+/// アプリの終了は、`shutdown` で少し待たせる。
+pub fn clone(url: &str, dest: &Path, shutdown: &Shutdown) -> Result<()> {
     let parent = dest
         .parent()
         .ok_or_else(|| GitError::new("クローン先のディレクトリが正しくありません"))?;
     // `--` の後に置くので、`-` で始まる URL もオプションとしては読まれない。
-    run(git_command(parent).args(["clone", "--"]).arg(url).arg(dest)).map(drop)
+    run_change(
+        git_command(parent).args(["clone", "--"]).arg(url).arg(dest),
+        shutdown,
+    )
+    .map(drop)
 }
 
 /// URL の末尾からリポジトリの名前を取る（`https://host/a/b.git` なら `b`）。
@@ -623,11 +638,35 @@ fn git_command(dir: &Path) -> Command {
 }
 
 fn run(command: &mut Command) -> Result<String> {
-    let output = command.output().map_err(|error| cannot_run(&error))?;
+    finished(&command.output().map_err(|error| cannot_run(&error))?)
+}
+
+/// ファイルやリポジトリを変える `git` を実行する。
+///
+/// アプリが先に終わると、`git` は出力先を失い、作業ツリーを書き換えている途中でも止まりうる。
+/// 終了を待たせ、長引いたら、`git` が起動したフックや `ssh` ごと SIGTERM で止める。
+fn run_change(command: &mut Command, shutdown: &Shutdown) -> Result<String> {
+    let child = command
+        // 端末から起動したアプリでも、`ssh` に端末で尋ねさせない。別のプロセスグループから
+        // 端末を読むと、止まったままになる。
+        .env("SSH_ASKPASS_REQUIRE", "force")
+        .process_group(0)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| cannot_run(&error))?;
+    let _hold = shutdown.hold_command(Pid::from_child(&child));
+    let output = child
+        .wait_with_output()
+        .map_err(|error| cannot_run(&error))?;
+    finished(&output)
+}
+
+fn finished(output: &Output) -> Result<String> {
     if output.status.success() {
         return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
     }
-    Err(failure(&output))
+    Err(failure(output))
 }
 
 fn cannot_run(error: &std::io::Error) -> GitError {
@@ -707,6 +746,8 @@ mod tests {
         PathHistory, RefKind, Reload, Repository, Revisions, Snapshot, UnmergedBranch,
         repository_name,
     };
+    use crate::child_process::tests::{wait_for_pids, wait_until_gone};
+    use crate::shutdown::Shutdown;
 
     /// コミットしていない変更のうち、`path` の比較。
     fn working(repo: &Repository, revisions: Revisions, path: &str) -> Comparison {
@@ -1282,11 +1323,13 @@ mod tests {
         let source = init();
         let parent = tempfile::tempdir().unwrap();
         let dest = parent.path().join("copy");
-        super::clone(source.path().to_str().unwrap(), &dest).unwrap();
+        super::clone(source.path().to_str().unwrap(), &dest, &Shutdown::default()).unwrap();
         assert!(dest.join("README.md").is_file());
 
         // 同じ場所にもう一度はクローンできない。
-        assert!(super::clone(source.path().to_str().unwrap(), &dest).is_err());
+        assert!(
+            super::clone(source.path().to_str().unwrap(), &dest, &Shutdown::default()).is_err()
+        );
     }
 
     #[test]
@@ -2049,5 +2092,70 @@ mod tests {
         let repo = Repository::discover(dir.path()).unwrap();
 
         assert_eq!(repo.full_path("a/b.txt"), dir.path().join("a/b.txt"));
+    }
+
+    /// チェックアウトの後のフックが `script` を動かしている間に `quit` を呼ぶ。`script` は作業
+    /// ツリーで動き、始まったら `pids` に番号を書くこと。操作の結果を返す。
+    fn quit_during_checkout(
+        dir: &Path,
+        script: &str,
+        quit: impl FnOnce(&Shutdown),
+    ) -> super::Result<String> {
+        git(dir, &["branch", "topic"]);
+        let hooks = dir.join(".git/test-hooks");
+        std::fs::create_dir(&hooks).unwrap();
+        // このプロセスで書き込み用に開くと、並行するテストの子プロセスが引き継ぎ、Linux では
+        // 実行に失敗しうる（Text file busy）。
+        let written = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"printf '#!/bin/sh\n%s\n' "$1" > "$2" && chmod 755 "$2""#,
+            ])
+            .arg("sh")
+            .arg(script)
+            .arg(hooks.join("post-checkout"))
+            .status()
+            .unwrap();
+        assert!(written.success());
+        git(dir, &["config", "core.hooksPath", hooks.to_str().unwrap()]);
+        let repo = Repository::discover(dir).unwrap();
+        let shutdown = Shutdown::default();
+        std::thread::scope(|scope| {
+            let operation = scope.spawn(|| {
+                repo.perform(
+                    &Operation::Checkout {
+                        branch: "topic".into(),
+                    },
+                    &shutdown,
+                )
+            });
+            wait_for_pids(&dir.join("pids"));
+            quit(&shutdown);
+            operation.join().unwrap()
+        })
+    }
+
+    #[test]
+    fn quitting_waits_for_a_running_operation() {
+        let dir = init();
+        let script =
+            "echo $$ > tmp; mv tmp pids; while [ ! -e go ]; do sleep 0.01; done; echo > done";
+        let result = quit_during_checkout(dir.path(), script, |shutdown| {
+            assert!(!shutdown.is_idle());
+            std::fs::write(dir.path().join("go"), "").unwrap();
+            shutdown.finish();
+        });
+        result.unwrap();
+        assert!(dir.path().join("done").exists());
+    }
+
+    #[test]
+    fn quitting_stops_an_operation_that_does_not_end_without_leaving_a_lock() {
+        let dir = init();
+        let script = r#"sleep 60 & echo "$$ $!" > tmp; mv tmp pids; wait"#;
+        let result = quit_during_checkout(dir.path(), script, Shutdown::finish);
+        assert!(result.is_err());
+        wait_until_gone(&wait_for_pids(&dir.path().join("pids")));
+        assert!(!dir.path().join(".git/index.lock").exists());
     }
 }

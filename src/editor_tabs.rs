@@ -1,7 +1,8 @@
 //! 中央のペイン。開いたファイルをタブに並べ、前面のタブをエディタで編集する。
-//! ファイルの新旧の比較（`DiffView`）も、同じ並びのタブに出す。
+//! 画像（`ImageView`）と、ファイルの新旧の比較（`DiffView`）も、同じ並びのタブに出す。
 
 mod commands;
+mod content;
 mod history;
 mod recent;
 mod revision;
@@ -29,20 +30,22 @@ use gpui_kit::{
 
 use crate::diff_view::DiffView;
 use crate::document::{LoadError, SaveOverError, fingerprint};
+use crate::editing::selection::Expansions;
 use crate::editor_scroll::center_cursor;
 use crate::file_ops::{display_name, rebase};
 use crate::file_watcher::FileChanges;
 use crate::git::Comparison;
 use crate::git_state::GitState;
+use crate::image_view::ImageView;
 use crate::notifications::Notice;
 use crate::tabs::Tabs;
-use crate::unsaved_dialog;
-use crate::{document, languages};
+use crate::{document, languages, shutdown, unopenable, unsaved_dialog};
 pub use commands::{
-    CompleteStatement, DeleteLine, DuplicateLine, GoToLine, JoinLines, MoveLineDown, MoveLineUp,
-    ReformatCode, StartNewLine, StartNewLineBefore, ToggleBlockComment, ToggleCase,
-    ToggleLineComment, parse_position,
+    CompleteStatement, DeleteLine, DuplicateLine, ExpandSelection, GoToLine, JoinLines,
+    MoveLineDown, MoveLineUp, ReformatCode, ShrinkSelection, StartNewLine, StartNewLineBefore,
+    ToggleBlockComment, ToggleCase, ToggleLineComment, parse_position,
 };
+use content::{Content, OpenError};
 use history::{History, Place};
 use recent::RecentFiles;
 use revision::Revision;
@@ -146,23 +149,24 @@ pub struct EditorTabs {
 
 enum OpenTab {
     File(OpenFile),
+    Image(ImageFile),
     Unloaded(UnloadedFile),
     Diff(Entity<DiffView>),
 }
 
 impl OpenTab {
-    /// 編集しているファイル。まだ読んでいないファイルと、比較のタブなら `None`。
+    /// 編集しているファイル。まだ読んでいないファイルと、画像・比較のタブなら `None`。
     fn file(&self) -> Option<&OpenFile> {
         match self {
             Self::File(file) => Some(file),
-            Self::Unloaded(_) | Self::Diff(_) => None,
+            Self::Image(_) | Self::Unloaded(_) | Self::Diff(_) => None,
         }
     }
 
     fn file_mut(&mut self) -> Option<&mut OpenFile> {
         match self {
             Self::File(file) => Some(file),
-            Self::Unloaded(_) | Self::Diff(_) => None,
+            Self::Image(_) | Self::Unloaded(_) | Self::Diff(_) => None,
         }
     }
 
@@ -170,6 +174,7 @@ impl OpenTab {
     fn path(&self) -> Option<&Path> {
         match self {
             Self::File(file) => Some(&file.path),
+            Self::Image(file) => Some(&file.path),
             Self::Unloaded(file) => Some(&file.path),
             Self::Diff(_) => None,
         }
@@ -178,6 +183,13 @@ impl OpenTab {
     fn is_dirty(&self) -> bool {
         self.file().is_some_and(|file| file.revision.is_dirty())
     }
+}
+
+/// 画像のタブ。見せるだけで、編集も保存もしない。
+struct ImageFile {
+    path: PathBuf,
+    name: SharedString,
+    view: Entity<ImageView>,
 }
 
 /// 前に開いていた状態から戻したが、まだ読んでいないファイル。初めて前面に出たときに読む
@@ -209,7 +221,10 @@ struct OpenFile {
     auto_save: Option<Task<()>>,
     /// カーソルの行を中央に寄せるために、最初に描かれるのを待っている購読。
     centering: Option<Subscription>,
+    /// 選択範囲を広げた履歴。本文か選択がほかで変わったら捨てる。
+    expansions: Expansions,
     _changes: Subscription,
+    _selections: Subscription,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -264,7 +279,7 @@ impl EditorTabs {
             let loaded = cx
                 .background_spawn({
                     let path = path.clone();
-                    async move { document::load(&path) }
+                    async move { content::load(&path) }
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {
@@ -279,19 +294,29 @@ impl EditorTabs {
                     return;
                 }
                 match loaded {
-                    Ok(text) => {
-                        let ix = this.insert(path, text, window, cx);
+                    Ok(content) => {
+                        let ix = this.insert(path, content, window, cx);
                         this.place_cursor(ix, placement, window, cx);
                     }
-                    Err(error) => cx.emit(
-                        Notice::error(error.to_string())
-                            .title(format!("{} を開けません", display_name(&path))),
-                    ),
+                    Err(error) => Self::report_failure(&path, error, window, cx),
                 }
             })
             .ok();
         })
         .detach();
+    }
+
+    /// `path` を開けなかったことを知らせる。読めても見せられないファイルには、ほかの開き方を出す。
+    fn report_failure(path: &Path, error: OpenError, window: &mut Window, cx: &mut Context<Self>) {
+        match error {
+            OpenError::Unreadable(error) => cx.emit(
+                Notice::error(error.to_string())
+                    .title(format!("{} を開けません", display_name(path))),
+            ),
+            OpenError::Unopenable(reason) => {
+                unopenable::show(path.to_path_buf(), reason, window, cx);
+            }
+        }
     }
 
     /// 定義へ移動する。`open_at` と同じく開き、いまの場所を戻る先として覚える。
@@ -390,7 +415,7 @@ impl EditorTabs {
     ) {
         let open = self.tabs.position(|tab| match tab {
             OpenTab::Diff(view) => view.read(cx).comparison().is_same_target(&comparison),
-            OpenTab::File(_) | OpenTab::Unloaded(_) => false,
+            OpenTab::File(_) | OpenTab::Image(_) | OpenTab::Unloaded(_) => false,
         });
         let ix = open.unwrap_or_else(|| {
             let view = cx.new(|cx| DiffView::new(comparison, git, window, cx));
@@ -465,14 +490,31 @@ impl EditorTabs {
     fn insert(
         &mut self,
         path: PathBuf,
-        text: String,
+        content: Content,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> usize {
-        let file = Self::edit(path, text, window, cx);
-        let ix = self.tabs.insert(OpenTab::File(file));
+        let tab = Self::tab_for(path, content, window, cx);
+        let ix = self.tabs.insert(tab);
         self.activate(ix, window, cx);
         ix
+    }
+
+    /// 読んだ中身を見せるタブを作る。
+    fn tab_for(
+        path: PathBuf,
+        content: Content,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> OpenTab {
+        match content {
+            Content::Text(text) => OpenTab::File(Self::edit(path, text, window, cx)),
+            Content::Image(image) => OpenTab::Image(ImageFile {
+                name: display_name(&path).into(),
+                path,
+                view: cx.new(|cx| ImageView::new(image, cx)),
+            }),
+        }
     }
 
     /// 読んだ中身 `text` を編集するエディタを作る。
@@ -499,6 +541,7 @@ impl EditorTabs {
                 {
                     let was_dirty = file.revision.is_dirty();
                     file.revision.edited();
+                    file.expansions.clear();
                     // 止めている間も待たせる（手動の保存で再開したとき、保存中の編集を残さない）。
                     file.auto_save
                         .replace(Self::auto_save_later(state.clone(), window, cx));
@@ -508,6 +551,14 @@ impl EditorTabs {
                 }
             },
         );
+        let selections = cx.observe(&state, |this, state, cx| {
+            if let Some(file) = this.file_of(&state)
+                && !file.expansions.is_empty()
+            {
+                file.expansions
+                    .selections_changed(&state.read(cx).selections());
+            }
+        });
         cx.emit(EditorTabsEvent::Opened {
             path: path.clone(),
             editor: state.clone(),
@@ -523,11 +574,13 @@ impl EditorTabs {
             auto_save_paused: false,
             auto_save: None,
             centering: None,
+            expansions: Expansions::default(),
             _changes: changes,
+            _selections: selections,
         }
     }
 
-    /// `ix` のファイルをまだ読んでいなければ読み、エディタに替える。
+    /// `ix` のファイルをまだ読んでいなければ読み、エディタか画像に替える。
     fn load_unloaded(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(OpenTab::Unloaded(file)) = self.tabs.get_mut(ix) else {
             return;
@@ -539,7 +592,7 @@ impl EditorTabs {
         let path = file.path.clone();
         cx.spawn_in(window, async move |this, cx| {
             let loaded = cx
-                .background_spawn(async move { document::load(&path) })
+                .background_spawn(async move { content::load(&path) })
                 .await;
             this.update_in(cx, |this, window, cx| {
                 this.finish_loading(id, loaded, window, cx);
@@ -552,7 +605,7 @@ impl EditorTabs {
     fn finish_loading(
         &mut self,
         id: u64,
-        loaded: Result<String, LoadError>,
+        loaded: Result<Content, OpenError>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -572,30 +625,29 @@ impl EditorTabs {
         // 開いただけなら、フォーカスを奪わない。
         let focused = self.focus_handle.is_focused(window);
         match loaded {
-            Ok(text) => {
-                let file = Self::edit(path, text, window, cx);
-                file.state.update(cx, |state, cx| {
-                    let offset = state.text().position_to_offset(&view.cursor);
-                    state.set_selected_range(offset..offset, cx);
-                    // 置き場所の指定があれば、前の位置には戻さず、そこを見せる。
-                    if placement.is_none() {
-                        state.set_scroll_offset(view.scroll_offset(), cx);
-                    }
-                });
+            Ok(content) => {
+                let loaded = Self::tab_for(path, content, window, cx);
+                if let Some(file) = loaded.file() {
+                    file.state.update(cx, |state, cx| {
+                        let offset = state.text().position_to_offset(&view.cursor);
+                        state.set_selected_range(offset..offset, cx);
+                        // 置き場所の指定があれば、前の位置には戻さず、そこを見せる。
+                        if placement.is_none() {
+                            state.set_scroll_offset(view.scroll_offset(), cx);
+                        }
+                    });
+                }
                 if let Some(tab) = self.tabs.get_mut(ix) {
-                    *tab = OpenTab::File(file);
+                    *tab = loaded;
                 }
                 let front = self.tabs.active() == Some(ix);
                 self.place_cursor(ix, placement, window, cx);
                 self.show_active(front && focused, window, cx);
             }
             Err(error) => {
-                cx.emit(
-                    Notice::error(error.to_string())
-                        .title(format!("{} を開けません", display_name(&path))),
-                );
                 self.remove(ix, cx);
                 self.show_active(focused, window, cx);
+                Self::report_failure(&path, error, window, cx);
             }
         }
     }
@@ -614,8 +666,11 @@ impl EditorTabs {
             Some(OpenTab::Diff(view)) if focus => {
                 view.update(cx, |view, cx| view.focus(window, cx));
             }
-            // 読み終えたら、ここからエディタに移す。
-            Some(OpenTab::Unloaded(_)) | None if focus => self.focus_handle.focus(window, cx),
+            // 画像には、フォーカスを受けるものがない。読んでいないファイルは、読み終えたら
+            // ここからエディタに移す。
+            Some(OpenTab::Image(_) | OpenTab::Unloaded(_)) | None if focus => {
+                self.focus_handle.focus(window, cx);
+            }
             _ => {}
         }
         if let Some(path) = self.active_path().map(Path::to_path_buf) {
@@ -653,6 +708,7 @@ impl EditorTabs {
             .filter_map(|tab| {
                 let view = match tab {
                     OpenTab::File(file) => EditorView::of(file.state.read(cx)),
+                    OpenTab::Image(_) => EditorView::default(),
                     OpenTab::Unloaded(file) => file.view,
                     OpenTab::Diff(_) => return None,
                 };
@@ -787,7 +843,7 @@ impl EditorTabs {
         cx.spawn_in(window, async move |this, cx| {
             let _turn = disk.lock().await;
             // 順番を待つ間に、編集・名前の変更・ほかの保存がありうるので、ここで中身とパスを決める。
-            let Ok(Some((path, text, at, on_disk))) = this.update(cx, |this, cx| {
+            let Ok(Some((path, text, at, on_disk, writing))) = this.update(cx, |this, cx| {
                 let file = this.file_of(&state)?;
                 if mode == SaveMode::Auto && (file.auto_save_paused || !file.revision.is_dirty()) {
                     return None;
@@ -798,6 +854,7 @@ impl EditorTabs {
                     text,
                     file.revision.start_save(),
                     file.on_disk,
+                    shutdown::of(cx).hold(),
                 ))
             }) else {
                 return true;
@@ -805,6 +862,7 @@ impl EditorTabs {
             let written = fingerprint(&text);
             let result = cx
                 .background_spawn(async move {
+                    let _writing = writing;
                     match mode {
                         SaveMode::Explicit => document::save(&path, &text)
                             .map_err(|error| SaveOverError::Failed(LoadError::Io(error))),
@@ -864,7 +922,7 @@ impl EditorTabs {
         Some(self.active_file()?.tab_size)
     }
 
-    /// 前面のタブのエディタ。まだ読んでいないファイルと、比較のタブなら `None`。
+    /// 前面のタブのエディタ。まだ読んでいないファイルと、画像・比較のタブなら `None`。
     pub fn active_editor(&self) -> Option<&Entity<EditorState>> {
         Some(&self.tabs.active_item()?.file()?.state)
     }
@@ -887,6 +945,14 @@ impl EditorTabs {
             };
             let file = match tab {
                 OpenTab::File(file) => file,
+                OpenTab::Image(file) => {
+                    // 前のパスが消えたと分かった（か、確かめている途中の）ことがある。
+                    file.view
+                        .update(cx, |view, cx| view.reload(path.clone(), cx));
+                    file.name = display_name(&path).into();
+                    file.path = path;
+                    continue;
+                }
                 OpenTab::Unloaded(file) => {
                     file.name = display_name(&path).into();
                     file.path = path;
@@ -932,17 +998,25 @@ impl EditorTabs {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let is_touched = |path: &Path| {
+            changes.needs_rescan()
+                || path
+                    .ancestors()
+                    .any(|ancestor| changes.paths().contains(ancestor))
+        };
+        for tab in self.tabs.iter() {
+            if let OpenTab::Image(file) = tab
+                && is_touched(&file.path)
+            {
+                file.view
+                    .update(cx, |view, cx| view.reload(file.path.clone(), cx));
+            }
+        }
         let touched: Vec<_> = self
             .tabs
-            .iter_mut()
-            .filter_map(OpenTab::file_mut)
-            .filter(|file| {
-                changes.needs_rescan()
-                    || file
-                        .path
-                        .ancestors()
-                        .any(|ancestor| changes.paths().contains(ancestor))
-            })
+            .iter()
+            .filter_map(OpenTab::file)
+            .filter(|file| is_touched(&file.path))
             .map(|file| (file.state.clone(), file.disk.clone()))
             .collect();
         for (state, disk) in touched {
@@ -1041,6 +1115,25 @@ impl EditorTabs {
         cx.background_spawn(async move {
             saves.await;
         })
+    }
+
+    /// 待っている自動保存を、返るまでに済ませる。保存するかを確かめることも、画面の更新を待つことも
+    /// できない、OS からの終了で使う。自動で保存できない変更は書かない。
+    pub fn flush_now(&self, cx: &App) {
+        for file in self.tabs.iter().filter_map(OpenTab::file) {
+            if !file.revision.is_dirty() || file.auto_save_paused {
+                continue;
+            }
+            // 保存している途中なら、それに任せる。
+            let Some(_turn) = file.disk.try_lock() else {
+                continue;
+            };
+            let text = file.state.read(cx).value();
+            let expected = |current: &str| fingerprint(current) == file.on_disk;
+            if let Err(error) = document::save_over(&file.path, &text, expected) {
+                eprintln!("{} を保存できません: {error:?}", file.path.display());
+            }
+        }
     }
 
     fn save_dirty(
@@ -1191,6 +1284,7 @@ impl EditorTabs {
         let dirty = tab.is_dirty();
         let (label, key) = match tab {
             OpenTab::File(file) => (file.name.clone(), file.path.display().to_string()),
+            OpenTab::Image(file) => (file.name.clone(), file.path.display().to_string()),
             OpenTab::Unloaded(file) => (file.name.clone(), file.path.display().to_string()),
             OpenTab::Diff(view) => {
                 let view = view.read(cx);
@@ -1314,6 +1408,7 @@ impl Render for EditorTabs {
                 .into_any_element(),
             // 読み終えるまでは、何も描かない。
             OpenTab::Unloaded(_) => div().size_full().into_any_element(),
+            OpenTab::Image(file) => file.view.clone().into_any_element(),
             OpenTab::Diff(view) => view.clone().into_any_element(),
         };
         content
@@ -1356,9 +1451,10 @@ mod tests {
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
         AnyWindowHandle, App, AppContext as _, Bounds, ElementId, Entity, InputEvent as _,
-        KeyBinding, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Task, TestAppContext,
-        Window, WindowBounds, WindowOptions, point, px, size,
+        KeyBinding, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, RenderImage, Task,
+        TestAppContext, Window, WindowBounds, WindowOptions, point, px, size,
     };
+    use image::ImageFormat;
     use lsp_types::LocationLink;
 
     use super::{AUTO_SAVE_DELAY, EditorTabs, EditorView, SavedTab, SavedTabs};
@@ -1367,6 +1463,7 @@ mod tests {
     use crate::git::test_repo::{git, init};
     use crate::git::{Comparison, Repository, Revisions};
     use crate::git_state::GitState;
+    use crate::image_file::tests::write_image;
     use crate::notifications::record_notices;
     use crate::test_wait::wait_until;
 
@@ -1460,14 +1557,14 @@ mod tests {
         ElementId::Name(format!("close:{}", path.display()).into())
     }
 
-    fn press(cx: &mut TestAppContext, handle: AnyWindowHandle, key: &str) {
+    pub(super) fn press(cx: &mut TestAppContext, handle: AnyWindowHandle, key: &str) {
         cx.update_window(handle, |_, window, cx| window.press(key, cx))
             .unwrap();
         cx.run_until_parked();
         render(cx, handle);
     }
 
-    fn type_text(cx: &mut TestAppContext, handle: AnyWindowHandle, text: &str) {
+    pub(super) fn type_text(cx: &mut TestAppContext, handle: AnyWindowHandle, text: &str) {
         cx.update_window(handle, |_, window, cx| window.input(text, cx))
             .unwrap();
         cx.run_until_parked();
@@ -1554,6 +1651,202 @@ mod tests {
 
         assert_eq!(tab_count(cx, &tabs), 0);
         assert_eq!(active(cx, &tabs), None);
+        assert!(has(cx, handle, "reveal"));
+    }
+
+    fn label(cx: &mut TestAppContext, handle: AnyWindowHandle, id: &'static str) -> Option<String> {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window
+                .try_find(id)
+                .and_then(|element| element.label().map(str::to_owned))
+        })
+        .unwrap()
+    }
+
+    /// 前面の画像。
+    fn shown_image(cx: &TestAppContext, tabs: &Entity<EditorTabs>) -> std::sync::Arc<RenderImage> {
+        cx.read(|cx| match tabs.read(cx).tabs.active_item() {
+            Some(super::OpenTab::Image(file)) => file.view.read(cx).image().clone(),
+            _ => panic!("前面が画像ではありません"),
+        })
+    }
+
+    fn in_atlas(cx: &mut TestAppContext, handle: AnyWindowHandle, image: &RenderImage) -> bool {
+        cx.update_window(handle, |_, window, _| window.has_image_atlas_entry(image))
+            .unwrap()
+    }
+
+    #[gpui_kit::test]
+    async fn an_image_opens_in_a_tab_and_releases_its_memory_when_closed(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        // 種類は中身で決める。
+        let path = dir.path().join("photo.dat");
+        write_image(&path, 30, 20, ImageFormat::Png);
+        let bytes = fs::metadata(&path).unwrap().len();
+        let (handle, tabs) = setup(cx).await;
+
+        open_file(cx, handle, &tabs, &path);
+
+        assert_eq!(tab_count(cx, &tabs), 1);
+        assert_eq!(
+            label(cx, handle, "image-info"),
+            Some(format!("30 × 20 ピクセル、{bytes} バイト"))
+        );
+        cx.read(|cx| {
+            let tabs = tabs.read(cx);
+            assert_eq!(tabs.active_path(), Some(path.as_path()));
+            assert!(tabs.active_editor().is_none());
+            assert_eq!(tabs.editors().count(), 0);
+        });
+        let image = shown_image(cx, &tabs);
+        assert!(in_atlas(cx, handle, &image));
+
+        // 保存しても、書き換えない。
+        let before = fs::read(&path).unwrap();
+        press(cx, handle, SAVE_KEY);
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        press(cx, handle, CLOSE_KEY);
+        assert_eq!(tab_count(cx, &tabs), 0);
+        render(cx, handle);
+        render(cx, handle);
+        assert!(!in_atlas(cx, handle, &image));
+        // 残っているのは、このテストが持つものだけ。
+        assert_eq!(std::sync::Arc::strong_count(&image), 1);
+    }
+
+    #[gpui_kit::test]
+    async fn an_image_larger_than_the_pane_keeps_the_info_visible(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.png");
+        write_image(&path, 3000, 2000, ImageFormat::Png);
+        let (handle, tabs) = setup(cx).await;
+
+        open_file(cx, handle, &tabs, &path);
+
+        // 画像の領域はウィンドウ（900 × 600）に収まり、その下に大きさが出る。
+        cx.update_window(handle, |_, window, _| {
+            let image = window.find("image").bounds();
+            let info = window.find("image-info").bounds();
+            assert!(image.right() <= px(900.), "{image:?}");
+            assert!(image.bottom() <= info.top(), "{image:?} {info:?}");
+            assert!(info.bottom() <= px(600.), "{info:?}");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn an_svg_opens_in_the_editor(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.svg");
+        fs::write(&path, "<svg/>").unwrap();
+        let (handle, tabs) = setup(cx).await;
+        open_file(cx, handle, &tabs, &path);
+        assert_eq!(
+            active(cx, &tabs),
+            Some(("a.svg".to_owned(), "<svg/>".to_owned()))
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn an_image_follows_the_changes_on_disk(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.png");
+        write_image(&path, 30, 20, ImageFormat::Png);
+        let (handle, tabs) = setup(cx).await;
+        open_file(cx, handle, &tabs, &path);
+        let old = shown_image(cx, &tabs);
+        let changed = |cx: &mut TestAppContext| {
+            let changes = FileChanges::of([path.clone()]);
+            cx.update_window(handle, |_, window, cx| {
+                tabs.update(cx, |tabs, cx| tabs.files_changed(&changes, window, cx));
+            })
+            .unwrap();
+        };
+        let info_starts = |cx: &mut TestAppContext, size: &str| {
+            label(cx, handle, "image-info").is_some_and(|info| info.starts_with(size))
+        };
+
+        write_image(&path, 64, 48, ImageFormat::Png);
+        changed(cx);
+        wait_until(cx, |cx| info_starts(cx, "64 × 48 "));
+        render(cx, handle);
+        render(cx, handle);
+        assert!(!in_atlas(cx, handle, &old));
+
+        // 消えたら、最後の画像を残して知らせる。
+        fs::remove_file(&path).unwrap();
+        changed(cx);
+        wait_until(cx, |cx| {
+            label(cx, handle, "image-problem")
+                .is_some_and(|problem| problem.starts_with("ファイルが見つかりません"))
+        });
+        assert!(info_starts(cx, "64 × 48 "));
+        assert_eq!(tab_count(cx, &tabs), 1);
+
+        write_image(&path, 10, 10, ImageFormat::Png);
+        changed(cx);
+        wait_until(cx, |cx| info_starts(cx, "10 × 10 "));
+        assert!(!has(cx, handle, "image-problem"));
+    }
+
+    #[gpui_kit::test]
+    async fn image_tabs_can_be_switched_renamed_and_restored(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (text, image) = (dir.path().join("a.txt"), dir.path().join("b.png"));
+        fs::write(&text, "hello").unwrap();
+        write_image(&image, 4, 4, ImageFormat::Png);
+        let (handle, tabs) = setup(cx).await;
+        open_file(cx, handle, &tabs, &text);
+        open_file(cx, handle, &tabs, &image);
+        let front =
+            |cx: &TestAppContext| cx.read(|cx| tabs.read(cx).active_path().map(Path::to_path_buf));
+        let next = if cfg!(target_os = "macos") {
+            "cmd-shift-]"
+        } else {
+            "ctrl-pagedown"
+        };
+        press(cx, handle, next);
+        assert_eq!(front(cx), Some(text.clone()));
+        press(cx, handle, next);
+        assert_eq!(front(cx), Some(image.clone()));
+
+        let renamed = dir.path().join("c.png");
+        fs::rename(&image, &renamed).unwrap();
+        // 見張りの知らせが、名前の変更より先に届いた。
+        let changes = FileChanges::of([image.clone()]);
+        cx.update_window(handle, |_, window, cx| {
+            tabs.update(cx, |tabs, cx| tabs.files_changed(&changes, window, cx));
+        })
+        .unwrap();
+        wait_until(cx, |cx| {
+            render(cx, handle);
+            has(cx, handle, "image-problem")
+        });
+        cx.update(|cx| tabs.update(cx, |tabs, cx| tabs.path_renamed(&image, &renamed, cx)));
+        wait_until(cx, |cx| {
+            render(cx, handle);
+            !has(cx, handle, "image-problem")
+        });
+        let saved = cx.read(|cx| tabs.read(cx).saved_tabs(cx));
+        assert_eq!(saved.active, Some(renamed.clone()));
+
+        press(cx, handle, CLOSE_KEY);
+        press(cx, handle, CLOSE_KEY);
+        assert_eq!(tab_count(cx, &tabs), 0);
+        cx.update_window(handle, |_, window, cx| {
+            tabs.update(cx, |tabs, cx| {
+                tabs.restore(saved, &HashSet::new(), None, window, cx);
+            });
+        })
+        .unwrap();
+        wait_until(cx, |cx| {
+            render(cx, handle);
+            has(cx, handle, "image")
+        });
+        assert_eq!(tab_count(cx, &tabs), 2);
+        assert_eq!(front(cx), Some(renamed));
     }
 
     #[gpui_kit::test]

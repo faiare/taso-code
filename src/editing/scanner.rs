@@ -61,9 +61,19 @@ pub enum State {
     BlockComment,
 }
 
+/// 読み取る書き方。
+#[derive(Clone, Copy)]
+enum Syntax {
+    Family(Family),
+    /// 書き方を決めていない言語。1 行の中で閉じる引用符と、行のコメントだけを見分ける。
+    Plain {
+        line_comment: Option<&'static str>,
+    },
+}
+
 #[derive(Clone)]
 pub struct Scanner {
-    family: Family,
+    syntax: Syntax,
     pub state: State,
     /// 閉じていない括弧の位置と文字。
     pub open: Vec<(usize, char)>,
@@ -79,8 +89,17 @@ pub fn closer(open: char) -> char {
 
 impl Scanner {
     pub fn new(family: Family) -> Self {
+        Self::with_syntax(Syntax::Family(family))
+    }
+
+    /// [`Family`] のない言語を、緩く読む。`line_comment` は行のコメントの始まり。
+    pub fn plain(line_comment: Option<&'static str>) -> Self {
+        Self::with_syntax(Syntax::Plain { line_comment })
+    }
+
+    fn with_syntax(syntax: Syntax) -> Self {
         Self {
-            family,
+            syntax,
             state: State::Code,
             open: Vec::new(),
         }
@@ -98,7 +117,14 @@ impl Scanner {
     pub fn step(&mut self, text: &str, at: usize, ch: char) -> usize {
         let rest = &text[at..];
         match self.state {
-            State::Code => return self.step_code(rest, at, ch),
+            State::Code => {
+                return match self.syntax {
+                    Syntax::Family(family) => self.step_code(family, rest, at, ch),
+                    Syntax::Plain { line_comment } => {
+                        self.step_plain(line_comment, &text[..at], rest, ch)
+                    }
+                };
+            }
             State::LineComment { .. } => {
                 if ch == '\n' {
                     self.state = State::Code;
@@ -127,7 +153,7 @@ impl Scanner {
                     let next = rest[1..].chars().next().filter(|next| *next != '\n');
                     return 1 + next.map_or(0, char::len_utf8);
                 }
-                if ch == quote || (ch == '\n' && !self.family.spans_lines(quote)) {
+                if ch == quote || (ch == '\n' && !self.spans_lines(quote)) {
                     self.state = State::Code;
                 }
             }
@@ -135,8 +161,44 @@ impl Scanner {
         ch.len_utf8()
     }
 
-    fn step_code(&mut self, rest: &str, at: usize, ch: char) -> usize {
-        let family = self.family;
+    fn spans_lines(&self, quote: char) -> bool {
+        matches!(self.syntax, Syntax::Family(family) if family.spans_lines(quote))
+    }
+
+    fn step_plain(
+        &mut self,
+        line_comment: Option<&str>,
+        before: &str,
+        rest: &str,
+        ch: char,
+    ) -> usize {
+        let at = before.len();
+        // `https://` や `$#` の途中を、コメントの始まりと取り違えない。
+        if line_comment.is_some_and(|mark| rest.starts_with(mark))
+            && !before.ends_with(|ch: char| !ch.is_whitespace())
+        {
+            self.state = State::LineComment { start: at };
+            return ch.len_utf8();
+        }
+        // `don't` の `'` は引用符でない。
+        let is_quote = matches!(ch, '"' | '`')
+            || (ch == '\'' && !before.ends_with(|ch: char| ch.is_alphanumeric()));
+        if is_quote
+            && rest[1..]
+                .find([ch, '\n'])
+                .is_some_and(|ix| rest[1 + ix..].starts_with(ch))
+        {
+            self.state = State::String {
+                quote: ch,
+                start: at,
+                raw: None,
+            };
+            return 1;
+        }
+        self.step_bracket_or_word(rest, at, ch)
+    }
+
+    fn step_code(&mut self, family: Family, rest: &str, at: usize, ch: char) -> usize {
         let line_comment = (family != Family::Css && rest.starts_with("//"))
             || (family == Family::Php && ch == '#' && !rest.starts_with("#["));
         if line_comment {
@@ -161,7 +223,14 @@ impl Scanner {
                 start: at,
                 raw: None,
             };
-        } else if matches!(ch, '(' | '[' | '{') {
+        } else {
+            return self.step_bracket_or_word(rest, at, ch);
+        }
+        ch.len_utf8()
+    }
+
+    fn step_bracket_or_word(&mut self, rest: &str, at: usize, ch: char) -> usize {
+        if matches!(ch, '(' | '[' | '{') {
             self.open.push((at, ch));
         } else if matches!(ch, ')' | ']' | '}') {
             // 対応しない括弧の始まりは、閉じ忘れとして捨てる。

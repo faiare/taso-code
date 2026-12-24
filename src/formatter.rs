@@ -11,14 +11,14 @@ mod python;
 use std::ffi::OsString;
 use std::fs;
 use std::io::Write as _;
-use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use rustix::process::{Pid, Signal, kill_process_group};
+
+use crate::child_process::ProcessGroup;
 
 /// 終わらないフォーマッタを止めるまでの時間。
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -132,16 +132,17 @@ impl Formatter {
 
     /// `command` に `input` を渡して動かし、標準出力を返す。
     fn output(&self, mut command: Command, input: Option<&str>) -> Result<String> {
-        let mut child = command
+        let mut group = ProcessGroup::new()?;
+        command
             .stdin(if input.is_some() {
                 Stdio::piped()
             } else {
                 Stdio::null()
             })
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0)
-            .spawn()
+            .stderr(Stdio::piped());
+        let child = group
+            .spawn(&mut command)
             .map_err(|error| anyhow!("{} を起動できません: {error}", self.name))?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
@@ -156,13 +157,12 @@ impl Formatter {
             let stderr = scope.spawn(move || read_all(stderr));
             let started = Instant::now();
             let status = loop {
-                if let Some(status) = child.try_wait()? {
+                if let Some(status) = group.try_wait()? {
                     break status;
                 }
                 if started.elapsed() > TIMEOUT {
                     // 孫のプロセスが残ると出力が閉じず、読み終わらない。
-                    kill_process_group(Pid::from_child(&child), Signal::KILL)?;
-                    child.wait()?;
+                    group.kill();
                     bail!("{} が時間内に終わりませんでした", self.name);
                 }
                 thread::sleep(POLL);

@@ -48,6 +48,7 @@ use crate::git_menus;
 use crate::git_state::GitState;
 use crate::lsp::{self, LanguageServers, LanguageServersEvent};
 use crate::notifications::{Notice, Notifications};
+use crate::problems::{self, OpenProblem, Problems};
 use crate::quick_search::Scope;
 use crate::status_bar::StatusBar;
 use crate::terminal::Program;
@@ -89,6 +90,7 @@ pub struct Workbench {
     terminal: Entity<TerminalTabs>,
     status_bar: Entity<StatusBar>,
     notifications: Entity<Notifications>,
+    problems: Entity<Problems>,
     git: GitIntegration,
     /// 信頼したプロジェクトでだけ持つ。
     language_servers: Option<LanguageIntegration>,
@@ -97,7 +99,7 @@ pub struct Workbench {
     double_shift: DoubleShift,
     /// プロジェクトのディレクトリの見張り。
     _watcher: Entity<FileWatcher>,
-    _subscriptions: [Subscription; 11],
+    _subscriptions: [Subscription; 12],
 }
 
 struct LanguageIntegration {
@@ -172,21 +174,13 @@ impl Workbench {
         let file_changes = cx.subscribe_in(&watcher, window, Self::files_changed);
         // ターミナルは、制限モードでも使える（利用者自身のシェルを動かすだけなので）。
         let terminal = cx.new(|cx| TerminalTabs::new(shell, root.clone(), cx));
-        let terminal_events = cx.subscribe_in(
-            &terminal,
-            window,
-            |this, _, event: &TerminalTabsEvent, window, cx| match event {
-                TerminalTabsEvent::Emptied => {
-                    if this.layout.is_open(ToolWindow::Terminal) {
-                        this.toggle_tool(ToolWindow::Terminal, window, cx);
-                    }
-                }
-            },
-        );
+        let terminal_events = cx.subscribe_in(&terminal, window, Self::terminal_event);
         let status_bar = cx.new(|cx| StatusBar::new(&editor, window, cx));
         let notifications = cx.new(|_| Notifications::default());
         // 見出しの「すべて消去」を描き直す。
         let notifications_changed = cx.observe(&notifications, |_, _, cx| cx.notify());
+        let problems = cx.new(|cx| Problems::new(root.clone(), &editor, cx));
+        let open_problem = cx.subscribe_in(&problems, window, Self::open_problem);
         let notices = (
             Self::show_notices(&file_tree, window, cx),
             Self::show_notices(&editor, window, cx),
@@ -210,6 +204,7 @@ impl Workbench {
             terminal,
             status_bar,
             notifications,
+            problems,
             git: if trusted {
                 GitIntegration::Discovering
             } else {
@@ -231,6 +226,7 @@ impl Workbench {
                 notices.1,
                 notices.2,
                 keystrokes,
+                open_problem,
             ],
         }
     }
@@ -328,7 +324,7 @@ impl Workbench {
                 servers.open_document(path.clone(), editor.clone(), cx);
             }
             EditorTabsEvent::Saved(editor) => servers.saved(editor),
-            EditorTabsEvent::Closed(editor) => servers.close_document(editor),
+            EditorTabsEvent::Closed(editor) => servers.close_document(editor, cx),
             EditorTabsEvent::Renamed { path, editor } => {
                 servers.rename_document(path.clone(), editor, cx);
             }
@@ -550,15 +546,7 @@ impl Workbench {
                     position,
                     encoding,
                 } => {
-                    let (position, encoding) = (*position, *encoding);
-                    this.editor.update(cx, |editor, cx| {
-                        editor.jump_to(
-                            path.clone(),
-                            Box::new(move |text| lsp::to_editor_position(text, position, encoding)),
-                            window,
-                            cx,
-                        );
-                    });
+                    this.jump_to(path, *position, *encoding, window, cx);
                 }
                 LanguageServersEvent::MovedWithin { editor, from } => {
                     this.editor
@@ -581,11 +569,59 @@ impl Workbench {
         self.status_bar.update(cx, |bar, cx| {
             bar.set_language_servers(Some(servers.clone()), cx);
         });
+        self.problems.update(cx, |problems, cx| {
+            problems.set_language_servers(Some(servers.clone()), cx);
+        });
         self.file_tree
             .update(cx, |tree, _| tree.set_updates_references(true));
         self.language_servers = Some(LanguageIntegration {
             servers,
             _subscriptions: [events, notices],
+        });
+    }
+
+    fn terminal_event(
+        &mut self,
+        _: &Entity<TerminalTabs>,
+        event: &TerminalTabsEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            TerminalTabsEvent::Emptied => {
+                if self.layout.is_open(ToolWindow::Terminal) {
+                    self.toggle_tool(ToolWindow::Terminal, window, cx);
+                }
+            }
+        }
+    }
+
+    fn open_problem(
+        &mut self,
+        _: &Entity<Problems>,
+        event: &OpenProblem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.jump_to(&event.path, event.position, event.encoding, window, cx);
+    }
+
+    /// `path` の、`encoding` で数えた `position` へ移動する。いまの場所には「戻る」で戻れる。
+    fn jump_to(
+        &mut self,
+        path: &Path,
+        position: lsp_types::Position,
+        encoding: lsp::Encoding,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.editor.update(cx, |editor, cx| {
+            editor.jump_to(
+                path.to_path_buf(),
+                Box::new(move |text| lsp::to_editor_position(text, position, encoding)),
+                window,
+                cx,
+            );
         });
     }
 
@@ -605,6 +641,9 @@ impl Workbench {
             language.servers.update(cx, LanguageServers::detach_editors);
             self.status_bar
                 .update(cx, |bar, cx| bar.set_language_servers(None, cx));
+            self.problems.update(cx, |problems, cx| {
+                problems.set_language_servers(None, cx);
+            });
         }
         cx.notify();
     }
@@ -662,6 +701,11 @@ impl Workbench {
     pub fn flush(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
         self.editor
             .update(cx, |editor, cx| editor.flush(window, cx))
+    }
+
+    /// 待っている自動保存を、返るまでに済ませる（[`EditorTabs::flush_now`]）。
+    pub fn flush_now(&self, cx: &App) {
+        self.editor.read(cx).flush_now(cx);
     }
 
     /// 未保存の変更がなければ `true`（そのまま閉じてよい）。あれば `false` を返し、保存してから
@@ -1042,7 +1086,12 @@ impl Workbench {
             },
             ToolWindow::Terminal => self.terminal.clone().into_any_element(),
             ToolWindow::Notifications => self.notifications.clone().into_any_element(),
-            ToolWindow::Problems => tool.render_sample(cx).into_any_element(),
+            ToolWindow::Problems if !self.trusted => problems::message(
+                "制限モードでは言語サーバーが動かないので、問題を調べられません",
+                cx,
+            )
+            .into_any_element(),
+            ToolWindow::Problems => unless_changed(&self.problems),
         }
     }
 
