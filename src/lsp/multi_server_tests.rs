@@ -167,6 +167,9 @@ impl Fixture {
                         Seen::Open(path.clone(), *encoding)
                     }
                     LanguageServersEvent::MovedWithin { from, .. } => Seen::MovedWithin(*from),
+                    LanguageServersEvent::ApplyAction(action) => {
+                        Seen::Apply(action.title().to_owned())
+                    }
                 });
             })
         });
@@ -187,6 +190,8 @@ pub(super) enum Seen {
     Open(PathBuf, Encoding),
     /// 同じファイルの中で移動した。移動する前の位置。
     MovedWithin(Position),
+    /// メニューで選ばれた候補の名前。
+    Apply(String),
 }
 
 pub(super) struct Session {

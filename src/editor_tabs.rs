@@ -235,6 +235,14 @@ enum SaveMode {
     Auto,
 }
 
+/// `path` か、それを含むディレクトリが変わったか。
+fn is_touched(changes: &FileChanges, path: &Path) -> bool {
+    changes.needs_rescan()
+        || path
+            .ancestors()
+            .any(|ancestor| changes.paths().contains(ancestor))
+}
+
 impl EditorTabs {
     pub fn new(cx: &mut Context<Self>) -> Self {
         Self {
@@ -998,49 +1006,57 @@ impl EditorTabs {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let is_touched = |path: &Path| {
-            changes.needs_rescan()
-                || path
-                    .ancestors()
-                    .any(|ancestor| changes.paths().contains(ancestor))
-        };
         for tab in self.tabs.iter() {
             if let OpenTab::Image(file) = tab
-                && is_touched(&file.path)
+                && is_touched(changes, &file.path)
             {
                 file.view
                     .update(cx, |view, cx| view.reload(file.path.clone(), cx));
             }
         }
+        for reload in self.reload(changes, window, cx) {
+            reload.detach();
+        }
+    }
+
+    /// `changes` の、エディタで開いているファイルを読み直す。それぞれ、反映し終えると終わる。
+    pub fn reload(
+        &self,
+        changes: &FileChanges,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<Task<()>> {
         let touched: Vec<_> = self
             .tabs
             .iter()
             .filter_map(OpenTab::file)
-            .filter(|file| is_touched(&file.path))
+            .filter(|file| is_touched(changes, &file.path))
             .map(|file| (file.state.clone(), file.disk.clone()))
             .collect();
-        for (state, disk) in touched {
-            cx.spawn_in(window, async move |this, cx| {
-                let _turn = disk.lock().await;
-                let Ok(Some(path)) = this.update(cx, |this, _| {
-                    this.file_of(&state).map(|file| file.path.clone())
-                }) else {
-                    return;
-                };
-                // 消えたり、開けない中身になったりしていたら、開いている内容を残す。
-                let Ok(text) = cx
-                    .background_spawn(async move { document::load(&path) })
-                    .await
-                else {
-                    return;
-                };
-                this.update_in(cx, |this, window, cx| {
-                    this.sync_with_disk(&state, text, window, cx);
+        touched
+            .into_iter()
+            .map(|(state, disk)| {
+                cx.spawn_in(window, async move |this, cx| {
+                    let _turn = disk.lock().await;
+                    let Ok(Some(path)) = this.update(cx, |this, _| {
+                        this.file_of(&state).map(|file| file.path.clone())
+                    }) else {
+                        return;
+                    };
+                    // 消えたり、開けない中身になったりしていたら、開いている内容を残す。
+                    let Ok(text) = cx
+                        .background_spawn(async move { document::load(&path) })
+                        .await
+                    else {
+                        return;
+                    };
+                    this.update_in(cx, |this, window, cx| {
+                        this.sync_with_disk(&state, text, window, cx);
+                    })
+                    .ok();
                 })
-                .ok();
             })
-            .detach();
-        }
+            .collect()
     }
 
     /// ディスク上の中身が `text` だと分かったので、エディタを合わせる。読み始めてから

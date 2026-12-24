@@ -7,6 +7,7 @@
 //! 左ストリップの上半分が左ペイン、下半分が下パネル、右ストリップが右ペインに対応する。
 //! ウィンドウの下端にはステータスバーを出す。
 
+mod code_actions;
 mod dock_sizes;
 mod double_shift;
 mod formatting;
@@ -551,6 +552,9 @@ impl Workbench {
                 LanguageServersEvent::MovedWithin { editor, from } => {
                     this.editor
                         .update(cx, |tabs, cx| tabs.jumped_within(editor, *from, cx));
+                }
+                LanguageServersEvent::ApplyAction(action) => {
+                    this.apply_code_action(action.clone(), window, cx);
                 }
             },
         );
@@ -1344,6 +1348,7 @@ impl Render for Workbench {
             }))
             .capture_any_mouse_down(cx.listener(|this, _, _, _| this.double_shift.interrupt()))
             .on_action(cx.listener(Self::rename_symbol))
+            .capture_action(cx.listener(Self::before_code_actions))
             .on_action(cx.listener(Self::go_to_line))
             .on_action(cx.listener(Self::reformat_code))
             .on_action(cx.listener(|this, _: &GoBack, window, cx| this.go_back(window, cx)))

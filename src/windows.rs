@@ -19,7 +19,7 @@ use gpui_kit::{
 };
 
 use gpui_kit::component::TitleBar;
-use gpui_kit::component::input::{GoToDefinition, ShowCompletions, ShowHover};
+use gpui_kit::component::input::{GoToDefinition, ShowCompletions, ShowHover, ToggleCodeActions};
 
 use crate::app_data::home_dir;
 use crate::appearance;
@@ -169,6 +169,7 @@ pub fn init(shell: Program, cx: &mut App) {
             MenuItem::action("ステートメントを補完", CompleteStatement),
             MenuItem::action("候補を表示", ShowCompletions),
             MenuItem::action("説明を表示", ShowHover),
+            MenuItem::action("修正や変換の候補を表示", ToggleCodeActions),
             MenuItem::separator(),
             MenuItem::action("コードを整形", ReformatCode),
             MenuItem::separator(),
