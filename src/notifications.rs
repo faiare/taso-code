@@ -20,6 +20,8 @@ use gpui_kit::{
 };
 use jiff::ZonedDateTime;
 
+use crate::localization::tr;
+
 /// 一覧に残す数。超えたら古いものから捨てる。
 const HISTORY_LIMIT: usize = 100;
 
@@ -90,10 +92,10 @@ impl Notice {
     /// 種類の名前。アイコンと色だけに頼らないよう、読み上げに使う。
     fn kind_name(&self) -> &'static str {
         match self.kind {
-            NotificationType::Info => "情報",
-            NotificationType::Success => "成功",
-            NotificationType::Warning => "警告",
-            NotificationType::Error => "エラー",
+            NotificationType::Info => tr!("情報", "Info", "정보"),
+            NotificationType::Success => tr!("成功", "Success", "성공"),
+            NotificationType::Warning => tr!("警告", "Warning", "경고"),
+            NotificationType::Error => tr!("エラー", "Error", "오류"),
         }
     }
 
@@ -206,7 +208,11 @@ impl Notifications {
                     .ghost()
                     .xsmall()
                     .icon(IconName::Close)
-                    .tooltip("この通知を消去")
+                    .tooltip(tr!(
+                        "この通知を消去",
+                        "Dismiss this notification",
+                        "이 알림 지우기"
+                    ))
                     .on_click(cx.listener(move |this, _, _, cx| this.dismiss(id, cx))),
             )
             .into_any_element()
@@ -222,13 +228,17 @@ impl Render for Notifications {
                 .justify_center()
                 .text_sm()
                 .text_color(cx.theme().muted_foreground)
-                .child("通知はありません")
+                .child(tr!(
+                    "通知はありません",
+                    "No notifications",
+                    "알림이 없습니다"
+                ))
                 .into_any_element();
         }
         div()
             .id("notification-list")
             .role(Role::List)
-            .aria_label("通知")
+            .aria_label(tr!("通知", "Notifications", "알림"))
             .size_full()
             .overflow_y_scrollbar()
             .child(

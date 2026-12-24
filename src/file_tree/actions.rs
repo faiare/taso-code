@@ -9,15 +9,17 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::{
     App, AppContext as _, ClipboardEntry, ClipboardItem, ClipboardString, Context, ExternalPaths,
-    SharedString, Task, Window, actions,
+    Task, Window, actions,
 };
 
 use super::rows::{Row, RowKind};
 use super::undo::{Origin, Step};
 use super::{Exclusion, FileTree, FileTreeEvent};
 use crate::file_ops::{
-    self, Done, Failed, FileOperation, describe_paths, display_name, rebase, run_all, run_each,
+    self, Done, Failed, FileOperation, OperationLabel, describe_paths, display_name, rebase,
+    run_all, run_each,
 };
+use crate::localization::{tr, tr_format};
 use crate::name_dialog::{self, NamePrompt};
 use crate::notifications::Notice;
 use crate::shutdown;
@@ -60,6 +62,13 @@ const CLIPBOARD_KEY: &str = "taso-code-file";
 
 /// 失敗の通知に並べる数。
 const MAX_FAILURES: usize = 5;
+
+/// 操作の前に確かめる文。
+struct Confirmation {
+    title: String,
+    description: &'static str,
+    ok_label: &'static str,
+}
 
 /// 貼り付けるもの。
 #[derive(Debug, PartialEq, Eq)]
@@ -162,7 +171,7 @@ impl FileTree {
     fn perform_as(
         &mut self,
         origin: Origin,
-        label: String,
+        label: OperationLabel,
         operations: Vec<FileOperation>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -182,13 +191,21 @@ impl FileTree {
             this.update(cx, |this, cx| {
                 this.operating -= 1;
                 if failed.is_empty()
-                    && let Some(what) = match origin {
+                    && let Some(message) = match origin {
                         Origin::User => None,
-                        Origin::Undo => Some("取り消しました"),
-                        Origin::Redo => Some("やり直しました"),
+                        Origin::Undo => Some(tr_format!(
+                            "{label}を取り消しました",
+                            "Undid {label}",
+                            "{label}을(를) 실행 취소했습니다"
+                        )),
+                        Origin::Redo => Some(tr_format!(
+                            "{label}をやり直しました",
+                            "Redid {label}",
+                            "{label}을(를) 다시 실행했습니다"
+                        )),
                     }
                 {
-                    cx.emit(Notice::success(format!("{label}を{what}")));
+                    cx.emit(Notice::success(message));
                 }
                 this.reflect(&done, &failed, cx);
                 if !done.is_empty() {
@@ -242,10 +259,11 @@ impl FileTree {
     }
 
     /// 続けて行った操作 `done` を、1 度に取り消せるように覚える。
-    pub fn end_step(&mut self, label: String, done: &Done) {
+    pub fn end_step(&mut self, label: impl Into<OperationLabel>, done: &Done) {
         self.operating -= 1;
         if !done.is_empty() {
-            self.undo.record(Origin::User, Step::reversing(label, done));
+            self.undo
+                .record(Origin::User, Step::reversing(label.into(), done));
         }
     }
 
@@ -318,13 +336,20 @@ impl FileTree {
             return;
         }
         if let Some(step) = self.undo.take(origin) {
-            let label = step.label().to_owned();
+            let label = step.label().clone();
             self.perform_as(origin, label, step.operations().to_vec(), window, cx);
         }
     }
 
     pub(super) fn new_file(&mut self, _: &NewFile, window: &mut Window, cx: &mut Context<Self>) {
-        self.prompt_new("新しいファイル", FileOperation::CreateFile, window, cx);
+        let title = |dir: &str| {
+            tr_format!(
+                "{dir} に新しいファイルを作る",
+                "New file in {dir}",
+                "{dir}에 새 파일 만들기"
+            )
+        };
+        self.prompt_new(title, FileOperation::CreateFile, window, cx);
     }
 
     pub(super) fn new_directory(
@@ -333,17 +358,20 @@ impl FileTree {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.prompt_new(
-            "新しいディレクトリ",
-            FileOperation::CreateDirectory,
-            window,
-            cx,
-        );
+        let title = |dir: &str| {
+            tr_format!(
+                "{dir} に新しいディレクトリを作る",
+                "New directory in {dir}",
+                "{dir}에 새 디렉터리 만들기"
+            )
+        };
+        self.prompt_new(title, FileOperation::CreateDirectory, window, cx);
     }
 
+    /// `title` には、作るディレクトリの名前を渡す。
     fn prompt_new(
         &mut self,
-        what: &str,
+        title: fn(&str) -> String,
         operation: fn(PathBuf) -> FileOperation,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -353,16 +381,21 @@ impl FileTree {
         let this = cx.entity().downgrade();
         name_dialog::open(
             NamePrompt {
-                title: format!("{} に{what}を作る", display_name(&dir)).into(),
+                title: title(&display_name(&dir)).into(),
                 initial: String::new(),
                 selected: None,
-                ok_label: "作成",
+                ok_label: tr!("作成", "Create", "만들기"),
                 checkbox: None,
             },
             move |name, _, window, cx| {
                 let operation = operation(file_ops::check_name(&dir, name, true, None)?);
                 if name.ends_with('/') && matches!(operation, FileOperation::CreateFile(_)) {
-                    return Err("ファイルの名前は「/」で終われません".into());
+                    return Err(tr!(
+                        "ファイルの名前は「/」で終われません",
+                        "A file name can't end with “/”",
+                        "파일 이름은 ‘/’로 끝날 수 없습니다"
+                    )
+                    .into());
                 }
                 this.update(cx, |this, cx| this.perform(vec![operation], window, cx))
                     .ok();
@@ -397,10 +430,15 @@ impl FileTree {
         let this = cx.entity().downgrade();
         name_dialog::open(
             NamePrompt {
-                title: format!("{name} の名前を変える").into(),
+                title: tr_format!(
+                    "{name} の名前を変える",
+                    "Rename {name}",
+                    "{name} 이름 바꾸기"
+                )
+                .into(),
                 initial: name,
                 selected: Some(0..stem),
-                ok_label: "名前を変更",
+                ok_label: tr!("名前を変更", "Rename", "이름 바꾸기"),
                 checkbox: None,
             },
             move |name, _, window, cx| {
@@ -477,17 +515,36 @@ impl FileTree {
             return;
         }
         self.focus_handle.focus(window, cx);
-        let description = if paths.iter().any(|path| path.is_dir()) {
-            "ディレクトリは、中のファイルもすべて移します。ゴミ箱から元に戻せます。"
-        } else {
-            "ゴミ箱から元に戻せます。"
-        };
+        let has_dir = paths.iter().any(|path| path.is_dir());
+        let operations = paths.iter().cloned().map(FileOperation::Trash).collect();
         Self::confirm(
-            format!("{}をゴミ箱に移しますか？", describe_paths(&paths)),
-            description,
-            "ゴミ箱に移す",
+            move || {
+                let what = describe_paths(&paths);
+                Confirmation {
+                    title: tr_format!(
+                        "{what}をゴミ箱に移しますか？",
+                        "Move {what} to the Trash?",
+                        "{what}을(를) 휴지통으로 이동하시겠습니까?"
+                    ),
+                    description: if has_dir {
+                        tr!(
+                            "ディレクトリは、中のファイルもすべて移します。ゴミ箱から元に戻せます。",
+                            "Directories are moved with everything in them. You can restore them \
+                             from the Trash.",
+                            "디렉터리는 안의 파일도 모두 이동합니다. 휴지통에서 복원할 수 있습니다."
+                        )
+                    } else {
+                        tr!(
+                            "ゴミ箱から元に戻せます。",
+                            "Items in the Trash can be restored.",
+                            "휴지통에서 복원할 수 있습니다."
+                        )
+                    },
+                    ok_label: tr!("ゴミ箱に移す", "Move to Trash", "휴지통으로 이동"),
+                }
+            },
             ButtonVariant::Danger,
-            paths.into_iter().map(FileOperation::Trash).collect(),
+            operations,
             window,
             cx,
         );
@@ -515,28 +572,44 @@ impl FileTree {
         cx: &mut Context<Self>,
     ) {
         let operations = moves(&self.dragged_entries(path), into);
-        let moved: Vec<&Path> = operations
+        let moved: Vec<PathBuf> = operations
             .iter()
             .filter_map(|operation| match operation {
-                FileOperation::Rename { from, .. } => Some(from.as_path()),
+                FileOperation::Rename { from, .. } => Some(from.clone()),
                 _ => None,
             })
             .collect();
         if moved.is_empty() {
             return;
         }
+        let into = display_name(into);
+        let updates_references = self.updates_references;
         Self::confirm(
-            format!(
-                "{}を「{}」に移しますか？",
-                describe_paths(&moved),
-                display_name(into)
-            ),
-            if self.updates_references {
-                "ファイルの中の参照（import など）も、言語サーバーの分かる範囲で書き換えます。"
-            } else {
-                "ファイルの中の参照（import など）は書き換えません。"
+            move || {
+                let what = describe_paths(&moved);
+                Confirmation {
+                    title: tr_format!(
+                        "{what}を「{into}」に移しますか？",
+                        "Move {what} to “{into}”?",
+                        "{what}을(를) ‘{into}’(으)로 이동하시겠습니까?"
+                    ),
+                    description: if updates_references {
+                        tr!(
+                            "ファイルの中の参照（import など）も、言語サーバーの分かる範囲で書き換えます。",
+                            "References in files (such as imports) are also updated, as far as the \
+                             language server can find them.",
+                            "파일 안의 참조(import 등)도 언어 서버가 찾을 수 있는 범위에서 수정합니다."
+                        )
+                    } else {
+                        tr!(
+                            "ファイルの中の参照（import など）は書き換えません。",
+                            "References in files (such as imports) are not updated.",
+                            "파일 안의 참조(import 등)는 수정하지 않습니다."
+                        )
+                    },
+                    ok_label: tr!("移動", "Move", "이동"),
+                }
             },
-            "移動",
             ButtonVariant::Primary,
             operations,
             window,
@@ -555,28 +628,30 @@ impl FileTree {
         self.perform(copies(paths.paths(), into), window, cx);
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// 確かめてから `operations` を行う。`text` は、描くたびに呼ぶ。
     fn confirm(
-        title: impl Into<SharedString>,
-        description: &'static str,
-        ok_label: &'static str,
+        text: impl Fn() -> Confirmation + 'static,
         variant: ButtonVariant,
         operations: Vec<FileOperation>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let title = title.into();
         let this = cx.entity().downgrade();
         window.open_alert_dialog(cx, move |alert, _, _| {
             let this = this.clone();
             let operations = operations.clone();
+            let Confirmation {
+                title,
+                description,
+                ok_label,
+            } = text();
             alert
-                .title(title.clone())
+                .title(title)
                 .description(description)
                 .confirm()
                 .ok_text(ok_label)
                 .ok_variant(variant)
-                .cancel_text("キャンセル")
+                .cancel_text(tr!("キャンセル", "Cancel", "취소"))
                 .on_ok(move |_, window, cx| {
                     let operations = operations.clone();
                     this.update(cx, |this, cx| this.perform(operations, window, cx))
@@ -761,7 +836,12 @@ fn summarize_failures(failed: &Failed) -> String {
         .map(|(operation, error)| format!("{}: {error}", operation.failure_title()))
         .collect();
     if failed.len() > MAX_FAILURES {
-        lines.push(format!("ほか {} 件", failed.len() - MAX_FAILURES));
+        let rest = failed.len() - MAX_FAILURES;
+        lines.push(tr_format!(
+            "ほか {rest} 件",
+            "and {rest} more",
+            "외 {rest}개"
+        ));
     }
     lines.join("\n")
 }

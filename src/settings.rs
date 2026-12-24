@@ -17,6 +17,7 @@ use gpui_kit::{App, BorrowAppContext as _, Global, SharedString};
 use serde_json::{Map, Value};
 
 use crate::app_data::{self, SerialWriter};
+use crate::localization::{Language, tr_format};
 
 const WHAT: &str = "設定";
 
@@ -28,6 +29,7 @@ pub const MAX_FONT_SIZE: f32 = 72.;
 /// 設定の項目。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Item {
+    Language,
     Theme,
     FontFamily,
     FontSize,
@@ -44,6 +46,7 @@ impl Item {
     /// ファイルでの名前。保存に使うので変えない。
     fn key(self) -> &'static str {
         match self {
+            Self::Language => "language",
             Self::Theme => "theme",
             Self::FontFamily => "fontFamily",
             Self::FontSize => "fontSize",
@@ -188,6 +191,13 @@ impl Settings {
         .detach();
     }
 
+    /// 画面の言語。`None` なら OS に合わせる。
+    pub fn language(cx: &App) -> Option<Language> {
+        Self::value(Item::Language, cx)
+            .and_then(Value::as_str)
+            .and_then(Language::parse)
+    }
+
     pub fn theme(cx: &App) -> ThemeChoice {
         Self::value(Item::Theme, cx)
             .and_then(Value::as_str)
@@ -269,6 +279,12 @@ impl Settings {
         let this = cx.global_mut::<Self>();
         this.untold = false;
         this.problem.clone()
+    }
+
+    /// `None` なら OS に合わせる。
+    pub fn set_language(language: Option<Language>, cx: &mut App) {
+        let value = language.map(|language| language.code().into());
+        Self::set(Item::Language, value, cx);
     }
 
     pub fn set_theme(theme: ThemeChoice, cx: &mut App) {
@@ -403,11 +419,16 @@ impl Settings {
             }
             Loaded::Broken(reason) => {
                 self.broken = true;
+                let file = file.display();
                 self.problem = Some(
-                    format!(
-                        "設定のファイル {} を読めないため、使っていません（{reason}）。\
+                    tr_format!(
+                        "設定のファイル {file} を読めないため、使っていません（{reason}）。\
                          設定を変えると、いまのファイルを別の名前で残してから書き直します。",
-                        file.display()
+                        "The settings file {file} couldn't be read and is not used ({reason}). \
+                         When you change a setting, the current file is kept under another name \
+                         and a new one is written.",
+                        "설정 파일 {file}을(를) 읽을 수 없어 사용하지 않습니다({reason}). \
+                         설정을 변경하면 현재 파일을 다른 이름으로 보관한 뒤 새로 씁니다."
                     )
                     .into(),
                 );
@@ -430,20 +451,28 @@ impl Settings {
             match set_aside(file) {
                 Ok(backup) => {
                     self.broken = false;
+                    let backup = backup.display();
                     self.problem = Some(
-                        format!(
-                            "読めなかった設定のファイルを {} に残し、新しく書き直しました。",
-                            backup.display()
+                        tr_format!(
+                            "読めなかった設定のファイルを {backup} に残し、新しく書き直しました。",
+                            "The unreadable settings file was kept as {backup}, and a new one was \
+                             written.",
+                            "읽을 수 없던 설정 파일을 {backup}(으)로 보관하고 새로 썼습니다."
                         )
                         .into(),
                     );
                 }
                 Err(error) => {
+                    let file = file.display();
                     self.problem = Some(
-                        format!(
-                            "読めない設定のファイル {} を別の名前で残せないため（{error}）、\
+                        tr_format!(
+                            "読めない設定のファイル {file} を別の名前で残せないため（{error}）、\
                              変更を保存していません。アプリを終えると元に戻ります。",
-                            file.display()
+                            "Your changes are not saved, because the unreadable settings file \
+                             {file} couldn't be kept under another name ({error}). They will be \
+                             lost when you quit.",
+                            "읽을 수 없는 설정 파일 {file}을(를) 다른 이름으로 보관할 수 없어({error}) \
+                             변경 사항을 저장하지 않았습니다. 앱을 종료하면 원래대로 돌아갑니다."
                         )
                         .into(),
                     );

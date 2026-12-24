@@ -8,6 +8,8 @@ use gpui_kit::{
     SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, div, px,
 };
 
+use crate::localization::{plural, tr_format};
+
 /// 1 行の高さ。
 pub const ROW_HEIGHT: f32 = 24.;
 
@@ -21,11 +23,18 @@ pub fn file_row(id: ElementId, root: &Path, path: &Path, count: usize, cx: &App)
         .parent()
         .map_or_else(String::new, |dir| one_line(&dir.display().to_string()));
     let muted = cx.theme().muted_foreground;
+    let items = plural(count, "item", "items");
+    let counted = tr_format!("{count} 件", "{count} {items}", "{count}개");
+    let whole = shown.display();
     h_flex()
         .id(id)
         .role(Role::ListItem)
         .test_support()
-        .aria_label(format!("{}、{count} 件", shown.display()))
+        .aria_label(tr_format!(
+            "{whole}、{counted}",
+            "{whole}, {counted}",
+            "{whole}, {counted}"
+        ))
         .h(px(ROW_HEIGHT))
         .w_full()
         .px_2()
@@ -40,13 +49,7 @@ pub fn file_row(id: ElementId, root: &Path, path: &Path, count: usize, cx: &App)
                 .text_color(muted)
                 .child(dir),
         )
-        .child(
-            div()
-                .flex_none()
-                .text_xs()
-                .text_color(muted)
-                .child(format!("{count} 件")),
-        )
+        .child(div().flex_none().text_xs().text_color(muted).child(counted))
         .into_any_element()
 }
 

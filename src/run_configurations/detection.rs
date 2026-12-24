@@ -10,9 +10,11 @@ use std::io::Read as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
+use gpui_kit::SharedString;
 use serde_json::Value;
 
 use crate::exclusions::ExcludedDirs;
+use crate::localization::tr;
 use parse::{TomlTable, make_targets, shell_word, toml_tables};
 
 /// 降りる深さ（プロジェクトのルートが 0）と、調べるディレクトリの数の上限。
@@ -35,8 +37,25 @@ pub struct Candidate {
     pub command: String,
     /// 作業ディレクトリ。プロジェクトのルートからのパスで、ルートなら空。
     pub directory: String,
-    /// 見つけたファイルかディレクトリの、プロジェクトのルートからのパス。
-    pub source: String,
+    pub source: Source,
+}
+
+/// コマンドを見つけた所。
+#[derive(Clone, Debug, PartialEq)]
+pub enum Source {
+    /// ファイルかディレクトリの、プロジェクトのルートからのパス。
+    Path(String),
+    /// ルートの直下のシェルスクリプト。
+    ShellScripts,
+}
+
+impl Source {
+    pub fn label(&self) -> SharedString {
+        match self {
+            Self::Path(path) => path.clone().into(),
+            Self::ShellScripts => tr!("シェルスクリプト", "Shell scripts", "셸 스크립트").into(),
+        }
+    }
 }
 
 impl Candidate {
@@ -196,6 +215,10 @@ impl Place<'_> {
         }
     }
 
+    fn path_source(&self, name: &str) -> Source {
+        Source::Path(self.relative(name))
+    }
+
     /// 見つけたものを `found` に足し、ここで使っているパッケージマネージャーを返す。
     /// ここで決まらなければ、上のディレクトリの `inherited` と同じとする。
     fn detect(
@@ -216,7 +239,7 @@ impl Place<'_> {
         if let Some(package) = &package {
             let names = script_names(package).filter(|name| !name.starts_with("//"));
             self.add(
-                "package.json",
+                &self.path_source("package.json"),
                 names.map(|name| (name, vec![manager, "run", name])),
                 found,
             );
@@ -226,7 +249,7 @@ impl Place<'_> {
         {
             let names = script_names(&composer).filter(|name| !is_composer_event(name));
             self.add(
-                "composer.json",
+                &self.path_source("composer.json"),
                 names.map(|name| (name, vec!["composer", "run", name])),
                 found,
             );
@@ -235,7 +258,7 @@ impl Place<'_> {
             let commands = ARTISAN
                 .iter()
                 .map(|name| (*name, vec!["php", "artisan", name]));
-            self.add("artisan", commands, found);
+            self.add(&self.path_source("artisan"), commands, found);
         }
         if self.has("Cargo.toml")
             && let Some(text) = read_text(&self.path.join("Cargo.toml"))
@@ -244,7 +267,7 @@ impl Place<'_> {
             let commands = commands
                 .iter()
                 .map(|(name, words)| (&**name, words.iter().map(|word| &**word).collect()));
-            self.add("Cargo.toml", commands, found);
+            self.add(&self.path_source("Cargo.toml"), commands, found);
         }
         // `make` が読む順。
         if let Some(name) = ["GNUmakefile", "makefile", "Makefile"]
@@ -256,7 +279,7 @@ impl Place<'_> {
             let commands = targets
                 .iter()
                 .map(|target| (&**target, vec!["make", target]));
-            self.add(name, commands, found);
+            self.add(&self.path_source(name), commands, found);
         }
         if self.directory.is_empty() {
             self.add_shell_scripts("", &self.entries, found);
@@ -275,7 +298,7 @@ impl Place<'_> {
     /// `source` で見つけた、名前とコマンドの語の並びを足す。
     fn add<'a>(
         &self,
-        source: &str,
+        source: &Source,
         commands: impl Iterator<Item = (&'a str, Vec<&'a str>)>,
         found: &mut Vec<Candidate>,
     ) {
@@ -289,7 +312,7 @@ impl Place<'_> {
                 name: with_directory(name, self.directory),
                 command: words?.join(" "),
                 directory: self.directory.to_owned(),
-                source: self.relative(source),
+                source: source.clone(),
             })
         });
         found.extend(candidates.take(MAX_PER_SOURCE));
@@ -315,12 +338,12 @@ impl Place<'_> {
             .map(|(name, _)| (&**name, format!("./{prefix}{name}")))
             .collect();
         let source = if dir.is_empty() {
-            "シェルスクリプト"
+            Source::ShellScripts
         } else {
-            dir
+            self.path_source(dir)
         };
         self.add(
-            source,
+            &source,
             scripts.iter().map(|(name, path)| (*name, vec![&**path])),
             found,
         );

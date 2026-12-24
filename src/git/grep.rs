@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use super::{GitError, PathFilter, git_command};
 use crate::child_process::ProcessGroup;
 use crate::exclusions::ExcludedDirs;
+use crate::localization::tr;
 
 /// 除外するディレクトリを `git` の引数で渡す、合計の長さの上限（バイト）。OS の上限（macOS は環境変数
 /// と合わせて 1 MB）より十分に小さくする。入らない分は、`git` には探させて、結果から除く。
@@ -242,9 +243,7 @@ fn run(
     limit: usize,
     cancel: &GrepCancel,
 ) -> Result<GrepResult, GrepError> {
-    let failed = |error: anyhow::Error| {
-        GrepError::Failed(GitError::new(format!("git を実行できません: {error}")))
-    };
+    let failed = |error: anyhow::Error| GrepError::Failed(super::cannot_run(&error));
     let (stdout, stderr) = {
         // 起動している間に止められても、取りこぼさない。
         let mut state = cancel.lock();
@@ -301,7 +300,11 @@ fn run(
             let text = String::from_utf8_lossy(&error_text);
             let text = text.trim();
             Err(GrepError::Failed(GitError::new(if text.is_empty() {
-                "git grep が失敗しました"
+                tr!(
+                    "git grep が失敗しました",
+                    "git grep failed",
+                    "git grep이 실패했습니다"
+                )
             } else {
                 text
             })))

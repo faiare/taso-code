@@ -21,6 +21,7 @@ use gpui_kit::component::input::{
     Editor, EditorState, GoToDefinition, InputEvent, InputHitArea, Position, Rope, RopeExt as _,
     TabSize, default_context_menu,
 };
+use gpui_kit::component::native_menu::NativeMenu;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
     ActiveTheme as _, IconName, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
@@ -42,6 +43,7 @@ use crate::file_watcher::FileChanges;
 use crate::git::Comparison;
 use crate::git_state::GitState;
 use crate::image_view::ImageView;
+use crate::localization::{tr, tr_format};
 use crate::markdown_preview::{MarkdownPreview, MarkdownPreviewEvent};
 use crate::notifications::Notice;
 use crate::tabs::Tabs;
@@ -311,10 +313,14 @@ impl EditorTabs {
     /// `path` を開けなかったことを知らせる。読めても見せられないファイルには、ほかの開き方を出す。
     fn report_failure(path: &Path, error: OpenError, window: &mut Window, cx: &mut Context<Self>) {
         match error {
-            OpenError::Unreadable(error) => cx.emit(
-                Notice::error(error.to_string())
-                    .title(format!("{} を開けません", display_name(path))),
-            ),
+            OpenError::Unreadable(error) => {
+                let name = display_name(path);
+                cx.emit(Notice::error(error.to_string()).title(tr_format!(
+                    "{name} を開けません",
+                    "Couldn't open {name}",
+                    "{name}을(를) 열 수 없습니다"
+                )));
+            }
             OpenError::Unopenable(reason) => {
                 unopenable::show(path.to_path_buf(), reason, window, cx);
             }
@@ -905,10 +911,16 @@ impl EditorTabs {
                         file.auto_save_paused = true;
                         let name = file.name.clone();
                         cx.emit(
-                            Notice::error(format!(
-                                "{error}。手動で保存できるまで、自動保存を止めます。"
+                            Notice::error(tr_format!(
+                                "{error}。手動で保存できるまで、自動保存を止めます。",
+                                "{error}. Auto-save is paused until you save the file manually.",
+                                "{error}. 직접 저장할 때까지 자동 저장을 중지합니다."
                             ))
-                            .title(format!("{name} を保存できません")),
+                            .title(tr_format!(
+                                "{name} を保存できません",
+                                "Couldn't save {name}",
+                                "{name}을(를) 저장할 수 없습니다"
+                            )),
                         );
                     }
                     false
@@ -1003,7 +1015,11 @@ impl EditorTabs {
                 .selected(previewing == shown)
                 .toggled(previewing == shown)
                 .tooltip_with_action(
-                    "エディタとプレビューの切り替え",
+                    tr!(
+                        "エディタとプレビューの切り替え",
+                        "Switch between editor and preview",
+                        "편집기와 미리보기 전환"
+                    ),
                     &TogglePreview,
                     Some(CONTEXT),
                 )
@@ -1019,12 +1035,21 @@ impl EditorTabs {
             .py_0p5()
             .border_b_1()
             .border_color(cx.theme().border)
-            .child(button("show-editor", "エディタ", false))
-            .child(button("show-preview", "プレビュー", true))
+            .child(button(
+                "show-editor",
+                tr!("エディタ", "Editor", "편집기"),
+                false,
+            ))
+            .child(button(
+                "show-preview",
+                tr!("プレビュー", "Preview", "미리보기"),
+                true,
+            ))
     }
 
     /// 大きいファイルで、使えるはずのハイライトと言語サーバーを使っていないことを知らせる帯。
     fn render_light_banner(cx: &Context<Self>) -> impl IntoElement {
+        let limit = document::LIGHT_BYTES / 1024 / 1024;
         div()
             .id("light-file-banner")
             .test_support()
@@ -1036,9 +1061,10 @@ impl EditorTabs {
             .text_sm()
             .text_color(cx.theme().muted_foreground)
             .truncate()
-            .child(format!(
-                "{} MB を超えるファイルなので、ハイライトと言語サーバーを使わずに開いています",
-                document::LIGHT_BYTES / 1024 / 1024
+            .child(tr_format!(
+                "{limit} MB を超えるファイルなので、ハイライトと言語サーバーを使わずに開いています",
+                "This file is over {limit} MB, so highlighting and language servers are off",
+                "{limit} MB를 넘는 파일이므로 구문 강조와 언어 서버를 사용하지 않습니다"
             ))
     }
 
@@ -1216,10 +1242,19 @@ impl EditorTabs {
             file.auto_save_paused = true;
             let name = file.name.clone();
             cx.emit(
-                Notice::warning(
-                    "未保存の変更があるため、読み直さず、自動保存も止めています。保存すると、外での変更を上書きします。",
-                )
-                .title(format!("{name} がほかのアプリで変更されました")),
+                Notice::warning(tr!(
+                    "未保存の変更があるため、読み直さず、自動保存も止めています。\
+                         保存すると、外での変更を上書きします。",
+                    "The file has unsaved changes, so it was not reloaded and auto-save \
+                         is paused. Saving will overwrite the external changes.",
+                    "저장하지 않은 변경 사항이 있어 다시 불러오지 않았고 자동 저장도 \
+                         중지했습니다. 저장하면 외부에서 변경한 내용을 덮어씁니다."
+                ))
+                .title(tr_format!(
+                    "{name} がほかのアプリで変更されました",
+                    "{name} was changed by another app",
+                    "다른 앱에서 {name}을(를) 변경했습니다"
+                )),
             );
             return;
         }
@@ -1382,9 +1417,18 @@ impl EditorTabs {
             this.update(cx, |this, cx| this.close_editor(&state, window, cx))
                 .ok();
         };
+        let name = &file.name;
         unsaved_dialog::confirm(
-            format!("{} の変更を保存しますか？", file.name),
-            "保存しないと、変更は失われます。",
+            tr_format!(
+                "{name} の変更を保存しますか？",
+                "Save changes to {name}?",
+                "{name}의 변경 사항을 저장하시겠습니까?"
+            ),
+            tr!(
+                "保存しないと、変更は失われます。",
+                "Your changes will be lost if you don't save them.",
+                "저장하지 않으면 변경 사항이 사라집니다."
+            ),
             on_save,
             on_discard,
             window,
@@ -1439,7 +1483,10 @@ impl EditorTabs {
             OpenTab::Diff(view) => {
                 let view = view.read(cx);
                 let title = view.title();
-                let key = format!("diff:{title}:{}", view.comparison().file().path());
+                let comparison = view.comparison();
+                // 題は言語で変わるので、版で見分ける。
+                let revisions = comparison.revisions();
+                let key = format!("diff:{revisions:?}:{}", comparison.file().path());
                 (title, key)
             }
         };
@@ -1447,7 +1494,7 @@ impl EditorTabs {
             .ghost()
             .xsmall()
             .icon(IconName::Close)
-            .tooltip("閉じる")
+            .tooltip(tr!("閉じる", "Close", "닫기"))
             .on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
                 this.request_close(ix, window, cx);
@@ -1466,6 +1513,19 @@ impl EditorTabs {
                 .child(close),
         )
     }
+}
+
+/// エディタの右クリックのメニューに、プロジェクトのウィンドウだけが受ける操作を足す。
+fn with_project_items(menu: NativeMenu) -> NativeMenu {
+    menu.menu(
+        tr!("使用箇所を検索", "Find usages", "사용 위치 찾기"),
+        Box::new(FindUsages),
+    )
+    .menu(
+        tr!("名前を変更…", "Rename…", "이름 바꾸기…"),
+        Box::new(RenameSymbol),
+    )
+    .separator()
 }
 
 /// ⌘（macOS 以外は Ctrl）を押したクリックで、その位置の定義へ移動する。
@@ -1531,7 +1591,11 @@ impl Render for EditorTabs {
                 .justify_center()
                 .text_sm()
                 .text_color(cx.theme().muted_foreground)
-                .child("開いているファイルはありません");
+                .child(tr!(
+                    "開いているファイルはありません",
+                    "No open files",
+                    "열려 있는 파일이 없습니다"
+                ));
         };
         let switch = active
             .file()
@@ -1562,13 +1626,10 @@ impl Render for EditorTabs {
                         .bordered(false)
                         .context_menu({
                             let state = file.state.clone();
-                            // プロジェクトのウィンドウだけが受ける操作。
                             let in_project = self.root.is_some();
                             move |menu, _, cx| {
                                 let menu = if in_project {
-                                    menu.menu("使用箇所を検索", Box::new(FindUsages))
-                                        .menu("名前を変更…", Box::new(RenameSymbol))
-                                        .separator()
+                                    with_project_items(menu)
                                 } else {
                                     menu
                                 };

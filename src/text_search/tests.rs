@@ -5,11 +5,14 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
+use super::describe_replacement;
 use super::plan::{Plan, Replacement, Target, Totals};
 use super::replacement::{Change, Preview, Replacer};
 use crate::exclusions::ExcludedDirs;
 use crate::file_ops::run_each;
 use crate::git::{GrepCancel, GrepQuery, GrepResult, grep};
+use crate::localization::{self, Language};
+use crate::settings::Settings;
 
 fn query(text: &str) -> GrepQuery {
     GrepQuery {
@@ -65,7 +68,9 @@ fn all_replaced(text: &str, query: &GrepQuery, new: &str) -> String {
 }
 
 fn error(query: &GrepQuery, new: &str) -> Option<String> {
-    Replacer::new(query, new).err()
+    Replacer::new(query, new)
+        .err()
+        .map(|error| error.to_string())
 }
 
 #[test]
@@ -305,4 +310,34 @@ fn the_preview_shows_the_match_and_its_replacement() {
     let deleted = preview("");
     assert_eq!(deleted.text, "foo, foofoo;");
     assert_eq!(marked(&deleted.added), [] as [String; 0]);
+}
+
+#[gpui_kit::test]
+fn the_text_before_replacing_all_fits_the_numbers(cx: &mut gpui_kit::TestAppContext) {
+    let totals = |places, files, refused| Totals {
+        places,
+        files,
+        refused,
+    };
+    assert_eq!(
+        describe_replacement(&totals(3, 2, 1), "x"),
+        "3 か所（2 ファイル）を「x」に置き換えます。\
+         ほかの 1 か所は、置き換えられないので残します。"
+    );
+    cx.update(|cx| {
+        Settings::init_with_file(None, cx);
+        Settings::set_language(Some(Language::English), cx);
+        localization::follow_settings(cx);
+    });
+    assert_eq!(
+        describe_replacement(&totals(1, 1, 0), ""),
+        "1 match in 1 file will be deleted."
+    );
+    assert_eq!(
+        describe_replacement(&totals(3, 2, 1), "x"),
+        "3 matches in 2 files will be replaced with “x”. \
+         1 other match can't be replaced and will be left as is."
+    );
+    // ほかのテストのために、元に戻しておく。
+    cx.update(|cx| Settings::set_language(None, cx));
 }

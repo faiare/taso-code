@@ -17,6 +17,7 @@ use gpui_kit::{
     div, px,
 };
 
+use crate::localization::{tr, tr_format};
 use crate::notifications::Notice;
 use crate::run_configurations::{RunConfiguration, RunConfigurationId, RunConfigurationStore};
 use crate::tabs::Tabs;
@@ -68,12 +69,14 @@ impl RunTab {
 
     fn status(&self, cx: &App) -> SharedString {
         if self.restart.is_some() {
-            return "起動し直しています…".into();
+            return tr!("起動し直しています…", "Restarting…", "다시 시작하는 중…").into();
         }
         match self.exit(cx) {
             Some(exit) => describe(exit).into(),
-            None if self.stop_requested => "停止しています…".into(),
-            None => "実行中".into(),
+            None if self.stop_requested => {
+                tr!("停止しています…", "Stopping…", "중지하는 중…").into()
+            }
+            None => tr!("実行中", "Running", "실행 중").into(),
         }
     }
 
@@ -89,13 +92,18 @@ impl RunTab {
 
 fn describe(Exit(status): Exit) -> String {
     use std::os::unix::process::ExitStatusExt as _;
+    let finished = || tr!("終了", "Finished", "종료됨").to_owned();
     let Some(status) = status else {
-        return "終了".into();
+        return finished();
     };
     match (status.code(), status.signal()) {
-        (Some(code), _) => format!("終了コード {code}"),
-        (None, Some(signal)) => format!("シグナル {signal} で終了"),
-        (None, None) => "終了".into(),
+        (Some(code), _) => tr_format!("終了コード {code}", "Exit code {code}", "종료 코드 {code}"),
+        (None, Some(signal)) => tr_format!(
+            "シグナル {signal} で終了",
+            "Terminated by signal {signal}",
+            "시그널 {signal}(으)로 종료됨"
+        ),
+        (None, None) => finished(),
     }
 }
 
@@ -146,9 +154,11 @@ impl RunTabs {
         cx: &mut Context<Self>,
     ) -> bool {
         if !self.trusted {
-            cx.emit(Notice::warning(
+            cx.emit(Notice::warning(tr!(
                 "制限モードでは実行できません。実行するには、プロジェクトを信頼してください。",
-            ));
+                "Commands can't be run in restricted mode. Trust the project to run them.",
+                "제한 모드에서는 실행할 수 없습니다. 실행하려면 프로젝트를 신뢰하세요."
+            )));
             return false;
         }
         let Some(ix) = self.position(configuration.id) else {
@@ -251,11 +261,13 @@ impl RunTabs {
         cx: &mut Context<Self>,
     ) -> Option<RunTab> {
         let directory = configuration.working_directory(&self.root);
+        let name = &configuration.name;
         if !directory.is_dir() {
-            cx.emit(Notice::error(format!(
-                "「{}」を実行できません。作業ディレクトリがありません: {}",
-                configuration.name,
-                directory.display()
+            let directory = directory.display();
+            cx.emit(Notice::error(tr_format!(
+                "「{name}」を実行できません。作業ディレクトリがありません: {directory}",
+                "Couldn't run “{name}”. The working directory does not exist: {directory}",
+                "‘{name}’을(를) 실행할 수 없습니다. 작업 디렉터리가 없습니다: {directory}"
             )));
             return None;
         }
@@ -265,9 +277,10 @@ impl RunTabs {
         let view = match TerminalView::open(&program, &directory, window, cx) {
             Ok(view) => view,
             Err(error) => {
-                cx.emit(Notice::error(format!(
-                    "「{}」を実行できません: {error}",
-                    configuration.name
+                cx.emit(Notice::error(tr_format!(
+                    "「{name}」を実行できません: {error}",
+                    "Couldn't run “{name}”: {error}",
+                    "‘{name}’을(를) 실행할 수 없습니다: {error}"
                 )));
                 return None;
             }
@@ -349,7 +362,7 @@ impl RunTabs {
             .ghost()
             .xsmall()
             .icon(IconName::Close)
-            .tooltip("閉じる")
+            .tooltip(tr!("閉じる", "Close", "닫기"))
             .on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
                 this.close(ix, window, cx);
@@ -382,7 +395,7 @@ impl RunTabs {
                     .ghost()
                     .xsmall()
                     .icon(IconName::RotateCw)
-                    .tooltip("もう一度実行")
+                    .tooltip(tr!("もう一度実行", "Run again", "다시 실행"))
                     .on_click(cx.listener(move |this, _, window, cx| this.rerun(ix, window, cx))),
             )
             .child(
@@ -390,7 +403,7 @@ impl RunTabs {
                     .ghost()
                     .xsmall()
                     .icon(IconName::Square)
-                    .tooltip("停止")
+                    .tooltip(tr!("停止", "Stop", "중지"))
                     .disabled(!tab.is_running(cx))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.stop_tab(ix, window, cx);
@@ -442,9 +455,17 @@ impl Render for RunTabs {
                 .text_sm()
                 .text_color(cx.theme().muted_foreground)
                 .child(if self.trusted {
-                    "まだ何も実行していません"
+                    tr!(
+                        "まだ何も実行していません",
+                        "Nothing has been run yet",
+                        "아직 실행한 것이 없습니다"
+                    )
                 } else {
-                    "制限モードでは実行できません"
+                    tr!(
+                        "制限モードでは実行できません",
+                        "Commands can't be run in restricted mode",
+                        "제한 모드에서는 실행할 수 없습니다"
+                    )
                 });
         };
         let view = active.view.clone();

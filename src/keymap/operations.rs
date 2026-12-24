@@ -13,6 +13,7 @@ use crate::editor_tabs::{
     RenameSymbol, Save, ShrinkSelection, StartNewLine, StartNewLineBefore, ToggleBlockComment,
     ToggleCase, ToggleLineComment, TogglePreview,
 };
+use crate::localization::tr;
 use crate::settings::KeymapScheme;
 use crate::windows::{
     ClearAllIndexes, ClearProjectIndexes, CloseProject, CloseWindow, EditRunConfigurations,
@@ -176,28 +177,40 @@ fn editing() -> Vec<Operation> {
         // VS Code の ⇧⌘Enter は「上に新しい行」。
         edit(
             "completeStatement",
-            "ステートメントを補完",
+            tr!(
+                "ステートメントを補完",
+                "Complete current statement",
+                "현재 문 완성"
+            ),
             CompleteStatement,
             os(&["cmd-shift-enter"], &["ctrl-shift-enter"]),
             &[],
         ),
         edit(
             "reformatCode",
-            "コードを整形",
+            tr!("コードを整形", "Reformat code", "코드 서식 지정"),
             ReformatCode,
             os(&["cmd-alt-l"], &["ctrl-alt-l"]),
             os(&["alt-shift-f"], &["ctrl-shift-i"]),
         ),
         edit(
             "toggleLineComment",
-            "行コメントの切り替え",
+            tr!(
+                "行コメントの切り替え",
+                "Toggle line comment",
+                "줄 주석 전환"
+            ),
             ToggleLineComment,
             os(&["cmd-/"], &["ctrl-/"]),
             os(&["cmd-/"], &["ctrl-/"]),
         ),
         edit(
             "toggleBlockComment",
-            "ブロックコメントの切り替え",
+            tr!(
+                "ブロックコメントの切り替え",
+                "Toggle block comment",
+                "블록 주석 전환"
+            ),
             ToggleBlockComment,
             os(&["cmd-alt-/"], &["ctrl-shift-/"]),
             os(&["alt-shift-a"], &["ctrl-shift-a"]),
@@ -205,7 +218,7 @@ fn editing() -> Vec<Operation> {
         // macOS は、既定で ⌃Space を入力ソースの切り替えに使う。
         edit(
             "showCompletions",
-            "候補を表示",
+            tr!("候補を表示", "Show completions", "자동 완성 표시"),
             ShowCompletions,
             &["ctrl-space", "alt-escape"],
             os(
@@ -215,7 +228,7 @@ fn editing() -> Vec<Operation> {
         ),
         edit(
             "showHover",
-            "説明を表示",
+            tr!("説明を表示", "Show documentation", "설명 표시"),
             ShowHover,
             os(&["f1", "ctrl-j"], &["f1"]),
             os(&["cmd-k cmd-i"], &["ctrl-k ctrl-i"]),
@@ -223,7 +236,11 @@ fn editing() -> Vec<Operation> {
         // ⌘. は部品の既定のキー。
         edit(
             "showCodeActions",
-            "修正や変換の候補を表示",
+            tr!(
+                "修正や変換の候補を表示",
+                "Show code actions",
+                "코드 작업 표시"
+            ),
             ToggleCodeActions,
             os(&["cmd-.", "alt-enter"], &["ctrl-.", "alt-enter"]),
             os(&["cmd-."], &["ctrl-."]),
@@ -231,33 +248,33 @@ fn editing() -> Vec<Operation> {
         // ファイルツリーの名前の変更と同じキー。
         command(
             "renameSymbol",
-            "名前を変更…",
+            tr!("名前を変更…", "Rename…", "이름 바꾸기…"),
             [on(EDITOR_TABS, RenameSymbol, &["shift-f6", "f2"], &["f2"])],
         ),
         edit(
             "goToDefinition",
-            "宣言へ移動",
+            tr!("宣言へ移動", "Go to declaration", "선언으로 이동"),
             GoToDefinition,
             os(&["cmd-b"], &["ctrl-b"]),
             &["f12"],
         ),
         edit(
             "findUsages",
-            "使用箇所を検索",
+            tr!("使用箇所を検索", "Find usages", "사용 위치 찾기"),
             FindUsages,
             &["alt-f7"],
             &["shift-f12"],
         ),
         edit(
             "goToLine",
-            "行へ移動…",
+            tr!("行へ移動…", "Go to line…", "줄로 이동…"),
             GoToLine,
             os(&["cmd-l"], &["ctrl-g"]),
             &["ctrl-g"],
         ),
         command(
             "goBack",
-            "戻る",
+            tr!("戻る", "Back", "뒤로"),
             [on(
                 EDITOR_TABS,
                 GoBack,
@@ -267,7 +284,7 @@ fn editing() -> Vec<Operation> {
         ),
         command(
             "goForward",
-            "進む",
+            tr!("進む", "Forward", "앞으로"),
             [on(
                 EDITOR_TABS,
                 GoForward,
@@ -277,7 +294,7 @@ fn editing() -> Vec<Operation> {
         ),
         command(
             "recentFiles",
-            "最近のファイル",
+            tr!("最近のファイル", "Recent files", "최근 파일"),
             [
                 on(WORKBENCH, RecentFiles, macos(&["cmd-e"]), &["ctrl-tab"]),
                 on(IN_TERMINAL, RecentFiles, &[], macos(&["cmd-e"])),
@@ -285,7 +302,7 @@ fn editing() -> Vec<Operation> {
         ),
         edit(
             "duplicateLine",
-            "行を複製",
+            tr!("行を複製", "Duplicate line", "줄 복제"),
             DuplicateLine,
             os(&["cmd-d"], &["ctrl-d"]),
             os(&["alt-shift-down"], &["ctrl-alt-shift-down"]),
@@ -293,56 +310,56 @@ fn editing() -> Vec<Operation> {
         // JetBrains の Ctrl+Y は、macOS 以外の部品がやり直しに使っている。
         edit(
             "deleteLine",
-            "行を削除",
+            tr!("行を削除", "Delete line", "줄 삭제"),
             DeleteLine,
             os(&["cmd-backspace"], &["ctrl-shift-k"]),
             os(&["cmd-shift-k"], &["ctrl-shift-k"]),
         ),
         edit(
             "moveLineUp",
-            "行を上へ移動",
+            tr!("行を上へ移動", "Move line up", "줄을 위로 이동"),
             MoveLineUp,
             &["alt-shift-up"],
             &["alt-up"],
         ),
         edit(
             "moveLineDown",
-            "行を下へ移動",
+            tr!("行を下へ移動", "Move line down", "줄을 아래로 이동"),
             MoveLineDown,
             &["alt-shift-down"],
             &["alt-down"],
         ),
         edit(
             "joinLines",
-            "行を連結",
+            tr!("行を連結", "Join lines", "줄 합치기"),
             JoinLines,
             &["ctrl-shift-j"],
             os(&["ctrl-j"], &["ctrl-shift-j"]),
         ),
         edit(
             "startNewLine",
-            "下に新しい行",
+            tr!("下に新しい行", "New line below", "아래에 새 줄"),
             StartNewLine,
             &["shift-enter"],
             os(&["cmd-enter"], &["ctrl-enter"]),
         ),
         edit(
             "startNewLineBefore",
-            "上に新しい行",
+            tr!("上に新しい行", "New line above", "위에 새 줄"),
             StartNewLineBefore,
             os(&["cmd-alt-enter"], &["ctrl-alt-enter"]),
             os(&["cmd-shift-enter"], &["ctrl-shift-enter"]),
         ),
         edit(
             "toggleCase",
-            "大文字・小文字の切り替え",
+            tr!("大文字・小文字の切り替え", "Toggle case", "대소문자 전환"),
             ToggleCase,
             os(&["cmd-shift-u"], &["ctrl-shift-u"]),
             os(&["cmd-shift-u"], &["ctrl-shift-u"]),
         ),
         edit(
             "expandSelection",
-            "選択範囲を拡張",
+            tr!("選択範囲を拡張", "Extend selection", "선택 영역 확장"),
             ExpandSelection,
             &["alt-up"],
             os(
@@ -352,7 +369,7 @@ fn editing() -> Vec<Operation> {
         ),
         edit(
             "shrinkSelection",
-            "選択範囲を縮小",
+            tr!("選択範囲を縮小", "Shrink selection", "선택 영역 축소"),
             ShrinkSelection,
             &["alt-down"],
             os(
@@ -362,7 +379,7 @@ fn editing() -> Vec<Operation> {
         ),
         command(
             "save",
-            "保存",
+            tr!("保存", "Save", "저장"),
             [on(
                 EDITOR_TABS,
                 Save,
@@ -374,7 +391,11 @@ fn editing() -> Vec<Operation> {
         // JetBrains には決まったキーがないので、VS Code と同じキーにする。
         command(
             "togglePreview",
-            "マークダウンのエディタとプレビューの切り替え",
+            tr!(
+                "マークダウンのエディタとプレビューの切り替え",
+                "Toggle Markdown editor and preview",
+                "Markdown 편집기/미리보기 전환"
+            ),
             [on(
                 EDITOR_TABS,
                 TogglePreview,
@@ -393,7 +414,7 @@ fn close_tab() -> Operation {
     let terminal = os(&["cmd-w"], &["ctrl-shift-w"]);
     command(
         "closeTab",
-        "タブを閉じる",
+        tr!("タブを閉じる", "Close tab", "탭 닫기"),
         [
             on(EDITOR_TABS, editor_tabs::CloseTab, window, window),
             on(WORKBENCH, editor_tabs::CloseTab, window, window),
@@ -424,7 +445,7 @@ fn windows() -> Vec<Operation> {
     vec![
         command(
             "run",
-            "実行",
+            tr!("実行", "Run", "실행"),
             [on(
                 WORKBENCH,
                 RunConfigured,
@@ -434,7 +455,7 @@ fn windows() -> Vec<Operation> {
         ),
         command(
             "stop",
-            "停止",
+            tr!("停止", "Stop", "중지"),
             [
                 on(WORKBENCH, StopRunning, macos(&["cmd-f2"]), &["shift-f5"]),
                 on(IN_TERMINAL, StopRunning, &[], macos(&["cmd-f2"])),
@@ -442,12 +463,16 @@ fn windows() -> Vec<Operation> {
         ),
         command(
             "editRunConfigurations",
-            "実行の構成を編集…",
+            tr!(
+                "実行の構成を編集…",
+                "Edit run configurations…",
+                "실행 구성 편집…"
+            ),
             [on(WORKBENCH, EditRunConfigurations, &[], &[])],
         ),
         command(
             "toggleProject",
-            "プロジェクトのツリー",
+            tr!("プロジェクトのツリー", "Project tree", "프로젝트 트리"),
             [on(
                 WORKBENCH,
                 ToggleProject,
@@ -457,7 +482,7 @@ fn windows() -> Vec<Operation> {
         ),
         command(
             "findInFiles",
-            "ファイルの中身を検索",
+            tr!("ファイルの中身を検索", "Find in files", "파일에서 찾기"),
             [on(
                 WORKBENCH,
                 FindInFiles,
@@ -467,7 +492,11 @@ fn windows() -> Vec<Operation> {
         ),
         command(
             "replaceInFiles",
-            "ファイルの中身を置換",
+            tr!(
+                "ファイルの中身を置換",
+                "Replace in files",
+                "파일에서 바꾸기"
+            ),
             [on(
                 WORKBENCH,
                 ReplaceInFiles,
@@ -485,7 +514,7 @@ fn windows() -> Vec<Operation> {
         ),
         command(
             "toggleTerminal",
-            "ターミナル",
+            tr!("ターミナル", "Terminal", "터미널"),
             [
                 on(WORKBENCH, ToggleTerminal, &["alt-f12"], &["ctrl-`"]),
                 on(IN_TERMINAL, ToggleTerminal, &[], &["alt-f12"]),
@@ -493,23 +522,35 @@ fn windows() -> Vec<Operation> {
         ),
         command(
             "selectOpenFile",
-            "開いているファイルをツリーで表示",
+            tr!(
+                "開いているファイルをツリーで表示",
+                "Select open file in tree",
+                "열린 파일을 트리에서 표시"
+            ),
             [on(WORKBENCH, SelectOpenFile, &["alt-f1"], &["alt-f1"])],
         ),
         command(
             "clearProjectIndexes",
-            "このプロジェクトの索引を消して作り直す",
+            tr!(
+                "このプロジェクトの索引を消して作り直す",
+                "Clear and rebuild project indexes",
+                "프로젝트 색인 지우고 다시 만들기"
+            ),
             [on(WORKBENCH, ClearProjectIndexes, &[], &[])],
         ),
         command(
             "clearAllIndexes",
-            "すべての索引を消す…",
+            tr!(
+                "すべての索引を消す…",
+                "Clear all indexes…",
+                "모든 색인 지우기…"
+            ),
             [on(WORKBENCH, ClearAllIndexes, &[], &[])],
         ),
         // VS Code の macOS の ⌘O は、ファイルとフォルダのどちらも開く。
         command(
             "openProject",
-            "プロジェクトを開く…",
+            tr!("プロジェクトを開く…", "Open project…", "프로젝트 열기…"),
             [on(
                 ROOT,
                 OpenProject,
@@ -519,12 +560,12 @@ fn windows() -> Vec<Operation> {
         ),
         command(
             "openFiles",
-            "ファイルを開く…",
+            tr!("ファイルを開く…", "Open files…", "파일 열기…"),
             [on(ROOT, OpenFiles, &[], os(&[], &["ctrl-o"]))],
         ),
         command(
             "closeProject",
-            "プロジェクトを閉じる",
+            tr!("プロジェクトを閉じる", "Close project", "프로젝트 닫기"),
             [on(
                 WORKBENCH,
                 CloseProject,
@@ -534,18 +575,22 @@ fn windows() -> Vec<Operation> {
         ),
         command(
             "openSettings",
-            "設定…",
+            tr!("設定…", "Settings…", "설정…"),
             [on(ROOT, OpenSettings, open_settings, open_settings)],
         ),
         command(
             "installCommandLineTool",
-            "コマンドラインツールを入れる…",
+            tr!(
+                "コマンドラインツールを入れる…",
+                "Install command-line tool…",
+                "명령줄 도구 설치…"
+            ),
             [on(ROOT, InstallCommandLineTool, &[], &[])],
         ),
         // JetBrains ではファイルと操作で画面が分かれるが、ここでは 1 つの検索で探せる。
         operation(
             "searchEverywhere",
-            "どこでも検索",
+            tr!("どこでも検索", "Search everywhere", "전체 검색"),
             [on(
                 WORKBENCH,
                 SearchEverywhere,
@@ -558,12 +603,16 @@ fn windows() -> Vec<Operation> {
         ),
         operation(
             "revokeTrust",
-            "このプロジェクトの信頼を取り消す",
+            tr!(
+                "このプロジェクトの信頼を取り消す",
+                "Revoke project trust",
+                "프로젝트 신뢰 취소"
+            ),
             [on(WORKBENCH, RevokeTrust, &[], &[])],
         ),
         operation(
             "closeWindow",
-            "ウィンドウを閉じる",
+            tr!("ウィンドウを閉じる", "Close window", "창 닫기"),
             [
                 on(welcome::CONTEXT, CloseWindow, close, close_vscode),
                 on(settings::view::CONTEXT, CloseWindow, close, close_vscode),
@@ -571,7 +620,11 @@ fn windows() -> Vec<Operation> {
                 on(FILE_WINDOW, CloseWindow, &[], macos(&["cmd-shift-w"])),
             ],
         ),
-        operation("quit", "アプリを終了", [on(ROOT, Quit, quit, quit)]),
+        operation(
+            "quit",
+            tr!("アプリを終了", "Quit", "앱 종료"),
+            [on(ROOT, Quit, quit, quit)],
+        ),
     ]
 }
 
@@ -588,7 +641,7 @@ fn tabs() -> Vec<Operation> {
     vec![
         operation(
             "nextTab",
-            "次のタブ",
+            tr!("次のタブ", "Next tab", "다음 탭"),
             [
                 on(
                     EDITOR_TABS,
@@ -602,7 +655,7 @@ fn tabs() -> Vec<Operation> {
         ),
         operation(
             "previousTab",
-            "前のタブ",
+            tr!("前のタブ", "Previous tab", "이전 탭"),
             [
                 on(
                     EDITOR_TABS,
@@ -626,27 +679,40 @@ fn tabs() -> Vec<Operation> {
         ),
         operation(
             "newTerminal",
-            "ターミナル: 新しいタブ",
+            tr!(
+                "ターミナル: 新しいタブ",
+                "Terminal: New tab",
+                "터미널: 새 탭"
+            ),
             [on(terminal_tabs::CONTEXT, terminal_tabs::NewTab, new, new)],
         ),
         operation(
             "terminalCopy",
-            "ターミナル: コピー",
+            tr!("ターミナル: コピー", "Terminal: Copy", "터미널: 복사"),
             [on(terminal::CONTEXT, terminal::Copy, copy, copy)],
         ),
         operation(
             "terminalPaste",
-            "ターミナル: 貼り付け",
+            tr!(
+                "ターミナル: 貼り付け",
+                "Terminal: Paste",
+                "터미널: 붙여넣기"
+            ),
             [on(terminal::CONTEXT, terminal::Paste, paste, paste)],
         ),
         operation(
             "searchCommits",
-            "Git のログ: 検索欄へ移動",
+            tr!(
+                "Git のログ: 検索欄へ移動",
+                "Git log: Go to search field",
+                "Git 로그: 검색란으로 이동"
+            ),
             [on(git_log::CONTEXT, git_log::FocusSearch, find, find)],
         ),
     ]
 }
 
+#[expect(clippy::too_many_lines, reason = "操作を並べた表")]
 fn file_tree_operations() -> Vec<Operation> {
     use file_tree::ToggleSelected;
     use file_tree::actions::{
@@ -666,62 +732,118 @@ fn file_tree_operations() -> Vec<Operation> {
     vec![
         tree(
             "treeOpen",
-            "ツリー: 開く・展開する",
+            tr!(
+                "ツリー: 開く・展開する",
+                "Tree: Open or expand",
+                "트리: 열기/펼치기"
+            ),
             ToggleSelected,
             &["enter"],
             os(&["cmd-down"], &["enter"]),
         ),
         tree(
             "treeRename",
-            "ツリー: 名前を変更…",
+            tr!("ツリー: 名前を変更…", "Tree: Rename…", "트리: 이름 바꾸기…"),
             Rename,
             &["shift-f6", "f2"],
             os(&["enter"], &["f2"]),
         ),
-        tree("treeNewFile", "ツリー: 新しいファイル…", NewFile, new, new),
+        tree(
+            "treeNewFile",
+            tr!(
+                "ツリー: 新しいファイル…",
+                "Tree: New file…",
+                "트리: 새 파일…"
+            ),
+            NewFile,
+            new,
+            new,
+        ),
         tree(
             "treeNewDirectory",
-            "ツリー: 新しいディレクトリ…",
+            tr!(
+                "ツリー: 新しいディレクトリ…",
+                "Tree: New directory…",
+                "트리: 새 디렉터리…"
+            ),
             NewDirectory,
             &[],
             &[],
         ),
-        tree("treeCut", "ツリー: 切り取り", Cut, cut, cut),
-        tree("treeCopy", "ツリー: コピー", Copy, copy, copy),
-        tree("treePaste", "ツリー: 貼り付け", Paste, paste, paste),
+        tree(
+            "treeCut",
+            tr!("ツリー: 切り取り", "Tree: Cut", "트리: 잘라내기"),
+            Cut,
+            cut,
+            cut,
+        ),
+        tree(
+            "treeCopy",
+            tr!("ツリー: コピー", "Tree: Copy", "트리: 복사"),
+            Copy,
+            copy,
+            copy,
+        ),
+        tree(
+            "treePaste",
+            tr!("ツリー: 貼り付け", "Tree: Paste", "트리: 붙여넣기"),
+            Paste,
+            paste,
+            paste,
+        ),
         tree(
             "treeDuplicate",
-            "ツリー: 複製",
+            tr!("ツリー: 複製", "Tree: Duplicate", "트리: 복제"),
             Duplicate,
             duplicate,
             duplicate,
         ),
         tree(
             "treeMoveToTrash",
-            "ツリー: ゴミ箱に移す…",
+            tr!(
+                "ツリー: ゴミ箱に移す…",
+                "Tree: Move to Trash…",
+                "트리: 휴지통으로 이동…"
+            ),
             MoveToTrash,
             trash,
             trash,
         ),
         tree(
             "treeSelectAll",
-            "ツリー: すべて選択",
+            tr!("ツリー: すべて選択", "Tree: Select all", "트리: 모두 선택"),
             SelectAll,
             select_all,
             select_all,
         ),
-        tree("treeUndo", "ツリー: 取り消す", Undo, undo, undo),
-        tree("treeRedo", "ツリー: やり直す", Redo, redo, redo),
+        tree(
+            "treeUndo",
+            tr!("ツリー: 取り消す", "Tree: Undo", "트리: 실행 취소"),
+            Undo,
+            undo,
+            undo,
+        ),
+        tree(
+            "treeRedo",
+            tr!("ツリー: やり直す", "Tree: Redo", "트리: 다시 실행"),
+            Redo,
+            redo,
+            redo,
+        ),
         tree(
             "treeCopyPath",
-            "ツリー: パスをコピー",
+            tr!("ツリー: パスをコピー", "Tree: Copy path", "트리: 경로 복사"),
             CopyPath,
             os(&["cmd-shift-c"], &["ctrl-shift-c"]),
             os(&["cmd-alt-c"], &["ctrl-alt-c"]),
         ),
         tree(
             "treeCopyRelativePath",
-            "ツリー: 相対パスをコピー",
+            tr!(
+                "ツリー: 相対パスをコピー",
+                "Tree: Copy relative path",
+                "트리: 상대 경로 복사"
+            ),
             CopyRelativePath,
             &[],
             os(&["cmd-alt-shift-c"], &["ctrl-alt-shift-c"]),
@@ -748,14 +870,27 @@ pub fn fixed() -> Vec<Fixed> {
     }
 
     let tree = |key, action: Box<dyn Action>| Fixed {
-        name: "ツリーの行の選択",
+        name: tr!(
+            "ツリーの行の選択",
+            "Row selection in the tree",
+            "트리의 행 선택"
+        ),
         context: TREE,
         key,
         action,
     };
-    let log = "Git のログの行の選択";
+    let log = tr!(
+        "Git のログの行の選択",
+        "Row selection in the Git log",
+        "Git 로그의 행 선택"
+    );
     vec![
-        fixed("補完の候補の確定", EDITOR, "tab", AcceptCompletion),
+        fixed(
+            tr!("補完の候補の確定", "Accept completion", "자동 완성 적용"),
+            EDITOR,
+            "tab",
+            AcceptCompletion,
+        ),
         tree("up", Box::new(file_tree::SelectPrevious)),
         tree("down", Box::new(file_tree::SelectNext)),
         tree("right", Box::new(file_tree::ExpandOrDescend)),
@@ -769,7 +904,11 @@ pub fn fixed() -> Vec<Fixed> {
         fixed(log, git_log::CONTEXT, "down", git_log::SelectNext),
         fixed(log, git_log::CONTEXT, "enter", git_log::Activate),
         fixed(
-            "変更のステージの切り替え",
+            tr!(
+                "変更のステージの切り替え",
+                "Stage or unstage changes",
+                "변경 사항 스테이지 전환"
+            ),
             git_log::change_list::CONTEXT,
             "space",
             git_log::change_list::ToggleStaged,

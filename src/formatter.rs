@@ -23,6 +23,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 
 use crate::child_process::ProcessGroup;
 use crate::editing::reformat::{follow, whole_lines};
+use crate::localization::{tr, tr_format};
 
 /// 終わらないフォーマッタを止めるまでの時間。
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -184,7 +185,11 @@ fn rejects_option(output: &str, option: &str) -> bool {
 
 /// 選択範囲だけの整形を、`name` ができないこと。
 pub fn part_unsupported(name: &str) -> anyhow::Error {
-    anyhow!("{name} は、選択範囲だけの整形に対応していません")
+    anyhow!(tr_format!(
+        "{name} は、選択範囲だけの整形に対応していません",
+        "{name} can't reformat only the selection",
+        "{name}은(는) 선택 영역만 서식 지정하는 기능을 지원하지 않습니다"
+    ))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -284,10 +289,12 @@ impl Formatter {
         for ix in (0..parts.len()).rev() {
             let Some((args, option)) = self.part.args(&text, &parts[ix]) else {
                 if self.part == PartOption::NotForLanguage {
-                    bail!(
-                        "{} は、この種類のファイルでは、選択範囲だけの整形に対応していません",
-                        self.name
-                    );
+                    let name = self.name;
+                    bail!(tr_format!(
+                        "{name} は、この種類のファイルでは、選択範囲だけの整形に対応していません",
+                        "{name} can't reformat only the selection in this type of file",
+                        "{name}은(는) 이 유형의 파일에서 선택 영역만 서식 지정하는 기능을 지원하지 않습니다"
+                    ));
                 }
                 return Err(part_unsupported(self.name));
             };
@@ -327,9 +334,11 @@ impl Formatter {
             Input::File => {
                 let scratch = Scratch::new()?;
                 // ファイルの名前で決まりを変えるフォーマッタがあるので、名前は揃える。
-                let file = scratch
-                    .0
-                    .join(path.file_name().context("名前がありません")?);
+                let file = scratch.0.join(path.file_name().context(tr!(
+                    "名前がありません",
+                    "The file has no name",
+                    "파일 이름이 없습니다"
+                ))?);
                 fs::write(&file, text)?;
                 self.output(
                     {
@@ -352,6 +361,7 @@ impl Formatter {
         input: Option<&str>,
         part_option: Option<&str>,
     ) -> Result<String> {
+        let name = self.name;
         let mut group = ProcessGroup::new()?;
         command
             .stdin(if input.is_some() {
@@ -361,9 +371,13 @@ impl Formatter {
             })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let child = group
-            .spawn(&mut command)
-            .map_err(|error| anyhow!("{} を起動できません: {error}", self.name))?;
+        let child = group.spawn(&mut command).map_err(|error| {
+            anyhow!(tr_format!(
+                "{name} を起動できません: {error}",
+                "Couldn't start {name}: {error}",
+                "{name}을(를) 시작할 수 없습니다: {error}"
+            ))
+        })?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -383,16 +397,28 @@ impl Formatter {
                 if started.elapsed() > TIMEOUT {
                     // 孫のプロセスが残ると出力が閉じず、読み終わらない。
                     group.kill();
-                    bail!("{} が時間内に終わりませんでした", self.name);
+                    bail!(tr_format!(
+                        "{name} が時間内に終わりませんでした",
+                        "{name} timed out",
+                        "{name}이(가) 제시간에 끝나지 않았습니다"
+                    ));
                 }
                 thread::sleep(POLL);
             };
-            let output = stdout
-                .join()
-                .map_err(|_| anyhow!("出力を読めませんでした"))?;
-            let errors = stderr
-                .join()
-                .map_err(|_| anyhow!("出力を読めませんでした"))?;
+            let output = stdout.join().map_err(|_| {
+                anyhow!(tr!(
+                    "出力を読めませんでした",
+                    "Couldn't read the output",
+                    "출력을 읽지 못했습니다"
+                ))
+            })?;
+            let errors = stderr.join().map_err(|_| {
+                anyhow!(tr!(
+                    "出力を読めませんでした",
+                    "Couldn't read the output",
+                    "출력을 읽지 못했습니다"
+                ))
+            })?;
             if !status.success() {
                 let errors = String::from_utf8_lossy(&errors).into_owned();
                 if part_option.is_some_and(|option| rejects_option(&errors, option)) {
@@ -405,7 +431,7 @@ impl Formatter {
                     .map(str::trim)
                     .find(|line| !line.is_empty())
                     .map_or_else(|| status.to_string(), str::to_owned);
-                bail!("{}: {reason}", self.name);
+                bail!("{name}: {reason}");
             }
             Ok(String::from_utf8(output)?)
         })

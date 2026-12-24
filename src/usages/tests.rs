@@ -15,8 +15,10 @@ use serde_json::{Value, json};
 
 use super::{Answered, MAX_EXCERPT, OpenUsage, Usages, excerpt, hint, rows, usages_in};
 use crate::editor_tabs::EditorTabs;
+use crate::localization::{self, Language};
 use crate::lsp::tests::{Project, logged, project};
 use crate::lsp::{Encoding, LanguageServers, Reference};
+use crate::settings::Settings;
 use crate::test_wait::wait_until;
 
 const REFERENCES: &str = "textDocument/references";
@@ -435,4 +437,59 @@ async fn only_the_visible_rows_are_drawn_and_clearing_forgets_them(cx: &mut Test
 
     cx.update(|cx| setup.usages.update(cx, Usages::clear));
     assert_eq!(setup.message(cx), Some(cx.read(hint).to_string()));
+}
+
+#[gpui_kit::test]
+async fn what_is_shown_follows_the_language(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let setup = Setup::new(cx, &dir.path().canonicalize().unwrap()).await;
+    cx.update(|cx| {
+        Settings::init_with_file(None, cx);
+        localization::follow_settings(cx);
+    });
+    let choose = |cx: &mut TestAppContext, language| {
+        cx.update(|cx| Settings::set_language(Some(language), cx));
+        cx.run_until_parked();
+    };
+    let path = setup.root.join("a.ts");
+    fs::write(&path, "let a = 1;\na;\n").unwrap();
+    let declaration = Reference {
+        is_declaration: true,
+        ..reference(&path, 0, 4)
+    };
+    setup.show(cx, &path, vec![declaration, reference(&path, 1, 0)]);
+
+    choose(cx, Language::English);
+    assert_eq!(
+        setup.label(cx, "usages-summary").as_deref(),
+        Some("1 usage and 1 declaration of “name”")
+    );
+    assert_eq!(
+        setup.labels(cx),
+        [
+            "a.ts, 2 items",
+            "declaration, line 1, let a = 1;",
+            "line 2, a;"
+        ]
+    );
+    choose(cx, Language::Korean);
+    assert_eq!(
+        setup.label(cx, "usages-summary").as_deref(),
+        Some("‘name’의 사용 위치 1개, 선언 1개")
+    );
+
+    cx.update(|cx| {
+        setup
+            .usages
+            .update(cx, |usages, cx| usages.show_rows("name", Vec::new(), cx));
+    });
+    assert_eq!(
+        setup.message(cx).as_deref(),
+        Some("‘name’의 사용 위치가 없습니다")
+    );
+    choose(cx, Language::English);
+    assert_eq!(
+        setup.message(cx).as_deref(),
+        Some("No usages of “name” found")
+    );
 }

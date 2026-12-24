@@ -10,6 +10,7 @@ use gpui_kit::{App, Entity, ParentElement as _, SharedString, Window};
 
 use crate::git::{Operation, ResetMode, UnmergedBranch, short_rev};
 use crate::git_state::GitState;
+use crate::localization::{plural, tr, tr_format};
 use crate::name_dialog::{self, NamePrompt};
 
 /// ブランチ・タグの名前を入れるダイアログを開く。`checkout` は、作った後に切り替えるかの
@@ -29,11 +30,25 @@ fn prompt_name(
             initial: initial.to_owned(),
             selected: None,
             ok_label,
-            checkbox: checkout.map(|checkout| ("作ったブランチをチェックアウトする", checkout)),
+            checkbox: checkout.map(|checkout| {
+                (
+                    tr!(
+                        "作ったブランチをチェックアウトする",
+                        "Check out the new branch",
+                        "만든 브랜치 체크아웃"
+                    ),
+                    checkout,
+                )
+            }),
         },
         move |name, checkout, _, cx| {
             if name.contains(char::is_whitespace) {
-                return Err("名前に空白は使えません".into());
+                return Err(tr!(
+                    "名前に空白は使えません",
+                    "A name can't contain spaces",
+                    "이름에 공백을 사용할 수 없습니다"
+                )
+                .into());
             }
             submit(name.to_owned(), checkout, cx);
             Ok(())
@@ -45,10 +60,15 @@ fn prompt_name(
 
 /// `start` から新しいブランチを作るダイアログ。
 pub fn new_branch(state: Entity<GitState>, start: String, window: &mut Window, cx: &mut App) {
+    let from = short_rev(&start);
     prompt_name(
-        format!("{} から新しいブランチを作る", short_rev(&start)),
+        tr_format!(
+            "{from} から新しいブランチを作る",
+            "New branch from {from}",
+            "{from}에서 새 브랜치 만들기"
+        ),
         "",
-        "作成",
+        tr!("作成", "Create", "만들기"),
         Some(true),
         move |name, checkout, cx| {
             state.update(cx, |state, cx| {
@@ -69,9 +89,13 @@ pub fn new_branch(state: Entity<GitState>, start: String, window: &mut Window, c
 
 pub fn rename_branch(state: Entity<GitState>, from: String, window: &mut Window, cx: &mut App) {
     prompt_name(
-        format!("{from} の名前を変える"),
+        tr_format!(
+            "{from} の名前を変える",
+            "Rename {from}",
+            "{from} 이름 바꾸기"
+        ),
         &from.clone(),
-        "名前を変更",
+        tr!("名前を変更", "Rename", "이름 바꾸기"),
         None,
         move |to, _, cx| {
             state.update(cx, |state, cx| {
@@ -90,10 +114,15 @@ pub fn rename_branch(state: Entity<GitState>, from: String, window: &mut Window,
 }
 
 pub fn new_tag(state: Entity<GitState>, rev: String, window: &mut Window, cx: &mut App) {
+    let tagged = short_rev(&rev);
     prompt_name(
-        format!("{} にタグを付ける", short_rev(&rev)),
+        tr_format!(
+            "{tagged} にタグを付ける",
+            "New tag at {tagged}",
+            "{tagged}에 태그 만들기"
+        ),
         "",
-        "作成",
+        tr!("作成", "Create", "만들기"),
         None,
         move |name, _, cx| {
             state.update(cx, |state, cx| {
@@ -111,29 +140,36 @@ pub fn new_tag(state: Entity<GitState>, rev: String, window: &mut Window, cx: &m
     );
 }
 
-/// 取り消しにくい操作の前に確かめる。
+/// 確認のダイアログの文。
+pub struct Confirmation {
+    pub title: String,
+    pub description: String,
+    pub ok_label: &'static str,
+}
+
+/// 取り消しにくい操作の前に確かめる。`text` は、言語の切り替えに追従するよう、描くたびに呼ぶ。
 pub fn confirm(
     state: Entity<GitState>,
-    title: impl Into<SharedString>,
-    description: impl Into<SharedString>,
-    ok_label: impl Into<SharedString>,
+    text: impl Fn() -> Confirmation + 'static,
     operation: Operation,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let title = title.into();
-    let description = description.into();
-    let ok_label = ok_label.into();
     window.open_alert_dialog(cx, move |alert, _, _| {
+        let Confirmation {
+            title,
+            description,
+            ok_label,
+        } = text();
         let state = state.clone();
         let operation = operation.clone();
         alert
-            .title(title.clone())
-            .description(description.clone())
+            .title(title)
+            .description(description)
             .confirm()
-            .ok_text(ok_label.clone())
+            .ok_text(ok_label)
             .ok_variant(ButtonVariant::Danger)
-            .cancel_text("キャンセル")
+            .cancel_text(tr!("キャンセル", "Cancel", "취소"))
             .on_ok(move |_, _, cx| {
                 let operation = operation.clone();
                 state.update(cx, |state, cx| state.run(operation, cx));
@@ -149,27 +185,44 @@ pub fn force_delete_branch(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let description = match branch.lost_commits {
-        0 => "削除しても、コミットはほかのブランチかタグに残ります。".to_owned(),
-        count => format!(
-            "このブランチにしかないコミットが {count} 件あります。削除すると、これらは失われます。"
-        ),
+    let operation = Operation::DeleteBranch {
+        name: branch.name.clone(),
+        force: true,
     };
+    let UnmergedBranch { name, lost_commits } = branch.clone();
     confirm(
         state,
-        format!(
-            "「{}」はマージされていません。それでも削除しますか？",
-            branch.name
-        ),
-        description,
-        "強制的に削除",
-        Operation::DeleteBranch {
-            name: branch.name.clone(),
-            force: true,
+        move || Confirmation {
+            title: tr_format!(
+                "「{name}」はマージされていません。それでも削除しますか？",
+                "“{name}” is not merged. Delete it anyway?",
+                "‘{name}’이(가) 병합되지 않았습니다. 그래도 삭제하시겠습니까?"
+            ),
+            description: lost_commits_text(lost_commits),
+            ok_label: tr!("強制的に削除", "Force delete", "강제 삭제"),
         },
+        operation,
         window,
         cx,
     );
+}
+
+/// マージされていないブランチを削除すると、どのブランチからもたどれなくなるコミットの説明。
+fn lost_commits_text(count: usize) -> String {
+    if count == 0 {
+        return tr!(
+            "削除しても、コミットはほかのブランチかタグに残ります。",
+            "Its commits will remain on other branches or tags.",
+            "삭제해도 커밋은 다른 브랜치나 태그에 남습니다."
+        )
+        .to_owned();
+    }
+    let commits = plural(count, "commit", "commits");
+    tr_format!(
+        "このブランチにしかないコミットが {count} 件あります。削除すると、これらは失われます。",
+        "{count} {commits} found only on this branch will be lost.",
+        "이 브랜치에만 있는 커밋 {count}개가 있습니다. 삭제하면 이 커밋을 잃게 됩니다."
+    )
 }
 
 /// リモート `remote` のブランチ `name` を削除するかを確かめる。対応するローカルブランチ `local` が
@@ -182,14 +235,18 @@ pub fn delete_remote_branch(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let title = format!("リモートのブランチ「{remote}/{name}」を削除しますか？");
+    let branch = format!("{remote}/{name}");
     let operation = Operation::DeleteRemoteBranch { remote, name };
     let delete_local = Rc::new(Cell::new(true));
     window.open_alert_dialog(cx, move |alert, _, _| {
         let checkbox = local.as_ref().map(|local| {
             let delete_local = delete_local.clone();
             Checkbox::new("delete-local")
-                .label(format!("ローカルブランチ「{local}」も削除する"))
+                .label(tr_format!(
+                    "ローカルブランチ「{local}」も削除する",
+                    "Also delete the local branch “{local}”",
+                    "로컬 브랜치 ‘{local}’도 삭제"
+                ))
                 .checked(delete_local.get())
                 .on_click(move |checked, window, _| {
                     delete_local.set(*checked);
@@ -201,13 +258,21 @@ pub fn delete_remote_branch(
         let local = local.clone();
         let delete_local = delete_local.clone();
         alert
-            .title(title.clone())
-            .description("ほかの人もこのブランチを使えなくなります。")
+            .title(tr_format!(
+                "リモートのブランチ「{branch}」を削除しますか？",
+                "Delete the remote branch “{branch}”?",
+                "원격 브랜치 ‘{branch}’을(를) 삭제하시겠습니까?"
+            ))
+            .description(tr!(
+                "ほかの人もこのブランチを使えなくなります。",
+                "Other people will no longer be able to use this branch.",
+                "다른 사람도 이 브랜치를 사용할 수 없게 됩니다."
+            ))
             .children(checkbox)
             .confirm()
-            .ok_text("削除")
+            .ok_text(tr!("削除", "Delete", "삭제"))
             .ok_variant(ButtonVariant::Danger)
-            .cancel_text("キャンセル")
+            .cancel_text(tr!("キャンセル", "Cancel", "취소"))
             .on_ok(move |_, _, cx| {
                 let next = local
                     .clone()
@@ -226,18 +291,16 @@ pub fn check_out(state: Entity<GitState>, operation: Operation, window: &mut Win
         state.update(cx, |state, cx| state.run(operation, cx));
         return;
     };
-    let title = format!("{} をチェックアウトしますか？", short_rev(rev));
+    let rev = short_rev(rev).to_owned();
     window.open_alert_dialog(cx, move |alert, _, _| {
         let state = state.clone();
         let operation = operation.clone();
         alert
-            .title(title.clone())
-            .description(
-                "ブランチを離れた状態になります。コミットを続けるときは、ブランチを作ってください。",
-            )
+            .title(tr_format!("{rev} をチェックアウトしますか？", "Check out {rev}?", "{rev}을(를) 체크아웃하시겠습니까?"))
+            .description(tr!("ブランチを離れた状態になります。コミットを続けるときは、ブランチを作ってください。", "You will no longer be on a branch (detached HEAD). To keep committing, create a branch.", "브랜치에서 벗어난 상태(분리된 HEAD)가 됩니다. 커밋을 계속하려면 브랜치를 만드세요."))
             .confirm()
-            .ok_text("チェックアウト")
-            .cancel_text("キャンセル")
+            .ok_text(tr!("チェックアウト", "Check out", "체크아웃"))
+            .cancel_text(tr!("キャンセル", "Cancel", "취소"))
             .on_ok(move |_, _, cx| {
                 let operation = operation.clone();
                 state.update(cx, |state, cx| state.run(operation, cx));
@@ -259,14 +322,23 @@ pub fn reset(
         mode,
     };
     if mode == ResetMode::Hard {
+        let rev = short_rev(rev).to_owned();
         confirm(
             state,
-            format!(
-                "現在のブランチを {} にハード リセットしますか？",
-                short_rev(rev)
-            ),
-            "コミットしていない変更はすべて失われます。",
-            "ハード リセット",
+            move || Confirmation {
+                title: tr_format!(
+                    "現在のブランチを {rev} にハード リセットしますか？",
+                    "Hard reset the current branch to {rev}?",
+                    "현재 브랜치를 {rev}(으)로 하드 재설정하시겠습니까?"
+                ),
+                description: tr!(
+                    "コミットしていない変更はすべて失われます。",
+                    "All uncommitted changes will be lost.",
+                    "커밋하지 않은 변경 사항을 모두 잃게 됩니다."
+                )
+                .to_owned(),
+                ok_label: tr!("ハード リセット", "Hard reset", "하드 재설정"),
+            },
             operation,
             window,
             cx,

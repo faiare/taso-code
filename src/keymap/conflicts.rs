@@ -7,50 +7,103 @@ use gpui_kit::{App, KeyBinding, KeyBindingContextPredicate, KeyContext, is_no_ac
 use super::keys::Keys;
 use super::operations::{self, Operation, ROOT};
 use super::{Keymap, contexts, fixed_bindings, predicate};
+use crate::localization::tr;
 
 /// フォーカスを置ける場所の名前と、そこでの文脈（外側から順）。ビューの `key_context` を足したり
 /// 入れ子を変えたりしたら、ここも直す。
-pub(super) const PLACES: [(&str, &[&str]); 18] = [
-    ("ウェルカム画面", &["Root", "Welcome"]),
-    ("設定", &["Root", "Settings"]),
-    ("プロジェクトの画面", &["Root", "Workbench"]),
-    ("入力欄", &["Root", "Workbench", "Input"]),
-    ("プレビューや画像", &["Root", "Workbench", "EditorTabs"]),
-    (
-        "エディタ",
-        &["Root", "Workbench", "EditorTabs", "Input mode=editor"],
-    ),
-    (
-        "ファイルの比較",
-        &["Root", "Workbench", "EditorTabs", "Diff"],
-    ),
-    ("ファイルツリー", &["Root", "Workbench", "FileTree"]),
-    ("Git のログ", &["Root", "Workbench", "GitLog"]),
-    ("Git の検索欄", &["Root", "Workbench", "GitLog", "Input"]),
-    ("変更の一覧", &["Root", "Workbench", "GitLog", "GitChanges"]),
-    (
-        "ターミナル",
-        &["Root", "Workbench", "TerminalTabs", "Terminal"],
-    ),
-    ("実行の画面", &["Root", "Workbench", "RunTabs"]),
-    (
-        "実行中の出力",
-        &["Root", "Workbench", "RunTabs", "Terminal"],
-    ),
-    (
-        "終わった実行の出力",
-        &["Root", "Workbench", "RunTabs", "Terminal exited"],
-    ),
-    ("ファイルのウィンドウ", &["Root", "FileWindow"]),
-    (
-        "ファイルのウィンドウのプレビューや画像",
-        &["Root", "FileWindow", "EditorTabs"],
-    ),
-    (
-        "ファイルのウィンドウのエディタ",
-        &["Root", "FileWindow", "EditorTabs", "Input mode=editor"],
-    ),
-];
+pub(super) fn places() -> [(&'static str, &'static [&'static str]); 18] {
+    [
+        (
+            tr!("ウェルカム画面", "Welcome screen", "시작 화면"),
+            &["Root", "Welcome"],
+        ),
+        (tr!("設定", "Settings", "설정"), &["Root", "Settings"]),
+        (
+            tr!("プロジェクトの画面", "Project window", "프로젝트 창"),
+            &["Root", "Workbench"],
+        ),
+        (
+            tr!("入力欄", "Text fields", "입력란"),
+            &["Root", "Workbench", "Input"],
+        ),
+        (
+            tr!(
+                "プレビューや画像",
+                "Previews and images",
+                "미리보기와 이미지"
+            ),
+            &["Root", "Workbench", "EditorTabs"],
+        ),
+        (
+            tr!("エディタ", "Editor", "편집기"),
+            &["Root", "Workbench", "EditorTabs", "Input mode=editor"],
+        ),
+        (
+            tr!("ファイルの比較", "Diff viewer", "파일 비교"),
+            &["Root", "Workbench", "EditorTabs", "Diff"],
+        ),
+        (
+            tr!("ファイルツリー", "Project tree", "프로젝트 트리"),
+            &["Root", "Workbench", "FileTree"],
+        ),
+        (
+            tr!("Git のログ", "Git log", "Git 로그"),
+            &["Root", "Workbench", "GitLog"],
+        ),
+        (
+            tr!("Git の検索欄", "Git search field", "Git 검색란"),
+            &["Root", "Workbench", "GitLog", "Input"],
+        ),
+        (
+            tr!("変更の一覧", "Changes list", "변경 사항 목록"),
+            &["Root", "Workbench", "GitLog", "GitChanges"],
+        ),
+        (
+            tr!("ターミナル", "Terminal", "터미널"),
+            &["Root", "Workbench", "TerminalTabs", "Terminal"],
+        ),
+        (
+            tr!("実行の画面", "Run panel", "실행 패널"),
+            &["Root", "Workbench", "RunTabs"],
+        ),
+        (
+            tr!(
+                "実行中の出力",
+                "Output of a running command",
+                "실행 중인 명령의 출력"
+            ),
+            &["Root", "Workbench", "RunTabs", "Terminal"],
+        ),
+        (
+            tr!(
+                "終わった実行の出力",
+                "Output of a finished command",
+                "끝난 명령의 출력"
+            ),
+            &["Root", "Workbench", "RunTabs", "Terminal exited"],
+        ),
+        (
+            tr!("ファイルのウィンドウ", "File window", "파일 창"),
+            &["Root", "FileWindow"],
+        ),
+        (
+            tr!(
+                "ファイルのウィンドウのプレビューや画像",
+                "Previews and images in the file window",
+                "파일 창의 미리보기와 이미지"
+            ),
+            &["Root", "FileWindow", "EditorTabs"],
+        ),
+        (
+            tr!(
+                "ファイルのウィンドウのエディタ",
+                "Editor in the file window",
+                "파일 창의 편집기"
+            ),
+            &["Root", "FileWindow", "EditorTabs", "Input mode=editor"],
+        ),
+    ]
+}
 
 /// 同じキーを使っているもの。
 #[derive(Debug, PartialEq)]
@@ -85,7 +138,7 @@ pub fn find(operation: &Operation, keys: &Keys, cx: &App) -> Vec<Conflict> {
         .flat_map(|target| contexts(operation, target, keys, &keymap.components))
         .map(|context| predicate(&context))
         .collect();
-    let places: Vec<_> = PLACES
+    let places: Vec<_> = places()
         .into_iter()
         .map(|(name, contexts)| (name, stack(contexts)))
         .filter(|(_, stack)| is_active(&wanted, stack))
@@ -128,7 +181,15 @@ pub fn find(operation: &Operation, keys: &Keys, cx: &App) -> Vec<Conflict> {
         // 文脈のないものは、どこでも効く。
         .map(|binding| binding.predicate().unwrap_or_else(|| predicate(ROOT)))
         .collect();
-    conflicts.extend(clash(None, "文字の編集などの基本の操作", &used));
+    conflicts.extend(clash(
+        None,
+        tr!(
+            "文字の編集などの基本の操作",
+            "Basic actions such as text editing",
+            "텍스트 편집 등의 기본 작업"
+        ),
+        &used,
+    ));
     conflicts
 }
 

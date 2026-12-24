@@ -19,6 +19,7 @@ use lsp_types::{DiagnosticSeverity, Position};
 
 use crate::editor_tabs::EditorTabs;
 use crate::grouped_rows::{self, ROW_HEIGHT, file_row};
+use crate::localization::{tr, tr_format};
 use crate::lsp::{DiagnosticsChanged, Encoding, LanguageServers, Problem};
 
 /// 選んだ問題の位置へ移動する。
@@ -39,10 +40,16 @@ enum Scope {
     Project,
 }
 
-const SCOPES: [(Scope, &str); 2] = [
-    (Scope::OpenFile, "開いているファイル"),
-    (Scope::Project, "プロジェクト"),
-];
+impl Scope {
+    const ALL: [Self; 2] = [Self::OpenFile, Self::Project];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::OpenFile => tr!("開いているファイル", "Current file", "현재 파일"),
+            Self::Project => tr!("プロジェクト", "Project", "프로젝트"),
+        }
+    }
+}
 
 /// 一覧の 1 行。
 enum Row {
@@ -158,13 +165,13 @@ impl Problems {
             .segmented()
             .xsmall()
             .selected_index(
-                SCOPES
+                Scope::ALL
                     .iter()
-                    .position(|(scope, _)| *scope == self.scope)
+                    .position(|scope| *scope == self.scope)
                     .unwrap_or(0),
             )
-            .children(SCOPES.map(|(_, label)| Tab::new().label(label)))
-            .on_click(cx.listener(|this, ix: &usize, _, cx| this.show_scope(SCOPES[*ix].0, cx)))
+            .children(Scope::ALL.map(|scope| Tab::new().label(scope.label())))
+            .on_click(cx.listener(|this, ix: &usize, _, cx| this.show_scope(Scope::ALL[*ix], cx)))
     }
 
     fn render_rows(&self, range: Range<usize>, cx: &Context<Self>) -> Vec<AnyElement> {
@@ -186,7 +193,8 @@ impl Problems {
     ) -> AnyElement {
         let diagnostic = &problem.diagnostic;
         let (severity, icon) = severity(diagnostic.severity, cx);
-        let line = format!("{} 行", diagnostic.range.start.line + 1);
+        let number = diagnostic.range.start.line + 1;
+        let line = tr_format!("{number} 行", "line {number}", "줄 {number}");
         let message: SharedString = diagnostic.message.clone().into();
         // 行の高さを揃えるので、続きはツールチップで見せる。
         let first_line = message.lines().next().unwrap_or_default().to_owned();
@@ -201,7 +209,11 @@ impl Problems {
             .rounded_none()
             .text_sm()
             .role(Role::ListItem)
-            .accessibility_label(format!("{severity}、{line}、{first_line}"))
+            .accessibility_label(tr_format!(
+                "{severity}、{line}、{first_line}",
+                "{severity}, {line}, {first_line}",
+                "{severity}, {line}, {first_line}"
+            ))
             .child(
                 h_flex()
                     .flex_1()
@@ -231,9 +243,17 @@ impl Problems {
 
     fn empty_message(&self) -> &'static str {
         if self.scope == Scope::OpenFile && self.open_file.is_none() {
-            "開いているファイルはありません"
+            tr!(
+                "開いているファイルはありません",
+                "No open files",
+                "열려 있는 파일이 없습니다"
+            )
         } else {
-            "言語サーバーが知らせた問題はありません"
+            tr!(
+                "言語サーバーが知らせた問題はありません",
+                "No problems reported by the language servers",
+                "언어 서버가 보고한 문제가 없습니다"
+            )
         }
     }
 }
@@ -252,10 +272,22 @@ fn row_id(ix: usize) -> ElementId {
 fn severity(severity: Option<DiagnosticSeverity>, cx: &App) -> (&'static str, Icon) {
     let theme = cx.theme();
     let (name, icon, color) = match severity {
-        Some(DiagnosticSeverity::ERROR) => ("エラー", IconName::CircleX, theme.danger),
-        Some(DiagnosticSeverity::WARNING) => ("警告", IconName::TriangleAlert, theme.warning),
-        Some(DiagnosticSeverity::HINT) => ("ヒント", IconName::Info, theme.muted_foreground),
-        _ => ("情報", IconName::Info, theme.info),
+        Some(DiagnosticSeverity::ERROR) => (
+            tr!("エラー", "Error", "오류"),
+            IconName::CircleX,
+            theme.danger,
+        ),
+        Some(DiagnosticSeverity::WARNING) => (
+            tr!("警告", "Warning", "경고"),
+            IconName::TriangleAlert,
+            theme.warning,
+        ),
+        Some(DiagnosticSeverity::HINT) => (
+            tr!("ヒント", "Hint", "힌트"),
+            IconName::Info,
+            theme.muted_foreground,
+        ),
+        _ => (tr!("情報", "Info", "정보"), IconName::Info, theme.info),
     };
     (name, Icon::new(icon).small().text_color(color))
 }
@@ -272,7 +304,7 @@ impl Render for Problems {
             div()
                 .id("problems-list")
                 .role(Role::List)
-                .aria_label("問題")
+                .aria_label(tr!("問題", "Problems", "문제"))
                 .size_full()
                 .child(
                     uniform_list(

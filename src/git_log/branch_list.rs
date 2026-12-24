@@ -26,13 +26,10 @@ use super::{Activate, FocusSearch, ROW_HEIGHT, SelectNext, SelectPrevious, messa
 use crate::git::{LogScope, Ref, RefKind, compact_age, short_rev};
 use crate::git_menus;
 use crate::git_state::{GitState, Loaded};
+use crate::localization::{self, tr, tr_format};
 
 /// 切り替える種類。並べる順。
-const KINDS: [(RefKind, &str); 3] = [
-    (RefKind::LocalBranch, "ローカル"),
-    (RefKind::RemoteBranch, "リモート"),
-    (RefKind::Tag, "タグ"),
-];
+const KINDS: [RefKind; 3] = [RefKind::LocalBranch, RefKind::RemoteBranch, RefKind::Tag];
 
 pub enum BranchListEvent {
     /// 選んだ行の指すコミットを見せる。
@@ -65,7 +62,11 @@ pub struct BranchList {
 
 impl BranchList {
     pub fn new(state: Entity<GitState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("ブランチ・タグを検索"));
+        let filter = cx.new(|cx| {
+            let mut input = InputState::new(window, cx);
+            localization::set_placeholder(&mut input, filter_label, window, cx);
+            input
+        });
         let subscriptions = [
             cx.observe(&state, |this, state, cx| {
                 let loaded = state.read(cx).loaded();
@@ -232,7 +233,12 @@ impl BranchList {
         selected: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let label = format!("ブランチなし（{}）", short_rev(oid));
+        let rev = short_rev(oid);
+        let label = tr_format!(
+            "ブランチなし（{rev}）",
+            "Detached HEAD ({rev})",
+            "분리된 HEAD({rev})"
+        );
         self.row(row, "detached".to_owned(), label.clone(), selected, cx)
             .child(
                 h_flex()
@@ -256,19 +262,32 @@ impl BranchList {
         let muted = cx.theme().muted_foreground;
         let (prefix, name) = split_name(r.name());
         let track = track_label(r);
+        let full_name = r.name();
         let label = if current {
-            format!("{}、現在のブランチ", r.name())
+            tr_format!(
+                "{full_name}、現在のブランチ",
+                "{full_name}, current branch",
+                "{full_name}, 현재 브랜치"
+            )
         } else {
-            r.name().to_owned()
+            full_name.to_owned()
         };
         let tooltip = tooltip_text(r, current);
         let state = self.state.clone();
         let this = cx.entity().downgrade();
         let menu_ref = r.clone();
         let show_only = if r.kind() == RefKind::Tag {
-            "このタグまでのログだけを表示"
+            tr!(
+                "このタグまでのログだけを表示",
+                "Show only the log up to this tag",
+                "이 태그까지의 로그만 보기"
+            )
         } else {
-            "このブランチのログだけを表示"
+            tr!(
+                "このブランチのログだけを表示",
+                "Show only this branch's log",
+                "이 브랜치의 로그만 보기"
+            )
         };
         self.row(row, row_id(r), label, selected, cx)
             .child(
@@ -334,10 +353,11 @@ impl BranchList {
             .selected_index(
                 KINDS
                     .iter()
-                    .position(|(kind, _)| *kind == self.kind)
+                    .position(|kind| *kind == self.kind)
                     .unwrap_or(0),
             )
-            .children(KINDS.map(|(kind, label)| {
+            .children(KINDS.map(|kind| {
+                let label = kind_label(kind);
                 // 検索中は、ほかの種類にも見つかったかが分かるように数を添える。
                 let label = if filtering {
                     format!("{label} {}", branch_rows::count(snapshot, kind, &filter))
@@ -347,19 +367,31 @@ impl BranchList {
                 Tab::new().flex_1().label(label)
             }))
             .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                this.show_kind(KINDS[*ix].0, cx);
+                this.show_kind(KINDS[*ix], cx);
             }))
     }
 
     fn empty_message(&self, cx: &App) -> &'static str {
         if self.filter.read(cx).value().trim().is_empty() {
             match self.kind {
-                RefKind::LocalBranch => "ブランチはまだありません",
-                RefKind::RemoteBranch => "リモートのブランチはありません",
-                RefKind::Tag => "タグはありません",
+                RefKind::LocalBranch => tr!(
+                    "ブランチはまだありません",
+                    "No branches yet",
+                    "아직 브랜치가 없습니다"
+                ),
+                RefKind::RemoteBranch => tr!(
+                    "リモートのブランチはありません",
+                    "No remote branches",
+                    "원격 브랜치가 없습니다"
+                ),
+                RefKind::Tag => tr!("タグはありません", "No tags", "태그가 없습니다"),
             }
         } else {
-            "一致するものはありません"
+            tr!(
+                "一致するものはありません",
+                "No matches",
+                "일치하는 항목이 없습니다"
+            )
         }
     }
 }
@@ -414,6 +446,22 @@ impl Render for BranchList {
     }
 }
 
+fn filter_label() -> &'static str {
+    tr!(
+        "ブランチ・タグを検索",
+        "Search branches and tags",
+        "브랜치 및 태그 검색"
+    )
+}
+
+fn kind_label(kind: RefKind) -> &'static str {
+    match kind {
+        RefKind::LocalBranch => tr!("ローカル", "Local", "로컬"),
+        RefKind::RemoteBranch => tr!("リモート", "Remote", "원격"),
+        RefKind::Tag => tr!("タグ", "Tags", "태그"),
+    }
+}
+
 /// 行の `ElementId`。
 fn row_id(r: &Ref) -> String {
     let kind = match r.kind() {
@@ -448,10 +496,21 @@ fn track_label(r: &Ref) -> SharedString {
 fn tooltip_text(r: &Ref, current: bool) -> SharedString {
     let mut lines = vec![r.name().to_owned()];
     if let Some(upstream) = r.upstream() {
-        lines.push(format!("上流: {upstream}"));
+        lines.push(tr_format!(
+            "上流: {upstream}",
+            "Upstream: {upstream}",
+            "업스트림: {upstream}"
+        ));
     }
     if !current {
-        lines.push("ダブルクリックでチェックアウト".to_owned());
+        lines.push(
+            tr!(
+                "ダブルクリックでチェックアウト",
+                "Double-click to check out",
+                "두 번 클릭하여 체크아웃"
+            )
+            .to_owned(),
+        );
     }
     lines.join("\n").into()
 }

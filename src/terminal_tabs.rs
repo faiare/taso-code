@@ -13,6 +13,7 @@ use gpui_kit::{
     IntoElement, ParentElement as _, Render, Styled as _, Subscription, Window, actions, div,
 };
 
+use crate::localization::{tr, tr_format};
 use crate::notifications::Notice;
 use crate::tabs::Tabs;
 use crate::terminal::{Program, TerminalEvent, TerminalView};
@@ -85,7 +86,11 @@ impl TerminalTabs {
         let view = match TerminalView::open(&self.program, cwd, window, cx) {
             Ok(view) => view,
             Err(error) => {
-                cx.emit(Notice::error(format!("シェルを起動できません: {error}")));
+                cx.emit(Notice::error(tr_format!(
+                    "シェルを起動できません: {error}",
+                    "Couldn't start the shell: {error}",
+                    "셸을 시작할 수 없습니다: {error}"
+                )));
                 return;
             }
         };
@@ -154,7 +159,7 @@ impl TerminalTabs {
             .ghost()
             .xsmall()
             .icon(IconName::Close)
-            .tooltip("閉じる")
+            .tooltip(tr!("閉じる", "Close", "닫기"))
             .on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
                 this.close(ix, window, cx);
@@ -184,7 +189,7 @@ impl Render for TerminalTabs {
             .ghost()
             .xsmall()
             .icon(IconName::Plus)
-            .tooltip("新しいターミナル")
+            .tooltip(tr!("新しいターミナル", "New terminal", "새 터미널"))
             .on_click(
                 cx.listener(|this, _, window, cx| this.new_tab(&this.cwd.clone(), window, cx)),
             );
@@ -195,7 +200,11 @@ impl Render for TerminalTabs {
                 .gap_2()
                 .text_sm()
                 .text_color(cx.theme().muted_foreground)
-                .child("ターミナルは開いていません")
+                .child(tr!(
+                    "ターミナルは開いていません",
+                    "No terminals are open",
+                    "열린 터미널이 없습니다"
+                ))
                 .child(new_tab);
         };
         let view = active.view.clone();

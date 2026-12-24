@@ -3,6 +3,7 @@
 use gpui_kit::{App, AppContext as _, Entity, SharedString, Window};
 
 use super::{EditorTabs, parse_position};
+use crate::localization::tr;
 use crate::name_dialog::{self, NamePrompt};
 
 /// 行の番号（`行:列` でもよい）を尋ねて、`tabs` の前面のエディタのその位置へ移る。
@@ -15,15 +16,20 @@ pub fn prompt_for_line(tabs: &Entity<EditorTabs>, window: &mut Window, cx: &mut 
     let tabs = tabs.clone();
     name_dialog::open(
         NamePrompt {
-            title: "行へ移動（行:列）".into(),
+            title: tr!("行へ移動（行:列）", "Go to line:column", "줄:열로 이동").into(),
             selected: Some(0..initial.len()),
             initial,
-            ok_label: "移動",
+            ok_label: tr!("移動", "Go", "이동"),
             checkbox: None,
         },
         move |answer, _, window, cx| {
-            let position = parse_position(answer)
-                .ok_or_else(|| SharedString::from("行の番号を入れてください"))?;
+            let position = parse_position(answer).ok_or_else(|| {
+                SharedString::from(tr!(
+                    "行の番号を入れてください",
+                    "Enter a line number",
+                    "줄 번호를 입력하세요"
+                ))
+            })?;
             cx.update_entity(&tabs, |tabs, cx| tabs.go_to(position, window, cx));
             Ok(())
         },

@@ -10,6 +10,7 @@ use icu_normalizer::ComposingNormalizerBorrowed;
 
 use super::log::{ChangeKind, ChangedFile};
 use super::status::WorkingChanges;
+use crate::localization::{tr, tr_format};
 
 /// どこまでステージしたか。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,12 +54,16 @@ impl Stage {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Staged => "ステージ済み",
-            Self::Partial => "一部だけステージ済み",
-            Self::Unstaged => "未ステージ",
-            Self::Untracked => "追跡していません",
-            Self::Conflicted => "競合しています",
-            Self::Ignored => "無視しています",
+            Self::Staged => tr!("ステージ済み", "Staged", "스테이지됨"),
+            Self::Partial => tr!(
+                "一部だけステージ済み",
+                "Partially staged",
+                "일부만 스테이지됨"
+            ),
+            Self::Unstaged => tr!("未ステージ", "Unstaged", "스테이지되지 않음"),
+            Self::Untracked => tr!("追跡していません", "Untracked", "추적되지 않음"),
+            Self::Conflicted => tr!("競合しています", "Conflicted", "충돌함"),
+            Self::Ignored => tr!("無視しています", "Ignored", "무시됨"),
         }
     }
 }
@@ -92,15 +97,15 @@ impl PathStatus {
     pub fn description(self) -> String {
         let stage = self.stage.label();
         let kind = match self.kind {
-            Some(ChangeKind::Added) => "追加",
-            Some(ChangeKind::Modified) => "変更",
-            Some(ChangeKind::Deleted) => "削除",
-            Some(ChangeKind::Renamed) => "名前の変更",
-            Some(ChangeKind::Copied) => "コピー",
-            Some(ChangeKind::Other) => "種類の変更",
+            Some(ChangeKind::Added) => tr!("追加", "Added", "추가됨"),
+            Some(ChangeKind::Modified) => tr!("変更", "Modified", "수정됨"),
+            Some(ChangeKind::Deleted) => tr!("削除", "Deleted", "삭제됨"),
+            Some(ChangeKind::Renamed) => tr!("名前の変更", "Renamed", "이름 변경됨"),
+            Some(ChangeKind::Copied) => tr!("コピー", "Copied", "복사됨"),
+            Some(ChangeKind::Other) => tr!("種類の変更", "Type changed", "유형 변경됨"),
             Some(ChangeKind::Untracked | ChangeKind::Unmerged) | None => return stage.to_owned(),
         };
-        format!("{kind}・{stage}")
+        tr_format!("{kind}・{stage}", "{kind} · {stage}", "{kind} · {stage}")
     }
 }
 

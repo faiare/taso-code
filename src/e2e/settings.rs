@@ -382,3 +382,30 @@ fn unusable_keys_in_the_file_are_told_where_the_app_opens(cx: &mut TestAppContex
     let settings = open_settings(cx, window);
     settings.wait(cx, "keymap-problem");
 }
+
+#[gpui_kit::test]
+fn the_chosen_language_is_shown_at_once(cx: &mut TestAppContext) {
+    let project = Dir::with_files(&[("a.txt", "one\n")]);
+    let data = Dir::empty();
+    start(cx, &data.path);
+    let window = open_trusted(cx, &project.path);
+    let settings = open_settings(cx, window);
+    choose(cx, settings, "language", "English");
+    settings.wait_label(cx, "language", "Language: English");
+    wait_for(cx, "設定の保存", |_| {
+        saved(&data) == json!({"language": "en"})
+    });
+    settings.click(cx, "reset-language");
+    settings.wait_label(cx, "language", "言語: システムに合わせる");
+    wait_for(cx, "設定の保存", |_| saved(&data) == json!({}));
+}
+
+#[gpui_kit::test]
+fn the_saved_language_is_used_from_the_start(cx: &mut TestAppContext) {
+    let project = Dir::with_files(&[("a.txt", "one\n")]);
+    let data = Dir::with_files(&[("settings.json", r#"{"language": "ko"}"#)]);
+    start(cx, &data.path);
+    let window = open_trusted(cx, &project.path);
+    let settings = open_settings(cx, window);
+    settings.wait_label(cx, "language", "언어: 한국어");
+}

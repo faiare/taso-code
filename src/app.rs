@@ -12,18 +12,20 @@ use crate::terminal::Program;
 use crate::trust::TrustStore;
 use crate::window_state::{FileWindowStateStore, WindowStateStore};
 use crate::workbench::{PaneStateStore, SessionStore};
-use crate::{app_data, appearance, file_watcher, keymap, languages, shutdown, windows};
+use crate::{
+    app_data, appearance, file_watcher, keymap, languages, localization, shutdown, windows,
+};
 
 /// ウィンドウを開く前に、部品・キーの割り当て・保存した状態を用意する。
 ///
 /// 覚えておくものは `data_dir` に置き（`None` なら保存しない）、ターミナルでは `shell` を動かす。
 pub fn init(data_dir: Option<PathBuf>, shell: Program, cx: &mut App) {
     gpui_kit::init(cx);
-    // 部品の文言も、アプリの画面に合わせて日本語で出す。
-    gpui_kit::component::set_locale("ja");
+    localization::init();
     app_data::init(data_dir, cx);
     shutdown::init(cx);
     Settings::init(cx);
+    localization::follow_settings(cx);
     keymap::init(cx);
     appearance::init(cx);
     languages::grammars::init();

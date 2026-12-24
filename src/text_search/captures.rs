@@ -33,6 +33,17 @@ pub struct Captures {
     groups: usize,
 }
 
+/// 手元で同じ一致を作れない理由。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unreadable {
+    LookAround,
+    Backreference,
+    /// 空の文にも一致するものを繰り返している。
+    RepeatedEmpty,
+    /// ほかの、検索と同じ読み方ができない書き方。
+    Syntax,
+}
+
 /// 1 つの一致を、手元で確かめた結果。
 #[derive(Debug, PartialEq, Eq)]
 pub enum Check {
@@ -45,16 +56,15 @@ pub enum Check {
 }
 
 impl Captures {
-    /// 手元で同じ一致を作れなければ、その理由（「〜ため」に続く形）を返す。
-    pub fn new(query: &GrepQuery) -> Result<Self, &'static str> {
-        const UNSUPPORTED: &str = "検索と同じ読み方ができない書き方がある";
+    /// 手元で同じ一致を作れなければ、その理由を返す。
+    pub fn new(query: &GrepQuery) -> Result<Self, Unreadable> {
         let pattern = &query.text;
         let ast = Parser::new()
             .parse(pattern)
             .map_err(|error| match error.kind() {
-                ErrorKind::UnsupportedLookAround => "先読みか後読みがある",
-                ErrorKind::UnsupportedBackreference => "後方参照がある",
-                _ => UNSUPPORTED,
+                ErrorKind::UnsupportedLookAround => Unreadable::LookAround,
+                ErrorKind::UnsupportedBackreference => Unreadable::Backreference,
+                _ => Unreadable::Syntax,
             })?;
         let found = ast::visit(
             &ast,
@@ -63,18 +73,18 @@ impl Captures {
                 found: Found::default(),
             },
         )
-        .map_err(|Unsupported| UNSUPPORTED)?;
+        .map_err(|Unsupported| Unreadable::Syntax)?;
         let hir = regex_syntax::hir::translate::Translator::new()
             .translate(pattern, &ast)
-            .map_err(|_| UNSUPPORTED)?;
+            .map_err(|_| Unreadable::Syntax)?;
         if repeats_empty(&hir) {
-            return Err("空の文にも一致するものを繰り返している");
+            return Err(Unreadable::RepeatedEmpty);
         }
         let build = |pattern: &str| {
             RegexBuilder::new(pattern)
                 .case_insensitive(!query.case_sensitive)
                 .build()
-                .map_err(|_| UNSUPPORTED)
+                .map_err(|_| Unreadable::Syntax)
         };
         let mut readings = vec![build(pattern)?];
         if !found.word_classes.is_empty() {
@@ -85,7 +95,7 @@ impl Captures {
             .iter()
             .any(|regex| regex.captures_len() != found.groups + 1)
         {
-            return Err(UNSUPPORTED);
+            return Err(Unreadable::Syntax);
         }
         Ok(Self {
             readings,

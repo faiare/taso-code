@@ -13,6 +13,8 @@ use gpui_kit::{
     Styled as _, Window, div, prelude::FluentBuilder as _,
 };
 
+use crate::localization::{self, tr};
+
 /// 入れた名前（前後の空白は除く）とチェックの有無を受け取る。使えない名前なら理由を返し、
 /// ダイアログは開いたままになる。
 type Submit = Rc<dyn Fn(&str, bool, &mut Window, &mut App) -> Result<(), SharedString>>;
@@ -41,7 +43,7 @@ impl NameForm {
         let name = self.input.read(cx).value().trim().to_owned();
         let checked = self.checkbox.is_some_and(|(_, checked)| checked);
         let result = if name.is_empty() {
-            Err("名前を入れてください".into())
+            Err(tr!("名前を入れてください", "Enter a name", "이름을 입력하세요").into())
         } else {
             (self.submit.clone())(&name, checked, window, cx)
         };
@@ -88,9 +90,9 @@ pub fn open(
         checkbox,
     } = prompt;
     let input = cx.new(|cx| {
-        InputState::new(window, cx)
-            .placeholder("名前")
-            .default_value(initial)
+        let mut input = InputState::new(window, cx).default_value(initial);
+        localization::set_placeholder(&mut input, || tr!("名前", "Name", "이름"), window, cx);
+        input
     });
     let form = cx.new(|_| NameForm {
         input: input.clone(),
@@ -106,7 +108,11 @@ pub fn open(
             .child(form.clone())
             .footer(
                 DialogFooter::new()
-                    .child(DialogClose::new().child(Button::new("cancel").label("キャンセル")))
+                    .child(DialogClose::new().child(Button::new("cancel").label(tr!(
+                        "キャンセル",
+                        "Cancel",
+                        "취소"
+                    ))))
                     .child(DialogAction::new().child(Button::new("ok").primary().label(ok_label))),
             )
             .on_ok(move |_, window, cx| form.update(cx, |form, cx| form.submit(window, cx)))

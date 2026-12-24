@@ -21,6 +21,7 @@ use crate::file_ops::display_name;
 use crate::formatter::editorconfig::{self, Style};
 use crate::formatter::{Formatter, Tool};
 use crate::languages;
+use crate::localization::{tr, tr_format};
 use crate::lsp::LanguageServers;
 use crate::notifications::Notice;
 use crate::settings::Settings;
@@ -73,7 +74,11 @@ impl Workbench {
             parts,
             tab_size,
         };
-        let waiting = Self::tell_when_slow("整形しています…", window, cx);
+        let waiting = Self::tell_when_slow(
+            tr!("整形しています…", "Reformatting…", "서식 지정 중…"),
+            window,
+            cx,
+        );
         cx.spawn_in(window, async move |this, cx| {
             let formatted = request.format(&editor, servers.as_ref(), cx).await;
             drop(waiting);
@@ -88,14 +93,24 @@ impl Workbench {
                         if replace(&editor, &before, &text, window, cx) {
                             return;
                         }
-                        Notice::warning(
-                            "整形している間に編集されたため、反映しませんでした。もう一度行ってください。",
-                        )
+                        Notice::warning(tr!(
+                            "整形している間に編集されたため、反映しませんでした。\
+                                 もう一度行ってください。",
+                            "The file was edited while it was being reformatted, so \
+                                 nothing was changed. Try again.",
+                            "서식을 지정하는 동안 파일이 편집되어 적용하지 않았습니다. \
+                                 다시 시도하세요."
+                        ))
                     }
                     Err(error) => Notice::error(first_line(&error)),
                 };
+                let name = display_name(&path);
                 this.notify_user(
-                    notice.title(format!("{} を整形できません", display_name(&path))),
+                    notice.title(tr_format!(
+                        "{name} を整形できません",
+                        "Couldn't reformat {name}",
+                        "{name}의 서식을 지정할 수 없습니다"
+                    )),
                     window,
                     cx,
                 );
@@ -160,7 +175,12 @@ impl Request {
         if let Some(parts) = &self.parts {
             ensure!(
                 stays_near(&self.before, &formatted, parts, self.language),
-                "選択範囲から離れた所も変わるため、反映しませんでした"
+                "{}",
+                tr!(
+                    "選択範囲から離れた所も変わるため、反映しませんでした",
+                    "Nothing was changed, because code away from the selection would also be modified",
+                    "선택 영역에서 떨어진 부분도 변경되므로 적용하지 않았습니다"
+                )
             );
         }
         Ok(formatted)
@@ -185,11 +205,23 @@ impl Request {
     /// 使える手段がなかった理由。
     fn nothing_to_use(&self) -> &'static str {
         if self.order.is_empty() {
-            "設定の「コードの整形」で、この言語に使う手段がすべて外されています"
+            tr!(
+                "設定の「コードの整形」で、この言語に使う手段がすべて外されています",
+                "All reformatting methods for this language are turned off under “Code formatting” in Settings",
+                "설정의 ‘코드 서식’에서 이 언어의 서식 지정 방법이 모두 해제되어 있습니다"
+            )
         } else if self.search_path.is_none() {
-            "設定の「コードの整形」で選んだ手段は、制限モードでは使えません"
+            tr!(
+                "設定の「コードの整形」で選んだ手段は、制限モードでは使えません",
+                "The reformatting methods chosen under “Code formatting” in Settings are unavailable in restricted mode",
+                "설정의 ‘코드 서식’에서 선택한 서식 지정 방법은 제한 모드에서 사용할 수 없습니다"
+            )
         } else {
-            "設定の「コードの整形」で選んだ手段に、いま使えるものがありません"
+            tr!(
+                "設定の「コードの整形」で選んだ手段に、いま使えるものがありません",
+                "None of the reformatting methods chosen under “Code formatting” in Settings are currently available",
+                "설정의 ‘코드 서식’에서 선택한 서식 지정 방법 중 현재 사용할 수 있는 것이 없습니다"
+            )
         }
     }
 

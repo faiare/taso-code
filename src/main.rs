@@ -28,6 +28,7 @@ mod image_file;
 mod image_view;
 mod keymap;
 mod languages;
+mod localization;
 mod lost_focus;
 mod lsp;
 mod markdown_preview;
