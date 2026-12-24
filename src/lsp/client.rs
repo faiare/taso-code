@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::io::{BufReader, Read as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -27,6 +27,7 @@ use serde_json::{Value, json};
 
 use super::transport::{read_message, write_message};
 use crate::child_process::ProcessGroup;
+use crate::localization::{tr, tr_format};
 use crate::shutdown::{self, POLL, STOP_GRACE};
 
 /// サーバーから UI に知らせること。
@@ -80,7 +81,11 @@ impl Drop for EditRequest {
     fn drop(&mut self) {
         self.answer(&json!({
             "applied": false,
-            "failureReason": "利用者が選んだ操作のほかでは、ファイルを書き換えません",
+            "failureReason": tr!(
+                "利用者が選んだ操作のほかでは、ファイルを書き換えません",
+                "Files are only changed by actions the user chose",
+                "사용자가 선택한 작업 외에는 파일을 변경하지 않습니다"
+            ),
         }));
     }
 }
@@ -136,7 +141,11 @@ impl ContentModified {
 
 impl std::fmt::Display for ContentModified {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("調べている間に内容が変わりました")
+        f.write_str(tr!(
+            "調べている間に内容が変わりました",
+            "The content changed during the request",
+            "요청을 처리하는 동안 내용이 변경되었습니다"
+        ))
     }
 }
 
@@ -144,6 +153,41 @@ impl std::error::Error for ContentModified {}
 
 /// 標準エラーのうち、終わったときに見せるために残す長さ。
 const STDERR_TAIL: usize = 4 * 1024;
+
+/// `child` の標準入力・標準出力・標準エラー。
+fn pipes(child: &mut Child) -> Result<(ChildStdin, ChildStdout, ChildStderr)> {
+    let stdin = child.stdin.take().ok_or_else(|| {
+        anyhow!(tr!(
+            "標準入力がありません",
+            "Standard input is unavailable",
+            "표준 입력이 없습니다"
+        ))
+    })?;
+    let stdout = child.stdout.take().ok_or_else(|| {
+        anyhow!(tr!(
+            "標準出力がありません",
+            "Standard output is unavailable",
+            "표준 출력이 없습니다"
+        ))
+    })?;
+    let stderr = child.stderr.take().ok_or_else(|| {
+        anyhow!(tr!(
+            "標準エラーがありません",
+            "Standard error is unavailable",
+            "표준 오류가 없습니다"
+        ))
+    })?;
+    Ok((stdin, stdout, stderr))
+}
+
+/// サーバーが終わって、答えを受け取れないこと。
+pub fn exited() -> anyhow::Error {
+    anyhow!(tr!(
+        "言語サーバーが終了しました",
+        "The language server exited",
+        "언어 서버가 종료되었습니다"
+    ))
+}
 
 pub struct LanguageServer {
     outgoing: mpsc::Sender<Vec<u8>>,
@@ -290,19 +334,15 @@ impl LanguageServer {
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped()),
             )
-            .map_err(|error| anyhow!("{} を起動できません: {error}", program.display()))?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| anyhow!("標準入力がありません"))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| anyhow!("標準出力がありません"))?;
-        let mut stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| anyhow!("標準エラーがありません"))?;
+            .map_err(|error| {
+                let program = program.display();
+                anyhow!(tr_format!(
+                    "{program} を起動できません: {error}",
+                    "Couldn't start {program}: {error}",
+                    "{program}을(를) 시작할 수 없습니다: {error}"
+                ))
+            })?;
+        let (stdin, stdout, mut stderr) = pipes(child)?;
 
         let (outgoing, outgoing_rx) = mpsc::channel::<Vec<u8>>();
         let pending: Pending = Arc::default();
@@ -359,9 +399,7 @@ impl LanguageServer {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .drain()
                 {
-                    waiting
-                        .send(Err(anyhow!("言語サーバーが終了しました")))
-                        .ok();
+                    waiting.send(Err(exited())).ok();
                 }
                 stderr_thread.join().ok();
                 let stderr = std::mem::take(
@@ -404,11 +442,7 @@ impl LanguageServer {
             "params": without_nulls(params),
         }))
         .map_err(anyhow::Error::from)
-        .and_then(|body| {
-            self.outgoing
-                .send(body)
-                .map_err(|_| anyhow!("言語サーバーが終了しました"))
-        });
+        .and_then(|body| self.outgoing.send(body).map_err(|_| exited()));
         let in_flight = InFlight {
             id,
             pending: self.pending.clone(),
@@ -417,9 +451,7 @@ impl LanguageServer {
         async move {
             let _in_flight = in_flight;
             sent?;
-            let value = receiver
-                .await
-                .map_err(|_| anyhow!("言語サーバーが終了しました"))??;
+            let value = receiver.await.map_err(|_| exited())??;
             Ok(serde_json::from_value(value)?)
         }
     }
@@ -501,10 +533,11 @@ fn dispatch(
                 }
                 Some(error) => Err(anyhow!(
                     "{}",
-                    error
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("言語サーバーがエラーを返しました")
+                    error.get("message").and_then(Value::as_str).unwrap_or(tr!(
+                        "言語サーバーがエラーを返しました",
+                        "The language server returned an error",
+                        "언어 서버가 오류를 반환했습니다"
+                    ))
                 )),
                 None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
             };

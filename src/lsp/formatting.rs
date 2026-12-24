@@ -17,6 +17,7 @@ use super::servers::ServerKind;
 use super::workspace_edit::apply_edits;
 use super::{LanguageServers, Server, position};
 use crate::formatter::part_unsupported;
+use crate::localization::tr;
 
 impl LanguageServers {
     /// `editor` のファイルを整形した中身を尋ねる。`parts`（バイト）があれば、そこだけを整形させる。
@@ -89,7 +90,11 @@ impl LanguageServers {
                 return Ok(None);
             }
             apply_edits(&text, merged(answers), encoding)
-                .context("言語サーバーの答えを読めませんでした")
+                .context(tr!(
+                    "言語サーバーの答えを読めませんでした",
+                    "Couldn't read the language server's response",
+                    "언어 서버의 응답을 읽지 못했습니다"
+                ))
                 .map(Some)
         }))
     }

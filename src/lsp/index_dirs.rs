@@ -8,31 +8,52 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use super::download::Text;
+use crate::localization::tr;
+
 /// 索引を置いていた場所。`servers/<slug>/` か、`inside` があれば `servers/<slug>/<バージョン>/<inside>/`。
 struct Place {
-    label: &'static str,
+    label: Text,
     slug: &'static str,
     inside: Option<&'static str>,
 }
 
 const PLACES: [Place; 4] = [
     Place {
-        label: "Intelephense の索引",
+        label: || {
+            tr!(
+                "Intelephense の索引",
+                "Intelephense index",
+                "Intelephense 색인"
+            )
+        },
         slug: "intelephense",
         inside: Some("storage"),
     },
     Place {
-        label: "Phpactor の索引",
+        label: || tr!("Phpactor の索引", "Phpactor index", "Phpactor 색인"),
         slug: "phpactor",
         inside: Some("cache-1"),
     },
     Place {
-        label: "Intelephense の索引に足した定義",
+        label: || {
+            tr!(
+                "Intelephense の索引に足した定義",
+                "Definitions added to the Intelephense index",
+                "Intelephense 색인에 추가한 정의"
+            )
+        },
         slug: "intelephense-projects",
         inside: None,
     },
     Place {
-        label: "Phpactor の索引に足した定義",
+        label: || {
+            tr!(
+                "Phpactor の索引に足した定義",
+                "Definitions added to the Phpactor index",
+                "Phpactor 색인에 추가한 정의"
+            )
+        },
         slug: "phpactor-projects",
         inside: None,
     },
@@ -79,7 +100,7 @@ pub fn find(servers_dir: &Path) -> Vec<IndexDir> {
         for path in paths {
             if is_reached_without_links(servers_dir, &path) {
                 found.push(IndexDir {
-                    label: place.label,
+                    label: (place.label)(),
                     bytes: size(&path),
                     path,
                 });
@@ -104,7 +125,11 @@ pub fn remove(servers_dir: &Path, dirs: Vec<IndexDir>) -> Vec<Unremoved> {
                 // 中のシンボリックリンクは、リンクだけを消す。
                 fs::remove_dir_all(&dir.path)
             } else {
-                Err(io::Error::other("ディレクトリでなくなっています"))
+                Err(io::Error::other(tr!(
+                    "ディレクトリでなくなっています",
+                    "It is no longer a directory",
+                    "더 이상 디렉터리가 아닙니다"
+                )))
             };
             let error = removed.err()?;
             Some(Unremoved {

@@ -77,6 +77,7 @@ use serde_json::{Value, json};
 
 use crate::editor_scroll::center_cursor;
 use crate::file_watcher::FileChanges;
+use crate::localization::{tr, tr_format};
 use crate::notifications::Notice;
 use crate::settings::Settings;
 use crate::shutdown;
@@ -86,7 +87,7 @@ pub use code_actions::OfferedAction;
 use code_actions::{ActionSource, ActionSupport, Offers};
 use combined::CombinedProvider;
 use definitions::DefinitionSource;
-pub use download::{Package, Progress as DownloadProgress};
+pub use download::{Package, Progress as DownloadProgress, Source as DownloadSource, Text};
 pub use index_dirs::{IndexDir, Unremoved, find as find_indexes, remove as remove_indexes};
 pub use position::{Encoding, to_editor as to_editor_position};
 pub use problems::{DiagnosticsChanged, Problem};
@@ -121,6 +122,7 @@ pub enum LanguageServersEvent {
 }
 
 /// ダウンロードを尋ねるときに見せること。一緒に使うものは、1 度にまとめて尋ねる。
+#[derive(Clone)]
 pub struct DownloadOffer {
     pub items: Vec<DownloadItem>,
     pub destination: PathBuf,
@@ -129,16 +131,15 @@ pub struct DownloadOffer {
 #[derive(Clone)]
 pub struct DownloadItem {
     pub package: Package,
-    pub name: &'static str,
-    pub source: &'static str,
+    pub name: Text,
+    pub source: DownloadSource,
     pub version: &'static str,
     pub megabytes: u32,
-    pub purpose: &'static str,
+    pub purpose: Text,
 }
 
 /// ダウンロードしているサーバー。
 pub struct Download {
-    package: Package,
     pub name: &'static str,
     pub progress: DownloadProgress,
 }
@@ -162,7 +163,7 @@ pub struct LanguageServers {
     /// 起動したサーバー。初期化している間も持つ。除くと止まる。
     processes: HashMap<ServerKind, StopOnDrop>,
     /// ダウンロードしている最中のもの。始めた順に並べる。
-    downloads: Vec<Download>,
+    downloads: Vec<(Package, DownloadProgress)>,
     documents: Vec<Document>,
     unopened: Unopened,
     /// 診断の問い合わせ。次の問い合わせを決めたら、前のものは捨てる。
@@ -674,8 +675,16 @@ impl LanguageServers {
     }
 
     /// ダウンロードしている最中のもの。変わるたびに `notify` する。
-    pub fn downloads(&self) -> &[Download] {
-        &self.downloads
+    pub fn downloads(&self) -> Vec<Download> {
+        self.downloads
+            .iter()
+            .filter_map(|(package, progress)| {
+                Some(Download {
+                    name: (download::artifact(*package)?.name)(),
+                    progress: *progress,
+                })
+            })
+            .collect()
     }
 
     /// `package` のダウンロードの進み具合を覚える。終わったら `None` を渡す。
@@ -688,22 +697,13 @@ impl LanguageServers {
         let ix = self
             .downloads
             .iter()
-            .position(|download| download.package == package);
+            .position(|(downloading, _)| *downloading == package);
         match (ix, progress) {
-            (Some(ix), Some(progress)) => self.downloads[ix].progress = progress,
+            (Some(ix), Some(progress)) => self.downloads[ix].1 = progress,
             (Some(ix), None) => {
                 self.downloads.remove(ix);
             }
-            (None, Some(progress)) => {
-                let Some(artifact) = download::artifact(package) else {
-                    return;
-                };
-                self.downloads.push(Download {
-                    package,
-                    name: artifact.name,
-                    progress,
-                });
-            }
+            (None, Some(progress)) => self.downloads.push((package, progress)),
             (None, None) => return,
         }
         cx.notify();
@@ -749,8 +749,13 @@ impl LanguageServers {
                 let dir = download::install(artifact, &servers_dir, &search_path, &|progress| {
                     report.unbounded_send(progress).ok();
                 })?;
-                let runtime = servers::find_runtime(package, &search_path)
-                    .map_err(|label| anyhow::anyhow!("{label} が見つかりません"))?;
+                let runtime = servers::find_runtime(package, &search_path).map_err(|label| {
+                    anyhow::anyhow!(tr_format!(
+                        "{label} が見つかりません",
+                        "{label} was not found",
+                        "{label}을(를) 찾을 수 없습니다"
+                    ))
+                })?;
                 let launches = installing.into_iter().map(|kind| {
                     let launch = servers::installed_launch(kind, package, &dir, runtime.as_deref());
                     (kind, launch)
@@ -783,7 +788,11 @@ impl LanguageServers {
                         for kind in kinds {
                             this.unavailable(
                                 kind,
-                                Some(format!("ダウンロードできません: {error:#}")),
+                                Some(tr_format!(
+                                    "ダウンロードできません: {error:#}",
+                                    "Download failed: {error:#}",
+                                    "다운로드할 수 없습니다: {error:#}"
+                                )),
                                 cx,
                             );
                         }
@@ -868,10 +877,18 @@ impl LanguageServers {
                 this.readiness_changed(cx);
                 if kind == ServerKind::Laravel && std::mem::take(&mut this.announce_laravel) {
                     cx.emit(
-                        Notice::info(
+                        Notice::info(tr!(
                             "ルート・設定・ビューなどの補完・診断・定義へ移動を使えます。",
-                        )
-                        .title("Laravel LSP を有効にしました"),
+                            "Completion, diagnostics, and go to definition now work for \
+                                 routes, config, views, and more.",
+                            "라우트, 설정, 뷰 등의 자동 완성, 진단, 정의로 이동을 \
+                                 사용할 수 있습니다."
+                        ))
+                        .title(tr!(
+                            "Laravel LSP を有効にしました",
+                            "Laravel LSP is ready",
+                            "Laravel LSP를 사용할 수 있습니다"
+                        )),
                     );
                 }
             })
@@ -1033,7 +1050,12 @@ impl LanguageServers {
         self.disconnect(kind, cx);
         self.readiness_changed(cx);
         if let Some(message) = message {
-            cx.emit(Notice::warning(message).title(format!("{} を使えません", kind.name())));
+            let name = kind.name();
+            cx.emit(Notice::warning(message).title(tr_format!(
+                "{name} を使えません",
+                "{name} is unavailable",
+                "{name}을(를) 사용할 수 없습니다"
+            )));
         }
     }
 
@@ -1244,14 +1266,20 @@ impl LanguageServers {
             },
             ServerMessage::Exited { stderr } => {
                 let detail = stderr.lines().rev().find(|line| !line.trim().is_empty());
-                self.unavailable(
-                    kind,
-                    Some(format!(
-                        "言語サーバーが終了しました{}",
-                        detail.map_or_default(|line| format!("：{line}"))
-                    )),
-                    cx,
-                );
+                let message = match detail {
+                    Some(line) => tr_format!(
+                        "言語サーバーが終了しました：{line}",
+                        "The language server exited: {line}",
+                        "언어 서버가 종료되었습니다: {line}"
+                    ),
+                    None => tr!(
+                        "言語サーバーが終了しました",
+                        "The language server exited",
+                        "언어 서버가 종료되었습니다"
+                    )
+                    .to_owned(),
+                };
+                self.unavailable(kind, Some(message), cx);
             }
         }
     }
@@ -1588,11 +1616,19 @@ fn show_message(kind: ServerKind, params: Value, cx: &mut Context<LanguageServer
 /// 動かすのに要るもの（`runtime`）が見つからず、`kind` のサーバーを使えないという知らせ。
 fn runtime_notice(kind: ServerKind, runtime: &str) -> Notice {
     let name = kind.name();
-    Notice::warning(format!(
+    Notice::warning(tr_format!(
         "{runtime} が見つかりません（PATH を探しました）。{name} を使うには {runtime} を入れてください。\
-         ほかの場所に入れてあれば、「設定…」の「ツールの場所」に足せます"
+         ほかの場所に入れてあれば、「設定…」の「ツールの場所」に足せます",
+        "{runtime} was not found in PATH. Install {runtime} to use {name}. \
+         If it is installed elsewhere, add its directory under “Tool locations” in Settings.",
+        "PATH에서 {runtime}을(를) 찾을 수 없습니다. {name}을(를) 사용하려면 \
+         {runtime}을(를) 설치하세요. 다른 위치에 설치했다면 설정의 ‘도구 위치’에서 추가할 수 있습니다."
     ))
-    .title(format!("{name} を使えません"))
+    .title(tr_format!(
+        "{name} を使えません",
+        "{name} is unavailable",
+        "{name}을(를) 사용할 수 없습니다"
+    ))
 }
 
 fn clear_language_features(editor: &mut EditorState) {

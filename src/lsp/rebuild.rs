@@ -9,6 +9,7 @@ use futures::future::join_all;
 use gpui_kit::Context;
 
 use super::{LanguageServers, Server, ServerKind};
+use crate::localization::{tr, tr_format};
 use crate::notifications::Notice;
 
 impl LanguageServers {
@@ -17,21 +18,37 @@ impl LanguageServers {
     /// いま使っているサーバーは、どれも索引をディスクに残さないので、消すファイルはない。
     pub fn rebuild_indexes(&mut self, cx: &mut Context<Self>) {
         if self.pauses > 0 {
-            cx.emit(Notice::info("索引は、いま作り直しているところです。"));
+            cx.emit(Notice::info(tr!(
+                "索引は、いま作り直しているところです。",
+                "The indexes are already being rebuilt.",
+                "색인을 이미 다시 만들고 있습니다."
+            )));
             return;
         }
         let mut names: Vec<_> = self.restartable().map(ServerKind::name).collect();
         names.sort_unstable();
         if names.is_empty() {
-            cx.emit(Notice::info(
+            cx.emit(Notice::info(tr!(
                 "動いている言語サーバーはありません。索引は、次に起動したときに作ります。",
-            ));
+                "No language servers are running. The indexes will be built the next \
+                     time one starts.",
+                "실행 중인 언어 서버가 없습니다. 색인은 다음에 시작할 때 만듭니다."
+            )));
             return;
         }
         let stopped = self.pause(cx);
+        let names = names.join(tr!("・", ", ", ", "));
         cx.emit(
-            Notice::info(format!("{} を起動し直しています。", names.join("・")))
-                .title("索引を作り直します"),
+            Notice::info(tr_format!(
+                "{names} を起動し直しています。",
+                "Restarting {names}.",
+                "{names}을(를) 다시 시작하고 있습니다."
+            ))
+            .title(tr!(
+                "索引を作り直します",
+                "Rebuilding indexes",
+                "색인을 다시 만듭니다"
+            )),
         );
         cx.spawn(async move |this, cx| {
             stopped.await;

@@ -2,6 +2,8 @@
 
 use std::io::{self, BufRead, Write};
 
+use crate::localization::tr;
+
 /// 1 つのメッセージの本文の上限。これを超えるヘッダーは壊れたものとして扱う。
 const MAX_BODY: usize = 64 * 1024 * 1024;
 
@@ -29,12 +31,19 @@ pub fn read_message(reader: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
         if let Some((name, value)) = header.split_once(':')
             && name.trim().eq_ignore_ascii_case("content-length")
         {
-            let value: usize = value
-                .trim()
-                .parse()
-                .map_err(|_| invalid("Content-Length が数ではありません"))?;
+            let value: usize = value.trim().parse().map_err(|_| {
+                invalid(tr!(
+                    "Content-Length が数ではありません",
+                    "Content-Length is not a number",
+                    "Content-Length가 숫자가 아닙니다"
+                ))
+            })?;
             if value > MAX_BODY {
-                return Err(invalid("メッセージが大きすぎます"));
+                return Err(invalid(tr!(
+                    "メッセージが大きすぎます",
+                    "The message is too large",
+                    "메시지가 너무 큽니다"
+                )));
             }
             length = Some(value);
         }

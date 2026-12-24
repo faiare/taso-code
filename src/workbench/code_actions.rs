@@ -14,6 +14,7 @@ use super::refactoring::{first_line, rewritten, undo_hint};
 use crate::file_ops::{Done, FileOperation};
 use crate::file_tree::FileTree;
 use crate::file_watcher::FileChanges;
+use crate::localization::{plural, tr, tr_format};
 use crate::lsp::{LanguageServers, OfferedAction, ProjectEdit};
 use crate::notifications::Notice;
 
@@ -45,9 +46,17 @@ impl Workbench {
         }
         cx.stop_propagation();
         let message = if self.language_servers.is_some() {
-            "このファイルに使える言語サーバーがないため、修正や変換の候補を出せません。"
+            tr!(
+                "このファイルに使える言語サーバーがないため、修正や変換の候補を出せません。",
+                "Code actions are unavailable because no language server is available for this file.",
+                "이 파일에 사용할 수 있는 언어 서버가 없어 코드 작업을 사용할 수 없습니다."
+            )
         } else {
-            "修正や変換の候補には言語サーバーを使うため、制限モードでは使えません。"
+            tr!(
+                "修正や変換の候補には言語サーバーを使うため、制限モードでは使えません。",
+                "Code actions need a language server, so they are unavailable in restricted mode.",
+                "코드 작업에는 언어 서버가 필요하므로 제한 모드에서는 사용할 수 없습니다."
+            )
         };
         self.notify_user(Notice::info(message), window, cx);
     }
@@ -67,27 +76,43 @@ impl Workbench {
             .update(cx, |editor, cx| editor.flush(window, cx));
         let tree = self.file_tree.clone();
         tree.update(cx, |tree, _| tree.begin_step());
-        let waiting = Self::tell_when_slow("選んだ操作を行っています…", window, cx);
+        let waiting = Self::tell_when_slow(
+            tr!(
+                "選んだ操作を行っています…",
+                "Applying the action…",
+                "선택한 작업을 적용하는 중…"
+            ),
+            window,
+            cx,
+        );
         cx.spawn_in(window, async move |this, cx| {
             saved.await;
             let title = action.title().to_owned();
             let mut done = Done::new();
             let result = Self::perform(&this, &servers, &tree, &action, &mut done, cx).await;
             drop(waiting);
-            tree.update(cx, |tree, _| tree.end_step(format!("「{title}」"), &done));
+            tree.update(cx, |tree, _| {
+                tree.end_step(tr_format!("「{title}」", "“{title}”", "‘{title}’"), &done);
+            });
             this.update_in(cx, |this, window, cx| {
                 let count = rewritten(&done);
                 if let Err(error) = result {
                     this.notify_user(
-                        Notice::error(first_line(&error)).title(format!("「{title}」を行えません")),
+                        Notice::error(first_line(&error)).title(tr_format!(
+                            "「{title}」を行えません",
+                            "Couldn't apply “{title}”",
+                            "‘{title}’을(를) 적용할 수 없습니다"
+                        )),
                         window,
                         cx,
                     );
                 } else if count > 1 {
+                    let (hint, files) = (undo_hint(cx), plural(count, "file", "files"));
                     this.notify_user(
-                        Notice::success(format!(
-                            "{count} 個のファイルを書き換えました。{}",
-                            undo_hint(cx)
+                        Notice::success(tr_format!(
+                            "{count} 個のファイルを書き換えました。{hint}",
+                            "Updated {count} {files}. {hint}",
+                            "파일 {count}개를 변경했습니다. {hint}"
                         )),
                         window,
                         cx,
@@ -122,9 +147,11 @@ impl Workbench {
         let mut running = servers.update(cx, |servers, _| servers.run_command(action, command))?;
         while let Some(mut request) = running.next_edit(cx).await? {
             let applied = async {
-                let edit = request
-                    .take_edit()
-                    .context("言語サーバーの答えを読めません")?;
+                let edit = request.take_edit().context(tr!(
+                    "言語サーバーの答えを読めません",
+                    "Couldn't read the language server's response",
+                    "언어 서버의 응답을 읽을 수 없습니다"
+                ))?;
                 let edit =
                     servers.update(cx, |servers, _| servers.requested_edit(&running, edit))?;
                 Self::apply_edit(this, tree, edit, done, cx).await
@@ -136,7 +163,11 @@ impl Workbench {
                     request.accept();
                 }
                 Ok(false) => {
-                    request.refuse("ファイルを書き換えられませんでした");
+                    request.refuse(tr!(
+                        "ファイルを書き換えられませんでした",
+                        "The files couldn't be changed",
+                        "파일을 변경하지 못했습니다"
+                    ));
                     return Ok(());
                 }
                 Err(error) => {

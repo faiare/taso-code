@@ -8,6 +8,8 @@ use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::io::{self, Read, Seek as _, Write as _};
 use std::path::Path;
 
+use crate::localization::{tr, tr_format};
+
 /// 開けるファイルの大きさの上限。エディタのメモリは行数に比例し、短い行ばかりだと中身の
 /// 30 倍ほどになる。
 pub const MAX_BYTES: u64 = 20 * 1024 * 1024;
@@ -34,14 +36,25 @@ impl std::fmt::Display for LoadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Io(error) => write!(f, "{error}"),
-            Self::TooLarge { bytes } => write!(
-                f,
-                "ファイルが大きすぎます（{} MB。開けるのは {} MB まで）",
-                bytes.div_ceil(1024 * 1024),
-                MAX_BYTES / 1024 / 1024
-            ),
-            Self::Binary => write!(f, "バイナリファイルは開けません"),
-            Self::NotUtf8 => write!(f, "UTF-8 ではないファイルは開けません"),
+            Self::TooLarge { bytes } => {
+                let size = bytes.div_ceil(1024 * 1024);
+                let limit = MAX_BYTES / 1024 / 1024;
+                f.write_str(&tr_format!(
+                    "ファイルが大きすぎます（{size} MB。開けるのは {limit} MB まで）",
+                    "The file is too large ({size} MB; the limit is {limit} MB)",
+                    "파일이 너무 큽니다({size} MB, 최대 {limit} MB)"
+                ))
+            }
+            Self::Binary => f.write_str(tr!(
+                "バイナリファイルは開けません",
+                "Binary files can't be opened",
+                "바이너리 파일은 열 수 없습니다"
+            )),
+            Self::NotUtf8 => f.write_str(tr!(
+                "UTF-8 ではないファイルは開けません",
+                "Only UTF-8 files can be opened",
+                "UTF-8이 아닌 파일은 열 수 없습니다"
+            )),
         }
     }
 }

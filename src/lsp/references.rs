@@ -15,6 +15,7 @@ use lsp_types::{
 
 use super::refactoring::ask;
 use super::{Encoding, LanguageServers, ServerKind, Symbol, uri};
+use crate::localization::tr;
 
 /// サーバーの答えた、使用箇所か宣言の 1 件。
 #[derive(Clone, Debug, PartialEq)]
@@ -36,7 +37,11 @@ impl LanguageServers {
             .find(|document| document.editor == *editor)
             .and_then(|document| document.views.first())
             .map(|view| view.kind)
-            .context("このファイルに対応する言語サーバーがありません")?;
+            .context(tr!(
+                "このファイルに対応する言語サーバーがありません",
+                "No language server supports this file",
+                "이 파일을 지원하는 언어 서버가 없습니다"
+            ))?;
         Ok(Symbol::at_cursor(kind, editor, cx))
     }
 
@@ -49,7 +54,11 @@ impl LanguageServers {
                     .iter()
                     .find(|document| document.editor == symbol.editor)
                     .map(|document| document.views.iter().map(|view| view.kind).collect())
-                    .context("ファイルが閉じられました")
+                    .context(tr!(
+                        "ファイルが閉じられました",
+                        "The file was closed",
+                        "파일이 닫혔습니다"
+                    ))
             })??;
             let answers = join_all(kinds.into_iter().map(|kind| {
                 let (this, symbol, mut cx) = (this.clone(), symbol.clone(), cx.clone());
@@ -74,7 +83,11 @@ impl LanguageServers {
             match failure {
                 _ if answered => Ok(found),
                 Some(error) => Err(error),
-                None => bail!("このファイルの言語サーバーは、使用箇所の検索に対応していません"),
+                None => bail!(tr!(
+                    "このファイルの言語サーバーは、使用箇所の検索に対応していません",
+                    "The language server for this file can't find usages",
+                    "이 파일의 언어 서버는 사용 위치 찾기를 지원하지 않습니다"
+                )),
             }
         })
     }
@@ -95,7 +108,11 @@ async fn ask_server(
                 .find(|document| document.editor == symbol.editor)
                 .map(|document| document.path.clone())
         })?
-        .context("ファイルが閉じられました")?;
+        .context(tr!(
+            "ファイルが閉じられました",
+            "The file was closed",
+            "파일이 닫혔습니다"
+        ))?;
     let connection = LanguageServers::connect(servers, kind, &path, cx).await?;
     if !connection.finds_references {
         return Ok(None);
@@ -103,12 +120,20 @@ async fn ask_server(
     let encoding = connection.encoding;
     let target = TextDocumentPositionParams {
         text_document: TextDocumentIdentifier {
-            uri: uri::from_path(&path).context("パスを URI にできません")?,
+            uri: uri::from_path(&path).context(tr!(
+                "パスを URI にできません",
+                "The path can't be converted to a URI",
+                "경로를 URI로 변환할 수 없습니다"
+            ))?,
         },
         position: cx
             .update(|cx| symbol.position(encoding, cx))
             .ok_or_else(|| {
-                anyhow!("待っている間にファイルが編集されました。もう一度行ってください")
+                anyhow!(tr!(
+                    "待っている間にファイルが編集されました。もう一度行ってください",
+                    "The file was edited in the meantime. Try again",
+                    "기다리는 동안 파일이 편집되었습니다. 다시 시도하세요"
+                ))
             })?,
     };
     let references = ReferenceParams {

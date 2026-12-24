@@ -24,12 +24,13 @@ use lsp_types::{
 };
 use serde_json::{Value, json};
 
-use super::client::{AcceptedEdits, EditRequest, LanguageServer};
+use super::client::{AcceptedEdits, EditRequest, LanguageServer, exited};
 use super::position::{self, Encoding};
 use super::problems::EDITOR_ENCODING;
 use super::refactoring::{TIMEOUT, ask};
 use super::workspace_edit::ProjectEdit;
 use super::{LanguageServers, LanguageServersEvent, Server, ServerKind, ServerView};
+use crate::localization::tr;
 use crate::notifications::Notice;
 
 /// CSS のサーバーが、クライアントに実行させるコマンド。引数は、ファイル・版・編集。
@@ -284,11 +285,15 @@ impl RunningCommand {
             let event = select(self.edits.next(), &mut self.answer);
             match select(event, timeout.fuse()).await {
                 Either::Left((Either::Left((Some(edit), _)), _)) => return Ok(Some(edit)),
-                Either::Left((Either::Left((None, _)), _)) => bail!("言語サーバーが終了しました"),
+                Either::Left((Either::Left((None, _)), _)) => return Err(exited()),
                 Either::Left((Either::Right((answer, _)), _)) => {
                     self.finished = Some(answer.map(|_| ()));
                 }
-                Either::Right(_) => bail!("言語サーバーが時間内に答えませんでした"),
+                Either::Right(_) => bail!(tr!(
+                    "言語サーバーが時間内に答えませんでした",
+                    "The language server didn't respond in time",
+                    "언어 서버가 제시간에 응답하지 않았습니다"
+                )),
             }
         }
         // 答えより先に求められた編集は、すべて届いている。
@@ -412,11 +417,7 @@ impl LanguageServers {
             });
         }
         if asked.is_empty() {
-            cx.emit(Notice::info(if preparing {
-                "言語サーバーを準備しています。終わってから、もう一度行ってください。"
-            } else {
-                "このファイルの言語サーバーは、修正や変換の候補を出せません。"
-            }));
+            cx.emit(nothing_to_ask(preparing));
             return nothing;
         }
         let editor = editor.clone();
@@ -437,11 +438,7 @@ impl LanguageServers {
                     }
                 }
                 if offered.is_empty() {
-                    cx.emit(match failure {
-                        Some(error) => Notice::error(error.to_string())
-                            .title("修正や変換の候補を調べられません"),
-                        None => Notice::info("ここで使える修正や変換の候補はありません。"),
-                    });
+                    cx.emit(nothing_offered(failure));
                 }
                 offered.sort_by_key(|action| action.candidate.rank());
                 this.offers.replace(offered)
@@ -478,7 +475,11 @@ impl LanguageServers {
                     .command
                     .filter(|command| action.support.runs(command));
                 if edit.is_none() && command.is_none() {
-                    bail!("言語サーバーが、行うことを答えませんでした");
+                    bail!(tr!(
+                        "言語サーバーが、行うことを答えませんでした",
+                        "The language server returned nothing to apply",
+                        "언어 서버가 적용할 내용을 반환하지 않았습니다"
+                    ));
                 }
                 Ok(ActionPlan { edit, command })
             })?
@@ -493,17 +494,22 @@ impl LanguageServers {
         );
         let now = self.versions(action.kind);
         if !same_server || now.get(&action.path) != action.versions.get(&action.path) {
-            bail!("候補を出した後にファイルが変わりました。もう一度行ってください");
+            bail!(tr!(
+                "候補を出した後にファイルが変わりました。もう一度行ってください",
+                "The file changed after the actions were listed. Try again",
+                "목록을 표시한 후 파일이 변경되었습니다. 다시 시도하세요"
+            ));
         }
         Ok(())
     }
 
     /// `action` を出したサーバーに、`command` を実行させる。
     pub fn run_command(&self, action: &OfferedAction, command: Command) -> Result<RunningCommand> {
-        let edits = action
-            .server
-            .accept_edits()
-            .context("前に選んだ操作が終わっていません")?;
+        let edits = action.server.accept_edits().context(tr!(
+            "前に選んだ操作が終わっていません",
+            "The previous action is still running",
+            "이전에 선택한 작업이 아직 끝나지 않았습니다"
+        ))?;
         let answer = action
             .server
             .request::<ExecuteCommand>(&ExecuteCommandParams {
@@ -541,5 +547,38 @@ impl LanguageServers {
             running.queued.push_back((edit, running.latest.clone()));
         }
         running.latest = self.versions(running.kind);
+    }
+}
+
+/// 候補を尋ねられるサーバーがないことの知らせ。
+fn nothing_to_ask(preparing: bool) -> Notice {
+    Notice::info(if preparing {
+        tr!(
+            "言語サーバーを準備しています。終わってから、もう一度行ってください。",
+            "The language server is still getting ready. Try again when it's done.",
+            "언어 서버를 준비하고 있습니다. 완료된 후 다시 시도하세요."
+        )
+    } else {
+        tr!(
+            "このファイルの言語サーバーは、修正や変換の候補を出せません。",
+            "The language server for this file doesn't provide code actions.",
+            "이 파일의 언어 서버는 코드 작업을 제공하지 않습니다."
+        )
+    })
+}
+
+/// 候補がなかったことの知らせ。`failure` は、尋ねるのに失敗した理由。
+fn nothing_offered(failure: Option<anyhow::Error>) -> Notice {
+    match failure {
+        Some(error) => Notice::error(error.to_string()).title(tr!(
+            "修正や変換の候補を調べられません",
+            "Couldn't get code actions",
+            "코드 작업을 가져올 수 없습니다"
+        )),
+        None => Notice::info(tr!(
+            "ここで使える修正や変換の候補はありません。",
+            "No code actions available here.",
+            "여기에서 사용할 수 있는 코드 작업이 없습니다."
+        )),
     }
 }

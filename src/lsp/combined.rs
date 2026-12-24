@@ -18,6 +18,7 @@ use lsp_types::{CompletionContext, CompletionItem, CompletionResponse, Hover, Sh
 use super::completion_items::arrange;
 use super::position::Encoding;
 use super::providers::DocumentProvider;
+use crate::localization::tr;
 
 pub struct CombinedProvider {
     providers: Vec<Rc<DocumentProvider>>,
@@ -45,7 +46,11 @@ pub async fn first_found<T>(
     found: impl Fn(&T) -> bool,
 ) -> Result<T> {
     let mut answers: FuturesUnordered<_> = requests.into_iter().collect();
-    let mut fallback = Err(anyhow!("言語サーバーがありません"));
+    let mut fallback = Err(anyhow!(tr!(
+        "言語サーバーがありません",
+        "No language server",
+        "언어 서버가 없습니다"
+    )));
     while let Some(answer) = answers.next().await {
         match answer {
             Ok(answer) if found(&answer) => return Ok(answer),

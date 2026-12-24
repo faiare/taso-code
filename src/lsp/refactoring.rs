@@ -39,6 +39,7 @@ use super::{LanguageServers, Server, ServerKind, laravel, servers, uri};
 use crate::document;
 use crate::file_ops::display_name;
 use crate::languages;
+use crate::localization::{tr, tr_format};
 
 /// サーバーの準備や答えを待つ上限。
 pub(super) const TIMEOUT: Duration = Duration::from_mins(1);
@@ -149,15 +150,27 @@ impl LanguageServers {
                     .find(|document| document.editor == symbol.editor)
                     .map(|document| document.path.clone())
             })?;
-            let path = path.context("ファイルが閉じられました")?;
+            let path = path.context(tr!(
+                "ファイルが閉じられました",
+                "The file was closed",
+                "파일이 닫혔습니다"
+            ))?;
             let connection = Self::connect(&this, kind, &path, cx).await?;
             let (versions, position, root) = this
                 .update(cx, |this, cx| {
                     let position = symbol.position(connection.encoding, cx)?;
                     Some((this.versions(kind), position, this.root.clone()))
                 })?
-                .context("待っている間にファイルが編集されました。もう一度行ってください")?;
-            let uri = uri::from_path(&path).context("パスを URI にできません")?;
+                .context(tr!(
+                    "待っている間にファイルが編集されました。もう一度行ってください",
+                    "The file was edited in the meantime. Try again",
+                    "기다리는 동안 파일이 편집되었습니다. 다시 시도하세요"
+                ))?;
+            let uri = uri::from_path(&path).context(tr!(
+                "パスを URI にできません",
+                "The path can't be converted to a URI",
+                "경로를 URI로 변환할 수 없습니다"
+            ))?;
             let answer = ask::<Rename>(
                 &connection.server,
                 &RenameParams {
@@ -335,9 +348,11 @@ impl LanguageServers {
             Self::add_will_rename(this, kind, &connection, &asked, edit, cx).await?;
         }
         if !elsewhere.is_empty() {
-            bail!(
-                "rust-analyzer は、別のディレクトリへの移動では参照を書き換えません。mod の宣言などを直してください"
-            );
+            bail!(tr!(
+                "rust-analyzer は、別のディレクトリへの移動では参照を書き換えません。mod の宣言などを直してください",
+                "rust-analyzer doesn't update references when a file moves to another directory. Fix the mod declarations and paths yourself",
+                "rust-analyzer는 다른 디렉터리로 이동할 때 참조를 업데이트하지 않습니다. mod 선언 등을 직접 수정하세요"
+            ));
         }
         Ok(())
     }
@@ -384,14 +399,23 @@ impl LanguageServers {
         cx: &mut AsyncApp,
     ) -> Result<Connection> {
         let mut timeout = cx.background_executor().timer(TIMEOUT).fuse();
+        let name = kind.name();
         loop {
             match this.update(cx, |this, cx| this.readiness(kind, file, cx))? {
                 Readiness::Ready(connection) => return Ok(connection),
-                Readiness::Unavailable => bail!("{} を使えません", kind.name()),
+                Readiness::Unavailable => bail!(tr_format!(
+                    "{name} を使えません",
+                    "{name} is unavailable",
+                    "{name}을(를) 사용할 수 없습니다"
+                )),
                 // 知らせる側は、送らずに捨てる。
                 Readiness::Wait(changed) => {
                     if let Either::Right(_) = select(changed, &mut timeout).await {
-                        bail!("{} の準備が終わりません", kind.name());
+                        bail!(tr_format!(
+                            "{name} の準備が終わりません",
+                            "{name} is taking too long to get ready",
+                            "{name}의 준비가 끝나지 않습니다"
+                        ));
                     }
                 }
             }
@@ -445,10 +469,12 @@ impl LanguageServers {
             if let (Some(before), Some(now)) = (before.get(path), now.get(path))
                 && before != now
             {
-                bail!(
-                    "調べている間に {} が編集されました。もう一度行ってください",
-                    display_name(path)
-                );
+                let name = display_name(path);
+                bail!(tr_format!(
+                    "調べている間に {name} が編集されました。もう一度行ってください",
+                    "{name} was edited in the meantime. Try again",
+                    "확인하는 동안 {name}이(가) 편집되었습니다. 다시 시도하세요"
+                ));
             }
         }
         Ok(())
@@ -550,7 +576,11 @@ pub(super) async fn ask<R: Request>(
                 retries -= 1;
             }
             Either::Left((answer, _)) => return answer,
-            Either::Right(_) => bail!("言語サーバーが時間内に答えませんでした"),
+            Either::Right(_) => bail!(tr!(
+                "言語サーバーが時間内に答えませんでした",
+                "The language server didn't respond in time",
+                "언어 서버가 제시간에 응답하지 않았습니다"
+            )),
         }
     }
 }
@@ -559,7 +589,14 @@ fn rename_files(moves: &[Move]) -> Result<RenameFilesParams> {
     let uri = |path: &Path| {
         uri::from_path(path)
             .map(|uri| uri.as_str().to_owned())
-            .ok_or_else(|| anyhow!("{} を URI にできません", path.display()))
+            .ok_or_else(|| {
+                let path = path.display();
+                anyhow!(tr_format!(
+                    "{path} を URI にできません",
+                    "Couldn't convert {path} to a URI",
+                    "{path}을(를) URI로 변환할 수 없습니다"
+                ))
+            })
     };
     let files = moves
         .iter()
@@ -617,8 +654,12 @@ async fn ask_tsserver(server: &LanguageServer, step: &Move, cx: &AsyncApp) -> Re
         work_done_progress_params: WorkDoneProgressParams::default(),
     };
     let answer = ask::<ExecuteCommand>(server, &params, cx).await?;
-    let answer: TsAnswer = serde_json::from_value(answer.unwrap_or_else(|| json!({})))
-        .context("TypeScript のサーバーの答えを読めません")?;
+    let answer: TsAnswer =
+        serde_json::from_value(answer.unwrap_or_else(|| json!({}))).context(tr!(
+            "TypeScript のサーバーの答えを読めません",
+            "Couldn't read the TypeScript server's response",
+            "TypeScript 서버의 응답을 읽을 수 없습니다"
+        ))?;
     Ok(answer
         .body
         .into_iter()
