@@ -31,7 +31,7 @@ use gpui_kit::{
     AnyElement, App, AppContext as _, Axis, Context, DragMoveEvent, Empty, Entity, EventEmitter,
     FocusHandle, Focusable as _, InteractiveElement as _, IntoElement, ModifiersChangedEvent,
     MouseButton, NavigationDirection, ParentElement as _, Pixels, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
+    StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription, Task, Window, div,
     prelude::FluentBuilder as _, px,
 };
 
@@ -1019,7 +1019,7 @@ impl Workbench {
 
     fn render_tool_content(&self, tool: ToolWindow, cx: &Context<Self>) -> AnyElement {
         match tool {
-            ToolWindow::Project => self.file_tree.clone().into_any_element(),
+            ToolWindow::Project => unless_changed(&self.file_tree),
             ToolWindow::Git => match &self.git {
                 GitIntegration::Restricted => v_flex()
                     .size_full()
@@ -1029,7 +1029,7 @@ impl Workbench {
                     .text_color(cx.theme().muted_foreground)
                     .child("制限モードでは Git を使えません")
                     .into_any_element(),
-                GitIntegration::Repository { log, .. } => log.clone().into_any_element(),
+                GitIntegration::Repository { log, .. } => unless_changed(log),
                 GitIntegration::Discovering => div().into_any_element(),
                 GitIntegration::None => v_flex()
                     .size_full()
@@ -1203,6 +1203,16 @@ impl Workbench {
     fn render_editor(&self) -> impl IntoElement {
         div().flex_1().min_w_0().h_full().child(self.editor.clone())
     }
+}
+
+/// `view` を親の大きさいっぱいに出し、変わらない間は前のフレームの描画を使い回す。
+///
+/// エディタでの入力やタブの開閉のたびに、行の多いパネルまで描き直さないため。`view` は、描画で
+/// 読むほかのエンティティが変わったら、自分で `notify` すること。
+fn unless_changed<V: Render>(view: &Entity<V>) -> AnyElement {
+    view.clone()
+        .cached(StyleRefinement::default().size_full())
+        .into_any_element()
 }
 
 impl Render for Workbench {
@@ -2318,6 +2328,36 @@ pub(crate) mod tests {
         .unwrap();
 
         wait_for_row(cx, handle, &readme, |label, _| label == "README.md");
+    }
+
+    /// `render_frame` はパネルの描画の使い回しを無効にするので、使わずに確かめる。
+    #[gpui_kit::test]
+    async fn panels_follow_git_without_redrawing_the_whole_window(cx: &mut TestAppContext) {
+        let repo = crate::git::test_repo::init();
+        let readme = repo.path().join("README.md");
+        let (handle, workbench) = open_at(cx, repo.path().to_path_buf()).await;
+        wait_for_row(cx, handle, &readme, |label, _| label == "README.md");
+        let state = cx.read(|cx| match &workbench.read(cx).git {
+            super::GitIntegration::Repository { state, .. } => state.clone(),
+            _ => panic!("Git を使えるはず"),
+        });
+        crate::test_wait::wait_until(cx, |cx| cx.read(|cx| !state.read(cx).is_loading()));
+
+        std::fs::write(&readme, "changed\n").unwrap();
+        crate::git::test_repo::git(repo.path(), &["branch", "just-made"]);
+        state.update(cx, super::GitState::refresh);
+
+        crate::test_wait::wait_until(cx, |cx| {
+            cx.update_window(handle, |_, window, _| {
+                let row = window.try_find(tree_row_id(&readme));
+                row.is_some_and(|row| row.label() == Some("README.md、変更・未ステージ"))
+                    && window
+                        .elements()
+                        .iter()
+                        .any(|element| element.label() == Some("just-made"))
+            })
+            .unwrap()
+        });
     }
 
     #[gpui_kit::test]
