@@ -55,6 +55,7 @@ mod trust;
 mod unopenable;
 mod unsaved_dialog;
 mod usages;
+mod vim;
 mod welcome;
 mod window_closing;
 mod window_state;

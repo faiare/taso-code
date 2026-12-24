@@ -50,7 +50,7 @@ pub struct Target {
 impl Target {
     pub fn keys(&self, scheme: KeymapScheme) -> KeyList {
         match scheme {
-            KeymapScheme::JetBrains => self.jetbrains,
+            KeymapScheme::JetBrains | KeymapScheme::Vim => self.jetbrains,
             KeymapScheme::VsCode => self.vscode,
         }
     }

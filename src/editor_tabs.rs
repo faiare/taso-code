@@ -9,6 +9,7 @@ mod history;
 mod recent;
 mod revision;
 mod saved_tabs;
+mod vim_input;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -27,10 +28,10 @@ use gpui_kit::component::{
     ActiveTheme as _, IconName, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    App, AppContext as _, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, ParentElement as _, Render,
-    SharedString, Styled as _, Subscription, Task, TestSupportExt as _, Window, actions, div,
-    prelude::FluentBuilder as _,
+    AnyElement, App, AppContext as _, Context, ElementId, Entity, EventEmitter, FocusHandle,
+    Focusable, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, TestSupportExt as _,
+    Window, actions, div, prelude::FluentBuilder as _,
 };
 
 use crate::diff_view::DiffView;
@@ -59,6 +60,7 @@ use history::{History, Place};
 use recent::RecentFiles;
 use revision::Revision;
 pub use saved_tabs::{EditorView, SavedTab, SavedTabs};
+use vim_input::{VimFile, VimShared};
 
 actions!(
     editor_tabs,
@@ -123,6 +125,8 @@ pub struct EditorTabs {
     history: History,
     recent: RecentFiles,
     focus_handle: FocusHandle,
+    vim: VimShared,
+    _vim: [Subscription; 2],
 }
 
 enum OpenTab {
@@ -207,6 +211,7 @@ struct OpenFile {
     preview: Option<Entity<MarkdownPreview>>,
     /// 選択範囲を広げた履歴。本文か選択がほかで変わったら捨てる。
     expansions: Expansions,
+    vim: Box<VimFile>,
     _changes: Subscription,
     _selections: Subscription,
 }
@@ -237,6 +242,8 @@ impl EditorTabs {
             history: History::default(),
             recent: RecentFiles::default(),
             focus_handle: cx.focus_handle(),
+            vim: VimShared::default(),
+            _vim: Self::watch_vim(cx),
         }
     }
 
@@ -568,6 +575,7 @@ impl EditorTabs {
                 file.expansions
                     .selections_changed(&state.read(cx).selections());
             }
+            this.see_selection(&state, cx);
         });
         cx.emit(EditorTabsEvent::Opened {
             path: path.clone(),
@@ -588,6 +596,7 @@ impl EditorTabs {
             centering: None,
             preview: None,
             expansions: Expansions::default(),
+            vim: Box::default(),
             _changes: changes,
             _selections: selections,
         }
@@ -1045,6 +1054,35 @@ impl EditorTabs {
                 tr!("プレビュー", "Preview", "미리보기"),
                 true,
             ))
+    }
+
+    fn render_editor(&self, file: &OpenFile, cx: &Context<Self>) -> AnyElement {
+        div()
+            .relative()
+            .size_full()
+            .capture_any_mouse_down({
+                let state = file.state.clone();
+                move |event, window, cx| go_to_clicked_definition(&state, event, window, cx)
+            })
+            .child(
+                Editor::new(&file.state)
+                    .bordered(false)
+                    .context_menu({
+                        let state = file.state.clone();
+                        let in_project = self.root.is_some();
+                        move |menu, _, cx| {
+                            let menu = if in_project {
+                                with_project_items(menu)
+                            } else {
+                                menu
+                            };
+                            default_context_menu(menu, state.read(cx).context_menu_capabilities())
+                        }
+                    })
+                    .size_full(),
+            )
+            .children(file.render_vim_cursor(cx))
+            .into_any_element()
     }
 
     /// 大きいファイルで、使えるはずのハイライトと言語サーバーを使っていないことを知らせる帯。
@@ -1615,33 +1653,7 @@ impl Render for EditorTabs {
                 preview: Some(preview),
                 ..
             }) => preview.clone().into_any_element(),
-            OpenTab::File(file) => div()
-                .size_full()
-                .capture_any_mouse_down({
-                    let state = file.state.clone();
-                    move |event, window, cx| go_to_clicked_definition(&state, event, window, cx)
-                })
-                .child(
-                    Editor::new(&file.state)
-                        .bordered(false)
-                        .context_menu({
-                            let state = file.state.clone();
-                            let in_project = self.root.is_some();
-                            move |menu, _, cx| {
-                                let menu = if in_project {
-                                    with_project_items(menu)
-                                } else {
-                                    menu
-                                };
-                                default_context_menu(
-                                    menu,
-                                    state.read(cx).context_menu_capabilities(),
-                                )
-                            }
-                        })
-                        .size_full(),
-                )
-                .into_any_element(),
+            OpenTab::File(file) => self.render_editor(file, cx),
             // 読み終えるまでは、何も描かない。
             OpenTab::Unloaded(_) => div().size_full().into_any_element(),
             OpenTab::Image(file) => file.view.clone().into_any_element(),
@@ -1674,6 +1686,7 @@ impl Render for EditorTabs {
             .children(switch)
             .children(light)
             .child(div().flex_1().min_h_0().child(body))
+            .children(self.render_vim_search(cx))
     }
 }
 

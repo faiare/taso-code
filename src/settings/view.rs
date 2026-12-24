@@ -20,7 +20,7 @@ use gpui_kit::{
 };
 
 use super::keymap_view::KeymapView;
-use super::{Item, MAX_FONT_SIZE, MIN_FONT_SIZE, Settings, fonts};
+use super::{Item, KeymapScheme, MAX_FONT_SIZE, MIN_FONT_SIZE, Settings, fonts};
 use crate::app_data::home_dir;
 use crate::appearance::default_font_family;
 use crate::keymap;
@@ -223,6 +223,17 @@ impl SettingsView {
                 control,
                 cx,
             ))
+            .when(Settings::keymap(cx) == KeymapScheme::Vim, |this| {
+                this.child(message(
+                    "vim-keymap",
+                    tr!(
+                        "エディタの中では vim のキーで編集します。ほかの操作のキーは JetBrains と同じで、下で変えられます。",
+                        "The editor uses Vim keys. Other shortcuts are the same as JetBrains and can be changed below.",
+                        "편집기에서는 Vim 키로 편집합니다. 다른 작업의 단축키는 JetBrains와 같으며 아래에서 변경할 수 있습니다."
+                    ).into(),
+                    cx.theme().muted_foreground,
+                ))
+            })
             .children(
                 keymap::problem(cx)
                     .map(|problem| message("keymap-problem", problem, cx.theme().warning)),

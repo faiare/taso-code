@@ -103,5 +103,6 @@ fn keymap_name(scheme: KeymapScheme) -> &'static str {
     match scheme {
         KeymapScheme::JetBrains => "JetBrains",
         KeymapScheme::VsCode => "VS Code",
+        KeymapScheme::Vim => "Vim",
     }
 }
