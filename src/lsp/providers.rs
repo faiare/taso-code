@@ -4,6 +4,7 @@
 //! エディタの位置に直してから渡す。
 
 use std::cell::RefCell;
+use std::future::Future;
 use std::ops::Range as ByteRange;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -12,17 +13,18 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use futures::FutureExt as _;
 use futures::future::{BoxFuture, Shared};
-use gpui_kit::component::input::{CompletionProvider, HoverProvider, Rope, RopeExt as _};
+use gpui_kit::component::input::{HoverProvider, Rope, RopeExt as _};
 use gpui_kit::{App, AppContext as _, Task, Window};
 use lsp_types::request::{Completion, GotoDefinition, HoverRequest};
 use lsp_types::{
     CompletionContext, CompletionItem, CompletionParams, CompletionResponse, CompletionTextEdit,
-    GotoDefinitionParams, GotoDefinitionResponse, Hover, HoverParams, LocationLink,
-    PartialResultParams, Range, ShowDocumentParams, TextDocumentIdentifier,
+    CompletionTriggerKind, GotoDefinitionParams, GotoDefinitionResponse, Hover, HoverParams,
+    LocationLink, PartialResultParams, Range, ShowDocumentParams, TextDocumentIdentifier,
     TextDocumentPositionParams, Uri, WorkDoneProgressParams,
 };
 
 use super::client::LanguageServer;
+use super::completion_items::{in_server_order, is_word, with_edit, word_before};
 use super::position::{self, Encoding};
 
 /// 1 つのファイルの、サーバーへの問い合わせ。
@@ -97,16 +99,68 @@ impl DocumentProvider {
             })
     }
 
-    /// `trigger` の補完に答えうるか。打った語の途中か、このサーバーの始める文字なら答えうる。
-    pub fn wants(&self, trigger: &CompletionContext) -> bool {
-        trigger
-            .trigger_character
-            .as_deref()
-            .is_none_or(|typed| typed.is_empty() || self.starts_completion(typed))
+    /// 補完を尋ねるときに、サーバーに伝えるきっかけ。このサーバーに尋ねることがなければ `None`。
+    ///
+    /// エディタは打ちかけの語をきっかけの文字として渡してくるが、サーバーの宣言していない文字は
+    /// 送れない（TypeScript 7 はエラーを返す）。語の途中なら、利用者が求めたときと同じ形にする。
+    pub fn completion_context(
+        &self,
+        text: &Rope,
+        offset: usize,
+        asked: CompletionTriggerKind,
+    ) -> Option<CompletionContext> {
+        let invoked = CompletionContext {
+            trigger_kind: CompletionTriggerKind::INVOKED,
+            trigger_character: None,
+        };
+        if asked == CompletionTriggerKind::INVOKED {
+            return Some(invoked);
+        }
+        let word = word_before(text, offset);
+        if let Some(first) = word.chars().next() {
+            // 数を打っている間は、名前の候補を出さない。
+            return (!first.is_numeric()).then_some(invoked);
+        }
+        let typed = text.chars_at(offset).reversed().next()?.to_string();
+        self.trigger_characters
+            .contains(&typed)
+            .then_some(CompletionContext {
+                trigger_kind: CompletionTriggerKind::TRIGGER_CHARACTER,
+                trigger_character: Some(typed),
+            })
     }
 
-    fn starts_completion(&self, typed: &str) -> bool {
-        typed.ends_with(|ch: char| ch.is_alphanumeric() || ch == '_')
+    /// `offset` に入りうる候補を尋ねる。サーバーの勧める順に並べて返す。
+    pub fn completions(
+        &self,
+        text: &Rope,
+        offset: usize,
+        context: CompletionContext,
+    ) -> impl Future<Output = Result<Vec<CompletionItem>>> + use<> {
+        let request = self.server.request::<Completion>(&CompletionParams {
+            text_document_position: self.position_params(text, offset),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+            context: Some(context),
+        });
+        let text = text.clone();
+        let encoding = self.encoding;
+        async move {
+            let items = match request.await? {
+                Some(CompletionResponse::Array(items)) => items,
+                Some(CompletionResponse::List(list)) => list.items,
+                None => Vec::new(),
+            };
+            Ok(in_server_order(items)
+                .into_iter()
+                .map(|item| with_edit(completion_to_editor(item, &text, encoding), &text, offset))
+                .collect())
+        }
+    }
+
+    /// `typed` を打ったら、補完を尋ねるか。
+    pub fn starts_completion(&self, typed: &str) -> bool {
+        !typed.is_empty() && typed.chars().all(is_word)
             || self
                 .trigger_characters
                 .iter()
@@ -201,47 +255,6 @@ fn completion_to_editor(
         edit.range = to_editor_range(text, edit.range, encoding);
     }
     item
-}
-
-impl CompletionProvider for DocumentProvider {
-    fn completions(
-        &self,
-        text: &Rope,
-        offset: usize,
-        trigger: CompletionContext,
-        _: &mut Window,
-        cx: &mut App,
-    ) -> Task<Result<CompletionResponse>> {
-        let request = self.server.request::<Completion>(&CompletionParams {
-            text_document_position: self.position_params(text, offset),
-            work_done_progress_params: WorkDoneProgressParams::default(),
-            partial_result_params: PartialResultParams::default(),
-            context: Some(trigger),
-        });
-        let text = text.clone();
-        let encoding = self.encoding;
-        cx.background_spawn(async move {
-            let items = match request.await? {
-                Some(CompletionResponse::Array(items)) => items,
-                Some(CompletionResponse::List(list)) => list.items,
-                None => Vec::new(),
-            };
-            Ok(CompletionResponse::Array(
-                items
-                    .into_iter()
-                    .map(|item| completion_to_editor(item, &text, encoding))
-                    .collect(),
-            ))
-        })
-    }
-
-    fn is_completion_trigger(&self, _: usize, new_text: &str, _: &mut App) -> bool {
-        new_text.chars().all(|ch| ch.is_alphanumeric() || ch == '_') && !new_text.is_empty()
-            || self
-                .trigger_characters
-                .iter()
-                .any(|trigger| new_text.ends_with(trigger.as_str()))
-    }
 }
 
 impl HoverProvider for DocumentProvider {

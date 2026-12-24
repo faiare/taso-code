@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use gpui_kit::component::input::{
-    EditorState, GoToDefinition, Position, ShowCompletions, ShowHover, TabSize,
+    EditorState, Enter, GoToDefinition, Position, ShowCompletions, ShowHover, TabSize,
 };
 use gpui_kit::{
     App, Context, Entity, Focusable as _, InteractiveElement, KeyBinding, Window, actions,
@@ -19,6 +19,8 @@ use crate::languages::comments::{comment_syntax, language_at};
 actions!(
     editor_tabs,
     [
+        /// 出ている補完の候補のうち、選んでいるものを入れる。
+        AcceptCompletion,
         /// 行に足りない括弧や `;` を補って、次の行に移る。
         CompleteStatement,
         /// 選択のかかる行を、行のコメントにする・戻す。
@@ -74,6 +76,7 @@ pub(super) fn bind_keys(cx: &mut App) {
             context,
         ),
         KeyBinding::new(key("cmd-b", "ctrl-b"), GoToDefinition, context),
+        KeyBinding::new("tab", AcceptCompletion, context),
         KeyBinding::new("ctrl-space", ShowCompletions, context),
         // macOS は、既定で ⌃Space を入力ソースの切り替えに使う。
         KeyBinding::new("alt-escape", ShowCompletions, context),
@@ -110,6 +113,9 @@ impl EditorTabs {
     /// 編集操作のアクションを受ける。
     pub(super) fn on_edit_actions<E: InteractiveElement>(element: E, cx: &Context<Self>) -> E {
         element
+            .on_action(cx.listener(|this, _: &AcceptCompletion, window, cx| {
+                this.accept_completion(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &CompleteStatement, window, cx| {
                 this.change_text(window, cx, |editing| {
                     let language = language_at(editing.language, editing.text, editing.cursor);
@@ -187,6 +193,26 @@ impl EditorTabs {
                     lines::toggle_case(editing.text, &editing.selection)
                 });
             }))
+    }
+
+    /// 補完の候補が出ていれば、選んでいるものを入れる。出ていなければ、キーを部品（字下げ）に任せる。
+    fn accept_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let open = self.active_file().is_some_and(|file| {
+            file.state.focus_handle(cx).is_focused(window)
+                && file.state.read(cx).completion_menu_state().open
+        });
+        if open {
+            // 選んでいる候補は部品の中にしかないので、確定のキー（Enter）として渡す。
+            window.dispatch_action(
+                Box::new(Enter {
+                    secondary: false,
+                    shift: false,
+                }),
+                cx,
+            );
+        } else {
+            cx.propagate();
+        }
     }
 
     /// 前面のエディタに `change` の変更を行う。1 度に取り消せる。カーソルが複数あれば、

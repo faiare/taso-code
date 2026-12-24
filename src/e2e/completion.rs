@@ -1,0 +1,251 @@
+//! 補完の候補を、打つだけで出して Tab・Enter で入れる流れ。
+//!
+//! 偽の php-taso-lsp（`lsp::tests::FakePhpServer`）を使う。
+
+use std::fs;
+
+use gpui_kit::TestAppContext;
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::input::AnyInputState;
+use lsp_types::CompletionTextEdit;
+use serde_json::{Value, json};
+
+use super::{Dir, Win, open_file, open_trusted, start, wait_for};
+use crate::lsp::tests::{FakePhpServer, logged};
+use crate::workbench::tests::language_servers;
+
+/// カーソルを置く 2 行目が空のファイル。
+const SOURCE: &str = "<?php\n";
+
+const REQUEST: &str = "textDocument/completion";
+
+/// `labels` の候補を、この順に勧める答え。置き換える範囲は言わない。
+fn candidates(labels: &[&str]) -> Value {
+    labels
+        .iter()
+        .enumerate()
+        .map(|(ix, label)| json!({"label": label, "sortText": format!("{ix:02}")}))
+        .collect()
+}
+
+/// `labels` を答える偽のサーバーを使うプロジェクトで、`index.php` の 2 行目にカーソルを置く。
+fn php_editor(cx: &mut TestAppContext, labels: &[&str]) -> (Dir, Dir, FakePhpServer, Win) {
+    let php = FakePhpServer::new(&json!({
+        "capabilities": {
+            "positionEncoding": "utf-16",
+            "textDocumentSync": 2,
+            "completionProvider": {"triggerCharacters": [">", "$"]}
+        },
+        "results": {REQUEST: candidates(labels)}
+    }));
+    let project = Dir::with_files(&[("index.php", SOURCE)]);
+    let data = Dir::empty();
+    start(cx, &data.path);
+    let window = open_trusted(cx, &project.path);
+    let servers = language_servers(cx, window.0);
+    cx.update(|cx| servers.update(cx, |servers, _| php.serve(servers)));
+    open_file(cx, window, &project, "index.php");
+    wait_for(cx, "サーバーがファイルを開くの", |_| {
+        !logged(php.log(), "textDocument/didOpen").is_empty()
+    });
+    window.press(cx, "down");
+    (project, data, php, window)
+}
+
+/// 1 文字ずつ打つ。
+fn type_chars(cx: &mut TestAppContext, window: Win, text: &str) {
+    for ch in text.chars() {
+        window.input(cx, &ch.to_string());
+    }
+}
+
+/// フォーカスのあるエディタの、開いている補完の候補。前に打った文字への答えが残っている間は
+/// `None`（置き換える範囲の終わりが、カーソルに追いついていない）。
+fn menu(cx: &mut TestAppContext, window: Win) -> Option<Vec<String>> {
+    window.frame(cx, |window, cx| match window.focused_input(cx) {
+        Some(AnyInputState::Editor(state)) => {
+            let state = state.read(cx);
+            let menu = state.completion_menu_state();
+            let cursor = state.cursor_position();
+            let fresh = menu.items.iter().all(|item| {
+                matches!(
+                    &item.text_edit,
+                    Some(CompletionTextEdit::Edit(edit)) if edit.range.end == cursor
+                )
+            });
+            (menu.open && fresh).then(|| menu.items.iter().map(|item| item.label.clone()).collect())
+        }
+        _ => None,
+    })
+}
+
+fn menu_open(cx: &mut TestAppContext, window: Win) -> bool {
+    window.frame(cx, |window, cx| match window.focused_input(cx) {
+        Some(AnyInputState::Editor(state)) => state.read(cx).completion_menu_state().open,
+        _ => false,
+    })
+}
+
+#[track_caller]
+fn wait_menu(cx: &mut TestAppContext, window: Win, labels: &[&str]) {
+    wait_for(cx, &format!("補完の候補 {labels:?}"), |cx| {
+        menu(cx, window).is_some_and(|found| found == labels)
+    });
+}
+
+#[track_caller]
+fn wait_menu_closed(cx: &mut TestAppContext, window: Win) {
+    wait_for(cx, "補完の候補が閉じるの", |cx| {
+        !menu_open(cx, window)
+    });
+}
+
+/// `count` 件目の補完の要求がサーバーに届くまで待つ。
+#[track_caller]
+fn wait_requests(cx: &mut TestAppContext, php: &FakePhpServer, count: usize) {
+    wait_for(cx, &format!("{count} 件目の補完の要求"), |_| {
+        logged(php.log(), REQUEST).len() >= count
+    });
+}
+
+#[gpui_kit::test]
+fn typing_a_word_shows_the_matching_candidates_and_tab_inserts_the_selected_one(
+    cx: &mut TestAppContext,
+) {
+    let (_project, _data, _php, window) =
+        php_editor(cx, &["format_date", "array_map", "format_money"]);
+
+    type_chars(cx, window, "form");
+    wait_menu(cx, window, &["format_date", "format_money"]);
+    window.press(cx, "tab");
+
+    window.wait_editor(cx, "<?php\nformat_date");
+    wait_menu_closed(cx, window);
+}
+
+#[gpui_kit::test]
+fn tab_inserts_the_candidate_chosen_with_the_down_key(cx: &mut TestAppContext) {
+    let (_project, _data, _php, window) = php_editor(cx, &["format_date", "format_money"]);
+
+    type_chars(cx, window, "form");
+    wait_menu(cx, window, &["format_date", "format_money"]);
+    window.press(cx, "down");
+    window.press(cx, "tab");
+
+    window.wait_editor(cx, "<?php\nformat_money");
+    wait_menu_closed(cx, window);
+}
+
+#[gpui_kit::test]
+fn enter_still_inserts_the_selected_candidate(cx: &mut TestAppContext) {
+    let (_project, _data, _php, window) = php_editor(cx, &["format_date"]);
+
+    type_chars(cx, window, "form");
+    wait_menu(cx, window, &["format_date"]);
+    window.press(cx, "enter");
+
+    window.wait_editor(cx, "<?php\nformat_date");
+    wait_menu_closed(cx, window);
+}
+
+#[gpui_kit::test]
+fn tab_indents_as_before_when_no_candidate_is_shown(cx: &mut TestAppContext) {
+    let (_project, _data, _php, window) = php_editor(cx, &["format_date"]);
+    assert!(!menu_open(cx, window));
+
+    window.press(cx, "tab");
+
+    let text = window.editor_text(cx).expect("editor has focus");
+    let added = text.strip_prefix(SOURCE).expect("the first line is kept");
+    assert!(
+        !added.is_empty() && added.chars().all(char::is_whitespace),
+        "{text:?}"
+    );
+    assert!(!menu_open(cx, window));
+}
+
+#[gpui_kit::test]
+fn the_server_is_told_whether_a_word_or_a_trigger_character_was_typed(cx: &mut TestAppContext) {
+    let (_project, _data, php, window) = php_editor(cx, &[]);
+
+    // `-` は語でも、サーバーの言う文字でもないので、尋ねない。
+    for (typed, requests) in [("$", 1), ("a", 2), ("-", 2), (">", 3)] {
+        window.input(cx, typed);
+        wait_requests(cx, &php, requests);
+    }
+
+    let contexts: Vec<_> = logged(php.log(), REQUEST)
+        .iter()
+        .map(|request| {
+            let context = &request["params"]["context"];
+            (
+                context["triggerKind"].as_u64(),
+                context["triggerCharacter"].as_str().map(str::to_owned),
+            )
+        })
+        .collect();
+    assert_eq!(
+        contexts,
+        [
+            (Some(2), Some("$".to_owned())),
+            (Some(1), None),
+            (Some(2), Some(">".to_owned())),
+        ]
+    );
+}
+
+#[gpui_kit::test]
+fn a_completion_is_asked_after_the_server_is_told_of_the_typed_character(cx: &mut TestAppContext) {
+    const TYPED: [&str; 3] = ["f", "o", "r"];
+    let (_project, _data, php, window) = php_editor(cx, &["format_date"]);
+
+    for (ix, typed) in TYPED.iter().enumerate() {
+        window.input(cx, typed);
+        wait_requests(cx, &php, ix + 1);
+    }
+
+    // ログは 1 行 1 メッセージで、受け取った順に並ぶ。
+    let log = fs::read_to_string(php.log()).expect("read log");
+    let mut changed = None;
+    let mut asked_after = Vec::new();
+    for line in log.lines() {
+        let message: Value = serde_json::from_str(line).expect("json line");
+        match message["method"].as_str() {
+            Some("textDocument/didChange") => {
+                changed = message["params"]["contentChanges"][0]["text"]
+                    .as_str()
+                    .map(str::to_owned);
+            }
+            Some(REQUEST) => asked_after.push(changed.clone()),
+            _ => {}
+        }
+    }
+    let expected: Vec<_> = TYPED
+        .iter()
+        .map(|typed| Some((*typed).to_owned()))
+        .collect();
+    assert_eq!(asked_after, expected, "{log}");
+}
+
+#[gpui_kit::test]
+fn a_number_being_typed_is_not_completed(cx: &mut TestAppContext) {
+    let (_project, _data, php, window) = php_editor(cx, &["1234", "format_date"]);
+
+    type_chars(cx, window, "12");
+    assert!(!menu_open(cx, window));
+    // 後の語の要求が届けば、それより前に送った要求も届いている。
+    type_chars(cx, window, " fo");
+    wait_menu(cx, window, &["format_date"]);
+
+    let requests = logged(php.log(), REQUEST);
+    assert_ne!(requests, [] as [Value; 0]);
+    // `12 ` の後（4 列目から）で打った語についてだけ尋ねる。
+    assert!(
+        requests.iter().all(|request| {
+            request["params"]["position"]["character"]
+                .as_u64()
+                .is_some_and(|column| column >= 4)
+        }),
+        "{requests:?}"
+    );
+}
