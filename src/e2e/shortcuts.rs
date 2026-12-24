@@ -232,16 +232,15 @@ const YAML_TIDIED: &str = "key: value\nother: 1\n";
 
 /// `node_modules/.bin/prettier` に、`body` を行う `sh` のスクリプトを置く。
 fn fake_prettier(project: &Dir, body: &str) {
+    fake_program(project, "node_modules/.bin/prettier", body);
+}
+
+/// `relative` に、`body` を行う `sh` のスクリプトを置く。
+fn fake_program(project: &Dir, relative: &str, body: &str) {
     use std::os::unix::fs::PermissionsExt as _;
-    project.write(
-        "node_modules/.bin/prettier",
-        &format!("#!/bin/sh\n{body}\n"),
-    );
-    fs::set_permissions(
-        project.join("node_modules/.bin/prettier"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .expect("make prettier executable");
+    project.write(relative, &format!("#!/bin/sh\n{body}\n"));
+    fs::set_permissions(project.join(relative), fs::Permissions::from_mode(0o755))
+        .expect("make the program executable");
 }
 
 fn reformat(cx: &mut TestAppContext, window: Win) {
@@ -259,6 +258,25 @@ fn reformat_uses_the_prettier_of_the_project_and_can_be_undone(cx: &mut TestAppC
     window.wait_editor(cx, "KEY: VALUE   \nOTHER: 1");
     window.press(cx, &secondary("z"));
     window.wait_editor(cx, YAML);
+}
+
+#[gpui_kit::test]
+fn reformat_uses_the_ruff_of_the_virtual_environment(cx: &mut TestAppContext) {
+    let (project, _data, window) = project(
+        cx,
+        &[("main.py", "a = 1"), ("pyproject.toml", "[tool.ruff]\n")],
+    );
+    // 渡された引数も、結果に出す。
+    fake_program(
+        &project,
+        ".venv/bin/ruff",
+        "tr a-z A-Z\necho\necho \"# $1 ${5##*/}\"",
+    );
+    open_file(cx, window, &project, "main.py");
+
+    reformat(cx, window);
+
+    window.wait_editor(cx, "A = 1\n# format main.py\n");
 }
 
 #[gpui_kit::test]

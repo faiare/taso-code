@@ -31,7 +31,7 @@ use gpui_kit::{
     AnyElement, App, AppContext as _, Axis, Context, DragMoveEvent, Empty, Entity, EventEmitter,
     FocusHandle, Focusable as _, InteractiveElement as _, IntoElement, ModifiersChangedEvent,
     MouseButton, NavigationDirection, ParentElement as _, Pixels, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
+    StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription, Task, Window, div,
     prelude::FluentBuilder as _, px,
 };
 
@@ -41,7 +41,8 @@ use crate::download_dialog;
 use crate::editor_tabs::{CloseTab, EditorTabs, EditorTabsEvent, GoBack, GoForward};
 use crate::file_tree::{FileTree, FileTreeEvent};
 use crate::file_watcher::{FileChanges, FileWatcher};
-use crate::git::{Head, Repository};
+use crate::git::{Head, Repository, UnmergedBranch};
+use crate::git_dialogs;
 use crate::git_log::{GitLog, GitLogEvent, LogPaneSizes};
 use crate::git_menus;
 use crate::git_state::GitState;
@@ -117,7 +118,7 @@ enum GitIntegration {
         log: Entity<GitLog>,
         /// `.git` がプロジェクトの外にあるときの見張り。
         _outside_watcher: Option<(Entity<FileWatcher>, Subscription)>,
-        _subscriptions: [Subscription; 3],
+        _subscriptions: [Subscription; 4],
     },
 }
 
@@ -260,10 +261,15 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Subscription {
         cx.subscribe_in(source, window, |this, _, notice: &Notice, window, cx| {
-            this.notifications.update(cx, |notifications, cx| {
-                notifications.push(notice.clone(), window, cx);
-            });
+            this.show_notice(notice.clone(), window, cx);
         })
+    }
+
+    /// 知らせを、トーストと通知のツールウィンドウに出す。
+    pub fn show_notice(&self, notice: Notice, window: &mut Window, cx: &mut Context<Self>) {
+        self.notifications.update(cx, |notifications, cx| {
+            notifications.push(notice, window, cx);
+        });
     }
 
     /// 開いたときのペインの状態。覚えていなければ既定。
@@ -760,6 +766,13 @@ impl Workbench {
             cx.notify();
         });
         let notices = Self::show_notices(&state, window, cx);
+        let unmerged = cx.subscribe_in(
+            &state,
+            window,
+            |_, state, branch: &UnmergedBranch, window, cx| {
+                git_dialogs::force_delete_branch(state.clone(), branch, window, cx);
+            },
+        );
         let log_events = cx.subscribe_in(&log, window, {
             let state = state.clone();
             move |this, _, event: &GitLogEvent, window, cx| match event {
@@ -781,7 +794,7 @@ impl Workbench {
             state,
             log,
             _outside_watcher: outside_watcher,
-            _subscriptions: [redraw, notices, log_events],
+            _subscriptions: [redraw, notices, unmerged, log_events],
         }
     }
 
@@ -1006,7 +1019,7 @@ impl Workbench {
 
     fn render_tool_content(&self, tool: ToolWindow, cx: &Context<Self>) -> AnyElement {
         match tool {
-            ToolWindow::Project => self.file_tree.clone().into_any_element(),
+            ToolWindow::Project => unless_changed(&self.file_tree),
             ToolWindow::Git => match &self.git {
                 GitIntegration::Restricted => v_flex()
                     .size_full()
@@ -1016,7 +1029,7 @@ impl Workbench {
                     .text_color(cx.theme().muted_foreground)
                     .child("制限モードでは Git を使えません")
                     .into_any_element(),
-                GitIntegration::Repository { log, .. } => log.clone().into_any_element(),
+                GitIntegration::Repository { log, .. } => unless_changed(log),
                 GitIntegration::Discovering => div().into_any_element(),
                 GitIntegration::None => v_flex()
                     .size_full()
@@ -1190,6 +1203,16 @@ impl Workbench {
     fn render_editor(&self) -> impl IntoElement {
         div().flex_1().min_w_0().h_full().child(self.editor.clone())
     }
+}
+
+/// `view` を親の大きさいっぱいに出し、変わらない間は前のフレームの描画を使い回す。
+///
+/// エディタでの入力やタブの開閉のたびに、行の多いパネルまで描き直さないため。`view` は、描画で
+/// 読むほかのエンティティが変わったら、自分で `notify` すること。
+fn unless_changed<V: Render>(view: &Entity<V>) -> AnyElement {
+    view.clone()
+        .cached(StyleRefinement::default().size_full())
+        .into_any_element()
 }
 
 impl Render for Workbench {
@@ -2305,6 +2328,36 @@ pub(crate) mod tests {
         .unwrap();
 
         wait_for_row(cx, handle, &readme, |label, _| label == "README.md");
+    }
+
+    /// `render_frame` はパネルの描画の使い回しを無効にするので、使わずに確かめる。
+    #[gpui_kit::test]
+    async fn panels_follow_git_without_redrawing_the_whole_window(cx: &mut TestAppContext) {
+        let repo = crate::git::test_repo::init();
+        let readme = repo.path().join("README.md");
+        let (handle, workbench) = open_at(cx, repo.path().to_path_buf()).await;
+        wait_for_row(cx, handle, &readme, |label, _| label == "README.md");
+        let state = cx.read(|cx| match &workbench.read(cx).git {
+            super::GitIntegration::Repository { state, .. } => state.clone(),
+            _ => panic!("Git を使えるはず"),
+        });
+        crate::test_wait::wait_until(cx, |cx| cx.read(|cx| !state.read(cx).is_loading()));
+
+        std::fs::write(&readme, "changed\n").unwrap();
+        crate::git::test_repo::git(repo.path(), &["branch", "just-made"]);
+        state.update(cx, super::GitState::refresh);
+
+        crate::test_wait::wait_until(cx, |cx| {
+            cx.update_window(handle, |_, window, _| {
+                let row = window.try_find(tree_row_id(&readme));
+                row.is_some_and(|row| row.label() == Some("README.md、変更・未ステージ"))
+                    && window
+                        .elements()
+                        .iter()
+                        .any(|element| element.label() == Some("just-made"))
+            })
+            .unwrap()
+        });
     }
 
     #[gpui_kit::test]

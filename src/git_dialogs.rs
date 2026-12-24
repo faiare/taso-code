@@ -1,10 +1,14 @@
 //! Git の操作の前に出すダイアログ（名前の入力と、取り消せない操作の確認）。
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::ButtonVariant;
-use gpui_kit::{App, Entity, SharedString, Window};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::{App, Entity, ParentElement as _, SharedString, Window};
 
-use crate::git::{Operation, ResetMode, short_rev};
+use crate::git::{Operation, ResetMode, UnmergedBranch, short_rev};
 use crate::git_state::GitState;
 use crate::name_dialog::{self, NamePrompt};
 
@@ -138,6 +142,83 @@ pub fn confirm(
     });
 }
 
+/// マージされていないブランチを、強制的に削除するかを確かめる。
+pub fn force_delete_branch(
+    state: Entity<GitState>,
+    branch: &UnmergedBranch,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let description = match branch.lost_commits {
+        0 => "削除しても、コミットはほかのブランチかタグに残ります。".to_owned(),
+        count => format!(
+            "このブランチにしかないコミットが {count} 件あります。削除すると、これらは失われます。"
+        ),
+    };
+    confirm(
+        state,
+        format!(
+            "「{}」はマージされていません。それでも削除しますか？",
+            branch.name
+        ),
+        description,
+        "強制的に削除",
+        Operation::DeleteBranch {
+            name: branch.name.clone(),
+            force: true,
+        },
+        window,
+        cx,
+    );
+}
+
+/// リモート `remote` のブランチ `name` を削除するかを確かめる。対応するローカルブランチ `local` が
+/// あれば、一緒に削除するかも選ばせる。
+pub fn delete_remote_branch(
+    state: Entity<GitState>,
+    remote: String,
+    name: String,
+    local: Option<String>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let title = format!("リモートのブランチ「{remote}/{name}」を削除しますか？");
+    let operation = Operation::DeleteRemoteBranch { remote, name };
+    let delete_local = Rc::new(Cell::new(true));
+    window.open_alert_dialog(cx, move |alert, _, _| {
+        let checkbox = local.as_ref().map(|local| {
+            let delete_local = delete_local.clone();
+            Checkbox::new("delete-local")
+                .label(format!("ローカルブランチ「{local}」も削除する"))
+                .checked(delete_local.get())
+                .on_click(move |checked, window, _| {
+                    delete_local.set(*checked);
+                    window.refresh();
+                })
+        });
+        let state = state.clone();
+        let operation = operation.clone();
+        let local = local.clone();
+        let delete_local = delete_local.clone();
+        alert
+            .title(title.clone())
+            .description("ほかの人もこのブランチを使えなくなります。")
+            .children(checkbox)
+            .confirm()
+            .ok_text("削除")
+            .ok_variant(ButtonVariant::Danger)
+            .cancel_text("キャンセル")
+            .on_ok(move |_, _, cx| {
+                let next = local
+                    .clone()
+                    .filter(|_| delete_local.get())
+                    .map(|name| Operation::DeleteBranch { name, force: false });
+                state.update(cx, |state, cx| state.run_then(operation.clone(), next, cx));
+                true
+            })
+    });
+}
+
 /// ダブルクリックなどで選んだものをチェックアウトする。ブランチを離れるときは、
 /// 気づかないまま進めないように確かめてから行う。
 pub fn check_out(state: Entity<GitState>, operation: Operation, window: &mut Window, cx: &mut App) {
@@ -197,13 +278,15 @@ pub fn reset(
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
-        AppContext as _, Bounds, Entity, TestAppContext, WindowBounds, WindowOptions, point, px,
-        size,
+        AnyWindowHandle, AppContext as _, Bounds, Entity, TestAppContext, WindowBounds,
+        WindowOptions, point, px, size,
     };
 
-    use super::new_branch;
+    use super::{delete_remote_branch, new_branch};
     use crate::git::Repository;
     use crate::git::test_repo::{git, init};
     use crate::git_state::GitState;
@@ -219,13 +302,10 @@ mod tests {
         }
     }
 
-    #[gpui_kit::test]
-    async fn entering_a_name_in_the_dialog_creates_and_checks_out_the_branch(
-        cx: &mut TestAppContext,
-    ) {
-        let dir = init();
+    /// `dir` のリポジトリと、ダイアログを出すためのウィンドウ。
+    async fn open(cx: &mut TestAppContext, dir: &Path) -> (AnyWindowHandle, Entity<GitState>) {
         cx.update(gpui_kit::init);
-        let repository = Repository::discover(dir.path()).unwrap();
+        let repository = Repository::discover(dir).unwrap();
         let handle = cx
             .update(|cx| {
                 gpui_kit::open_window(
@@ -243,8 +323,90 @@ mod tests {
             .await
             .expect("open test window")
             .0;
-        let state: Entity<GitState> = cx.new(|cx| GitState::new(repository, cx));
+        let state = cx.new(|cx| GitState::new(repository, cx));
         cx.run_until_parked();
+        (handle, state)
+    }
+
+    /// `topic` がローカルとリモートの両方にあるリポジトリと、そのリモート。
+    fn repo_with_remote() -> (tempfile::TempDir, tempfile::TempDir) {
+        let remote = tempfile::tempdir().unwrap();
+        git(remote.path(), &["init", "-q", "--bare", "-b", "main"]);
+        let dir = init();
+        let url = remote.path().to_str().unwrap();
+        git(dir.path(), &["remote", "add", "origin", url]);
+        git(dir.path(), &["branch", "topic"]);
+        git(dir.path(), &["push", "-q", "-u", "origin", "main", "topic"]);
+        (dir, remote)
+    }
+
+    fn has_topic(dir: &Path) -> bool {
+        !git(dir, &["branch", "--list", "topic"]).is_empty()
+    }
+
+    /// `origin/topic` を削除するダイアログを出し、`toggle` ならチェックを変えてから OK を押す。
+    async fn delete_topic(cx: &mut TestAppContext, dir: &Path, toggle: bool) {
+        let (handle, state) = open(cx, dir).await;
+        cx.update_window(handle, |_, window, cx| {
+            let local = Some("topic".to_owned());
+            delete_remote_branch(
+                state.clone(),
+                "origin".into(),
+                "topic".into(),
+                local,
+                window,
+                cx,
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("delete-local").checked(), Some(true));
+            if toggle {
+                window.click("delete-local", cx);
+                window.render_frame(cx);
+                assert_eq!(window.find("delete-local").checked(), Some(false));
+            }
+            window.click("ok", cx);
+        })
+        .unwrap();
+        crate::test_wait::wait_until(cx, |cx| {
+            cx.read(|cx| state.read(cx).running().is_none() && !state.read(cx).is_loading())
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn deleting_a_remote_branch_deletes_the_local_one_by_default(cx: &mut TestAppContext) {
+        let (dir, remote) = repo_with_remote();
+        delete_topic(cx, dir.path(), false).await;
+        assert!(!has_topic(remote.path()));
+        assert!(!has_topic(dir.path()));
+    }
+
+    #[gpui_kit::test]
+    async fn clearing_the_checkbox_keeps_the_local_branch(cx: &mut TestAppContext) {
+        let (dir, remote) = repo_with_remote();
+        delete_topic(cx, dir.path(), true).await;
+        assert!(!has_topic(remote.path()));
+        assert!(has_topic(dir.path()));
+    }
+
+    #[gpui_kit::test]
+    async fn the_local_branch_stays_when_the_remote_one_cannot_be_deleted(cx: &mut TestAppContext) {
+        let (dir, remote) = repo_with_remote();
+        git(remote.path(), &["config", "receive.denyDeletes", "true"]);
+        delete_topic(cx, dir.path(), false).await;
+        assert!(has_topic(remote.path()));
+        assert!(has_topic(dir.path()));
+    }
+
+    #[gpui_kit::test]
+    async fn entering_a_name_in_the_dialog_creates_and_checks_out_the_branch(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = init();
+        let (handle, state) = open(cx, dir.path()).await;
 
         cx.update_window(handle, |_, window, cx| {
             new_branch(state.clone(), "main".into(), window, cx);

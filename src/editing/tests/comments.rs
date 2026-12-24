@@ -1,17 +1,19 @@
 //! コメントにする・戻す。
 
-use super::{apply, parse};
+use super::{apply, edited, parse};
 use crate::editing::comments::{toggle_block, toggle_lines};
 use crate::languages::comments::{comment_syntax, language_at};
 
 fn lines(language: &str, marked: &str) -> Option<String> {
     let (text, selection) = parse(marked);
-    toggle_lines(&text, &selection, comment_syntax(language)).map(|change| apply(&text, &change))
+    toggle_lines(&text, &selection, |_| comment_syntax(language))
+        .map(|change| apply(&text, &change))
 }
 
 fn block(language: &str, marked: &str) -> Option<String> {
     let (text, selection) = parse(marked);
-    toggle_block(&text, &selection, comment_syntax(language)).map(|change| apply(&text, &change))
+    toggle_block(&text, &selection, |_| comment_syntax(language))
+        .map(|change| apply(&text, &change))
 }
 
 #[test]
@@ -97,13 +99,13 @@ fn toggling_twice_restores_the_text() {
         ("blade", "<div>\n  {{ $a }}\n</div>"),
     ];
     for (language, original) in cases {
-        let syntax = comment_syntax(language);
-        let once = toggle_lines(original, &(0..original.len()), syntax).unwrap();
-        let mut commented = original.to_owned();
-        commented.replace_range(once.range.clone(), &once.text);
+        let syntax = |_| comment_syntax(language);
+        let everything = 0..original.len();
+        let once = toggle_lines(original, &[everything], syntax).unwrap();
+        let commented = edited(original, &once);
         assert_ne!(commented, original, "{language}");
-        let twice = toggle_lines(&commented, &once.selection, syntax).unwrap();
-        commented.replace_range(twice.range, &twice.text);
+        let twice = toggle_lines(&commented, &once.selections, syntax).unwrap();
+        let commented = edited(&commented, &twice);
         assert_eq!(commented, original, "{language}");
     }
 }

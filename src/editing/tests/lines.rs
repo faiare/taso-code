@@ -1,18 +1,18 @@
 //! 行の複製・削除・移動・連結と、新しい行、大文字と小文字の切り替え。
 
-use super::{apply, parse};
+use super::{apply, edited, parse};
 use crate::editing::lines::{
     Direction, delete, duplicate, join, open_above, open_below, shift, toggle_case,
 };
 
 fn duplicated(marked: &str) -> String {
     let (text, selection) = parse(marked);
-    apply(&text, &duplicate(&text, &selection))
+    apply(&text, &duplicate(&text, &selection).unwrap())
 }
 
 fn deleted(marked: &str) -> String {
     let (text, selection) = parse(marked);
-    apply(&text, &delete(&text, &selection))
+    apply(&text, &delete(&text, &selection).unwrap())
 }
 
 fn shifted(marked: &str, direction: Direction) -> Option<String> {
@@ -35,12 +35,15 @@ fn joined(marked: &str) -> Option<String> {
 
 fn below(marked: &str) -> String {
     let (text, selection) = parse(marked);
-    apply(&text, &open_below(&text, selection.start, "    "))
+    apply(
+        &text,
+        &open_below(&text, &[selection[0].start], "    ").unwrap(),
+    )
 }
 
 fn above(marked: &str) -> String {
     let (text, selection) = parse(marked);
-    apply(&text, &open_above(&text, selection.start))
+    apply(&text, &open_above(&text, &[selection[0].start]).unwrap())
 }
 
 fn toggled(marked: &str) -> Option<String> {
@@ -145,10 +148,8 @@ fn joining_replaces_the_line_break_and_indent_with_one_space() {
 #[test]
 fn joining_a_selection_joins_all_of_its_lines() {
     let (text, selection) = parse("|a\n  b\n  c|\nd");
-    let mut new = text.clone();
     let change = join(&text, &selection).unwrap();
-    new.replace_range(change.range, &change.text);
-    assert_eq!(new, "a b c\nd");
+    assert_eq!(edited(&text, &change), "a b c\nd");
 }
 
 #[test]

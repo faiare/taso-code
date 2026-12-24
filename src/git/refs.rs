@@ -1,7 +1,7 @@
 //! HEAD とブランチ・タグ。
 
 /// `for-each-ref` の書式。項目を NUL で区切る。
-pub(super) const FORMAT: &str = "--format=%(refname)%00%(objectname)%00%(*objectname)%00%(symref)%00%(upstream:short)%00%(upstream:track,nobracket)%00%(creatordate:unix)";
+pub(super) const FORMAT: &str = "--format=%(refname)%00%(objectname)%00%(*objectname)%00%(symref)%00%(upstream:short)%00%(upstream:track,nobracket)%00%(creatordate:unix)%00%(worktreepath)";
 
 /// HEAD の指す先。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,6 +104,7 @@ pub struct Ref {
     behind: usize,
     /// 指しているコミット（注釈付きタグはタグ）を作った UNIX 時刻（秒）。
     timestamp: i64,
+    checked_out: bool,
 }
 
 impl Ref {
@@ -133,6 +134,12 @@ impl Ref {
 
     pub fn timestamp(&self) -> i64 {
         self.timestamp
+    }
+
+    /// どこかの作業ツリー（`git worktree` で足したものも含む）でチェックアウトしているブランチか。
+    /// `git` はこのブランチを消せない。
+    pub fn checked_out(&self) -> bool {
+        self.checked_out
     }
 
     /// ログをこのブランチかタグに絞る範囲。
@@ -168,6 +175,7 @@ fn parse_ref(line: &str) -> Option<Ref> {
     let upstream = fields.next()?;
     let track = fields.next()?;
     let timestamp = fields.next()?;
+    let worktree = fields.next()?;
     if !symref.is_empty() {
         return None;
     }
@@ -184,6 +192,7 @@ fn parse_ref(line: &str) -> Option<Ref> {
         behind,
         // コミットでないもの（ツリーなど）を指すタグには、日時がないことがある。
         timestamp: timestamp.parse().unwrap_or(0),
+        checked_out: !worktree.is_empty(),
     })
 }
 
@@ -207,10 +216,10 @@ mod tests {
 
     #[test]
     fn parses_branches_tags_and_upstreams() {
-        let output = "refs/heads/main\0aaa\0\0\0origin/main\0ahead 2, behind 1\x00100\n\
-                      refs/remotes/origin/HEAD\0aaa\0\0refs/remotes/origin/main\0\0\x00100\n\
-                      refs/remotes/origin/feature/x\0bbb\0\0\0\0\090\n\
-                      refs/tags/v1\0ttt\0ccc\0\0\0\0\n";
+        let output = "refs/heads/main\0aaa\0\0\0origin/main\0ahead 2, behind 1\x00100\0/work\n\
+                      refs/remotes/origin/HEAD\0aaa\0\0refs/remotes/origin/main\0\0\x00100\0\n\
+                      refs/remotes/origin/feature/x\0bbb\0\0\0\0\090\0\n\
+                      refs/tags/v1\0ttt\0ccc\0\0\0\0\0\n";
         let refs = parse_refs(output);
         assert_eq!(refs.len(), 3);
 
@@ -219,10 +228,12 @@ mod tests {
         assert_eq!(refs[0].upstream(), Some("origin/main"));
         assert_eq!((refs[0].ahead(), refs[0].behind()), (2, 1));
         assert_eq!(refs[0].timestamp(), 100);
+        assert!(refs[0].checked_out());
 
         assert_eq!(refs[1].kind(), RefKind::RemoteBranch);
         assert_eq!(refs[1].split_remote(), Some(("origin", "feature/x")));
         assert_eq!(refs[1].upstream(), None);
+        assert!(!refs[1].checked_out());
 
         // 注釈付きタグは、タグの先のコミットを指す。
         assert_eq!(refs[2].kind(), RefKind::Tag);

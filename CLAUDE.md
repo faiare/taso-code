@@ -57,7 +57,7 @@ cargo fmt                   # 整形
   - 開いたときに確かめるダイアログを出し、制限モードの間は帯を出す。「ファイル」メニューから信頼を取り消せる。
 - Git は、ライブラリ（libgit2・gitoxide）を埋め込まずに利用者の `git` コマンドを呼ぶ（`src/git.rs`。バイナリを増やさず、SSH・認証ヘルパー・`~/.gitconfig` もそのまま効く）。
   - `git` を呼ぶのは `git` モジュールだけで、子プロセスを待つのでバックグラウンドで呼ぶ。
-- 利用者への知らせは `src/notifications.rs` の `Notice` を `cx.emit` で発行し、`window.push_notification` を直接呼ばない。`Workbench` が `show_notices` で受け、トーストと通知のツールウィンドウの両方に出す。知らせを出すエンティティを足したら、`EventEmitter<Notice>` を実装して `show_notices` につなぐ（つながないと、何も出ない）。
+- 利用者への知らせは `src/notifications.rs` の `Notice` を `cx.emit` で発行し、`window.push_notification` を直接呼ばない。`Workbench` が `show_notices` で受け、トーストと通知のツールウィンドウの両方に出す。知らせを出すエンティティを足したら、`EventEmitter<Notice>` を実装して `show_notices` につなぐ（つながないと、何も出ない）。ウィンドウの外の処理（Dock のメニューなど）からは `Workbench::show_notice` を呼ぶ。
   - 一覧はウィンドウごとに持ち、保存しない。時刻は、描き直すタイマーが要らないよう、「〜分前」とせずに日時で出す。
 - アイコンは `src/assets.rs` の `Assets` に入っているものだけを使う。gpui-kit の既定のアイコンに、`icon_assets!` で選んだ Lucide のアイコンを足している（既定にないアイコンの名前は `gpui_kit::assets::IconName` にある）。ほかのアイコンを使うときは、そのリストに足す（1 つごとにバイナリが増える）。全アイコンを埋め込む `AllAssets` は使わない。
 - アプリを放置しても動き続けるタイマーを足さない（動き続けてよいのは、ステータスバーの使用量の計測だけ）。

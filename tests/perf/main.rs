@@ -47,7 +47,7 @@ const BUDGETS: &[Budget] = &[
     budget("scroll-log", 1250., 103.),
     budget("outside-changes", 1100., 106.),
     budget("large-file", 2700., 148.),
-    budget("type", 1600., 155.),
+    budget("type", 1800., 155.),
     budget("editor-idle", 40., 155.),
     budget("open-close-tabs", 3200., 155.),
     budget("terminal-output", 4600., 158.),
@@ -163,7 +163,15 @@ fn measure_project(fixture: &Fixture, report: &mut Report) {
         app.repeat(20, "scroll 700 250 0 -400");
     });
     app.run("click 700 250");
-    report.measure("type", &mut app, |app| app.repeat(20, "type a"));
+    // 自動保存と、それに続く Git の読み直しまで測る。待たないと、含んだり含まなかったりして揺れる。
+    let edited = project.join("large.toml");
+    let before = fs::read(&edited).expect("read the file");
+    report.measure("type", &mut app, |app| {
+        app.repeat(20, "type a");
+        app::wait_until("the edit is saved", || {
+            fs::read(&edited).is_ok_and(|saved| saved != before)
+        });
+    });
     // カーソルの点滅の分だけ描き直す。
     report.measure_idle("editor-idle", &app);
 
