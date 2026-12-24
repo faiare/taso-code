@@ -29,6 +29,7 @@ use super::{
     RunConfiguration, RunConfigurationId, RunConfigurations, format_environment, parse_environment,
     unused_name,
 };
+use crate::localization::{self, tr, tr_format};
 
 /// コマンドの欄の下に出す候補の数の上限。
 const MAX_COMPLETIONS: usize = 8;
@@ -71,11 +72,16 @@ impl Draft {
     fn finish(&self) -> Result<RunConfiguration, String> {
         let name = self.name.trim();
         if name.is_empty() {
-            return Err("名前を入れてください".into());
+            return Err(tr!("名前を入れてください", "Enter a name", "이름을 입력하세요").into());
         }
         let command = self.command.trim();
         if command.is_empty() {
-            return Err("コマンドを入れてください".into());
+            return Err(tr!(
+                "コマンドを入れてください",
+                "Enter a command",
+                "명령을 입력하세요"
+            )
+            .into());
         }
         Ok(RunConfiguration {
             id: self.id,
@@ -138,7 +144,8 @@ impl Drafts {
         let Some(mut draft) = self.current().cloned() else {
             return;
         };
-        let base = format!("{} のコピー", draft.name.trim());
+        let name = draft.name.trim();
+        let base = tr_format!("{name} のコピー", "{name} copy", "{name} 복사본");
         draft.name = self.unused_name(&base);
         self.insert(draft);
     }
@@ -198,7 +205,12 @@ impl Drafts {
         for (ix, draft) in self.items.iter().enumerate() {
             let checked = draft.finish().and_then(|item| {
                 if items.iter().any(|other| other.name == item.name) {
-                    return Err("同じ名前の構成がほかにあります".into());
+                    return Err(tr!(
+                        "同じ名前の構成がほかにあります",
+                        "Another configuration has the same name",
+                        "같은 이름의 구성이 이미 있습니다"
+                    )
+                    .into());
                 }
                 Ok(item)
             });
@@ -249,12 +261,35 @@ impl Form {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input = |placeholder: &'static str, window: &mut Window, cx: &mut Context<Self>| {
-            cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
-        };
-        let name = input("開発サーバー", window, cx);
-        let command = input("npm run dev -- --port 3000（↓ で候補）", window, cx);
-        let directory = input("プロジェクトのルート", window, cx);
+        let input =
+            |placeholder: fn() -> &'static str, window: &mut Window, cx: &mut Context<Self>| {
+                cx.new(|cx| {
+                    let mut input = InputState::new(window, cx);
+                    localization::set_placeholder(&mut input, placeholder, window, cx);
+                    input
+                })
+            };
+        let name = input(
+            || tr!("開発サーバー", "Dev server", "개발 서버"),
+            window,
+            cx,
+        );
+        let command = input(
+            || {
+                tr!(
+                    "npm run dev -- --port 3000（↓ で候補）",
+                    "npm run dev -- --port 3000 (↓ for suggestions)",
+                    "npm run dev -- --port 3000(↓ 키로 추천 보기)"
+                )
+            },
+            window,
+            cx,
+        );
+        let directory = input(
+            || tr!("プロジェクトのルート", "Project root", "프로젝트 루트"),
+            window,
+            cx,
+        );
         let environment =
             cx.new(|cx| TextareaState::new(window, cx).placeholder("APP_ENV=local\nDEBUG=1"));
         let changes = [
@@ -444,38 +479,55 @@ impl Form {
         h_flex()
             .gap_1()
             .child(
-                button("add-run-configuration", IconName::Plus, "追加").dropdown_menu({
+                button(
+                    "add-run-configuration",
+                    IconName::Plus,
+                    tr!("追加", "Add", "추가"),
+                )
+                .dropdown_menu({
                     let form = cx.entity().downgrade();
                     move |menu, window, cx| add_menu(menu, &form, window, cx)
                 }),
             )
             .child(
-                button("remove-run-configuration", IconName::Minus, "削除")
-                    .disabled(empty)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.change(Drafts::remove, window, cx);
-                    })),
+                button(
+                    "remove-run-configuration",
+                    IconName::Minus,
+                    tr!("削除", "Remove", "제거"),
+                )
+                .disabled(empty)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.change(Drafts::remove, window, cx);
+                })),
             )
             .child(
-                button("duplicate-run-configuration", IconName::Copy, "複製")
-                    .disabled(empty)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.change(Drafts::duplicate, window, cx);
-                        this.focus_name(window, cx);
-                    })),
+                button(
+                    "duplicate-run-configuration",
+                    IconName::Copy,
+                    tr!("複製", "Duplicate", "복제"),
+                )
+                .disabled(empty)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.change(Drafts::duplicate, window, cx);
+                    this.focus_name(window, cx);
+                })),
             )
             .child(
-                button("move-run-configuration-up", IconName::ArrowUp, "上へ移動")
-                    .disabled(!self.drafts.can_move(-1))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.change(|drafts| drafts.move_by(-1), window, cx);
-                    })),
+                button(
+                    "move-run-configuration-up",
+                    IconName::ArrowUp,
+                    tr!("上へ移動", "Move up", "위로 이동"),
+                )
+                .disabled(!self.drafts.can_move(-1))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.change(|drafts| drafts.move_by(-1), window, cx);
+                })),
             )
             .child(
                 button(
                     "move-run-configuration-down",
                     IconName::ArrowDown,
-                    "下へ移動",
+                    tr!("下へ移動", "Move down", "아래로 이동"),
                 )
                 .disabled(!self.drafts.can_move(1))
                 .on_click(cx.listener(|this, _, window, cx| {
@@ -487,7 +539,7 @@ impl Form {
     fn render_list(&self, cx: &Context<Self>) -> impl IntoElement {
         let rows = self.drafts.items.iter().enumerate().map(|(ix, draft)| {
             let name = match draft.name.trim() {
-                "" => SharedString::from("（名前なし）"),
+                "" => SharedString::from(tr!("（名前なし）", "(Unnamed)", "(이름 없음)")),
                 name => SharedString::from(name.to_owned()),
             };
             Button::new(ElementId::NamedInteger(
@@ -550,7 +602,7 @@ impl Form {
                     this.accept_completion(ix, window, cx);
                 }
             }))
-            .child(Input::new(&self.command).aria_label("コマンド"))
+            .child(Input::new(&self.command).aria_label(command_label()))
             .children(self.render_completions(cx))
             .into_any_element()
     }
@@ -593,7 +645,7 @@ impl Form {
                         .truncate()
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child(candidate.source.clone()),
+                        .child(candidate.source.label()),
                 )
                 // 押した時点で入れ、フォーカスは入力欄に残す（移ると候補が消え、クリックにならない）。
                 .on_mouse_down(
@@ -608,7 +660,7 @@ impl Form {
         let list = v_flex()
             .id("command-completions")
             .role(Role::ListBox)
-            .aria_label("コマンドの候補")
+            .aria_label(tr!("コマンドの候補", "Command suggestions", "명령 추천"))
             .absolute()
             .top_full()
             .left_0()
@@ -636,7 +688,11 @@ impl Form {
                 .justify_center()
                 .text_sm()
                 .text_color(muted)
-                .child("左上の「追加」で、構成を足せます")
+                .child(tr!(
+                    "左上の「追加」で、構成を足せます",
+                    "Use “Add” at the top left to add a configuration",
+                    "왼쪽 위의 “추가”로 구성을 추가할 수 있습니다"
+                ))
                 .into_any_element();
         }
         let field = |label: &'static str, input: AnyElement, hint: Option<&'static str>| {
@@ -649,32 +705,47 @@ impl Form {
                     this.child(div().text_xs().text_color(muted).child(hint))
                 })
         };
+        let name = tr!("名前", "Name", "이름");
+        let directory = tr!("作業ディレクトリ", "Working directory", "작업 디렉터리");
+        let environment = tr!("環境変数", "Environment variables", "환경 변수");
         content
             .gap_3()
             .child(field(
-                "名前",
-                Input::new(&self.name).aria_label("名前").into_any_element(),
+                name,
+                Input::new(&self.name).aria_label(name).into_any_element(),
                 None,
             ))
             .child(field(
-                "コマンド",
+                command_label(),
                 self.render_command(cx),
-                Some("引数も続けて書きます。ターミナルと同じシェルで動かします。"),
+                Some(tr!(
+                    "引数も続けて書きます。ターミナルと同じシェルで動かします。",
+                    "Include any arguments. Runs in the same shell as the terminal.",
+                    "인수도 이어서 입력합니다. 터미널과 같은 셸에서 실행합니다."
+                )),
             ))
             .child(field(
-                "作業ディレクトリ",
+                directory,
                 Input::new(&self.directory)
-                    .aria_label("作業ディレクトリ")
+                    .aria_label(directory)
                     .into_any_element(),
-                Some("プロジェクトのルートからのパスか、絶対パス。空ならルート。"),
+                Some(tr!(
+                    "プロジェクトのルートからのパスか、絶対パス。空ならルート。",
+                    "Relative to the project root, or absolute. Empty for the root.",
+                    "프로젝트 루트 기준 경로나 절대 경로. 비워 두면 루트입니다."
+                )),
             ))
             .child(field(
-                "環境変数",
+                environment,
                 Textarea::new(&self.environment)
                     .h(px(96.))
-                    .aria_label("環境変数")
+                    .aria_label(environment)
                     .into_any_element(),
-                Some("1 行に 1 つ、名前=値。値の引用符は取り除きません。"),
+                Some(tr!(
+                    "1 行に 1 つ、名前=値。値の引用符は取り除きません。",
+                    "One NAME=value per line. Quotes in values are kept.",
+                    "한 줄에 하나씩, 이름=값. 값의 따옴표는 제거하지 않습니다."
+                )),
             ))
             .into_any_element()
     }
@@ -705,6 +776,10 @@ impl Render for Form {
                 )
             })
     }
+}
+
+fn command_label() -> &'static str {
+    tr!("コマンド", "Command", "명령")
 }
 
 /// 「追加」のメニュー。空の構成と、見つけたコマンドを、見つけたファイルごとに並べる。
@@ -743,15 +818,22 @@ fn add_menu(
             .ok();
         })
     };
-    let mut menu = menu.item(add("空の構成".into(), Box::new(Drafts::add)));
+    let mut menu = menu.item(add(
+        tr!("空の構成", "Empty configuration", "빈 구성").into(),
+        Box::new(Drafts::add),
+    ));
     let Some(candidates) = candidates else {
-        return menu.separator().label("コマンドを探しています…");
+        return menu.separator().label(tr!(
+            "コマンドを探しています…",
+            "Looking for commands…",
+            "명령을 찾는 중…"
+        ));
     };
     let mut source = None;
     for candidate in candidates.iter() {
         if source != Some(&candidate.source) {
             source = Some(&candidate.source);
-            menu = menu.separator().label(candidate.source.clone());
+            menu = menu.separator().label(candidate.source.label());
         }
         let label = candidate.command.clone();
         let candidate = candidate.clone();
@@ -781,16 +863,20 @@ pub fn open(
         let form = form.clone();
         move |dialog, _, _| {
             let form = form.clone();
+            let cancel = Button::new("cancel").label(tr!("キャンセル", "Cancel", "취소"));
+            let save = Button::new("ok")
+                .primary()
+                .label(tr!("保存", "Save", "저장"));
             dialog
-                .title("実行の構成")
+                .title(tr!("実行の構成", "Run configurations", "실행 구성"))
                 .w(px(720.))
                 // 書きかけを、外側のクリックで失わせない。
                 .overlay_closable(false)
                 .child(form.clone())
                 .footer(
                     DialogFooter::new()
-                        .child(DialogClose::new().child(Button::new("cancel").label("キャンセル")))
-                        .child(DialogAction::new().child(Button::new("ok").primary().label("保存"))),
+                        .child(DialogClose::new().child(cancel))
+                        .child(DialogAction::new().child(save)),
                 )
                 .on_ok(move |_, window, cx| form.update(cx, |form, cx| form.submit(window, cx)))
         }
@@ -803,6 +889,7 @@ pub fn open(
 mod tests {
     use super::super::tests::configurations;
     use super::{Candidate, Drafts};
+    use crate::run_configurations::detection::Source;
 
     fn names(drafts: &Drafts) -> Vec<&str> {
         drafts.items.iter().map(|item| &*item.name).collect()
@@ -840,7 +927,7 @@ mod tests {
             name: name.into(),
             command: command.into(),
             directory: directory.into(),
-            source: String::new(),
+            source: Source::ShellScripts,
         }
     }
 

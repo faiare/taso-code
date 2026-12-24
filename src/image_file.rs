@@ -13,6 +13,8 @@ use gpui_kit::RenderImage;
 use image::metadata::Orientation;
 use image::{DynamicImage, Frame, ImageDecoder as _, ImageFormat, ImageReader};
 
+use crate::localization::{tr, tr_format};
+
 /// 表示できるファイルの大きさの上限。
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -67,24 +69,43 @@ pub enum ImageError {
 impl std::fmt::Display for ImageError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Io(error) if error.kind() == io::ErrorKind::NotFound => {
-                write!(f, "ファイルが見つかりません")
-            }
+            Self::Io(error) if error.kind() == io::ErrorKind::NotFound => f.write_str(tr!(
+                "ファイルが見つかりません",
+                "File not found",
+                "파일을 찾을 수 없습니다"
+            )),
             Self::Io(error) => write!(f, "{error}"),
-            Self::NotImage => write!(f, "表示できる画像ではありません"),
-            Self::TooLarge { bytes } => write!(
-                f,
-                "画像のファイルが大きすぎます（{} MB。表示できるのは {} MB まで）",
-                bytes.div_ceil(1024 * 1024),
-                MAX_BYTES / 1024 / 1024
-            ),
-            Self::TooManyPixels { width, height } => write!(
-                f,
-                "画像が大きすぎます（{width} × {height} ピクセル。表示できるのは {} 万画素、\
-                 1 辺 {MAX_SIDE} ピクセルまで）",
-                MAX_PIXELS / 10_000
-            ),
-            Self::Broken => write!(f, "画像を読み取れません。壊れている可能性があります"),
+            Self::NotImage => f.write_str(tr!(
+                "表示できる画像ではありません",
+                "This is not an image that can be shown",
+                "표시할 수 있는 이미지가 아닙니다"
+            )),
+            Self::TooLarge { bytes } => {
+                let size = bytes.div_ceil(1024 * 1024);
+                let limit = MAX_BYTES / 1024 / 1024;
+                f.write_str(&tr_format!(
+                    "画像のファイルが大きすぎます（{size} MB。表示できるのは {limit} MB まで）",
+                    "The image file is too large ({size} MB; the limit is {limit} MB)",
+                    "이미지 파일이 너무 큽니다({size} MB, 최대 {limit} MB)"
+                ))
+            }
+            Self::TooManyPixels { width, height } => {
+                let ten_thousands = MAX_PIXELS / 10_000;
+                let megapixels = MAX_PIXELS / 1_000_000;
+                f.write_str(&tr_format!(
+                    "画像が大きすぎます（{width} × {height} ピクセル。表示できるのは {ten_thousands} 万画素、\
+                     1 辺 {MAX_SIDE} ピクセルまで）",
+                    "The image is too large ({width} × {height} pixels; the limit is {megapixels} \
+                     megapixels and {MAX_SIDE} pixels per side)",
+                    "이미지가 너무 큽니다({width} × {height}픽셀, 최대 {ten_thousands}만 화소, \
+                     한 변 {MAX_SIDE}픽셀)"
+                ))
+            }
+            Self::Broken => f.write_str(tr!(
+                "画像を読み取れません。壊れている可能性があります",
+                "The image could not be read. It may be damaged",
+                "이미지를 읽을 수 없습니다. 손상되었을 수 있습니다"
+            )),
         }
     }
 }

@@ -14,6 +14,7 @@ use gpui_kit::{
 
 use super::Workbench;
 use super::tool_window::ToolWindow;
+use crate::localization::tr;
 use crate::run_configurations::detection::{self, Candidate};
 use crate::run_configurations::{
     RunConfiguration, RunConfigurationId, RunConfigurationStore, RunConfigurations, dialog,
@@ -166,7 +167,11 @@ impl Workbench {
                     .ghost()
                     .small()
                     .icon(IconName::Plus)
-                    .label("実行の構成を追加…")
+                    .label(tr!(
+                        "実行の構成を追加…",
+                        "Add run configuration…",
+                        "실행 구성 추가…"
+                    ))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.edit_run_configurations(&EditRunConfigurations, window, cx);
                     })),
@@ -174,9 +179,17 @@ impl Workbench {
         };
         let running = self.run.read(cx).is_running(selected.id, cx);
         let run_tooltip = match (self.trusted, running) {
-            (false, _) => "制限モードでは実行できません",
-            (true, true) => "止めてから、もう一度実行",
-            (true, false) => "実行",
+            (false, _) => tr!(
+                "制限モードでは実行できません",
+                "Commands cannot be run in restricted mode",
+                "제한 모드에서는 실행할 수 없습니다"
+            ),
+            (true, true) => tr!(
+                "止めてから、もう一度実行",
+                "Stop and run again",
+                "중지하고 다시 실행"
+            ),
+            (true, false) => tr!("実行", "Run", "실행"),
         };
         controls
             .child(self.render_configuration_menu(&selected, cx))
@@ -205,7 +218,11 @@ impl Workbench {
                     .ghost()
                     .small()
                     .icon(IconName::Square)
-                    .tooltip_with_action("停止", &StopRunning, Some(super::CONTEXT))
+                    .tooltip_with_action(
+                        tr!("停止", "Stop", "중지"),
+                        &StopRunning,
+                        Some(super::CONTEXT),
+                    )
                     .disabled(!running)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.stop_running(&StopRunning, window, cx);
@@ -228,7 +245,7 @@ impl Workbench {
             .accessibility_label(name.clone())
             .child(div().max_w(px(200.)).truncate().child(name))
             .dropdown_caret(true)
-            .tooltip("実行の構成")
+            .tooltip(tr!("実行の構成", "Run configurations", "실행 구성"))
             .dropdown_menu(move |menu, window, cx| {
                 // 開いてから探し、見つかったら下に足す（上の項目の位置は変わらない）。
                 let (this, configurations) = (this.clone(), configurations.clone());
@@ -282,12 +299,14 @@ fn configuration_items(
     }
     let this = workbench.clone();
     menu.separator().item(
-        PopupMenuItem::new("構成を編集…").on_click(move |_, window, cx| {
-            this.update(cx, |this, cx| {
-                this.edit_run_configurations(&EditRunConfigurations, window, cx);
-            })
-            .ok();
-        }),
+        PopupMenuItem::new(tr!("構成を編集…", "Edit configurations…", "구성 편집…")).on_click(
+            move |_, window, cx| {
+                this.update(cx, |this, cx| {
+                    this.edit_run_configurations(&EditRunConfigurations, window, cx);
+                })
+                .ok();
+            },
+        ),
     )
 }
 
@@ -298,7 +317,11 @@ fn candidate_items(
     candidates: Vec<Candidate>,
 ) -> PopupMenu {
     let has_more = candidates.len() > MAX_FOUND;
-    let mut menu = menu.separator().label("構成に追加して実行");
+    let mut menu = menu.separator().label(tr!(
+        "構成に追加して実行",
+        "Add to configurations and run",
+        "구성에 추가하고 실행"
+    ));
     for candidate in candidates.into_iter().take(MAX_FOUND) {
         let this = workbench.clone();
         menu = menu.item(
@@ -309,7 +332,11 @@ fn candidate_items(
         );
     }
     if has_more {
-        menu = menu.label("ほかは「構成を編集…」の「追加」から選べます");
+        menu = menu.label(tr!(
+            "ほかは「構成を編集…」の「追加」から選べます",
+            "More under “Edit configurations…” > “Add”",
+            "나머지는 “구성 편집…”의 “추가”에서 선택할 수 있습니다"
+        ));
     }
     menu
 }

@@ -10,6 +10,8 @@ use markdown::mdast::Node;
 use markdown::{Constructs, ParseOptions};
 use percent_encoding::percent_decode_str;
 
+use crate::localization::tr;
+
 /// リンクや画像の行き先。
 #[derive(Debug, PartialEq, Eq)]
 pub enum Target {
@@ -90,15 +92,23 @@ pub enum ResolveError {
 impl std::fmt::Display for ResolveError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Io(error) if error.kind() == io::ErrorKind::NotFound => {
-                write!(f, "ファイルが見つかりません")
-            }
+            Self::Io(error) if error.kind() == io::ErrorKind::NotFound => f.write_str(tr!(
+                "ファイルが見つかりません",
+                "File not found",
+                "파일을 찾을 수 없습니다"
+            )),
             Self::Io(error) => write!(f, "{error}"),
-            Self::Outside => write!(
-                f,
-                "プロジェクト（単体で開いた文書では、そのディレクトリ）の外のファイルは開きません"
-            ),
-            Self::NotFile => write!(f, "ファイルではありません"),
+            Self::Outside => f.write_str(tr!(
+                "プロジェクト（単体で開いた文書では、そのディレクトリ）の外のファイルは開きません",
+                "Files outside the project (or, for a document opened on its own, outside its \
+                 directory) are not opened",
+                "프로젝트(단독으로 연 문서는 해당 디렉터리) 밖의 파일은 열지 않습니다"
+            )),
+            Self::NotFile => f.write_str(tr!(
+                "ファイルではありません",
+                "This is not a file",
+                "파일이 아닙니다"
+            )),
         }
     }
 }

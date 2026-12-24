@@ -9,6 +9,8 @@ use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use anyhow::{Result, anyhow};
 use rustix::process::{Pid, Signal, kill_process_group};
 
+use crate::localization::{tr, tr_format};
+
 /// プログラムと、それが起動したプロセスをまとめて止めるためのプロセスグループ。落とすと止める。
 ///
 /// 標準入力が閉じても終わらないプログラムや、プログラムだけを止めると残る子プロセスが
@@ -29,7 +31,13 @@ impl ProcessGroup {
             .stderr(Stdio::null())
             .process_group(0)
             .spawn()
-            .map_err(|error| anyhow!("子プロセスの見張りを起動できません: {error}"))?;
+            .map_err(|error| {
+                anyhow!(tr_format!(
+                    "子プロセスの見張りを起動できません: {error}",
+                    "Could not start the child process watchdog: {error}",
+                    "자식 프로세스 감시를 시작할 수 없습니다: {error}"
+                ))
+            })?;
         Ok(Self {
             watchdog,
             program: None,
@@ -61,19 +69,13 @@ impl ProcessGroup {
 
     /// 起動したプログラムが終わっていれば、その結果。
     pub fn try_wait(&mut self) -> Result<Option<ExitStatus>> {
-        let program = self
-            .program
-            .as_mut()
-            .ok_or_else(|| anyhow!("プログラムを起動していません"))?;
+        let program = self.program.as_mut().ok_or_else(not_started)?;
         Ok(program.try_wait()?)
     }
 
     /// 起動したプログラムが終わるのを待つ。
     pub fn wait(&mut self) -> Result<ExitStatus> {
-        let program = self
-            .program
-            .as_mut()
-            .ok_or_else(|| anyhow!("プログラムを起動していません"))?;
+        let program = self.program.as_mut().ok_or_else(not_started)?;
         Ok(program.wait()?)
     }
 
@@ -82,6 +84,14 @@ impl ProcessGroup {
         // 見張りはまだ回収していないので、この番号がほかのグループに使い回されることはない。
         kill_process_group(Pid::from_child(&self.watchdog), Signal::KILL).ok();
     }
+}
+
+fn not_started() -> anyhow::Error {
+    anyhow!(tr!(
+        "プログラムを起動していません",
+        "The program has not been started",
+        "프로그램을 시작하지 않았습니다"
+    ))
 }
 
 impl Drop for ProcessGroup {

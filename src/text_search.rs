@@ -7,7 +7,7 @@ mod replacement;
 #[cfg(test)]
 mod tests;
 
-use std::fmt::Write as _;
+use std::fmt;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -36,10 +36,12 @@ use crate::editor_tabs::EditorTabs;
 use crate::exclusions::Exclusions;
 use crate::git::{self, GrepCancel, GrepError, GrepLine, GrepQuery, GrepResult, PathFilter};
 use crate::grouped_rows::{self, ROW_HEIGHT, file_row};
+use crate::localization::{self, plural, tr, tr_format};
 use crate::notifications::Notice;
 
+use plan::Totals;
 pub use plan::{Replacement, Target};
-use replacement::{Preview, Replacer};
+use replacement::{InvalidTemplate, Preview, Replacer};
 
 /// 打つのが止まってから、探し始めるまでの時間。
 const SEARCH_DELAY: Duration = Duration::from_millis(250);
@@ -83,9 +85,17 @@ impl Toggle {
     /// ID・ボタンに出す記号・説明。
     fn describe(self) -> (&'static str, &'static str, &'static str) {
         match self {
-            Self::CaseSensitive => ("search-case", "Cc", "大文字と小文字を区別"),
-            Self::WholeWord => ("search-word", "W", "単語単位"),
-            Self::Regex => ("search-regex", ".*", "正規表現"),
+            Self::CaseSensitive => (
+                "search-case",
+                "Cc",
+                tr!("大文字と小文字を区別", "Match case", "대/소문자 구분"),
+            ),
+            Self::WholeWord => (
+                "search-word",
+                "W",
+                tr!("単語単位", "Whole words", "단어 단위"),
+            ),
+            Self::Regex => ("search-regex", ".*", tr!("正規表現", "Regex", "정규식")),
         }
     }
 
@@ -114,7 +124,44 @@ enum Outcome {
         rows: Vec<Row>,
         scope: Scope,
     },
-    Failed(SharedString),
+    Failed(Failure),
+}
+
+/// 検索できなかった理由。
+enum Failure {
+    /// 絞り込みの書き方が正しくない。
+    Filter(String),
+    Search(GrepError),
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Filter(reason) => f.write_str(&tr_format!(
+                "絞り込みの書き方が正しくありません: {reason}",
+                "Invalid filter: {reason}",
+                "필터 형식이 올바르지 않습니다: {reason}"
+            )),
+            Self::Search(GrepError::InvalidPattern(reason)) => {
+                let reason = explain(reason);
+                f.write_str(&tr_format!(
+                    "正規表現が正しくありません: {reason}",
+                    "Invalid regex: {reason}",
+                    "정규식이 올바르지 않습니다: {reason}"
+                ))
+            }
+            Self::Search(GrepError::Failed(error)) => f.write_str(&tr_format!(
+                "検索できません: {error}",
+                "Could not search: {error}",
+                "검색할 수 없습니다: {error}"
+            )),
+            Self::Search(GrepError::Cancelled) => f.write_str(tr!(
+                "検索を取りやめました",
+                "The search was cancelled",
+                "검색을 취소했습니다"
+            )),
+        }
+    }
 }
 
 /// 結果が、どこを探したものか。
@@ -158,7 +205,7 @@ pub struct TextSearch {
     replacement_input: Entity<InputState>,
     /// 出している結果の置き換え方。使えなければ、その理由。置換の欄を出していないか、結果が
     /// なければ `None`。
-    replacer: Option<Result<Arc<Replacer>, SharedString>>,
+    replacer: Option<Result<Arc<Replacer>, InvalidTemplate>>,
     _input_events: [Subscription; 3],
 }
 
@@ -171,11 +218,41 @@ impl TextSearch {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("ファイルの中身を検索"));
-        let filter_input = cx
-            .new(|cx| InputState::new(window, cx).placeholder("対象を絞り込む（*.rs, src/ など）"));
-        let replacement_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("置換後の文（空なら削除）"));
+        let new_input =
+            |placeholder: fn() -> &'static str, window: &mut Window, cx: &mut Context<Self>| {
+                cx.new(|cx| {
+                    let mut input = InputState::new(window, cx);
+                    localization::set_placeholder(&mut input, placeholder, window, cx);
+                    input
+                })
+            };
+        let input = new_input(
+            || tr!("ファイルの中身を検索", "Search in files", "파일 내용 검색"),
+            window,
+            cx,
+        );
+        let filter_input = new_input(
+            || {
+                tr!(
+                    "対象を絞り込む（*.rs, src/ など）",
+                    "Filter files (e.g. *.rs, src/)",
+                    "파일 필터(예: *.rs, src/)"
+                )
+            },
+            window,
+            cx,
+        );
+        let replacement_input = new_input(
+            || {
+                tr!(
+                    "置換後の文（空なら削除）",
+                    "Replace with (empty to delete)",
+                    "바꿀 내용(비우면 삭제)"
+                )
+            },
+            window,
+            cx,
+        );
         let input_events = [&input, &filter_input, &replacement_input]
             .map(|input| cx.subscribe_in(input, window, Self::input_event));
         Self {
@@ -222,11 +299,9 @@ impl TextSearch {
 
     fn update_replacer(&mut self, cx: &mut Context<Self>) {
         self.replacer = match &self.outcome {
-            Some(Outcome::Found { query, .. }) if self.replacing => Some(
-                Replacer::new(query, &self.replacement_input.read(cx).value())
-                    .map(Arc::new)
-                    .map_err(SharedString::from),
-            ),
+            Some(Outcome::Found { query, .. }) if self.replacing => {
+                Some(Replacer::new(query, &self.replacement_input.read(cx).value()).map(Arc::new))
+            }
             _ => None,
         };
     }
@@ -332,8 +407,7 @@ impl TextSearch {
                     let paths = match PathFilter::parse(&this.filter) {
                         Ok(paths) => paths,
                         Err(reason) => {
-                            let error = format!("絞り込みの書き方が正しくありません: {reason}");
-                            this.finish(Outcome::Failed(error.into()), true, cx);
+                            this.finish(Outcome::Failed(Failure::Filter(reason)), true, cx);
                             return None;
                         }
                     };
@@ -427,11 +501,19 @@ impl TextSearch {
         };
         if is_partial {
             cx.emit(
-                Notice::warning(format!(
+                Notice::warning(tr_format!(
                     "結果が上限（{MAX_LINES} 行）を超えていて、見つけていない所が残ります。\
-                     対象を絞り込んでから置き換えてください。"
+                     対象を絞り込んでから置き換えてください。",
+                    "The results exceed the limit of {MAX_LINES} lines, so some matches would be \
+                     missed. Narrow the search before replacing.",
+                    "결과가 상한({MAX_LINES}줄)을 넘어 찾지 못한 곳이 남습니다. \
+                     대상을 좁힌 뒤 바꾸세요."
                 ))
-                .title("まとめて置き換えられません"),
+                .title(tr!(
+                    "まとめて置き換えられません",
+                    "Could not replace all at once",
+                    "한꺼번에 바꿀 수 없습니다"
+                )),
             );
             return;
         }
@@ -441,37 +523,31 @@ impl TextSearch {
         }
         let totals = replacement.totals();
         if totals.places == 0 {
-            cx.emit(Notice::info("置き換えられる所がありません。"));
+            cx.emit(Notice::info(tr!(
+                "置き換えられる所がありません。",
+                "There is nothing that can be replaced.",
+                "바꿀 수 있는 곳이 없습니다."
+            )));
             return;
         }
-        let new = self.replacement_input.read(cx).value();
-        let action = if new.is_empty() {
-            "削除します".to_owned()
-        } else {
-            format!("「{}」に置き換えます", shorten(&new, MAX_SHOWN_REPLACEMENT))
-        };
-        let mut description = format!(
-            "{} か所（{} ファイル）を{action}。",
-            totals.places, totals.files
+        let new = shorten(
+            &self.replacement_input.read(cx).value(),
+            MAX_SHOWN_REPLACEMENT,
         );
-        if totals.refused > 0 {
-            let _ = write!(
-                description,
-                "ほかの {} か所は、置き換えられないので残します。",
-                totals.refused
-            );
-        }
-        let description = SharedString::from(description);
         let this = cx.entity().downgrade();
         window.open_alert_dialog(cx, move |alert, _, _| {
             let (this, replacement) = (this.clone(), replacement.clone());
             alert
-                .title("すべて置き換えますか？")
-                .description(description.clone())
+                .title(tr!(
+                    "すべて置き換えますか？",
+                    "Replace all?",
+                    "모두 바꾸시겠습니까?"
+                ))
+                .description(describe_replacement(&totals, &new))
                 .confirm()
-                .ok_text("すべて置換")
+                .ok_text(tr!("すべて置換", "Replace all", "모두 바꾸기"))
                 .ok_variant(ButtonVariant::Danger)
-                .cancel_text("キャンセル")
+                .cancel_text(tr!("キャンセル", "Cancel", "취소"))
                 .on_ok(move |_, _, cx| {
                     this.update(cx, |_, cx| cx.emit(replacement.clone())).ok();
                     true
@@ -482,7 +558,7 @@ impl TextSearch {
     /// 見つかった数か、探している途中であること。
     fn status(&self) -> Option<SharedString> {
         if self.running.is_some() {
-            return Some("検索しています…".into());
+            return Some(searching().into());
         }
         let Some(Outcome::Found { result, scope, .. }) = &self.outcome else {
             return None;
@@ -492,28 +568,49 @@ impl TextSearch {
             return None;
         }
         let lines: usize = result.files.iter().map(|file| file.lines.len()).sum();
-        let mut status = if result.truncated {
-            format!("上限の {lines} 行まで（{files} ファイル）")
+        let lines_noun = plural(lines, "line", "lines");
+        let files_noun = plural(files, "file", "files");
+        let found = if result.truncated {
+            tr_format!(
+                "上限の {lines} 行まで（{files} ファイル）",
+                "First {lines} {lines_noun} in {files} {files_noun} (limit reached)",
+                "상한인 {lines}줄까지(파일 {files}개)"
+            )
         } else {
-            format!("{lines} 行（{files} ファイル）")
+            tr_format!(
+                "{lines} 行（{files} ファイル）",
+                "{lines} {lines_noun} in {files} {files_noun}",
+                "{lines}줄(파일 {files}개)"
+            )
         };
-        if let Some(filter) = &scope.filter {
-            status.push_str("、絞り込み: ");
-            status.push_str(filter);
-        }
+        let status = match &scope.filter {
+            Some(filter) => tr_format!(
+                "{found}、絞り込み: {filter}",
+                "{found}, filter: {filter}",
+                "{found}, 필터: {filter}"
+            ),
+            None => found,
+        };
         Some(status.into())
     }
 
     /// 一覧の代わりに出す文。
     fn message(&self) -> Option<SharedString> {
         match &self.outcome {
-            Some(Outcome::Failed(error)) => Some(error.clone()),
+            Some(Outcome::Failed(failure)) => Some(failure.to_string().into()),
             Some(Outcome::Found { rows, scope, .. }) if rows.is_empty() => {
                 Some(scope.not_found().into())
             }
             Some(Outcome::Found { .. }) => None,
-            None if self.running.is_some() => Some("検索しています…".into()),
-            None => Some("プロジェクトのファイルの中から探す文を入れてください".into()),
+            None if self.running.is_some() => Some(searching().into()),
+            None => Some(
+                tr!(
+                    "プロジェクトのファイルの中から探す文を入れてください",
+                    "Enter text to find in the project’s files",
+                    "프로젝트 파일에서 찾을 텍스트를 입력하세요"
+                )
+                .into(),
+            ),
         }
     }
 
@@ -524,16 +621,20 @@ impl TextSearch {
             .w(px(260.))
             .min_w_0()
             .tooltip(|window, cx| {
-                Tooltip::new(
+                Tooltip::new(tr!(
                     "カンマで区切り、! で除く。例: *.rs, !*.test.ts, src/, src/**/*.ts\n\
                      名前の中の * や , などは、前に \\ を付ける",
-                )
+                    "Separate with commas; ! excludes. Example: *.rs, !*.test.ts, src/, src/**/*.ts\n\
+                     Put \\ before characters such as * and , that are part of a name",
+                    "쉼표로 구분하고 !로 제외합니다. 예: *.rs, !*.test.ts, src/, src/**/*.ts\n\
+                     이름에 포함된 *나 , 등의 앞에는 \\를 붙입니다"
+                ))
                 .build(window, cx)
             })
             .child(
                 Input::new(&self.filter_input)
                     .small()
-                    .aria_label("検索の対象の絞り込み")
+                    .aria_label(tr!("検索の対象の絞り込み", "Filter files to search", "검색 대상 필터"))
                     .prefix(
                         Icon::new(IconName::ListFilter)
                             .small()
@@ -579,8 +680,12 @@ impl TextSearch {
                     .ghost()
                     .small()
                     .icon(IconName::Replace)
-                    .accessibility_label("置換")
-                    .tooltip("置換の欄を表示")
+                    .accessibility_label(tr!("置換", "Replace", "바꾸기"))
+                    .tooltip(tr!(
+                        "置換の欄を表示",
+                        "Show the replace field",
+                        "바꾸기 입력란 표시"
+                    ))
                     .selected(self.replacing)
                     .toggled(self.replacing)
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -607,7 +712,7 @@ impl TextSearch {
     fn render_replacement(&self, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let error = match &self.replacer {
-            Some(Err(error)) => Some(error.clone()),
+            Some(Err(error)) => Some(SharedString::from(error.to_string())),
             _ => None,
         };
         h_flex()
@@ -624,7 +729,7 @@ impl TextSearch {
                     .child(
                         Input::new(&self.replacement_input)
                             .small()
-                            .aria_label("置換後の文")
+                            .aria_label(tr!("置換後の文", "Replace with", "바꿀 내용"))
                             .prefix(
                                 Icon::new(IconName::Replace)
                                     .small()
@@ -636,7 +741,7 @@ impl TextSearch {
             .child(
                 Button::new("replace-all")
                     .small()
-                    .label("すべて置換…")
+                    .label(tr!("すべて置換…", "Replace all…", "모두 바꾸기…"))
                     .disabled(self.replacement(Target::All).is_none())
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.replace(Target::All, window, cx);
@@ -678,7 +783,7 @@ impl TextSearch {
                     Button::new(ElementId::Name(format!("replace:{ix}").into()))
                         .ghost()
                         .xsmall()
-                        .label("置換")
+                        .label(tr!("置換", "Replace", "바꾸기"))
                         .accessibility_label(description)
                         .tooltip(description)
                         .disabled(self.replacement(target).is_none())
@@ -701,13 +806,23 @@ impl TextSearch {
                     let found = &result.files[file];
                     let row = file_row(row_id(ix), &self.root, &found.path, found.lines.len(), cx);
                     let target = Target::File(file);
-                    self.with_replace_button(ix, row, target, "このファイルの一致を置換", cx)
+                    let description = tr!(
+                        "このファイルの一致を置換",
+                        "Replace the matches in this file",
+                        "이 파일의 일치 항목 바꾸기"
+                    );
+                    self.with_replace_button(ix, row, target, description, cx)
                 }
                 Row::Line { file, line } => {
                     let found = &result.files[file];
                     let row = self.render_line(ix, &found.path, &found.lines[line], cx);
                     let target = Target::Line { file, line };
-                    self.with_replace_button(ix, row, target, "この行の一致を置換", cx)
+                    let description = tr!(
+                        "この行の一致を置換",
+                        "Replace the matches on this line",
+                        "이 줄의 일치 항목 바꾸기"
+                    );
+                    self.with_replace_button(ix, row, target, description, cx)
                 }
             })
             .collect()
@@ -728,39 +843,30 @@ impl TextSearch {
             ..HighlightStyle::default()
         };
         let number = line.line;
-        let mut label = format!("{} 行、{}", number + 1, line.text);
+        let (shown_number, line_text) = (number + 1, &line.text);
+        let mut label = tr_format!(
+            "{shown_number} 行、{line_text}",
+            "Line {shown_number}, {line_text}",
+            "{shown_number}줄, {line_text}"
+        );
         let mut refused = None;
         let text = if let Some(Ok(replacer)) = &self.replacer {
             let preview = Preview::new(line, &replacer.changes(line));
             if preview.after != line.text {
-                let _ = write!(label, " → {}", preview.after);
+                label.push_str(" → ");
+                label.push_str(&preview.after);
             }
             if let Some(reason) = preview.refused {
-                refused = Some(format!("置き換えません: {reason}"));
-                let _ = write!(label, "、置き換えません: {reason}");
+                let text = tr_format!(
+                    "置き換えません: {reason}",
+                    "Not replaced: {reason}",
+                    "바꾸지 않음: {reason}"
+                );
+                label.push_str(tr!("、", ", ", ", "));
+                label.push_str(&text);
+                refused = Some(text);
             }
-            let removed = HighlightStyle {
-                background_color: Some(theme.danger.opacity(0.2)),
-                strikethrough: Some(StrikethroughStyle {
-                    thickness: px(1.),
-                    color: None,
-                }),
-                ..HighlightStyle::default()
-            };
-            let added = HighlightStyle {
-                background_color: Some(theme.success.opacity(0.25)),
-                ..mark
-            };
-            let mut styles: Vec<_> = [
-                (preview.removed, removed),
-                (preview.added, added),
-                (preview.kept, mark),
-            ]
-            .into_iter()
-            .flat_map(|(ranges, style)| ranges.into_iter().map(move |range| (range, style)))
-            .collect();
-            styles.sort_by_key(|(range, _)| range.start);
-            StyledText::new(preview.text).with_highlights(styles)
+            styled_preview(preview, mark, cx)
         } else {
             StyledText::new(line.text.clone())
                 .with_highlights(line.matches.iter().map(|range| (range.clone(), mark)))
@@ -789,7 +895,7 @@ impl TextSearch {
                             .justify_end()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child((number + 1).to_string()),
+                            .child(shown_number.to_string()),
                     )
                     .child(
                         div()
@@ -817,6 +923,33 @@ impl TextSearch {
     }
 }
 
+/// 置換後の形を並べた行。置き換えない一致は `mark` で示す。
+fn styled_preview(preview: Preview, mark: HighlightStyle, cx: &App) -> StyledText {
+    let theme = cx.theme();
+    let removed = HighlightStyle {
+        background_color: Some(theme.danger.opacity(0.2)),
+        strikethrough: Some(StrikethroughStyle {
+            thickness: px(1.),
+            color: None,
+        }),
+        ..HighlightStyle::default()
+    };
+    let added = HighlightStyle {
+        background_color: Some(theme.success.opacity(0.25)),
+        ..mark
+    };
+    let mut styles: Vec<_> = [
+        (preview.removed, removed),
+        (preview.added, added),
+        (preview.kept, mark),
+    ]
+    .into_iter()
+    .flat_map(|(ranges, style)| ranges.into_iter().map(move |range| (range, style)))
+    .collect();
+    styles.sort_by_key(|(range, _)| range.start);
+    StyledText::new(preview.text).with_highlights(styles)
+}
+
 /// 一覧の代わりに出す文。
 pub fn message(text: impl Into<SharedString>, cx: &App) -> AnyElement {
     grouped_rows::message("text-search-message", text, cx)
@@ -826,32 +959,71 @@ impl Scope {
     /// 何も見つからなかったときの文。
     fn not_found(&self) -> String {
         match (&self.excluded, &self.filter) {
-            (Some(dir), _) => format!(
+            (Some(dir), _) => tr_format!(
                 "見つかりません。「{dir}」は除外しているディレクトリなので、中を探していません\
-                 （ツリーの右クリックの「除外を解除」で探せます）"
+                 （ツリーの右クリックの「除外を解除」で探せます）",
+                "No matches. “{dir}” is an excluded directory, so it was not searched (to search \
+                 it, right-click it in the tree and choose “Cancel exclusion”)",
+                "찾을 수 없습니다. “{dir}”은(는) 제외한 디렉터리라서 검색하지 않았습니다\
+                 (트리에서 마우스 오른쪽 버튼으로 클릭하고 “제외 취소”를 선택하면 검색할 수 있습니다)"
             ),
-            (None, Some(filter)) => format!("見つかりません（絞り込み: {filter}）"),
-            (None, None) => "見つかりません".to_owned(),
+            (None, Some(filter)) => tr_format!(
+                "見つかりません（絞り込み: {filter}）",
+                "No matches (filter: {filter})",
+                "찾을 수 없습니다(필터: {filter})"
+            ),
+            (None, None) => tr!("見つかりません", "No matches", "찾을 수 없습니다").to_owned(),
         }
     }
 }
 
 fn outcome(result: Result<GrepResult, GrepError>, query: GrepQuery, scope: Scope) -> Outcome {
-    Outcome::Failed(match result {
-        Ok(result) => {
-            return Outcome::Found {
-                rows: rows(&result),
-                result: Arc::new(result),
-                query,
-                scope,
-            };
-        }
-        Err(GrepError::InvalidPattern(reason)) => {
-            format!("正規表現が正しくありません: {}", explain(&reason)).into()
-        }
-        Err(GrepError::Failed(error)) => format!("検索できません: {error}").into(),
-        Err(GrepError::Cancelled) => "検索を取りやめました".into(),
-    })
+    match result {
+        Ok(result) => Outcome::Found {
+            rows: rows(&result),
+            result: Arc::new(result),
+            query,
+            scope,
+        },
+        Err(error) => Outcome::Failed(Failure::Search(error)),
+    }
+}
+
+fn searching() -> &'static str {
+    tr!("検索しています…", "Searching…", "검색 중…")
+}
+
+/// すべてを `new`（空なら削除）に置き換える前に確かめる文。
+fn describe_replacement(totals: &Totals, new: &str) -> String {
+    let Totals {
+        places,
+        files,
+        refused,
+    } = totals;
+    let matches = plural(*places, "match", "matches");
+    let files_noun = plural(*files, "file", "files");
+    let mut text = if new.is_empty() {
+        tr_format!(
+            "{places} か所（{files} ファイル）を削除します。",
+            "{places} {matches} in {files} {files_noun} will be deleted.",
+            "파일 {files}개에서 {places}곳을 삭제합니다."
+        )
+    } else {
+        tr_format!(
+            "{places} か所（{files} ファイル）を「{new}」に置き換えます。",
+            "{places} {matches} in {files} {files_noun} will be replaced with “{new}”.",
+            "파일 {files}개에서 {places}곳을 “{new}”(으)로 바꿉니다."
+        )
+    };
+    if *refused > 0 {
+        let matches = plural(*refused, "match", "matches");
+        text.push_str(&tr_format!(
+            "ほかの {refused} か所は、置き換えられないので残します。",
+            " {refused} other {matches} cannot be replaced and will be left as is.",
+            " 다른 {refused}곳은 바꿀 수 없어 그대로 둡니다."
+        ));
+    }
+    text
 }
 
 /// 絞り込みの規則を、知らせの中に出す長さにする。
@@ -893,15 +1065,39 @@ fn escape(text: &str) -> String {
     escaped
 }
 
-/// 正規表現の間違いの理由のうち、よくあるものを日本語にする。ほかは、そのまま出す。
+/// 正規表現の間違いの理由のうち、よくあるものを画面の言語にする。ほかは、そのまま出す。
 fn explain(reason: &str) -> &str {
     match reason {
-        "missing closing parenthesis" => "( に対応する ) がありません",
-        "unmatched closing parenthesis" => ") に対応する ( がありません",
-        "missing terminating ] for character class" => "[ に対応する ] がありません",
-        "quantifier does not follow a repeatable item" => "* や + の前に、繰り返すものがありません",
-        "range out of order in character class" => "[ ] の中の範囲の順が逆です",
-        "\\ at end of pattern" => "末尾の \\ の後に文字がありません",
+        "missing closing parenthesis" => tr!(
+            "( に対応する ) がありません",
+            "( has no matching )",
+            "(에 대응하는 )가 없습니다"
+        ),
+        "unmatched closing parenthesis" => tr!(
+            ") に対応する ( がありません",
+            ") has no matching (",
+            ")에 대응하는 (가 없습니다"
+        ),
+        "missing terminating ] for character class" => tr!(
+            "[ に対応する ] がありません",
+            "[ has no matching ]",
+            "[에 대응하는 ]가 없습니다"
+        ),
+        "quantifier does not follow a repeatable item" => tr!(
+            "* や + の前に、繰り返すものがありません",
+            "there is nothing to repeat before * or +",
+            "*나 + 앞에 반복할 항목이 없습니다"
+        ),
+        "range out of order in character class" => tr!(
+            "[ ] の中の範囲の順が逆です",
+            "a range inside [ ] is out of order",
+            "[ ] 안의 범위 순서가 거꾸로입니다"
+        ),
+        "\\ at end of pattern" => tr!(
+            "末尾の \\ の後に文字がありません",
+            "there is nothing after the \\ at the end",
+            "끝의 \\ 뒤에 문자가 없습니다"
+        ),
         _ => reason,
     }
 }
@@ -924,7 +1120,7 @@ impl Render for TextSearch {
             div()
                 .id("text-search-list")
                 .role(Role::List)
-                .aria_label("検索の結果")
+                .aria_label(tr!("検索の結果", "Search results", "검색 결과"))
                 .size_full()
                 .child(
                     uniform_list(

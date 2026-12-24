@@ -11,6 +11,7 @@ use gpui_kit::{App, AppContext as _, Context, ImageCacheError, RenderImage, Shar
 use super::MarkdownPreview;
 use super::links::{self, Target};
 use crate::image_file::{self, LoadedImage, Stamp};
+use crate::localization::tr;
 
 /// 1 つのプレビューが持つ画像の、展開した大きさの合計の上限。超えた分は代わりの文字を出す。
 /// 部品は、見えていない画像も大きさを測るために求めるので、枚数の多い文書でメモリを使い切らない
@@ -130,7 +131,12 @@ impl MarkdownPreview {
             Shown::Pending => None,
             Shown::Image(loaded) => Some(Ok(loaded.image.clone())),
             Shown::Refused => Some(Err(ImageCacheError::Asset(
-                "プレビューに出せない画像".into(),
+                tr!(
+                    "プレビューに出せない画像",
+                    "This image cannot be shown in the preview",
+                    "미리 보기에 표시할 수 없는 이미지"
+                )
+                .into(),
             ))),
         }
     }

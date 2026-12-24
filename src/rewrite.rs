@@ -8,6 +8,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use crate::document::{self, LoadError, SaveOverError, fingerprint};
+use crate::localization::tr;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rewrite {
@@ -33,7 +34,11 @@ pub struct InvalidRanges;
 
 impl std::fmt::Display for InvalidRanges {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("書き換える範囲が重なっているか、ファイルの中身に合いません")
+        f.write_str(tr!(
+            "書き換える範囲が重なっているか、ファイルの中身に合いません",
+            "The ranges to edit overlap or do not match the file’s contents",
+            "수정할 범위가 겹치거나 파일 내용과 맞지 않습니다"
+        ))
     }
 }
 
@@ -109,7 +114,13 @@ impl Rewrite {
 
     /// ディスクのファイルを書き換える。
     pub fn run(&self) -> io::Result<()> {
-        let changed = || io::Error::other("ファイルの中身が変わっているため、書き換えませんでした");
+        let changed = || {
+            io::Error::other(tr!(
+                "ファイルの中身が変わっているため、書き換えませんでした",
+                "The file was not edited because its contents have changed",
+                "파일 내용이 변경되어 수정하지 않았습니다"
+            ))
+        };
         let text = document::load(&self.path).map_err(into_io)?;
         if fingerprint(&text) != self.before {
             return Err(changed());

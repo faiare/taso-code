@@ -36,10 +36,11 @@ use crate::file_ops::{FileOperation, describe_paths};
 use crate::file_watcher::FileChanges;
 use crate::git::{Comparison, HistoryTarget, PathStatus};
 use crate::git_state::GitState;
+use crate::localization::{plural, tr, tr_format};
 use crate::notifications::Notice;
 use file_icon::{directory_icon, file_icon};
 use listing::read_listing;
-pub use menu::REVEAL_LABEL;
+pub use menu::reveal_label;
 use rows::{DirState, Row, RowKind, VisibleRows};
 use status_color::{excluded_color, status_color};
 use undo::UndoHistory;
@@ -497,8 +498,10 @@ impl FileTree {
             })
             .collect();
         if files.len() > MAX_OPEN {
-            cx.emit(Notice::warning(format!(
-                "一度に開けるのは {MAX_OPEN} 個までです"
+            cx.emit(Notice::warning(tr_format!(
+                "一度に開けるのは {MAX_OPEN} 個までです",
+                "You can open up to {MAX_OPEN} files at once",
+                "한 번에 최대 {MAX_OPEN}개까지 열 수 있습니다"
             )));
             return;
         }
@@ -602,7 +605,10 @@ impl FileTree {
                             .child(label.clone()),
                     )
                     .children((exclusion == Some(Exclusion::Directory)).then(|| {
-                        div().flex_none().text_xs().child("除外")
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .child(tr!("除外", "Excluded", "제외됨"))
                     }))
                     .children(badge),
             )
@@ -639,15 +645,12 @@ fn accessible_label(
     exclusion: Option<Exclusion>,
     status: Option<PathStatus>,
 ) -> SharedString {
-    let mut text = label.to_string();
+    let mut parts = vec![label.to_string()];
     if exclusion.is_some() {
-        text.push_str("、除外");
+        parts.push(tr!("除外", "Excluded", "제외됨").to_owned());
     }
-    if let Some(status) = status {
-        text.push('、');
-        text.push_str(&status.description());
-    }
-    text.into()
+    parts.extend(status.map(PathStatus::description));
+    parts.join(tr!("、", ", ", ", ")).into()
 }
 
 /// 行の ID・開閉の状態（ディレクトリだけが持つ）・アイコン・表示する文。
@@ -668,17 +671,30 @@ fn describe(row: &Row) -> (SharedString, Option<bool>, Option<AssetIcon>, Shared
             Some(file_icon(name)),
             name.clone(),
         ),
-        RowKind::Omitted { dir, count } => (
-            format!("{}#omitted", dir.to_string_lossy()).into(),
-            None,
-            None,
-            format!("ほか {count} 件は表示していません").into(),
-        ),
+        RowKind::Omitted { dir, count } => {
+            let items = plural(*count, "item", "items");
+            (
+                format!("{}#omitted", dir.to_string_lossy()).into(),
+                None,
+                None,
+                tr_format!(
+                    "ほか {count} 件は表示していません",
+                    "{count} more {items} not shown",
+                    "외 {count}개는 표시하지 않습니다"
+                )
+                .into(),
+            )
+        }
         RowKind::Unreadable { dir, message } => (
             format!("{}#unreadable", dir.to_string_lossy()).into(),
             None,
             None,
-            format!("読み込めません: {message}").into(),
+            tr_format!(
+                "読み込めません: {message}",
+                "Could not load: {message}",
+                "불러올 수 없습니다: {message}"
+            )
+            .into(),
         ),
     }
 }

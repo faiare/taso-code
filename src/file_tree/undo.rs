@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use crate::file_ops::FileOperation;
+use crate::file_ops::{FileOperation, OperationLabel};
 
 /// さかのぼれる操作の数。
 const LIMIT: usize = 100;
@@ -13,15 +13,18 @@ const LIMIT: usize = 100;
 /// 取り消し（やり直し）のために行うこと。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Step {
-    /// 元の操作の説明。「〜を取り消しました」と続ける。
-    label: String,
+    /// 元の操作の説明。
+    label: OperationLabel,
     /// 行う順の操作。
     operations: Vec<FileOperation>,
 }
 
 impl Step {
     /// `done`（済んだ操作と、その結果のパス）を元に戻すもの。戻せるものがなければ `None`。
-    pub fn reversing(label: String, done: &[(FileOperation, Option<PathBuf>)]) -> Option<Self> {
+    pub fn reversing(
+        label: OperationLabel,
+        done: &[(FileOperation, Option<PathBuf>)],
+    ) -> Option<Self> {
         // 後の操作は前の操作の結果に依ることがあるので、逆の順に戻す。
         let operations: Vec<FileOperation> = done
             .iter()
@@ -31,7 +34,7 @@ impl Step {
         (!operations.is_empty()).then_some(Self { label, operations })
     }
 
-    pub fn label(&self) -> &str {
+    pub fn label(&self) -> &OperationLabel {
         &self.label
     }
 
@@ -103,11 +106,11 @@ mod tests {
     /// 名前の変更 1 つを戻す記録。
     fn step(label: &str) -> Step {
         let done = [(rename("/p/a", "/p/b"), Some(PathBuf::from("/p/b")))];
-        Step::reversing(label.to_owned(), &done).unwrap()
+        Step::reversing(label.to_owned().into(), &done).unwrap()
     }
 
     fn label(step: Option<Step>) -> Option<String> {
-        step.map(|step| step.label().to_owned())
+        step.map(|step| step.label().to_string())
     }
 
     #[test]
@@ -119,9 +122,9 @@ mod tests {
             (rename("/p/c", "/p/a"), Some(PathBuf::from("/p/a"))),
         ];
 
-        let step = Step::reversing("移動".to_owned(), &done).unwrap();
+        let step = Step::reversing("移動".to_owned().into(), &done).unwrap();
 
-        assert_eq!(step.label(), "移動");
+        assert_eq!(step.label().to_string(), "移動");
         assert_eq!(
             step.operations(),
             [rename("/p/a", "/p/c"), rename("/p/b", "/p/a")]
@@ -132,8 +135,11 @@ mod tests {
     fn nothing_to_reverse_makes_no_step() {
         let trash = FileOperation::Trash(PathBuf::from("/p/a"));
 
-        assert_eq!(Step::reversing("x".to_owned(), &[(trash, None)]), None);
-        assert_eq!(Step::reversing("x".to_owned(), &[]), None);
+        assert_eq!(
+            Step::reversing("x".to_owned().into(), &[(trash, None)]),
+            None
+        );
+        assert_eq!(Step::reversing("x".to_owned().into(), &[]), None);
     }
 
     #[test]
@@ -141,19 +147,19 @@ mod tests {
         let mut history = UndoHistory::default();
         history.record(Origin::User, Some(step("1")));
         history.record(Origin::User, Some(step("2")));
-        assert_eq!(history.next_undo().map(Step::label), Some("2"));
+        assert_eq!(label(history.next_undo().cloned()), Some("2".to_owned()));
         assert_eq!(history.take(Origin::User), None);
         assert_eq!(history.take(Origin::Redo), None);
 
         let undone = history.take(Origin::Undo);
         assert_eq!(label(undone.clone()), Some("2".to_owned()));
         history.record(Origin::Undo, undone);
-        assert_eq!(history.next_undo().map(Step::label), Some("1"));
+        assert_eq!(label(history.next_undo().cloned()), Some("1".to_owned()));
 
         let redone = history.take(Origin::Redo);
         assert_eq!(label(redone.clone()), Some("2".to_owned()));
         history.record(Origin::Redo, redone);
-        assert_eq!(history.next_undo().map(Step::label), Some("2"));
+        assert_eq!(label(history.next_undo().cloned()), Some("2".to_owned()));
         assert_eq!(history.take(Origin::Redo), None);
     }
 

@@ -4,11 +4,13 @@
 //! バックグラウンドで呼ぶ。
 
 use std::ffi::{OsStr, OsString};
+use std::fmt;
 use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
 
+use crate::localization::{plural, tr, tr_format};
 use crate::rewrite::Rewrite;
 
 /// 同じディレクトリに並べられる、同じ名前のコピーの数。
@@ -89,37 +91,163 @@ impl FileOperation {
         }
     }
 
-    /// まとめて行う `operations` の説明。「「a.rs」の作成」のような名詞にする。
-    pub fn label(operations: &[Self]) -> String {
-        let what = match operations {
-            [Self::CreateFile(_) | Self::CreateDirectory(_), ..] => "作成",
-            [Self::Rename { from, to }, ..] if from.parent() == to.parent() => "名前の変更",
-            [Self::Rename { .. }, ..] => "移動",
-            [Self::CopyInto { .. }, ..] => "コピー",
-            [Self::Trash(_), ..] => "ゴミ箱への移動",
-            [Self::Rewrite(_), ..] => "書き換え",
-            [] => "操作",
+    /// まとめて行う `operations` の説明。
+    pub fn label(operations: &[Self]) -> OperationLabel {
+        let kind = match operations {
+            [Self::CreateFile(_) | Self::CreateDirectory(_), ..] => OperationKind::Create,
+            [Self::Rename { from, to }, ..] if from.parent() == to.parent() => {
+                OperationKind::Rename
+            }
+            [Self::Rename { .. }, ..] => OperationKind::Move,
+            [Self::CopyInto { .. }, ..] => OperationKind::Copy,
+            [Self::Trash(_), ..] => OperationKind::Trash,
+            [Self::Rewrite(_), ..] => OperationKind::Rewrite,
+            [] => OperationKind::Other,
         };
         let subjects: Vec<&Path> = operations.iter().map(Self::subject).collect();
-        format!("{}の{what}", describe_paths(&subjects))
+        OperationLabel::Files(kind, Subject::of(&subjects))
     }
 
     /// 失敗したときの通知の見出し。
     pub fn failure_title(&self) -> String {
+        let name = display_name(self.subject());
         match self {
-            Self::CreateFile(path) | Self::CreateDirectory(path) => {
-                format!("{} を作れません", display_name(path))
-            }
-            Self::Rename { from, to } if from.parent() == to.parent() => {
-                format!("{} の名前を変えられません", display_name(from))
-            }
-            Self::Rename { from, .. } => format!("{} を移動できません", display_name(from)),
-            Self::CopyInto { from, .. } => format!("{} をコピーできません", display_name(from)),
-            Self::Trash(path) => format!("{} をゴミ箱に移せません", display_name(path)),
-            Self::Rewrite(rewrite) => {
-                format!("{} を書き換えられません", display_name(rewrite.path()))
-            }
+            Self::CreateFile(_) | Self::CreateDirectory(_) => tr_format!(
+                "{name} を作れません",
+                "Could not create {name}",
+                "{name}을(를) 만들 수 없습니다"
+            ),
+            Self::Rename { from, to } if from.parent() == to.parent() => tr_format!(
+                "{name} の名前を変えられません",
+                "Could not rename {name}",
+                "{name}의 이름을 변경할 수 없습니다"
+            ),
+            Self::Rename { .. } => tr_format!(
+                "{name} を移動できません",
+                "Could not move {name}",
+                "{name}을(를) 이동할 수 없습니다"
+            ),
+            Self::CopyInto { .. } => tr_format!(
+                "{name} をコピーできません",
+                "Could not copy {name}",
+                "{name}을(를) 복사할 수 없습니다"
+            ),
+            Self::Trash(_) => tr_format!(
+                "{name} をゴミ箱に移せません",
+                "Could not move {name} to the Trash",
+                "{name}을(를) 휴지통으로 이동할 수 없습니다"
+            ),
+            Self::Rewrite(_) => tr_format!(
+                "{name} を書き換えられません",
+                "Could not edit {name}",
+                "{name}을(를) 수정할 수 없습니다"
+            ),
         }
+    }
+}
+
+/// 操作の種類。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OperationKind {
+    Create,
+    Rename,
+    Move,
+    Copy,
+    Trash,
+    Rewrite,
+    Other,
+}
+
+/// 操作の対象。1 つなら名前で、ほかは数で呼ぶ。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Subject {
+    One(String),
+    Many(usize),
+}
+
+impl Subject {
+    fn of<P: AsRef<Path>>(paths: &[P]) -> Self {
+        match paths {
+            [path] => Self::One(display_name(path.as_ref())),
+            _ => Self::Many(paths.len()),
+        }
+    }
+}
+
+impl fmt::Display for Subject {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&match self {
+            Self::One(name) => tr_format!("「{name}」", "“{name}”", "“{name}”"),
+            Self::Many(count) => {
+                let items = plural(*count, "item", "items");
+                tr_format!("{count} 個の項目", "{count} {items}", "항목 {count}개")
+            }
+        })
+    }
+}
+
+/// 取り消しのために覚える、操作の説明。「「a.rs」の作成」のような名詞になる。覚えている間に
+/// 言語が変わるので、文にせずに持つ。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OperationLabel {
+    Files(OperationKind, Subject),
+    /// 全文検索での、この数の所の置換。
+    Replacement(usize),
+    /// ほかの操作の、作ったときの言語の説明。
+    Text(String),
+}
+
+impl From<String> for OperationLabel {
+    fn from(text: String) -> Self {
+        Self::Text(text)
+    }
+}
+
+impl fmt::Display for OperationLabel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (kind, subject) = match self {
+            Self::Files(kind, subject) => (kind, subject),
+            Self::Replacement(places) => {
+                let matches = plural(*places, "match", "matches");
+                return f.write_str(&tr_format!(
+                    "{places} か所の置換",
+                    "replacement of {places} {matches}",
+                    "{places}곳 바꾸기"
+                ));
+            }
+            Self::Text(text) => return f.write_str(text),
+        };
+        f.write_str(&match kind {
+            OperationKind::Create => tr_format!(
+                "{subject}の作成",
+                "creation of {subject}",
+                "{subject} 만들기"
+            ),
+            OperationKind::Rename => tr_format!(
+                "{subject}の名前の変更",
+                "rename of {subject}",
+                "{subject} 이름 변경"
+            ),
+            OperationKind::Move => {
+                tr_format!("{subject}の移動", "move of {subject}", "{subject} 이동")
+            }
+            OperationKind::Copy => {
+                tr_format!("{subject}のコピー", "copy of {subject}", "{subject} 복사")
+            }
+            OperationKind::Trash => tr_format!(
+                "{subject}のゴミ箱への移動",
+                "move of {subject} to the Trash",
+                "{subject} 휴지통으로 이동"
+            ),
+            OperationKind::Rewrite => {
+                tr_format!("{subject}の書き換え", "edit of {subject}", "{subject} 수정")
+            }
+            OperationKind::Other => tr_format!(
+                "{subject}の操作",
+                "operation on {subject}",
+                "{subject} 작업"
+            ),
+        })
     }
 }
 
@@ -209,10 +337,7 @@ pub fn display_name(path: &Path) -> String {
 
 /// 通知や確認の文に出す、`paths` の呼び方。
 pub fn describe_paths<P: AsRef<Path>>(paths: &[P]) -> String {
-    match paths {
-        [path] => format!("「{}」", display_name(path.as_ref())),
-        _ => format!("{} 個の項目", paths.len()),
-    }
+    Subject::of(paths).to_string()
 }
 
 /// `dir` の中に作る（または名前を変える）ときの、入力した名前を確かめる。使えれば、そのパスを返す。
@@ -227,13 +352,25 @@ pub fn check_name(
 ) -> Result<PathBuf, &'static str> {
     let name = name.trim();
     if name.is_empty() {
-        return Err("名前を入れてください");
+        return Err(tr!(
+            "名前を入れてください",
+            "Enter a name",
+            "이름을 입력하세요"
+        ));
     }
     if name.contains('\0') {
-        return Err("名前に使えない文字が含まれています");
+        return Err(tr!(
+            "名前に使えない文字が含まれています",
+            "The name contains a character that is not allowed",
+            "이름에 사용할 수 없는 문자가 있습니다"
+        ));
     }
     if !nested && name.contains('/') {
-        return Err("名前に「/」は使えません");
+        return Err(tr!(
+            "名前に「/」は使えません",
+            "The name cannot contain “/”",
+            "이름에 “/”를 사용할 수 없습니다"
+        ));
     }
     let relative = Path::new(name);
     // `.`・`..`・絶対パスで、ほかの場所を指させない。
@@ -244,11 +381,15 @@ pub fn check_name(
             .components()
             .all(|component| matches!(component, Component::Normal(_)))
     {
-        return Err("この名前は使えません");
+        return Err(tr!(
+            "この名前は使えません",
+            "This name cannot be used",
+            "이 이름은 사용할 수 없습니다"
+        ));
     }
     let path = dir.join(relative.components().collect::<PathBuf>());
     if exists(&path) && !current.is_some_and(|current| is_same_entry(current, &path)) {
-        return Err("同じ名前のファイルかディレクトリがすでにあります");
+        return Err(name_taken());
     }
     Ok(path)
 }
@@ -276,11 +417,20 @@ fn is_same_entry(a: &Path, b: &Path) -> bool {
             .is_some_and(|(a, b)| (a.dev(), a.ino()) == (b.dev(), b.ino()))
 }
 
-fn already_exists() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::AlreadyExists,
+fn name_taken() -> &'static str {
+    tr!(
         "同じ名前のファイルかディレクトリがすでにあります",
+        "A file or directory with the same name already exists",
+        "같은 이름의 파일이나 디렉터리가 이미 있습니다"
     )
+}
+
+fn already_exists() -> io::Error {
+    io::Error::new(io::ErrorKind::AlreadyExists, name_taken())
+}
+
+fn invalid_input(reason: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, reason)
 }
 
 fn create_parent(path: &Path) -> io::Result<()> {
@@ -297,9 +447,13 @@ fn rename(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 fn copy_into(from: &Path, into: &Path) -> io::Result<PathBuf> {
-    let name = from
-        .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "コピーできないパスです"))?;
+    let name = from.file_name().ok_or_else(|| {
+        invalid_input(tr!(
+            "コピーできないパスです",
+            "This path cannot be copied",
+            "복사할 수 없는 경로입니다"
+        ))
+    })?;
     refuse_inside_itself(from, into)?;
     let is_dir = fs::symlink_metadata(from)?.is_dir();
     let to = (0..MAX_COPIES)
@@ -322,10 +476,11 @@ fn refuse_inside_itself(from: &Path, to: &Path) -> io::Result<()> {
         .find_map(|ancestor| ancestor.canonicalize().ok())
         .is_some_and(|to| to.starts_with(&from));
     if inside {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
+        return Err(invalid_input(tr!(
             "ディレクトリを、それ自身の中には入れられません",
-        ));
+            "A directory cannot be placed inside itself",
+            "디렉터리를 자기 자신 안에 넣을 수 없습니다"
+        )));
     }
     Ok(())
 }
@@ -371,9 +526,14 @@ fn copy(from: &Path, to: &Path) -> io::Result<()> {
         fs::copy(from, to).map(drop)
     } else {
         // 名前付きパイプなどを開くと、相手を待って止まってしまう。
+        let name = display_name(from);
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            format!("{} は通常のファイルではありません", display_name(from)),
+            tr_format!(
+                "{name} は通常のファイルではありません",
+                "{name} is not a regular file",
+                "{name}은(는) 일반 파일이 아닙니다"
+            ),
         ))
     }
 }
@@ -391,8 +551,13 @@ fn copy_contents(from: &Path, to: &Path) -> io::Result<()> {
 fn trash(path: &Path) -> io::Result<Option<PathBuf>> {
     use objc2_foundation::{NSFileManager, NSURL};
 
-    let url = NSURL::from_file_path(path)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "正しくないパスです"))?;
+    let url = NSURL::from_file_path(path).ok_or_else(|| {
+        invalid_input(tr!(
+            "正しくないパスです",
+            "Invalid path",
+            "잘못된 경로입니다"
+        ))
+    })?;
     let mut trashed = None;
     NSFileManager::defaultManager()
         .trashItemAtURL_resultingItemURL_error(&url, Some(&mut trashed))
@@ -421,8 +586,12 @@ mod tests {
     use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
 
-    use super::{FileOperation, check_name, describe_paths, rebase, run_all, run_each};
+    use super::{
+        FileOperation, OperationLabel, check_name, describe_paths, rebase, run_all, run_each,
+    };
+    use crate::localization::{self, Language};
     use crate::rewrite::Rewrite;
+    use crate::settings::Settings;
 
     /// ```text
     /// root
@@ -786,7 +955,42 @@ mod tests {
                 "「a」のゴミ箱への移動",
             ),
         ] {
-            assert_eq!(FileOperation::label(&operations), expected);
+            assert_eq!(FileOperation::label(&operations).to_string(), expected);
+        }
+    }
+
+    /// 取り消しの項目は、操作した後に言語を変えても、いまの言語で出す。
+    #[gpui_kit::test]
+    fn a_label_follows_the_language(cx: &mut gpui_kit::TestAppContext) {
+        let one = FileOperation::label(&[FileOperation::Trash("/p/a".into())]);
+        let many = FileOperation::label(&[renaming("/p/a", "/q/a"), renaming("/p/b", "/q/b")]);
+        let replaced = OperationLabel::Replacement(1);
+        cx.update(|cx| {
+            Settings::init_with_file(None, cx);
+            localization::follow_settings(cx);
+        });
+        for (language, expected) in [
+            (
+                Some(Language::English),
+                [
+                    "move of “a” to the Trash",
+                    "move of 2 items",
+                    "replacement of 1 match",
+                ],
+            ),
+            (
+                Some(Language::Korean),
+                ["“a” 휴지통으로 이동", "항목 2개 이동", "1곳 바꾸기"],
+            ),
+            // ほかのテストのために、元に戻しておく。
+            (
+                None,
+                ["「a」のゴミ箱への移動", "2 個の項目の移動", "1 か所の置換"],
+            ),
+        ] {
+            cx.update(|cx| Settings::set_language(language, cx));
+            let shown = [&one, &many, &replaced].map(ToString::to_string);
+            assert_eq!(shown, expected);
         }
     }
 

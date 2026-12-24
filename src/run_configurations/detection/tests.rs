@@ -2,7 +2,7 @@ use std::fs;
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::Path;
 
-use super::{Candidate, MAX_CANDIDATES, MAX_FILE_BYTES, MAX_PER_SOURCE, detect, matching};
+use super::{Candidate, MAX_CANDIDATES, MAX_FILE_BYTES, MAX_PER_SOURCE, Source, detect, matching};
 use crate::exclusions::ExcludedDirs;
 
 fn project(files: &[(&str, &str)]) -> tempfile::TempDir {
@@ -61,7 +61,7 @@ fn package_scripts_use_the_nearest_package_manager() {
     );
     let web = &found(dir.path())[3];
     assert_eq!(
-        (&*web.name, &*web.directory, &*web.source),
+        (&*web.name, &*web.directory, &*web.source.label()),
         ("dev (web)", "web", "web/package.json")
     );
 }
@@ -237,7 +237,7 @@ fn commands_starting_with_the_text_come_first() {
             name: String::new(),
             command: command.to_owned(),
             directory: String::new(),
-            source: String::new(),
+            source: Source::ShellScripts,
         })
         .into();
     assert_eq!(matching(&candidates, "npm run "), [1, 2, 0]);

@@ -18,6 +18,7 @@ use gpui_kit::{
     TestSupportExt as _, Window, canvas, div,
 };
 
+use crate::localization::{tr, tr_format};
 use crate::notifications::Notice;
 use images::Images;
 use links::Target;
@@ -128,12 +129,23 @@ impl MarkdownPreview {
             Target::Relative { path, anchor } => {
                 self.open_relative(url, &path, anchor, window, cx);
             }
-            Target::Unsupported => cx.emit(Self::refusal(url, "この種類のリンクは開きません")),
+            Target::Unsupported => cx.emit(Self::refusal(
+                url,
+                tr!(
+                    "この種類のリンクは開きません",
+                    "Links of this kind are not opened",
+                    "이 종류의 링크는 열지 않습니다"
+                ),
+            )),
         }
     }
 
     fn refusal(url: &str, reason: impl Into<SharedString>) -> Notice {
-        Notice::warning(reason).title(format!("{url} を開けません"))
+        Notice::warning(reason).title(tr_format!(
+            "{url} を開けません",
+            "Could not open {url}",
+            "{url}을(를) 열 수 없습니다"
+        ))
     }
 
     fn open_relative(
@@ -182,7 +194,11 @@ impl MarkdownPreview {
                 else {
                     cx.emit(Self::refusal(
                         &format!("#{anchor}"),
-                        "見出しが見つかりません",
+                        tr!(
+                            "見出しが見つかりません",
+                            "Heading not found",
+                            "제목을 찾을 수 없습니다"
+                        ),
                     ));
                     return;
                 };
@@ -263,9 +279,11 @@ impl Render for MarkdownPreview {
             .child(scroll.absolute().size_0())
             .child(content)
             .children(self.too_large.then(|| {
-                let message = format!(
-                    "ファイルが大きいため、プレビューを表示できません（表示できるのは {} KB まで）",
-                    MAX_BYTES / 1024
+                let limit = MAX_BYTES / 1024;
+                let message = tr_format!(
+                    "ファイルが大きいため、プレビューを表示できません（表示できるのは {limit} KB まで）",
+                    "The file is too large to preview (the limit is {limit} KB)",
+                    "파일이 커서 미리 볼 수 없습니다(최대 {limit} KB)"
                 );
                 div()
                     .id("markdown-preview-problem")

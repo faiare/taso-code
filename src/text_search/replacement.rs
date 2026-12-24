@@ -1,9 +1,11 @@
 //! 見つかった一致を、何に置き換えるか。
 
+use std::fmt;
 use std::ops::Range;
 
-use super::captures::{Captures, Check};
+use super::captures::{Captures, Check, Unreadable};
 use crate::git::{GrepLine, GrepQuery, GrepSource};
+use crate::localization::{plural, tr, tr_format};
 
 /// 置換後の文の一部。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,8 +26,69 @@ pub enum Change {
     Refused(&'static str),
 }
 
-const NOT_KEPT: &str = "行が長すぎるか、UTF-8 ではありません";
-const DISAGREES: &str = "正規表現の一致を確かめられません";
+fn not_kept() -> &'static str {
+    tr!(
+        "行が長すぎるか、UTF-8 ではありません",
+        "the line is too long or is not UTF-8",
+        "줄이 너무 길거나 UTF-8이 아닙니다"
+    )
+}
+
+fn disagrees() -> &'static str {
+    tr!(
+        "正規表現の一致を確かめられません",
+        "the regex match could not be confirmed",
+        "정규식의 일치 항목을 확인할 수 없습니다"
+    )
+}
+
+/// 置換後の文を使えない理由。
+#[derive(Debug, PartialEq, Eq)]
+pub enum InvalidTemplate {
+    /// `$1` などを使っているが、一致した部分が分からない。
+    NoCaptures(Unreadable),
+    /// `$last` に当たる括弧がない。括弧は `groups` 個。
+    NoGroup { last: usize, groups: usize },
+}
+
+impl fmt::Display for InvalidTemplate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoCaptures(Unreadable::LookAround) => f.write_str(tr!(
+                "この正規表現には先読みか後読みがあるため、一致した部分（$1 など）を使えません",
+                "Groups such as $1 cannot be used, because the regex has a lookahead or lookbehind",
+                "정규식에 전방 탐색이나 후방 탐색이 있어 그룹($1 등)을 사용할 수 없습니다"
+            )),
+            Self::NoCaptures(Unreadable::Backreference) => f.write_str(tr!(
+                "この正規表現には後方参照があるため、一致した部分（$1 など）を使えません",
+                "Groups such as $1 cannot be used, because the regex has a backreference",
+                "정규식에 역참조가 있어 그룹($1 등)을 사용할 수 없습니다"
+            )),
+            Self::NoCaptures(Unreadable::RepeatedEmpty) => f.write_str(tr!(
+                "この正規表現には空の文にも一致するものを繰り返しているため、\
+                 一致した部分（$1 など）を使えません",
+                "Groups such as $1 cannot be used, because the regex repeats something that can \
+                 match empty text",
+                "정규식이 빈 텍스트와도 일치하는 항목을 반복하여 그룹($1 등)을 사용할 수 없습니다"
+            )),
+            Self::NoCaptures(Unreadable::Syntax) => f.write_str(tr!(
+                "この正規表現には検索と同じ読み方ができない書き方があるため、\
+                 一致した部分（$1 など）を使えません",
+                "Groups such as $1 cannot be used, because the regex has syntax that cannot be \
+                 read the same way as in the search",
+                "정규식에 검색과 똑같이 해석할 수 없는 구문이 있어 그룹($1 등)을 사용할 수 없습니다"
+            )),
+            Self::NoGroup { last, groups } => {
+                let noun = plural(*groups, "group", "groups");
+                f.write_str(&tr_format!(
+                    "${last} に当たる ( ) がありません（正規表現の ( ) は {groups} 個です）",
+                    "There is no group for ${last} (the regex has {groups} {noun})",
+                    "${last}에 해당하는 그룹이 없습니다(정규식의 그룹은 {groups}개입니다)"
+                ))
+            }
+        }
+    }
+}
 
 /// 検索の一致を置き換えるもの。
 pub struct Replacer {
@@ -45,7 +108,7 @@ struct Pattern {
 
 impl Replacer {
     /// `query` の一致を `template` に置き換える。使えなければ、利用者に見せる理由を返す。
-    pub fn new(query: &GrepQuery, template: &str) -> Result<Self, String> {
+    pub fn new(query: &GrepQuery, template: &str) -> Result<Self, InvalidTemplate> {
         if !query.regex {
             return Ok(Self {
                 parts: vec![Part::Text(template.to_owned())],
@@ -60,13 +123,12 @@ impl Replacer {
         let last = last.max().unwrap_or(0);
         let captures = Captures::new(query);
         if last > 0 {
-            let groups = captures.as_ref().map(Captures::groups).map_err(|reason| {
-                format!("この正規表現には{reason}ため、一致した部分（$1 など）を使えません")
-            })?;
+            let groups = captures
+                .as_ref()
+                .map(Captures::groups)
+                .map_err(|reason| InvalidTemplate::NoCaptures(*reason))?;
             if last > groups {
-                return Err(format!(
-                    "${last} に当たる ( ) がありません（正規表現の ( ) は {groups} 個です）"
-                ));
+                return Err(InvalidTemplate::NoGroup { last, groups });
             }
         }
         let has = |marks: &[&str]| marks.iter().any(|mark| query.text.contains(mark));
@@ -83,7 +145,7 @@ impl Replacer {
     /// `line` の一致のそれぞれをどうするか。`line.matches` と同じ順に並ぶ。
     pub fn changes(&self, line: &GrepLine) -> Vec<Change> {
         let Some(source) = &line.source else {
-            return vec![Change::Refused(NOT_KEPT); line.matches.len()];
+            return vec![Change::Refused(not_kept()); line.matches.len()];
         };
         (0..source.matches.len())
             .map(|ix| self.change(source, ix))
@@ -93,7 +155,7 @@ impl Replacer {
     fn change(&self, source: &GrepSource, ix: usize) -> Change {
         let range = &source.matches[ix];
         let Some(groups) = self.groups(source, ix) else {
-            return Change::Refused(DISAGREES);
+            return Change::Refused(disagrees());
         };
         // 改行の一部の `\r` は、置き換えず、置換後の文にも入れない。
         let content = source.text.strip_suffix('\r').unwrap_or(&source.text);

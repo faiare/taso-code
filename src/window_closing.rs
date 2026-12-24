@@ -4,6 +4,7 @@
 use gpui_kit::{App, Entity, Window};
 
 use crate::editor_tabs::EditorTabs;
+use crate::localization::{plural, tr, tr_format};
 use crate::unsaved_dialog;
 
 /// ウィンドウの閉じるボタンで、`editor` に未保存の変更があれば、保存してから閉じる。
@@ -47,9 +48,18 @@ fn close_if_saved(editor: &Entity<EditorTabs>, window: &mut Window, cx: &mut App
 /// 未保存の変更を保存するかを確かめ、選ばれたとおりに保存・破棄してからウィンドウを閉じる。
 fn confirm_close(editor: &Entity<EditorTabs>, unsaved: usize, window: &mut Window, cx: &mut App) {
     let editor = editor.downgrade();
+    let files = plural(unsaved, "file has", "files have");
     unsaved_dialog::confirm(
-        format!("{unsaved} 件のファイルに未保存の変更があります"),
-        "保存しないで閉じると、変更は失われます。",
+        tr_format!(
+            "{unsaved} 件のファイルに未保存の変更があります",
+            "{unsaved} {files} unsaved changes",
+            "파일 {unsaved}개에 저장하지 않은 변경 사항이 있습니다"
+        ),
+        tr!(
+            "保存しないで閉じると、変更は失われます。",
+            "Your changes will be lost if you close without saving.",
+            "저장하지 않고 닫으면 변경 사항이 사라집니다."
+        ),
         move |window, cx| {
             let Ok(save) = editor.update(cx, |editor, cx| editor.save_all(window, cx)) else {
                 return;
