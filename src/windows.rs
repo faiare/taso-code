@@ -17,7 +17,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, DisplayId, Entity, Global, Menu, MenuItem,
+    AnyWindowHandle, App, AppContext as _, Context, DisplayId, Entity, Global, Menu, MenuItem,
     PathPromptOptions, SharedString, Size, Task, TaskExt as _, TitlebarOptions, WeakEntity, Window,
     WindowId, WindowOptions, actions, px, size,
 };
@@ -36,7 +36,7 @@ use crate::editor_tabs::{
 };
 use crate::file_window::FileWindow;
 use crate::keymap::{self, Keymap};
-use crate::localization;
+use crate::localization::{self, plural, tr, tr_format};
 use crate::lsp::LanguageServers;
 use crate::notifications::Notice;
 use crate::recent_projects::RecentProjectsStore;
@@ -210,90 +210,226 @@ pub fn init(shell: Program, cx: &mut App) {
 }
 
 /// メニューバーの中身。
+#[expect(clippy::too_many_lines, reason = "項目を並べた表")]
 fn menus() -> [Menu; 8] {
     [
         Menu::new(APP_NAME).items([
-            MenuItem::action("設定…", OpenSettings),
-            MenuItem::separator(),
-            MenuItem::action(format!("{APP_NAME} を終了"), Quit),
-        ]),
-        Menu::new("ファイル").items([
-            MenuItem::action("開く…", OpenProject),
-            MenuItem::action("ファイルを開く…", OpenFiles),
-            MenuItem::separator(),
-            MenuItem::action("プロジェクトを閉じる", CloseProject),
-            MenuItem::action("ウィンドウを閉じる", CloseWindow),
-            MenuItem::separator(),
-            MenuItem::action("このプロジェクトの信頼を取り消す", RevokeTrust),
+            MenuItem::action(tr!("設定…", "Settings…", "설정…"), OpenSettings),
             MenuItem::separator(),
             MenuItem::action(
-                "このプロジェクトの索引を消して作り直す",
+                tr_format!("{APP_NAME} を終了", "Quit {APP_NAME}", "{APP_NAME} 종료"),
+                Quit,
+            ),
+        ]),
+        Menu::new(tr!("ファイル", "File", "파일")).items([
+            MenuItem::action(tr!("開く…", "Open…", "열기…"), OpenProject),
+            MenuItem::action(
+                tr!("ファイルを開く…", "Open files…", "파일 열기…"),
+                OpenFiles,
+            ),
+            MenuItem::separator(),
+            MenuItem::action(
+                tr!("プロジェクトを閉じる", "Close project", "프로젝트 닫기"),
+                CloseProject,
+            ),
+            MenuItem::action(
+                tr!("ウィンドウを閉じる", "Close window", "창 닫기"),
+                CloseWindow,
+            ),
+            MenuItem::separator(),
+            MenuItem::action(
+                tr!(
+                    "このプロジェクトの信頼を取り消す",
+                    "Revoke project trust",
+                    "프로젝트 신뢰 취소"
+                ),
+                RevokeTrust,
+            ),
+            MenuItem::separator(),
+            MenuItem::action(
+                tr!(
+                    "このプロジェクトの索引を消して作り直す",
+                    "Clear and rebuild project indexes",
+                    "프로젝트 색인 지우고 다시 만들기"
+                ),
                 ClearProjectIndexes,
             ),
-            MenuItem::action("すべての索引を消す…", ClearAllIndexes),
+            MenuItem::action(
+                tr!(
+                    "すべての索引を消す…",
+                    "Clear all indexes…",
+                    "모든 색인 지우기…"
+                ),
+                ClearAllIndexes,
+            ),
         ]),
         view_menu(),
-        Menu::new("移動").items([
-            MenuItem::action("どこでも検索", SearchEverywhere),
-            MenuItem::action("ファイルの中身を検索", FindInFiles),
-            MenuItem::action("ファイルの中身を置換", ReplaceInFiles),
-            MenuItem::action("最近のファイル", RecentFiles),
+        Menu::new(tr!("移動", "Navigate", "탐색")).items([
+            MenuItem::action(
+                tr!("どこでも検索", "Search everywhere", "전체 검색"),
+                SearchEverywhere,
+            ),
+            MenuItem::action(
+                tr!("ファイルの中身を検索", "Find in files", "파일에서 찾기"),
+                FindInFiles,
+            ),
+            MenuItem::action(
+                tr!(
+                    "ファイルの中身を置換",
+                    "Replace in files",
+                    "파일에서 바꾸기"
+                ),
+                ReplaceInFiles,
+            ),
+            MenuItem::action(
+                tr!("最近のファイル", "Recent files", "최근 파일"),
+                RecentFiles,
+            ),
             MenuItem::separator(),
-            MenuItem::action("戻る", GoBack),
-            MenuItem::action("進む", GoForward),
+            MenuItem::action(tr!("戻る", "Back", "뒤로"), GoBack),
+            MenuItem::action(tr!("進む", "Forward", "앞으로"), GoForward),
             MenuItem::separator(),
-            MenuItem::action("宣言へ移動", GoToDefinition),
-            MenuItem::action("使用箇所を検索", FindUsages),
-            MenuItem::action("行へ移動…", GoToLine),
+            MenuItem::action(
+                tr!("宣言へ移動", "Go to declaration", "선언으로 이동"),
+                GoToDefinition,
+            ),
+            MenuItem::action(
+                tr!("使用箇所を検索", "Find usages", "사용 위치 찾기"),
+                FindUsages,
+            ),
+            MenuItem::action(tr!("行へ移動…", "Go to line…", "줄로 이동…"), GoToLine),
         ]),
-        Menu::new("コード").items([
-            MenuItem::action("ステートメントを補完", CompleteStatement),
-            MenuItem::action("候補を表示", ShowCompletions),
-            MenuItem::action("説明を表示", ShowHover),
-            MenuItem::action("修正や変換の候補を表示", ToggleCodeActions),
+        Menu::new(tr!("コード", "Code", "코드")).items([
+            MenuItem::action(
+                tr!(
+                    "ステートメントを補完",
+                    "Complete current statement",
+                    "현재 문 완성"
+                ),
+                CompleteStatement,
+            ),
+            MenuItem::action(
+                tr!("候補を表示", "Show completions", "자동 완성 표시"),
+                ShowCompletions,
+            ),
+            MenuItem::action(
+                tr!("説明を表示", "Show documentation", "설명 표시"),
+                ShowHover,
+            ),
+            MenuItem::action(
+                tr!(
+                    "修正や変換の候補を表示",
+                    "Show code actions",
+                    "코드 작업 표시"
+                ),
+                ToggleCodeActions,
+            ),
             MenuItem::separator(),
-            MenuItem::action("コードを整形", ReformatCode),
+            MenuItem::action(
+                tr!("コードを整形", "Reformat code", "코드 서식 지정"),
+                ReformatCode,
+            ),
             MenuItem::separator(),
-            MenuItem::action("行コメントの切り替え", ToggleLineComment),
-            MenuItem::action("ブロックコメントの切り替え", ToggleBlockComment),
+            MenuItem::action(
+                tr!(
+                    "行コメントの切り替え",
+                    "Toggle line comment",
+                    "줄 주석 전환"
+                ),
+                ToggleLineComment,
+            ),
+            MenuItem::action(
+                tr!(
+                    "ブロックコメントの切り替え",
+                    "Toggle block comment",
+                    "블록 주석 전환"
+                ),
+                ToggleBlockComment,
+            ),
             MenuItem::separator(),
-            MenuItem::action("行を複製", DuplicateLine),
-            MenuItem::action("行を削除", DeleteLine),
-            MenuItem::action("行を上へ移動", MoveLineUp),
-            MenuItem::action("行を下へ移動", MoveLineDown),
-            MenuItem::action("行を連結", JoinLines),
-            MenuItem::action("下に新しい行", StartNewLine),
-            MenuItem::action("上に新しい行", StartNewLineBefore),
-            MenuItem::action("大文字・小文字の切り替え", ToggleCase),
+            MenuItem::action(tr!("行を複製", "Duplicate line", "줄 복제"), DuplicateLine),
+            MenuItem::action(tr!("行を削除", "Delete line", "줄 삭제"), DeleteLine),
+            MenuItem::action(
+                tr!("行を上へ移動", "Move line up", "줄을 위로 이동"),
+                MoveLineUp,
+            ),
+            MenuItem::action(
+                tr!("行を下へ移動", "Move line down", "줄을 아래로 이동"),
+                MoveLineDown,
+            ),
+            MenuItem::action(tr!("行を連結", "Join lines", "줄 합치기"), JoinLines),
+            MenuItem::action(
+                tr!("下に新しい行", "New line below", "아래에 새 줄"),
+                StartNewLine,
+            ),
+            MenuItem::action(
+                tr!("上に新しい行", "New line above", "위에 새 줄"),
+                StartNewLineBefore,
+            ),
+            MenuItem::action(
+                tr!("大文字・小文字の切り替え", "Toggle case", "대소문자 전환"),
+                ToggleCase,
+            ),
             MenuItem::separator(),
-            MenuItem::action("選択範囲を拡張", ExpandSelection),
-            MenuItem::action("選択範囲を縮小", ShrinkSelection),
+            MenuItem::action(
+                tr!("選択範囲を拡張", "Extend selection", "선택 영역 확장"),
+                ExpandSelection,
+            ),
+            MenuItem::action(
+                tr!("選択範囲を縮小", "Shrink selection", "선택 영역 축소"),
+                ShrinkSelection,
+            ),
         ]),
-        Menu::new("リファクタリング").items([MenuItem::action("名前を変更…", RenameSymbol)]),
-        Menu::new("実行").items([
-            MenuItem::action("実行", RunConfigured),
-            MenuItem::action("停止", StopRunning),
+        Menu::new(tr!("リファクタリング", "Refactor", "리팩터링")).items([MenuItem::action(
+            tr!("名前を変更…", "Rename…", "이름 바꾸기…"),
+            RenameSymbol,
+        )]),
+        Menu::new(tr!("実行", "Run", "실행")).items([
+            MenuItem::action(tr!("実行", "Run", "실행"), RunConfigured),
+            MenuItem::action(tr!("停止", "Stop", "중지"), StopRunning),
             MenuItem::separator(),
-            MenuItem::action("実行の構成を編集…", EditRunConfigurations),
+            MenuItem::action(
+                tr!(
+                    "実行の構成を編集…",
+                    "Edit run configurations…",
+                    "실행 구성 편집…"
+                ),
+                EditRunConfigurations,
+            ),
         ]),
-        Menu::new("ツール").items([MenuItem::action(
-            "コマンドラインツールを入れる…",
+        Menu::new(tr!("ツール", "Tools", "도구")).items([MenuItem::action(
+            tr!(
+                "コマンドラインツールを入れる…",
+                "Install command-line tool…",
+                "명령줄 도구 설치…"
+            ),
             InstallCommandLineTool,
         )]),
     ]
 }
 
 fn view_menu() -> Menu {
-    Menu::new("表示").items([
-        MenuItem::action("開いているファイルをツリーで表示", SelectOpenFile),
+    Menu::new(tr!("表示", "View", "보기")).items([
         MenuItem::action(
-            "マークダウンのエディタとプレビューの切り替え",
+            tr!(
+                "開いているファイルをツリーで表示",
+                "Select open file in tree",
+                "열린 파일을 트리에서 표시"
+            ),
+            SelectOpenFile,
+        ),
+        MenuItem::action(
+            tr!(
+                "マークダウンのエディタとプレビューの切り替え",
+                "Toggle Markdown editor and preview",
+                "Markdown 편집기/미리보기 전환"
+            ),
             TogglePreview,
         ),
         MenuItem::separator(),
-        MenuItem::action("プロジェクト", ToggleProject),
+        MenuItem::action(tr!("プロジェクト", "Project", "프로젝트"), ToggleProject),
         MenuItem::action("Git", ToggleGit),
-        MenuItem::action("ターミナル", ToggleTerminal),
+        MenuItem::action(tr!("ターミナル", "Terminal", "터미널"), ToggleTerminal),
     ])
 }
 
@@ -385,12 +521,21 @@ fn quit_if_saved(cx: &mut App) {
         .iter()
         .map(|(_, editor)| editor.read(cx).unsaved_count())
         .sum();
+    let files = plural(count, "file has", "files have");
     first
         .update(cx, |_, window, cx| {
             window.activate_window();
             unsaved_dialog::confirm(
-                format!("{count} 件のファイルに未保存の変更があります"),
-                "保存しないで終了すると、変更は失われます。",
+                tr_format!(
+                    "{count} 件のファイルに未保存の変更があります",
+                    "{count} {files} unsaved changes",
+                    "저장하지 않은 변경 사항이 있는 파일이 {count}개 있습니다"
+                ),
+                tr!(
+                    "保存しないで終了すると、変更は失われます。",
+                    "Your changes will be lost if you quit without saving them.",
+                    "저장하지 않고 종료하면 변경 사항을 잃게 됩니다."
+                ),
                 move |_, cx| {
                     let unsaved = unsaved.clone();
                     cx.defer(move |cx| save_all_and_quit(&unsaved, cx));
@@ -444,7 +589,7 @@ fn open_welcome_on(display: Option<DisplayId>, error: Option<SharedString>, cx: 
         return;
     }
     let options = window_options(
-        &format!("{APP_NAME} へようこそ"),
+        &welcome_title(),
         placement::place(None, &displays(cx), display, WELCOME_SIZES, &[]),
         WELCOME_SIZES.min,
     );
@@ -452,7 +597,10 @@ fn open_welcome_on(display: Option<DisplayId>, error: Option<SharedString>, cx: 
         registry(cx).set_welcome(window.window_handle().window_id());
         appearance::follow_system(window, cx);
         tell_settings_problem(cx);
-        let welcome = cx.new(|cx| Welcome::new(error, window, cx));
+        let welcome = cx.new(|cx| {
+            retitle_with_language(welcome_title, window, cx);
+            Welcome::new(error, window, cx)
+        });
         cx.global_mut::<Windows>().welcome = Some(welcome.downgrade());
         welcome
     })
@@ -473,7 +621,11 @@ fn start_opening_project(root: &Path, cx: &mut App) -> io::Result<Task<()>> {
     if !root.is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::NotADirectory,
-            "ディレクトリではありません",
+            tr!(
+                "ディレクトリではありません",
+                "Not a directory",
+                "디렉터리가 아닙니다"
+            ),
         ));
     }
     if let Some(window) = registry(cx).project_window(&root) {
@@ -510,9 +662,11 @@ fn replace_welcome(
 pub fn open_recent(root: &Path, cx: &mut App) -> Result<(), SharedString> {
     open_project(root, cx).map_err(|error| {
         RecentProjectsStore::remove(root, cx);
-        format!(
-            "{} を開けません（{error}）。最近のプロジェクトから外しました",
-            welcome::display_path(root, home_dir().as_deref())
+        let path = welcome::display_path(root, home_dir().as_deref());
+        tr_format!(
+            "{path} を開けません（{error}）。最近のプロジェクトから外しました",
+            "Couldn't open {path} ({error}). It was removed from the recent projects",
+            "{path}을(를) 열 수 없어({error}) 최근 프로젝트에서 제거했습니다"
         )
         .into()
     })
@@ -641,7 +795,7 @@ pub fn prompt_for_project(cx: &mut App) {
         files: false,
         directories: true,
         multiple: false,
-        prompt: Some("開く".into()),
+        prompt: Some(tr!("開く", "Open", "열기").into()),
     });
     cx.spawn(async move |cx| {
         let Ok(selection) = selection.await else {
@@ -671,7 +825,7 @@ pub fn prompt_for_files(cx: &mut App) {
         files: true,
         directories: false,
         multiple: true,
-        prompt: Some("開く".into()),
+        prompt: Some(tr!("開く", "Open", "열기").into()),
     });
     cx.spawn(async move |cx| {
         let Ok(selection) = selection.await else {
@@ -690,8 +844,15 @@ pub fn prompt_for_files(cx: &mut App) {
 fn install_command_line_tool(cx: &mut App) {
     let (Ok(executable), Some(home)) = (std::env::current_exe(), home_dir()) else {
         show_error(
-            "ホームディレクトリかアプリの場所が分からないため、コマンドラインツールを入れられません"
-                .into(),
+            tr!(
+                "ホームディレクトリかアプリの場所が分からないため、\
+                 コマンドラインツールを入れられません",
+                "The command-line tool can't be installed because the location of \
+                 the home directory or the app is unknown",
+                "홈 디렉터리나 앱의 위치를 알 수 없어 명령줄 도구를 설치할 수 \
+                 없습니다"
+            )
+            .into(),
             cx,
         );
         return;
@@ -777,6 +938,26 @@ fn handle(window: WindowId, cx: &App) -> Option<AnyWindowHandle> {
         .find(|handle| handle.window_id() == window)
 }
 
+fn welcome_title() -> String {
+    tr_format!(
+        "{APP_NAME} へようこそ",
+        "Welcome to {APP_NAME}",
+        "{APP_NAME} 시작하기"
+    )
+}
+
+/// 画面の言語が変わるたびに、ウィンドウの題を付け直す。
+fn retitle_with_language<V: 'static>(
+    title: fn() -> String,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) {
+    cx.observe_global_in::<localization::Shown>(window, move |_, window, _| {
+        window.set_window_title(&title());
+    })
+    .detach();
+}
+
 fn window_options(
     title: &str,
     placement: placement::Placement,
@@ -800,10 +981,15 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use gpui_kit::test::TestWindowExt as _;
-    use gpui_kit::{AnyWindowHandle, AppContext as _, Bounds, TestAppContext, point, px, size};
+    use gpui_kit::{
+        AnyWindowHandle, AppContext as _, Bounds, TestAppContext, VisualTestContext, point, px,
+        size,
+    };
 
     use super::{CloseProject, CloseWindow, open_project, open_welcome};
+    use crate::localization::{self, Language};
     use crate::recent_projects::RecentProjectsStore;
+    use crate::settings::Settings;
     use crate::terminal::Program;
     use crate::window_state::{FileWindowStateStore, SavedWindow, WindowMode, WindowStateStore};
 
@@ -951,6 +1137,41 @@ mod tests {
         assert_eq!(all.len(), 1);
         assert!(is_welcome(cx, all[0]));
         assert!(!recent(cx).contains(&dir));
+    }
+
+    #[gpui_kit::test]
+    fn open_windows_follow_the_chosen_language(cx: &mut TestAppContext) {
+        setup(cx);
+        cx.update(|cx| Settings::init_with_file(None, cx));
+        cx.update(localization::follow_settings);
+        cx.update(open_welcome);
+        let welcome = windows(cx)[0];
+        cx.update(super::settings_window::open);
+        let settings = windows(cx).into_iter().find(|it| *it != welcome).unwrap();
+        // 題と、操作の一覧の行。
+        let shown = |cx: &mut TestAppContext| {
+            let titles = [welcome, settings]
+                .map(|handle| VisualTestContext::from_window(handle, cx).window_title());
+            let row = cx
+                .update_window(settings, |_, window, cx| {
+                    window.render_frame(cx);
+                    let row = window.find("operation:goToLine");
+                    row.label().map(str::to_owned)
+                })
+                .unwrap();
+            (titles, row.unwrap())
+        };
+        assert_eq!(shown(cx).1, "行へ移動…");
+
+        cx.update(|cx| Settings::set_language(Some(Language::English), cx));
+        cx.run_until_parked();
+
+        let (titles, row) = shown(cx);
+        assert_eq!(
+            titles.map(Option::unwrap),
+            ["Welcome to Taso Code", "Settings"]
+        );
+        assert_eq!(row, "Go to line…");
     }
 
     #[gpui_kit::test]

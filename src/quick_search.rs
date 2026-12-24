@@ -23,6 +23,7 @@ use crate::exclusions::ExcludedDirs;
 use crate::file_ops::display_name;
 use crate::file_tree::file_icon::file_icon;
 use crate::git::Repository;
+use crate::localization::{self, tr};
 use crate::lsp::{LanguageServers, SymbolLocation};
 
 /// 出すファイルの数の上限。
@@ -121,6 +122,12 @@ impl QuickSearch {
         } else {
             Task::ready(())
         };
+        // 並びは変わらないので、見つけた操作の番号はそのまま使える。
+        cx.observe_global::<localization::Shown>(|this, cx| {
+            this.commands = commands::commands();
+            cx.notify();
+        })
+        .detach();
         let mut this = Self {
             scope,
             sources,
@@ -237,14 +244,14 @@ impl QuickSearch {
     /// 結果のある組の、見出しと中身。画面の並びと同じ順。
     fn groups(&self) -> impl Iterator<Item = (&'static str, &Vec<Hit>)> {
         let files = if self.query.is_empty() || self.scope == Scope::Recent {
-            "最近のファイル"
+            tr!("最近のファイル", "Recent files", "최근 파일")
         } else {
-            "ファイル"
+            tr!("ファイル", "Files", "파일")
         };
         [
             (files, &self.files_found),
-            ("シンボル", &self.symbols_found),
-            ("操作", &self.commands_found),
+            (tr!("シンボル", "Symbols", "기호"), &self.symbols_found),
+            (tr!("操作", "Actions", "작업"), &self.commands_found),
         ]
         .into_iter()
         .filter(|(_, hits)| !hits.is_empty())
@@ -346,13 +353,21 @@ impl Render for QuickSearch {
             })
             .collect();
         let placeholder = match self.scope {
-            Scope::Recent => "最近のファイル",
-            Scope::Everywhere => "ファイル・シンボル・操作を検索",
+            Scope::Recent => tr!("最近のファイル", "Recent files", "최근 파일"),
+            Scope::Everywhere => tr!(
+                "ファイル・シンボル・操作を検索",
+                "Search files, symbols, and actions",
+                "파일, 기호, 작업 검색"
+            ),
         };
         let empty = if self.query.is_empty() {
-            "最近開いたファイルはありません"
+            tr!(
+                "最近開いたファイルはありません",
+                "No recently opened files",
+                "최근에 연 파일이 없습니다"
+            )
         } else {
-            "見つかりません"
+            tr!("見つかりません", "Nothing found", "찾을 수 없습니다")
         };
         let this = cx.entity().downgrade();
         let mut command = Command::new(&self.state)

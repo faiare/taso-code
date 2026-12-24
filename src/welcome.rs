@@ -15,6 +15,7 @@ use gpui_kit::{
 };
 
 use crate::app_data::home_dir;
+use crate::localization::tr;
 use crate::recent_projects::RecentProjectsStore;
 use crate::windows::{self, CloseWindow};
 
@@ -57,9 +58,11 @@ impl Welcome {
             return div()
                 .text_sm()
                 .text_color(cx.theme().muted_foreground)
-                .child(
+                .child(tr!(
                     "最近開いたプロジェクトはありません。「開く…」でディレクトリを選んでください",
-                )
+                    "No recent projects. Click “Open…” to choose a directory",
+                    "최근에 연 프로젝트가 없습니다. ‘열기…’를 눌러 디렉터리를 선택하세요"
+                ))
                 .into_any_element();
         }
         let rows: Vec<_> = recent
@@ -124,20 +127,32 @@ impl Render for Welcome {
                     .gap_2()
                     .child(
                         Button::new("open-project")
-                            .label("開く…")
-                            .tooltip("ディレクトリを選んでプロジェクトとして開く")
+                            .label(tr!("開く…", "Open…", "열기…"))
+                            .tooltip(tr!(
+                                "ディレクトリを選んでプロジェクトとして開く",
+                                "Choose a directory and open it as a project",
+                                "디렉터리를 선택해 프로젝트로 열기"
+                            ))
                             .on_click(|_, _, cx| windows::prompt_for_project(cx)),
                     )
                     .child(
                         Button::new("open-files")
-                            .label("ファイルを開く…")
-                            .tooltip("プロジェクトを開かずに、ファイルだけを編集する")
+                            .label(tr!("ファイルを開く…", "Open files…", "파일 열기…"))
+                            .tooltip(tr!(
+                                "プロジェクトを開かずに、ファイルだけを編集する",
+                                "Edit files without opening a project",
+                                "프로젝트를 열지 않고 파일만 편집"
+                            ))
                             .on_click(|_, _, cx| windows::prompt_for_files(cx)),
                     )
                     .child(
                         Button::new("clone-repository")
-                            .label("クローン…")
-                            .tooltip("Git のリポジトリをクローンしてプロジェクトとして開く")
+                            .label(tr!("クローン…", "Clone…", "복제…"))
+                            .tooltip(tr!(
+                                "Git のリポジトリをクローンしてプロジェクトとして開く",
+                                "Clone a Git repository and open it as a project",
+                                "Git 저장소를 복제해 프로젝트로 열기"
+                            ))
                             .on_click(|_, window, cx| clone::open(window, cx)),
                     ),
             )
@@ -165,7 +180,11 @@ impl Render for Welcome {
                             .text_sm()
                             .font_semibold()
                             .text_color(cx.theme().muted_foreground)
-                            .child("最近のプロジェクト"),
+                            .child(tr!(
+                                "最近のプロジェクト",
+                                "Recent projects",
+                                "최근 프로젝트"
+                            )),
                     )
                     .child(self.render_recent(cx)),
             )

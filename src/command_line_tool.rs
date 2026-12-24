@@ -9,6 +9,8 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::{fmt, fs, io};
 
+use crate::localization::tr;
+
 pub use dialog::open;
 
 /// 入れるのに使うもの。
@@ -60,12 +62,27 @@ impl fmt::Display for Unavailable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::NotBundled => {
-                "コマンドはアプリに同梱したものを使うので、cargo run などで起動した開発用のビルドからは\
-                 入れられません。macos/bundle.sh で組み立てたアプリから入れてください。"
+                tr!(
+                    "コマンドはアプリに同梱したものを使うので、cargo run \
+                     などで起動した開発用のビルドからは入れられません。macos/bundle.sh \
+                     で組み立てたアプリから入れてください。",
+                    "The command comes bundled with the app, so it can't be installed \
+                     from a development build started with cargo run or similar. \
+                     Install it from an app built with macos/bundle.sh.",
+                    "명령은 앱에 포함된 것을 사용하므로 cargo run 등으로 실행한 개발용 \
+                     빌드에서는 설치할 수 없습니다. macos/bundle.sh로 만든 앱에서 \
+                     설치하세요."
+                )
             }
             Self::Translocated => {
-                "アプリが一時的な場所で動いています。アプリケーションフォルダに移して、\
-                 開き直してから入れてください。"
+                tr!(
+                    "アプリが一時的な場所で動いています。アプリケーションフォルダに移して、\
+                     開き直してから入れてください。",
+                    "The app is running from a temporary location. Move it to the Applications \
+                     folder and reopen it, then install the command.",
+                    "앱이 임시 위치에서 실행 중입니다. 응용 프로그램 폴더로 옮기고 다시 연 다음 \
+                     설치하세요."
+                )
             }
         })
     }

@@ -15,14 +15,14 @@ use crate::keymap::conflicts::{self, Conflict};
 use crate::keymap::keys::Keys;
 use crate::keymap::operations::{Operation, operations};
 use crate::keymap::{self, Keymap};
-use crate::localization::{self, tr};
+use crate::localization::{self, tr, tr_format};
 
 pub struct KeymapView {
     focus_handle: FocusHandle,
     filter: Entity<InputState>,
     operations: Vec<Operation>,
     waiting: Option<Waiting>,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 /// 割り当てるキーが押されるのを待っている操作。
@@ -47,12 +47,16 @@ impl KeymapView {
             _ => {}
         });
         let changed = cx.observe_global::<Keymap>(Self::stop);
+        let translated = cx.observe_global::<localization::Shown>(|this, cx| {
+            this.operations = operations();
+            cx.notify();
+        });
         Self {
             focus_handle: cx.focus_handle(),
             filter,
             operations: operations(),
             waiting: None,
-            _subscriptions: [typed, changed],
+            _subscriptions: [typed, changed, translated],
         }
     }
 
@@ -137,15 +141,20 @@ impl KeymapView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let title = format!(
-            "{} を「{}」に割り当てますか？",
-            keys.label(),
-            operation.name
+        let (label, name) = (keys.label(), operation.name);
+        let title = tr_format!(
+            "{label} を「{name}」に割り当てますか？",
+            "Assign {label} to “{name}”?",
+            "{label}을(를) ‘{name}’에 할당하시겠습니까?"
         );
         let ok = if conflicts.iter().any(|it| it.operation.is_some()) {
-            "ほかから外して割り当てる"
+            tr!(
+                "ほかから外して割り当てる",
+                "Remove and assign",
+                "기존 할당 제거 후 할당"
+            )
         } else {
-            "割り当てる"
+            tr!("割り当てる", "Assign", "할당")
         };
         let (id, text, this) = (operation.id, describe(conflicts), cx.weak_entity());
         window.open_alert_dialog(cx, move |alert, _, _| {
@@ -155,7 +164,7 @@ impl KeymapView {
                 .description(text.clone())
                 .confirm()
                 .ok_text(ok)
-                .cancel_text("やめる")
+                .cancel_text(tr!("やめる", "Cancel", "취소"))
                 .on_ok(move |_, _, cx| {
                     this.update(cx, |this, cx| {
                         if let Some(operation) = this.operation(id) {
@@ -175,18 +184,7 @@ impl KeymapView {
             .waiting
             .as_ref()
             .filter(|waiting| waiting.operation == id);
-        let shown = match waiting {
-            Some(Waiting {
-                refused: Some(keys),
-                ..
-            }) => format!(
-                "{} は使えません。ほかのキーを押してください（Esc で中止）",
-                keys.label()
-            ),
-            Some(_) => "キーを押してください（Esc で中止）".to_owned(),
-            None if keys.is_empty() => "なし".to_owned(),
-            None => labels(&keys),
-        };
+        let shown = shown_keys(waiting, &keys);
         let is_changed = keymap::is_changed(operation, cx);
         let yields = is_changed
             && keys
@@ -199,7 +197,11 @@ impl KeymapView {
                 this.child(Self::icon_button(
                     format!("reset-keys:{id}"),
                     IconName::Undo2,
-                    format!("「{name}」のキーを既定に戻す"),
+                    tr_format!(
+                        "「{name}」のキーを既定に戻す",
+                        "Reset shortcut for “{name}” to default",
+                        "‘{name}’ 단축키를 기본값으로 재설정"
+                    ),
                     id,
                     keymap::reset,
                     cx,
@@ -209,7 +211,11 @@ impl KeymapView {
                 this.child(Self::icon_button(
                     format!("clear-keys:{id}"),
                     IconName::Close,
-                    format!("「{name}」のキーを外す"),
+                    tr_format!(
+                        "「{name}」のキーを外す",
+                        "Remove shortcut for “{name}”",
+                        "‘{name}’ 단축키 제거"
+                    ),
                     id,
                     |operation, cx| keymap::assign(operation, &[], cx),
                     cx,
@@ -220,7 +226,11 @@ impl KeymapView {
                     .outline()
                     .small()
                     .label(shown.clone())
-                    .accessibility_label(format!("「{name}」のキー: {shown}"))
+                    .accessibility_label(tr_format!(
+                        "「{name}」のキー: {shown}",
+                        "Shortcut for “{name}”: {shown}",
+                        "‘{name}’ 단축키: {shown}"
+                    ))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.toggle_waiting(id, window, cx);
                     })),
@@ -248,7 +258,11 @@ impl KeymapView {
                     div()
                         .text_sm()
                         .text_color(cx.theme().muted_foreground)
-                        .child("動いているターミナルの中では、このキーをシェルに渡します。"),
+                        .child(tr!(
+                            "動いているターミナルの中では、このキーをシェルに渡します。",
+                            "In a running terminal, this shortcut is sent to the shell.",
+                            "실행 중인 터미널에서는 이 단축키를 셸로 전달합니다."
+                        )),
                 )
             })
             .into_any_element()
@@ -286,9 +300,34 @@ fn filter_label() -> &'static str {
     )
 }
 
+/// キーのボタンに出す文。`waiting` は、押されるのを待っているとき。
+fn shown_keys(waiting: Option<&Waiting>, keys: &[Keys]) -> String {
+    match waiting {
+        Some(Waiting {
+            refused: Some(keys),
+            ..
+        }) => {
+            let keys = keys.label();
+            tr_format!(
+                "{keys} は使えません。ほかのキーを押してください（Esc で中止）",
+                "{keys} can't be used. Press other keys (Esc to cancel)",
+                "{keys}은(는) 사용할 수 없습니다. 다른 키를 누르세요(Esc로 취소)"
+            )
+        }
+        Some(_) => tr!(
+            "キーを押してください（Esc で中止）",
+            "Press the keys (Esc to cancel)",
+            "키를 누르세요(Esc로 취소)"
+        )
+        .to_owned(),
+        None if keys.is_empty() => tr!("なし", "None", "없음").to_owned(),
+        None => labels(keys),
+    }
+}
+
 fn labels(keys: &[Keys]) -> String {
     let labels: Vec<_> = keys.iter().map(Keys::label).collect();
-    labels.join("、")
+    labels.join(tr!("、", ", ", ", "))
 }
 
 /// 重なっている操作と、ぶつかる場所。
@@ -296,16 +335,24 @@ fn describe(conflicts: &[Conflict]) -> String {
     let lines: Vec<_> = conflicts
         .iter()
         .map(|conflict| {
-            let note = if conflict.operation.is_some() {
-                ""
+            let name = conflict.name;
+            let places = conflict.places.join(tr!("・", ", ", ", "));
+            if conflict.operation.is_some() {
+                tr_format!(
+                    "「{name}」と重なります（{places}）。",
+                    "Conflicts with “{name}” ({places}).",
+                    "‘{name}’와(과) 겹칩니다({places})."
+                )
             } else {
-                "。外せないので、割り当てると片方だけが効きます"
-            };
-            format!(
-                "「{}」と重なります（{}{note}）。",
-                conflict.name,
-                conflict.places.join("・")
-            )
+                tr_format!(
+                    "「{name}」と重なります（{places}。外せないので、\
+                     割り当てると片方だけが効きます）。",
+                    "Conflicts with “{name}” ({places}). That one can't be removed, so \
+                     only one of the two will work.",
+                    "‘{name}’와(과) 겹칩니다({places}). 제거할 수 없는 단축키이므로 \
+                     할당하면 둘 중 하나만 작동합니다."
+                )
+            }
         })
         .collect();
     lines.join("\n")
@@ -339,9 +386,32 @@ impl Render for KeymapView {
                                 .py_2()
                                 .text_sm()
                                 .text_color(cx.theme().muted_foreground)
-                                .child("一致する操作はありません"),
+                                .child(tr!(
+                                    "一致する操作はありません",
+                                    "No matching actions",
+                                    "일치하는 작업이 없습니다"
+                                )),
                         )
                     }),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Conflict, describe};
+
+    #[test]
+    fn a_key_that_cannot_be_removed_is_explained() {
+        let conflict = |operation, name| Conflict {
+            operation,
+            name,
+            places: vec!["エディタ", "設定"],
+        };
+        assert_eq!(
+            describe(&[conflict(Some("save"), "保存"), conflict(None, "基本の操作")]),
+            "「保存」と重なります（エディタ・設定）。\n\
+             「基本の操作」と重なります（エディタ・設定。外せないので、割り当てると片方だけが効きます）。"
+        );
     }
 }

@@ -6,8 +6,9 @@
 use gpui_kit::{App, AppContext as _, WindowId, px, size};
 
 use super::placement::{self, WindowSizes};
-use super::{Windows, activate, active_display, displays, window_options};
+use super::{Windows, activate, active_display, displays, retitle_with_language, window_options};
 use crate::appearance;
+use crate::localization::tr;
 use crate::settings::view::SettingsView;
 
 const SIZES: WindowSizes = WindowSizes {
@@ -32,12 +33,15 @@ pub fn open(cx: &mut App) {
         State::Closed => {
             cx.global_mut::<Windows>().settings = State::Opening;
             let placement = placement::place(None, &displays(cx), active_display(cx), SIZES, &[]);
-            let options = window_options("設定", placement, SIZES.min);
+            let options = window_options(&title(), placement, SIZES.min);
             let opening = gpui_kit::open_window(options, cx, |window, cx| {
                 cx.global_mut::<Windows>().settings =
                     State::Open(window.window_handle().window_id());
                 appearance::follow_system(window, cx);
-                cx.new(|cx| SettingsView::new(window, cx))
+                cx.new(|cx| {
+                    retitle_with_language(title, window, cx);
+                    SettingsView::new(window, cx)
+                })
             });
             cx.spawn(async move |cx| {
                 if let Err(error) = opening.await {
@@ -48,6 +52,10 @@ pub fn open(cx: &mut App) {
             .detach();
         }
     }
+}
+
+fn title() -> String {
+    tr!("設定", "Settings", "설정").to_owned()
 }
 
 /// `window` が閉じた。設定のウィンドウなら、次に頼まれたときに開き直す。

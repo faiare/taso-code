@@ -4,10 +4,11 @@ use std::fs;
 use gpui_kit::{Action, App, Keystroke, TestAppContext};
 use serde_json::{Value, json};
 
-use super::conflicts::{self, PLACES, stack};
+use super::conflicts::{self, places, stack};
 use super::keys::Keys;
 use super::operations::{self, Operation, operations};
 use super::{Keymap, assign, assigned, is_changed, keys_of, label, problem, reset, take_over};
+use crate::localization::Language;
 use crate::settings::{KeymapScheme, Settings};
 use crate::windows::ToggleGit;
 
@@ -60,7 +61,10 @@ fn texts(operation: &Operation, cx: &App) -> Vec<String> {
 
 /// `place` にフォーカスがあるとき、`text` のキーで最初に送るアクション。
 fn winner(text: &str, place: &str, cx: &App) -> Option<Box<dyn Action>> {
-    let (_, contexts) = PLACES.into_iter().find(|(name, _)| *name == place).unwrap();
+    let (_, contexts) = places()
+        .into_iter()
+        .find(|(name, _)| *name == place)
+        .unwrap();
     let strokes: Vec<_> = text
         .split_whitespace()
         .map(|stroke| Keystroke::parse_with_os(stroke, cx.platform_info().os).unwrap())
@@ -99,7 +103,7 @@ fn every_key_of_every_scheme_reaches_its_operation(cx: &mut TestAppContext) {
                 let keymap = cx.global::<Keymap>();
                 for assigned in assigned(operation, keymap) {
                     let mut is_somewhere = false;
-                    for (place, contexts) in PLACES {
+                    for (place, contexts) in places() {
                         let stack = stack(contexts);
                         if !assigned
                             .contexts
@@ -143,7 +147,7 @@ fn no_scheme_takes_keys_from_a_running_shell(cx: &mut TestAppContext) {
         cx.update(|cx| {
             let own = operations();
             let fixed = operations::fixed();
-            let (_, contexts) = PLACES
+            let (_, contexts) = places()
                 .into_iter()
                 .find(|(it, _)| *it == "ターミナル")
                 .unwrap();
@@ -256,6 +260,23 @@ fn an_unknown_scheme_or_shape_falls_back_and_is_told(cx: &mut TestAppContext) {
     cx.update(|cx| {
         assert_eq!(Settings::keymap(cx), KeymapScheme::JetBrains);
         assert_eq!(problem(cx).unwrap().lines().count(), 2);
+    });
+}
+
+#[gpui_kit::test]
+fn what_was_not_used_is_told_in_the_language_chosen_later(cx: &mut TestAppContext) {
+    let _setup = Setup::new(&json!({"keys": {"save": "cmd-hoge"}}), cx);
+    cx.update(|cx| {
+        crate::localization::follow_settings(cx);
+        assert!(problem(cx).unwrap().contains("「保存」（save）"));
+        Settings::set_language(Some(Language::English), cx);
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(
+            problem(cx).unwrap(),
+            "The shortcut \"cmd-hoge\" for “Save” (save) can't be used and is ignored."
+        );
     });
 }
 

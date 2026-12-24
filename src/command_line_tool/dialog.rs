@@ -12,6 +12,7 @@ use gpui_kit::{
 };
 
 use super::{Existing, PathLine, Setup, existing, install};
+use crate::localization::{tr, tr_format};
 use crate::welcome::display_path;
 
 /// 入れようとした結果。
@@ -37,7 +38,7 @@ fn start(setup: Setup, replace: bool, window: &mut Window, cx: &mut App) {
             let outcome = working.await;
             cx.update(|window, cx| match outcome {
                 Outcome::Installed => show_installed(&setup, window, cx),
-                Outcome::Occupied(existing) => confirm_replacing(setup, &existing, window, cx),
+                Outcome::Occupied(existing) => confirm_replacing(setup, existing, window, cx),
                 Outcome::Failed(reason) => show_failure(reason, window, cx),
             })
             .ok();
@@ -57,7 +58,12 @@ fn attempt(setup: &Setup, replace: bool) -> Outcome {
         _ => install(&link, &script, replace).map(|()| Outcome::Installed),
     });
     result.unwrap_or_else(|error| {
-        Outcome::Failed(format!("{} を作れません（{error}）", link.display()))
+        let link = link.display();
+        Outcome::Failed(tr_format!(
+            "{link} を作れません（{error}）",
+            "Couldn't create {link} ({error})",
+            "{link}을(를) 만들 수 없습니다({error})"
+        ))
     })
 }
 
@@ -65,31 +71,44 @@ fn show_failure(reason: String, window: &mut Window, cx: &mut App) {
     let reason = SharedString::from(reason);
     window.open_alert_dialog(cx, move |alert, _, _| {
         alert
-            .title("コマンドラインツールを入れられません")
+            .title(tr!(
+                "コマンドラインツールを入れられません",
+                "Couldn't install the command-line tool",
+                "명령줄 도구를 설치할 수 없습니다"
+            ))
             .description(message("command-line-tool-failure", reason.clone()))
-            .ok_text("閉じる")
+            .ok_text(tr!("閉じる", "Close", "닫기"))
     });
 }
 
-fn confirm_replacing(setup: Setup, existing: &Existing, window: &mut Window, cx: &mut App) {
+fn confirm_replacing(setup: Setup, existing: Existing, window: &mut Window, cx: &mut App) {
     let link = display_path(&setup.link(), Some(&setup.home));
-    let text = SharedString::from(match existing {
-        Existing::Link(target) => {
-            format!(
-                "{link} は、いまは {} を指しています。",
-                display_path(target, Some(&setup.home))
-            )
-        }
-        _ => format!("{link} に、別のファイルがあります。置き換えると、元には戻せません。"),
-    });
     window.open_alert_dialog(cx, move |alert, _, _| {
         let setup = setup.clone();
+        let text = if let Existing::Link(target) = &existing {
+            let target = display_path(target, Some(&setup.home));
+            tr_format!(
+                "{link} は、いまは {target} を指しています。",
+                "{link} currently points to {target}.",
+                "{link}은(는) 현재 {target}을(를) 가리킵니다."
+            )
+        } else {
+            tr_format!(
+                "{link} に、別のファイルがあります。置き換えると、元には戻せません。",
+                "There is another file at {link}. Replacing it can't be undone.",
+                "{link}에 다른 파일이 있습니다. 바꾸면 되돌릴 수 없습니다."
+            )
+        };
         alert
-            .title("すでにある taso を置き換えますか？")
-            .description(message("command-line-tool-existing", text.clone()))
+            .title(tr!(
+                "すでにある taso を置き換えますか？",
+                "Replace the existing taso?",
+                "기존 taso를 바꾸시겠습니까?"
+            ))
+            .description(message("command-line-tool-existing", text.into()))
             .confirm()
-            .ok_text("置き換える")
-            .cancel_text("キャンセル")
+            .ok_text(tr!("置き換える", "Replace", "바꾸기"))
+            .cancel_text(tr!("キャンセル", "Cancel", "취소"))
             .on_ok(move |_, window, cx| {
                 start(setup.clone(), true, window, cx);
                 true
@@ -100,27 +119,26 @@ fn confirm_replacing(setup: Setup, existing: &Existing, window: &mut Window, cx:
 /// 入れた場所と、`PATH` に足す 1 行を見せる。
 fn show_installed(setup: &Setup, window: &mut Window, cx: &mut App) {
     let PathLine { line, file } = PathLine::for_shell(&setup.shell);
-    let installed = SharedString::from(format!(
-        "{} に入れました。",
-        display_path(&setup.link(), Some(&setup.home))
-    ));
-    let hint = SharedString::from(format!(
-        "まだ PATH に入れていなければ、次の 1 行を{}に足して、ターミナルを開き直してください。",
-        file.map_or_else(
-            || "シェルの設定ファイル".to_owned(),
-            |file| format!(" {file} ")
-        )
-    ));
+    let link = display_path(&setup.link(), Some(&setup.home));
     window.open_dialog(cx, move |dialog, _, cx| {
+        let installed = tr_format!(
+            "{link} に入れました。",
+            "Installed at {link}.",
+            "{link}에 설치했습니다."
+        );
         dialog
-            .title("コマンドラインツール taso")
+            .title(tr!(
+                "コマンドラインツール taso",
+                "The taso command-line tool",
+                "명령줄 도구 taso"
+            ))
             .w(px(520.))
             .child(
                 v_flex()
                     .gap_3()
                     .text_sm()
-                    .child(message("command-line-tool-installed", installed.clone()))
-                    .child(message("command-line-tool-hint", hint.clone()))
+                    .child(message("command-line-tool-installed", installed.into()))
+                    .child(message("command-line-tool-hint", path_hint(file).into()))
                     .child(
                         h_flex()
                             .gap_2()
@@ -136,10 +154,37 @@ fn show_installed(setup: &Setup, window: &mut Window, cx: &mut App) {
             )
             .footer(
                 DialogFooter::new().child(
-                    DialogClose::new().child(Button::new("close").primary().label("閉じる")),
+                    DialogClose::new().child(Button::new("close").primary().label(tr!(
+                        "閉じる",
+                        "Close",
+                        "닫기"
+                    ))),
                 ),
             )
     });
+}
+
+/// `PATH` に足す 1 行の説明。`file` は、書くファイル（知らないシェルなら `None`）。
+fn path_hint(file: Option<&str>) -> String {
+    match file {
+        Some(file) => tr_format!(
+            "まだ PATH に入れていなければ、次の 1 行を {file} に足して、\
+             ターミナルを開き直してください。",
+            "If it isn't on your PATH yet, add this line to {file} and reopen \
+             the terminal.",
+            "아직 PATH에 없다면 다음 줄을 {file}에 추가하고 터미널을 다시 \
+             여세요."
+        ),
+        None => tr!(
+            "まだ PATH に入れていなければ、次の 1 \
+             行をシェルの設定ファイルに足して、ターミナルを開き直してください。",
+            "If it isn't on your PATH yet, add this line to your shell's \
+             configuration file and reopen the terminal.",
+            "아직 PATH에 없다면 다음 줄을 셸 설정 파일에 추가하고 터미널을 \
+             다시 여세요."
+        )
+        .to_owned(),
+    }
 }
 
 fn message(id: &'static str, text: SharedString) -> impl IntoElement {
@@ -161,6 +206,7 @@ mod tests {
 
     use super::super::tests::bundle;
     use super::super::{Existing, Setup, existing};
+    use super::path_hint;
     use crate::editor_tabs::tests::{click, has, render, setup as open_window};
     use crate::test_wait::wait_until;
 
@@ -211,6 +257,12 @@ mod tests {
             cx.read_from_clipboard().and_then(|item| item.text()),
             Some(label(cx, handle, "command-line-tool-path"))
         );
+    }
+
+    #[test]
+    fn the_hint_names_the_file_only_for_a_known_shell() {
+        assert!(path_hint(Some("~/.zshrc")).contains("次の 1 行を ~/.zshrc に足して"));
+        assert!(path_hint(None).contains("次の 1 行をシェルの設定ファイルに足して"));
     }
 
     #[gpui_kit::test]

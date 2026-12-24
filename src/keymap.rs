@@ -13,6 +13,7 @@ use std::rc::Rc;
 use gpui_kit::{Action, App, Global, KeyBinding, KeyBindingContextPredicate, SharedString};
 use serde_json::Value;
 
+use crate::localization::{tr, tr_format};
 use crate::settings::{KeymapScheme, Settings};
 use crate::{editor_tabs, file_window, run_tabs, terminal, terminal_tabs, workbench};
 use keys::Keys;
@@ -24,8 +25,54 @@ struct Choice {
     scheme: KeymapScheme,
     /// 操作の `id` ごとの、組の代わりに使うキー。空なら割り当てない。
     overrides: BTreeMap<&'static str, Vec<Keys>>,
-    /// 使わなかったものと、その理由。
-    problems: Vec<SharedString>,
+    problems: Vec<Problem>,
+}
+
+/// 設定に書いてあるが、使わなかったもの。
+#[derive(Clone, PartialEq)]
+enum Problem {
+    UnknownScheme(Value),
+    /// 全体が、操作の名前とキーの組になっていない。
+    NotPairs,
+    UnknownOperation(String),
+    UnusableKey {
+        operation: &'static str,
+        key: Value,
+    },
+}
+
+impl Problem {
+    fn text(&self, operations: &[Operation]) -> String {
+        match self {
+            Self::UnknownScheme(unknown) => tr_format!(
+                "キーの組 {unknown} はないため、JetBrains にしています。",
+                "There is no keymap preset {unknown}, so JetBrains is used.",
+                "키맵 프리셋 {unknown}이(가) 없어 JetBrains를 사용합니다."
+            ),
+            Self::NotPairs => tr!(
+                "設定の keys は、操作の名前とキーの組で書きます。",
+                "In the settings file, keys must be pairs of an action name and its shortcuts.",
+                "설정 파일의 keys는 작업 이름과 단축키의 쌍으로 작성해야 합니다."
+            )
+            .to_owned(),
+            Self::UnknownOperation(id) => tr_format!(
+                "キーを割り当てる操作 {id} はありません。",
+                "There is no action {id} to assign a shortcut to.",
+                "단축키를 할당할 작업 {id}이(가) 없습니다."
+            ),
+            Self::UnusableKey { operation: id, key } => {
+                let name = operations
+                    .iter()
+                    .find(|operation| operation.id == *id)
+                    .map_or(*id, |operation| operation.name);
+                tr_format!(
+                    "「{name}」（{id}）のキー {key} は使えないため、無視しています。",
+                    "The shortcut {key} for “{name}” ({id}) can't be used and is ignored.",
+                    "‘{name}’({id})의 단축키 {key}은(는) 사용할 수 없어 무시합니다."
+                )
+            }
+        }
+    }
 }
 
 /// 作った割り当て。作り直すたびに置き直すので、`observe_global` で変化を知れる。
@@ -88,22 +135,18 @@ fn read(operations: &[Operation], cx: &App) -> Choice {
     if let Some(unknown) = Settings::unknown_keymap(cx) {
         choice
             .problems
-            .push(format!("キーの組 {unknown} はないため、JetBrains にしています。").into());
+            .push(Problem::UnknownScheme(unknown.clone()));
     }
     let Some(saved) = Settings::keys(cx) else {
         return choice;
     };
     let Some(saved) = saved.as_object() else {
-        choice
-            .problems
-            .push("設定の keys は、操作の名前とキーの組で書きます。".into());
+        choice.problems.push(Problem::NotPairs);
         return choice;
     };
     for (id, value) in saved {
         let Some(operation) = operations.iter().find(|operation| operation.id == id) else {
-            choice
-                .problems
-                .push(format!("キーを割り当てる操作 {id} はありません。").into());
+            choice.problems.push(Problem::UnknownOperation(id.clone()));
             continue;
         };
         let written = match value {
@@ -125,13 +168,10 @@ fn read(operations: &[Operation], cx: &App) -> Choice {
                         keys.push(key);
                     }
                 }
-                None => choice.problems.push(
-                    format!(
-                        "「{}」（{id}）のキー {key} は使えないため、無視しています。",
-                        operation.name
-                    )
-                    .into(),
-                ),
+                None => choice.problems.push(Problem::UnusableKey {
+                    operation: operation.id,
+                    key: key.clone(),
+                }),
             }
         }
         if is_readable {
@@ -339,7 +379,15 @@ pub fn is_changed(operation: &Operation, cx: &App) -> bool {
 /// 使わなかった割り当てについて、利用者に知らせること。
 pub fn problem(cx: &App) -> Option<SharedString> {
     let problems = &cx.try_global::<Keymap>()?.choice.problems;
-    (!problems.is_empty()).then(|| problems.join("\n").into())
+    if problems.is_empty() {
+        return None;
+    }
+    let operations = operations::operations();
+    let lines: Vec<_> = problems
+        .iter()
+        .map(|problem| problem.text(&operations))
+        .collect();
+    Some(lines.join("\n").into())
 }
 
 /// 起動時に使わなかった割り当てを、まだ知らせていなければ返す。
