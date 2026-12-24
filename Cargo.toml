@@ -35,6 +35,8 @@ icu_normalizer = { version = "2", default-features = false, features = ["compile
 # プレビューのリンクの見出しを探す（表示の解析と同じクレート）のと、URL のパスを読むのに使う。
 markdown = "1"
 percent-encoding = "2"
+# 整形の前と後の、行ごとの比較。
+similar = "2"
 sha2 = { version = "0.11", default-features = false }
 # ターミナルの PTY と、使った CPU 時間の読み取り（すでに入っているクレートに、フィーチャーを足すだけ）。
 rustix = { version = "1", features = ["pty", "termios", "process", "stdio", "time"] }

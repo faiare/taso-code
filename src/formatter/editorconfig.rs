@@ -1,7 +1,10 @@
 //! `.editorconfig` の決まりと、フォーマッタがないときの最低限の整形。
 
 use std::fs;
+use std::ops::Range;
 use std::path::Path;
+
+use crate::editing::reformat::whole_lines;
 
 /// 1 つのファイルに当てはまる決まり。書かれていない項目は `None`。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -269,6 +272,18 @@ pub fn tidy(text: &str, style: &Style, language: &str) -> String {
     }
     if style.insert_final_newline.unwrap_or(true) && !new.is_empty() && !new.ends_with('\n') {
         new.push('\n');
+    }
+    new
+}
+
+/// `text` のうち、`parts`（前から順に並び、同じ行にかからない）のかかる行だけを [`tidy`] で整える。
+pub fn tidy_parts(text: &str, parts: &[Range<usize>], style: &Style, language: &str) -> String {
+    let mut new = text.to_owned();
+    // 後ろから置き換えれば、残りの位置はずれない。
+    for part in parts.iter().rev() {
+        let lines = whole_lines(text, part);
+        let tidied = tidy(&text[lines.clone()], style, language);
+        new.replace_range(lines, &tidied);
     }
     new
 }

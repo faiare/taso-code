@@ -92,6 +92,11 @@ pub fn expand(
     Some(blocks.into_iter().map(|block| block.range).collect())
 }
 
+/// 対応する括弧の範囲（括弧を含む）。始まりの順。
+pub(super) fn bracket_pairs(text: &str, language: &'static str) -> Vec<Range<usize>> {
+    Outline::read(text, language, 0..text.len()).pairs
+}
+
 fn is_word(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
 }

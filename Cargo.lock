@@ -7108,6 +7108,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "similar",
  "tempfile",
  "tree-sitter-blade",
  "tree-sitter-containerfile",

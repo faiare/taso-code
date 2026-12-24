@@ -1,7 +1,7 @@
 //! `.editorconfig` の読み取りと、最低限の整形。
 
 use super::write;
-use crate::formatter::editorconfig::{Style, style_for, tidy};
+use crate::formatter::editorconfig::{Style, style_for, tidy, tidy_parts};
 
 /// `config`（`root = true` を付ける）だけのディレクトリでの、`relative` の決まり。
 fn style_of(config: &str, relative: &str) -> Style {
@@ -244,5 +244,25 @@ fn makefile_indentation_is_never_converted() {
     assert_eq!(
         tidy("a:\n\techo  \n", &style(Some(false), Some(4)), "make"),
         "a:\n\techo\n"
+    );
+}
+
+#[test]
+fn tidying_parts_leaves_the_other_lines() {
+    let style = Style {
+        hard_tabs: Some(false),
+        indent_size: Some(2),
+        ..Style::default()
+    };
+    let text = "\ta  \n\tb  \n\tc  \n\td  ";
+    let second = 6..7;
+    assert_eq!(
+        tidy_parts(text, &[second], &style, "text"),
+        "\ta  \n  b\n\tc  \n\td  "
+    );
+    // 最後の改行は、最後の行を選んだときだけ足す。
+    assert_eq!(
+        tidy_parts(text, &[1..2, 16..17], &style, "text"),
+        "  a\n\tb  \n\tc  \n  d\n"
     );
 }

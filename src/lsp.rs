@@ -209,6 +209,8 @@ struct Running {
     will_rename: bool,
     /// ファイルを整形できる（`textDocument/formatting`）。
     formats: bool,
+    /// ファイルの一部だけを整形できる（`textDocument/rangeFormatting`）。
+    formats_ranges: bool,
     /// シンボルを名前で探せる（`workspace/symbol`）。
     finds_symbols: bool,
     /// 使用箇所を探せる（`textDocument/references`）。
@@ -1507,6 +1509,10 @@ fn running(
             .document_formatting_provider
             .as_ref()
             .is_some_and(|provider| !matches!(provider, OneOf::Left(false))),
+        formats_ranges: capabilities
+            .document_range_formatting_provider
+            .as_ref()
+            .is_some_and(|provider| !matches!(provider, OneOf::Left(false))),
         finds_symbols: capabilities
             .workspace_symbol_provider
             .as_ref()
@@ -1691,7 +1697,7 @@ pub(crate) mod tests {
     const CONFIG_ENV: &str = "TASO_FAKE_LSP_CONFIG";
 
     /// 偽のサーバーがログに残すメソッド。
-    const RECORDED: [&str; 20] = [
+    const RECORDED: [&str; 21] = [
         "initialize",
         "textDocument/didOpen",
         "textDocument/didChange",
@@ -1704,6 +1710,7 @@ pub(crate) mod tests {
         "textDocument/references",
         "textDocument/rename",
         "textDocument/formatting",
+        "textDocument/rangeFormatting",
         "textDocument/codeAction",
         "codeAction/resolve",
         "workspace/willRenameFiles",

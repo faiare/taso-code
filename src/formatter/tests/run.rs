@@ -1,12 +1,14 @@
 //! `Formatter::run`。`#!/bin/sh` の偽のフォーマッタを動かす。
 
 use std::io::Write as _;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use tempfile::TempDir;
 
-use crate::formatter::{Formatter, Input};
+use super::write;
+use crate::formatter::{Formatter, Input, PartOption};
 
 /// `body` を実行する偽のフォーマッタ。
 ///
@@ -34,6 +36,7 @@ fn fake(input: Input, body: &str) -> (TempDir, Formatter) {
         args: Vec::new(),
         dir: temp.path().to_path_buf(),
         input,
+        part: PartOption::None,
     };
     (temp, formatter)
 }
@@ -128,4 +131,129 @@ fn gofmt_formats_go_and_reports_syntax_errors() {
     );
     let error = run("package main\nfunc {").unwrap_err().to_string();
     assert!(error.starts_with("gofmt: "), "{error}");
+}
+
+/// 最初の 1 文字。
+const FIRST: Range<usize> = 0..1;
+
+/// 一部だけを整形させると、渡された引数を最後の行に出す偽のフォーマッタ。
+fn part_args(part: PartOption, text: &str, selected: &str) -> String {
+    let (_temp, mut formatter) = fake(Input::Stdin, "cat\necho \"$*\"");
+    formatter.part = part;
+    let start = text.find(selected).unwrap();
+    let part = start..start + selected.len();
+    let path = Path::new("/nowhere/source");
+    let output = formatter
+        .run_parts(path, text, &[part], &search_path())
+        .unwrap();
+    output.strip_prefix(text).unwrap().trim_end().to_owned()
+}
+
+#[test]
+fn each_formatter_is_told_the_part_in_its_own_way() {
+    let text = "a\n😀 bb\ncc\nd\n";
+    // Prettier は UTF-16 で、ほかは行で数える。
+    assert_eq!(
+        part_args(PartOption::Prettier, text, "bb\ncc"),
+        "--range-start=5 --range-end=10 --end-of-line=auto"
+    );
+    assert_eq!(part_args(PartOption::Ruff, text, "bb\ncc"), "--range=2-4");
+    assert_eq!(
+        part_args(PartOption::Black, text, "bb\ncc"),
+        "--line-ranges=2-3"
+    );
+    assert_eq!(
+        part_args(PartOption::Rustfmt, text, "bb"),
+        r#"--unstable-features --file-lines [{"file":"stdin","range":[2,2]}]"#
+    );
+}
+
+#[test]
+fn several_parts_are_formatted_one_by_one() {
+    // 渡された行の前に、1 行足す。前の範囲は、後ろの整形でずれない。
+    let (_temp, mut formatter) = fake(Input::Stdin, "sed \"${1#--line-ranges=*-}i\\\\\nnew\n\"");
+    formatter.part = PartOption::Black;
+    let path = Path::new("/nowhere/source.py");
+    let parts = [0..1, 4..5];
+    let output = formatter.run_parts(path, "a\nb\nc\n", &parts, &search_path());
+    assert_eq!(output.unwrap(), "new\na\nb\nnew\nc\n");
+}
+
+#[test]
+fn a_formatter_that_cannot_format_a_part_is_named_and_not_run() {
+    for part in [PartOption::None, PartOption::NotForLanguage] {
+        let (temp, mut formatter) = fake(Input::Stdin, ": > ran\ncat");
+        formatter.part = part;
+        let path = Path::new("/nowhere/source.css");
+        let error = formatter
+            .run_parts(path, "abc", &[FIRST], &search_path())
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with("fake は、"), "{error}");
+        assert!(
+            error.contains("選択範囲だけの整形に対応していません"),
+            "{error}"
+        );
+        assert!(!temp.path().join("ran").exists());
+    }
+}
+
+#[test]
+fn a_version_that_does_not_know_the_option_is_reported_as_unsupported() {
+    let cases = [
+        (
+            PartOption::Rustfmt,
+            "Unrecognized option: 'unstable-features'",
+        ),
+        (
+            PartOption::Black,
+            "Usage: black [OPTIONS]\n\nError: No such option: --line-ranges",
+        ),
+        (
+            PartOption::Ruff,
+            "error: unexpected argument '--range' found",
+        ),
+    ];
+    for (part, message) in cases {
+        let (_temp, mut formatter) = fake(
+            Input::Stdin,
+            &format!("cat >&2 <<'END'\n{message}\nEND\nexit 2"),
+        );
+        formatter.part = part;
+        let run = |text| {
+            let path = Path::new("/nowhere/source");
+            let result = formatter.run_parts(path, text, &[FIRST], &search_path());
+            result.unwrap_err().to_string()
+        };
+        assert_eq!(run("abc"), "fake は、選択範囲だけの整形に対応していません");
+    }
+    // ほかの失敗は、理由をそのまま知らせる。
+    let (_temp, mut formatter) = fake(Input::Stdin, "echo 'bad syntax' >&2\nexit 1");
+    formatter.part = PartOption::Ruff;
+    let error = formatter
+        .run_parts(Path::new("/nowhere/a.py"), "a", &[FIRST], &search_path())
+        .unwrap_err();
+    assert_eq!(error.to_string(), "fake: bad syntax");
+}
+
+/// 本物の rustfmt。安定版は一部だけの整形に対応せず、nightly は選んだ行だけを整形する。
+#[test]
+fn rustfmt_formats_only_the_part_or_says_it_cannot() {
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    let search_path: Vec<PathBuf> = std::env::split_paths(&path_var).collect();
+    let temp = tempfile::tempdir().unwrap();
+    write(temp.path(), "Cargo.toml", "edition = \"2024\"\n");
+    let path = temp.path().join("main.rs");
+    let Some(formatter) = Formatter::find(&path, temp.path(), "rust", &search_path) else {
+        return;
+    };
+    let text = "fn a(){}\n\nfn b(){}\n";
+    let second = 10..18;
+    match formatter.run_parts(&path, text, &[second], &search_path) {
+        Ok(output) => assert_eq!(output, "fn a(){}\n\nfn b() {}\n"),
+        Err(error) => assert_eq!(
+            error.to_string(),
+            "rustfmt は、選択範囲だけの整形に対応していません"
+        ),
+    }
 }
