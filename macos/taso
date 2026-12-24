@@ -1,0 +1,78 @@
+#!/bin/sh
+# Taso Code をターミナルから開くコマンド。アプリの中身（Contents/Resources/taso）に入れ、
+# ~/.taso/bin/taso からシンボリックリンクで呼ぶ。
+#
+# 開くのは macOS の open に任せる。アプリが起動していれば、そのアプリに渡る。
+set -eu
+
+usage() {
+    cat <<'USAGE'
+使い方: taso [パス...]
+
+ディレクトリはプロジェクトとして、ファイルはエディタで開きます。
+パスを省くと、今のディレクトリを開きます。
+USAGE
+}
+
+fail() {
+    printf 'taso: %s\n' "$1" >&2
+    exit 1
+}
+
+case "${1-}" in
+    -h | --help)
+        usage
+        exit 0
+        ;;
+esac
+
+# シンボリックリンクをたどって、このスクリプトの入っているアプリを探す。
+self=$0
+while [ -L "$self" ]; do
+    target=$(readlink "$self")
+    case "$target" in
+        /*) self=$target ;;
+        *) self=$(dirname "$self")/$target ;;
+    esac
+done
+resources=$(CDPATH='' cd "$(dirname "$self")" && pwd -P)
+app=${resources%/Contents/Resources}
+case "$app" in
+    "$resources" | '') fail "アプリの中から実行してください（${self}）" ;;
+esac
+
+[ $# -gt 0 ] || set -- .
+
+# 引数を、確かめながら絶対パスに置き換える。1 つでも開けなければ、何も開かない。
+missing=0
+count=$#
+while [ "$count" -gt 0 ]; do
+    arg=$1
+    shift
+    count=$((count - 1))
+    case "$arg" in
+        /*) path=$arg ;;
+        *) path=$PWD/$arg ;;
+    esac
+    if [ -z "$arg" ] || [ ! -e "$path" ]; then
+        printf 'taso: %s がありません\n' "${arg:-（空のパス）}" >&2
+        missing=1
+    elif [ -d "$path" ]; then
+        # `..` は、シェルの cd と同じにたどる。
+        if path=$(cd "$path" 2>/dev/null && pwd -P); then
+            set -- "$@" "$path"
+        else
+            printf 'taso: %s を開けません\n' "$arg" >&2
+            missing=1
+        fi
+    elif [ -f "$path" ]; then
+        parent=$(cd "${path%/*}/" && pwd -P)
+        set -- "$@" "${parent%/}/${path##*/}"
+    else
+        printf 'taso: %s はファイルでもディレクトリでもありません\n' "$arg" >&2
+        missing=1
+    fi
+done
+[ "$missing" -eq 0 ] || exit 1
+
+exec open -a "$app" "$@"

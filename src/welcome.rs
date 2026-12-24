@@ -1,4 +1,4 @@
-//! ウェルカム画面。プロジェクトを開く・クローンする入口と、最近開いたプロジェクトの一覧を出す。
+//! ウェルカム画面。プロジェクトを開く・クローンする入口、ファイルだけを開く入口と、最近開いたプロジェクトの一覧を出す。
 
 mod clone;
 
@@ -127,6 +127,12 @@ impl Render for Welcome {
                             .label("開く…")
                             .tooltip("ディレクトリを選んでプロジェクトとして開く")
                             .on_click(|_, _, cx| windows::prompt_for_project(cx)),
+                    )
+                    .child(
+                        Button::new("open-files")
+                            .label("ファイルを開く…")
+                            .tooltip("プロジェクトを開かずに、ファイルだけを編集する")
+                            .on_click(|_, _, cx| windows::prompt_for_files(cx)),
                     )
                     .child(
                         Button::new("clone-repository")

@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## プロジェクトの現状と目標
 
-- 現状: `gpui-kit`（GPUI と UI コンポーネント集 `gpui-component` をまとめたクレート）で作った、JetBrains 系 IDE に倣う画面がある。起動するとウェルカム画面（プロジェクトを開く・Git でクローンする入口と最近のプロジェクト）が出て、プロジェクトを開くと画面の骨組み（タイトルバー、左右のアイコンストリップ、左・中央・右のペイン、下パネル、ステータスバー）のウィンドウになる。ツールウィンドウは、プロジェクトのファイルツリー（Git の状態の表示・ファイルの作成や移動などの操作を含む。移動では参照も書き換える。検索の対象から外すディレクトリもここで決める）と Git（ブランチとタグの一覧・グラフ付きのログ・絞り込みと検索・コミットの詳細・コミットしていない変更の一覧とステージ・ファイルごとの履歴）・ターミナル・通知（出した知らせの一覧）・問題（言語サーバーの診断の一覧）・使用箇所（カーソルの位置の名前を使っている所の一覧）・検索（ファイルの中身の検索。対象をファイル名やディレクトリで絞れる）。タイトルバーには現在のブランチと、そのメニュー（プル・プッシュ・ブランチの操作など）を出す。中央のペインはタブで開くエディタ（ハイライト・自動保存、言語サーバーによる診断・補完・ホバー・定義へ移動・使用箇所の検索・名前の変更・コードアクション、JetBrains と同じキーの編集操作とコードの整形）と、マークダウンのプレビュー、画像の表示、ファイルの新旧の比較。Shift を 2 度押すと、ファイル・シンボル・操作をどこでも検索で探せる。下パネルのターミナルもタブで開く。言語サーバーは rust-analyzer、TypeScript 7 の `tsc --lsp`、vtsls（TypeScript 6 以前）、HTML・CSS・JSON（vscode-langservers-extracted）、php-taso-lsp（PHP と Blade。自作の `faiare/php-taso-lsp`）、Laravel LSP（公式の `laravel/lsp`）。信頼していないプロジェクトは制限モードで開く。Rust edition 2024。
+- 現状: `gpui-kit`（GPUI と UI コンポーネント集 `gpui-component` をまとめたクレート）で作った、JetBrains 系 IDE に倣う画面がある。起動するとウェルカム画面（プロジェクトを開く・ファイルだけを開く・Git でクローンする入口と最近のプロジェクト）が出て、プロジェクトを開くと画面の骨組み（タイトルバー、左右のアイコンストリップ、左・中央・右のペイン、下パネル、ステータスバー）のウィンドウになる。ツールウィンドウは、プロジェクトのファイルツリー（Git の状態の表示・ファイルの作成や移動などの操作を含む。移動では参照も書き換える。検索の対象から外すディレクトリもここで決める）と Git（ブランチとタグの一覧・グラフ付きのログ・絞り込みと検索・コミットの詳細・コミットしていない変更の一覧とステージ・ファイルごとの履歴）・ターミナル・通知（出した知らせの一覧）・問題（言語サーバーの診断の一覧）・使用箇所（カーソルの位置の名前を使っている所の一覧）・検索（ファイルの中身の検索。対象をファイル名やディレクトリで絞れる）。タイトルバーには現在のブランチと、そのメニュー（プル・プッシュ・ブランチの操作など）を出す。中央のペインはタブで開くエディタ（ハイライト・自動保存、言語サーバーによる診断・補完・ホバー・定義へ移動・使用箇所の検索・名前の変更・コードアクション、JetBrains と同じキーの編集操作とコードの整形）と、マークダウンのプレビュー、画像の表示、ファイルの新旧の比較。Shift を 2 度押すと、ファイル・シンボル・操作をどこでも検索で探せる。下パネルのターミナルもタブで開く。言語サーバーは rust-analyzer、TypeScript 7 の `tsc --lsp`、vtsls（TypeScript 6 以前）、HTML・CSS・JSON（vscode-langservers-extracted）、php-taso-lsp（PHP と Blade。自作の `faiare/php-taso-lsp`）、Laravel LSP（公式の `laravel/lsp`）。信頼していないプロジェクトは制限モードで開く。プロジェクトを開かずに、ファイルだけをタブで編集する軽いウィンドウもある。ターミナルからは、アプリのメニューで入れる `taso` コマンドで開ける。Rust edition 2024。
 - 目標: GPUI ベースの超軽量 IDE。予定している主要機能は次の 3 つ。
   - ファイルツリー
   - Git ツリー（変更ファイル・ステータスの表示）
@@ -16,7 +16,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ```sh
 cargo build                 # ビルド
 cargo run                   # 起動（ウェルカム画面から始まる）
-cargo run -- <ディレクトリ>   # ウェルカム画面を出さずに、指定したディレクトリをプロジェクトとして開く
+cargo run -- <パス>...       # ウェルカム画面を出さずに、ディレクトリをプロジェクトとして、ファイルを単体で開く
 cargo test                  # 全テスト
 cargo test <名前の一部>      # 名前でテストを絞り込んで実行（`cargo test e2e` でアプリ全体を通すシナリオだけ）
 cargo perf                  # 起動したアプリの RSS と CPU の退行テスト（`-- --nocapture` で実測値を表示）
@@ -28,7 +28,7 @@ cargo fmt                   # 整形
 - macOS でビルドするには Xcode が要る。Metal Toolchain は要らない（`gpui-kit` が GPUI の `runtime_shaders` を有効にしていて、シェーダーは起動時にコンパイルされる）。
 - ビルドには Zig 0.17 も要る。ターミナルの `libghostty-vt` が Ghostty の libghostty-vt をビルドして静的に組み込むため。crates.io の版は Zig 0.15 を求めるので、上流のコミットに `rev` で固定している。上げるときは、その版が求める Zig を確かめる。
 - GPUI は `gpui-kit` 経由でだけ使う（`gpui`・`gpui_platform` を直接依存に加えず、`gpui_kit::*` から import する）。`gpui-kit` は既定フィーチャーを切り、`gpui-pre`・`component`・`assets` だけを有効にしている。`x11`・`web-threads` は Linux・wasm 向けなので入れていない。
-- 起動時は `gpui_kit::application().with_assets(assets::Assets).with_quit_mode(QuitMode::Explicit)` の中で `app::init`（`src/app.rs`。部品・キーの割り当て・保存した状態を決まった順に用意する）を呼び、最後に `windows::open_welcome` か `windows::open_project` でウィンドウを開く。初期化を足すときは `main` でなく `app::init` に足す（E2E のテストも同じ手順を通すため）。アセットがないとアイコンが描かれない。
+- 起動時は `gpui_kit::application().with_assets(assets::Assets).with_quit_mode(QuitMode::Explicit)` の中で `app::init`（`src/app.rs`。部品・キーの割り当て・保存した状態を決まった順に用意する）を呼び、最後に `windows::launch` でウィンドウを開く。初期化を足すときは `main` でなく `app::init` に足す（E2E のテストも同じ手順を通すため）。アセットがないとアイコンが描かれない。
 - 起動中のアプリを操作・撮影するときは、`driver` フィーチャーを付けて gpui-kit の driver を使う（`GPUI_KIT_DRIVER=stdin cargo run --features driver < 手順のファイル`）。driver の `drag` コマンドではペインの境界がつかめないので、境界は `move`・`down`・`move`・`up` に分けて動かす。
 - lint の設定は `Cargo.toml` の `[lints]`（clippy は `pedantic` まで有効）、整形の設定は `rustfmt.toml` に置く。
 - テストは macOS と Linux の CI で動く。
@@ -48,8 +48,8 @@ cargo fmt                   # 整形
 
 - `src/main.rs` は起動だけを受け持つ。
 - アクションやダイアログのボタンは、そのウィンドウの更新の中で届く。その間に同じウィンドウの `handle.update` は失敗するので、ウィンドウをまたぐ処理は `cx.defer` で更新の外に出す。
-- キーの割り当ては、同じキーをほかの文脈でも使うなら、文脈（`Welcome`・`Workbench` などの `key_context`）を付ける。GPUI は文脈のない割り当てを最も深い文脈と同じ深さとして扱うので、どの文脈の割り当てよりも勝ってしまう。⌘W は、ウェルカム画面ではウィンドウを閉じ、プロジェクトのウィンドウでは前面のタブを閉じる（タブがなければウィンドウを閉じる）。Git か検索のツールウィンドウにフォーカスがあれば、そのパネルだけを閉じる。
-  - タブの操作のキー（⌘W・⌘T・⌘⇧[・⌘⇧]）は、エディタ（`EditorTabs`）とターミナル（`TerminalTabs`）で同じキーを使い、フォーカスのある側のタブに効かせる。それぞれの文脈に割り当て、`Workbench` の文脈の ⌘W はエディタのタブに向ける。
+- キーの割り当ては、同じキーをほかの文脈でも使うなら、文脈（`Welcome`・`Workbench`・`FileWindow` などの `key_context`）を付ける。GPUI は文脈のない割り当てを最も深い文脈と同じ深さとして扱うので、どの文脈の割り当てよりも勝ってしまう。⌘W は、ウェルカム画面ではウィンドウを閉じ、プロジェクトと単体のファイルのウィンドウでは前面のタブを閉じる（タブがなければウィンドウを閉じる）。Git か検索のツールウィンドウにフォーカスがあれば、そのパネルだけを閉じる。
+  - タブの操作のキー（⌘W・⌘T・⌘⇧[・⌘⇧]）は、エディタ（`EditorTabs`）とターミナル（`TerminalTabs`）で同じキーを使い、フォーカスのある側のタブに効かせる。それぞれの文脈に割り当て、`Workbench`・`FileWindow` の文脈の ⌘W はエディタのタブに向ける。
   - ターミナル（`Terminal` の文脈）は、キーを割り当ての後の `key_down` で受けるので、割り当てのあるキーはシェルに届かない。シェルに渡すべきキー（Ctrl の組み合わせ・Esc など）を、ターミナルの中で効く文脈に割り当てない。
 - 制限モード: 信頼していないプロジェクト（正規化したパスで完全一致。親・子には及ばない）では、プロジェクトの中身に従ってプログラムを実行しうる機能を使わない。
   - Git は呼ばない（`.git/config` の設定で任意のコマンドが動くため。設定を個別に無効にする方式はとらない）。言語サーバーも起動しない。
@@ -60,7 +60,7 @@ cargo fmt                   # 整形
 - 子プロセスは、アプリがどう終わっても残さない。
   - 途中で止めてよいもの（言語サーバー・フォーマッタ・ダウンロード・`git grep`）は、`src/child_process.rs` の `ProcessGroup`（見張り付きのプロセスグループ）で起動する。シェルは `terminal/pty.rs`、ほかの `git` は `git` モジュールが止める（強制終了のときだけは、途中で止めると壊れるので、自分で終わるのに任せる）。
   - 途中で切れると壊れる処理（ファイルの書き込み・リポジトリを変える `git`）と、子プロセスを止める処理は、`shutdown::of(cx).hold()` の印を持って終了を待たせる（上限は `src/shutdown.rs` の `LIMIT`。`on_app_quit` の Future は、GPUI が 200 ミリ秒しか待たない）。
-- 利用者への知らせは `src/notifications.rs` の `Notice` を `cx.emit` で発行し、`window.push_notification` を直接呼ばない。`Workbench` が `show_notices` で受け、トーストと通知のツールウィンドウの両方に出す。知らせを出すエンティティを足したら、`EventEmitter<Notice>` を実装して `show_notices` につなぐ（つながないと、何も出ない）。ウィンドウの外の処理（Dock のメニューなど）からは `Workbench::show_notice` を呼ぶ。
+- 利用者への知らせは `src/notifications.rs` の `Notice` を `cx.emit` で発行し、`window.push_notification` を直接呼ばない。`Workbench` が `show_notices` で受け、トーストと通知のツールウィンドウの両方に出す（`FileWindow` は、トーストだけを出す）。知らせを出すエンティティを足したら、`EventEmitter<Notice>` を実装して `show_notices` につなぐ（つながないと、何も出ない）。ウィンドウの外の処理（Dock のメニューなど）からは、`windows.rs` の `show_error` で手前のウィンドウに出す。
   - 一覧はウィンドウごとに持ち、保存しない。時刻は、描き直すタイマーが要らないよう、「〜分前」とせずに日時で出す。
 - アイコンは `src/assets.rs` の `Assets` に入っているものだけを使う。gpui-kit の既定のアイコンに、`icon_assets!` で選んだ Lucide のアイコンを足している（既定にないアイコンの名前は `gpui_kit::assets::IconName` にある）。ほかのアイコンを使うときは、そのリストに足す（1 つごとにバイナリが増える）。全アイコンを埋め込む `AllAssets` は使わない。
 - アプリを放置しても動き続けるタイマーを足さない（動き続けてよいのは、ステータスバーの使用量の計測だけ）。

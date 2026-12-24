@@ -1,10 +1,13 @@
-//! アプリのウィンドウ（ウェルカム画面とプロジェクト）の開閉と、それを呼ぶメニュー・ショートカット。
+//! アプリのウィンドウ（ウェルカム画面・プロジェクト・単体のファイル）の開閉と、それを呼ぶメニュー・
+//! ショートカット。
 //!
-//! - プロジェクトを開くとウェルカム画面を閉じ、最後のプロジェクトを閉じるとウェルカム画面に戻る。
-//! - プロジェクトを開かずにウェルカム画面を閉じると、アプリを終える。
+//! - プロジェクトかファイルを開くとウェルカム画面を閉じ、最後のウィンドウを閉じるとウェルカム画面に戻る。
+//! - 何も開かずにウェルカム画面を閉じると、アプリを終える。
 //! - メニューやショートカットで終了を選んだときは、ウィンドウの状態にかかわらずそのまま終える。
 
 mod dock_menu;
+mod files;
+mod open_paths;
 mod placement;
 mod registry;
 
@@ -23,19 +26,23 @@ use gpui_kit::component::input::{GoToDefinition, ShowCompletions, ShowHover, Tog
 
 use crate::app_data::home_dir;
 use crate::appearance;
+use crate::command_line_tool;
 use crate::editor_tabs::{
-    CloseTab, CompleteStatement, DeleteLine, DuplicateLine, ExpandSelection, FindUsages, GoBack,
-    GoForward, GoToLine, JoinLines, MoveLineDown, MoveLineUp, ReformatCode, RenameSymbol,
-    ShrinkSelection, StartNewLine, StartNewLineBefore, ToggleBlockComment, ToggleCase,
-    ToggleLineComment, TogglePreview,
+    CloseTab, CompleteStatement, DeleteLine, DuplicateLine, EditorTabs, ExpandSelection,
+    FindUsages, GoBack, GoForward, GoToLine, JoinLines, MoveLineDown, MoveLineUp, ReformatCode,
+    RenameSymbol, ShrinkSelection, StartNewLine, StartNewLineBefore, ToggleBlockComment,
+    ToggleCase, ToggleLineComment, TogglePreview,
 };
+use crate::file_window::{self, FileWindow};
 use crate::lsp::LanguageServers;
+use crate::notifications::Notice;
 use crate::recent_projects::RecentProjectsStore;
 use crate::terminal::Program;
 use crate::unsaved_dialog;
 use crate::welcome::{self, Welcome};
-use crate::window_state::{SavedWindow, WindowStateStore};
+use crate::window_state::{SavedFileWindow, SavedWindow, WindowStateStore};
 use crate::workbench::{self, Workbench};
+pub use open_paths::{launch, open_paths};
 use placement::{OpenWindow, WindowSizes};
 use registry::{AfterClose, WindowRegistry};
 
@@ -44,6 +51,10 @@ actions!(
     [
         /// ディレクトリを選んでプロジェクトとして開く。
         OpenProject,
+        /// ファイルを選んで、プロジェクトを開かずに編集する。
+        OpenFiles,
+        /// ターミナルから開くコマンド `taso` を入れる。
+        InstallCommandLineTool,
         /// プロジェクトを閉じる。プロジェクトのウィンドウが受ける。
         CloseProject,
         /// ウィンドウを閉じる。それぞれのウィンドウのビューが受ける。
@@ -78,7 +89,7 @@ actions!(
     ]
 );
 
-const APP_NAME: &str = "Taso Code";
+pub const APP_NAME: &str = "Taso Code";
 
 const WELCOME_SIZES: WindowSizes = WindowSizes {
     initial: size(px(720.), px(480.)),
@@ -92,8 +103,8 @@ const PROJECT_SIZES: WindowSizes = WindowSizes {
 
 struct Windows {
     registry: WindowRegistry,
-    /// プロジェクトのウィンドウのビュー。終了の前に未保存の変更を確かめるのに使う。
-    workbenches: HashMap<WindowId, WeakEntity<Workbench>>,
+    /// エディタのあるウィンドウのビュー。終了の前に未保存の変更を確かめるのに使う。
+    views: HashMap<WindowId, EditorWindow>,
     /// 開いているウェルカム画面のビュー。開けなかったプロジェクトを知らせるのに使う。
     welcome: Option<WeakEntity<Welcome>>,
     /// プロジェクトのターミナルで動かすシェル。
@@ -101,6 +112,32 @@ struct Windows {
 }
 
 impl Global for Windows {}
+
+/// エディタのあるウィンドウのビュー。
+#[derive(Clone)]
+enum EditorWindow {
+    Project(WeakEntity<Workbench>),
+    Files(WeakEntity<FileWindow>),
+}
+
+impl EditorWindow {
+    fn editor(&self, cx: &App) -> Option<Entity<EditorTabs>> {
+        match self {
+            Self::Project(view) => Some(view.upgrade()?.read(cx).editor().clone()),
+            Self::Files(view) => Some(view.upgrade()?.read(cx).editor().clone()),
+        }
+    }
+
+    fn show_notice(&self, notice: Notice, window: &mut Window, cx: &mut App) {
+        match self {
+            Self::Project(view) => {
+                view.update(cx, |view, cx| view.show_notice(notice, window, cx))
+                    .ok();
+            }
+            Self::Files(_) => notice.show_toast(window, cx),
+        }
+    }
+}
 
 fn registry(cx: &mut App) -> &mut WindowRegistry {
     &mut cx.global_mut::<Windows>().registry
@@ -110,12 +147,15 @@ fn registry(cx: &mut App) -> &mut WindowRegistry {
 pub fn init(shell: Program, cx: &mut App) {
     cx.set_global(Windows {
         registry: WindowRegistry::default(),
-        workbenches: HashMap::new(),
+        views: HashMap::new(),
         welcome: None,
         shell,
     });
     bind_keys(cx);
+    open_paths::init(cx);
     cx.on_action(|_: &OpenProject, cx| prompt_for_project(cx));
+    cx.on_action(|_: &OpenFiles, cx| prompt_for_files(cx));
+    cx.on_action(|_: &InstallCommandLineTool, cx| cx.defer(install_command_line_tool));
     // アクションはウィンドウの更新の中で届き、その間はそのウィンドウを読み書きできない。
     // 確認を出すのも保存するのも、更新が終わってから行う。
     cx.on_action(|_: &Quit, cx| cx.defer(save_and_quit));
@@ -127,9 +167,9 @@ pub fn init(shell: Program, cx: &mut App) {
     // 待っている自動保存も済ませる。`Quit` を通っていれば、確かめた後に残る変更は書かない。
     cx.on_app_quit(|cx| {
         if !registry(cx).is_quitting() {
-            for workbench in cx.global::<Windows>().workbenches.values() {
-                if let Some(workbench) = workbench.upgrade() {
-                    workbench.read(cx).flush_now(cx);
+            for view in cx.global::<Windows>().views.values() {
+                if let Some(editor) = view.editor(cx) {
+                    editor.read(cx).flush_now(cx);
                 }
             }
         }
@@ -138,18 +178,19 @@ pub fn init(shell: Program, cx: &mut App) {
     })
     .detach();
     cx.on_window_closed(|cx, window| {
-        cx.global_mut::<Windows>().workbenches.remove(&window);
+        cx.global_mut::<Windows>().views.remove(&window);
         after_close(window, cx);
     })
     .detach();
 }
 
 /// メニューバーの中身。
-fn menus() -> [Menu; 6] {
+fn menus() -> [Menu; 7] {
     [
         Menu::new(APP_NAME).items([MenuItem::action(format!("{APP_NAME} を終了"), Quit)]),
         Menu::new("ファイル").items([
             MenuItem::action("開く…", OpenProject),
+            MenuItem::action("ファイルを開く…", OpenFiles),
             MenuItem::separator(),
             MenuItem::action("プロジェクトを閉じる", CloseProject),
             MenuItem::action("ウィンドウを閉じる", CloseWindow),
@@ -199,6 +240,10 @@ fn menus() -> [Menu; 6] {
             MenuItem::action("選択範囲を縮小", ShrinkSelection),
         ]),
         Menu::new("リファクタリング").items([MenuItem::action("名前を変更…", RenameSymbol)]),
+        Menu::new("ツール").items([MenuItem::action(
+            "コマンドラインツールを入れる…",
+            InstallCommandLineTool,
+        )]),
     ]
 }
 
@@ -228,8 +273,9 @@ fn bind_keys(cx: &mut App) {
         // 文脈のない割り当ては、どの文脈の割り当てよりも優先される（GPUI は、文脈のない
         // 割り当てを最も深い文脈と同じ深さとして扱う）。⌘W はウィンドウごとに分ける。
         KeyBinding::new(close, CloseWindow, Some(welcome::CONTEXT)),
-        // プロジェクトのウィンドウでは、前面のタブを閉じる。タブがなければウィンドウを閉じる。
+        // エディタのあるウィンドウでは、前面のタブを閉じる。タブがなければウィンドウを閉じる。
         KeyBinding::new(close, CloseTab, Some(workbench::CONTEXT)),
+        KeyBinding::new(close, CloseTab, Some(file_window::CONTEXT)),
         // JetBrains 系 IDE と同じキー。
         KeyBinding::new("alt-f1", SelectOpenFile, Some(workbench::CONTEXT)),
         KeyBinding::new("alt-f12", ToggleTerminal, Some(workbench::CONTEXT)),
@@ -253,13 +299,15 @@ fn bind_keys(cx: &mut App) {
 }
 
 fn after_close(window: WindowId, cx: &mut App) {
-    // 最後のプロジェクトからウェルカム画面に戻るときは、そのプロジェクトのあったディスプレイに出す。
-    let display = cx
-        .global::<Windows>()
-        .registry
-        .project_root(window)
-        .and_then(|root| WindowStateStore::get(root, cx))
-        .and_then(|saved| saved.display.clone());
+    // 最後のウィンドウからウェルカム画面に戻るときは、そのウィンドウのあったディスプレイに出す。
+    let open = &cx.global::<Windows>().registry;
+    let saved = if open.files() == Some(window) {
+        SavedFileWindow::get(cx)
+    } else {
+        open.project_root(window)
+            .and_then(|root| WindowStateStore::get(root, cx))
+    };
+    let display = saved.and_then(|saved| saved.display.clone());
     match registry(cx).closed(window) {
         AfterClose::Nothing => {}
         // ウィンドウを片付けている最中なので、開くのは後に回す。
@@ -279,21 +327,24 @@ fn quit(cx: &mut App) {
 /// 開いているすべてのプロジェクトの言語サーバー。制限モードのプロジェクトにはない。
 pub fn language_servers(cx: &App) -> Vec<Entity<LanguageServers>> {
     cx.global::<Windows>()
-        .workbenches
+        .views
         .values()
-        .filter_map(|workbench| workbench.upgrade()?.read(cx).servers())
+        .filter_map(|view| match view {
+            EditorWindow::Project(view) => view.upgrade()?.read(cx).servers(),
+            EditorWindow::Files(_) => None,
+        })
         .collect()
 }
 
-/// 未保存の変更があるプロジェクトのウィンドウ。
-fn unsaved_windows(cx: &App) -> Vec<(AnyWindowHandle, Entity<Workbench>)> {
+/// 未保存の変更があるウィンドウと、そのエディタ。
+fn unsaved_windows(cx: &App) -> Vec<(AnyWindowHandle, Entity<EditorTabs>)> {
     cx.global::<Windows>()
-        .workbenches
+        .views
         .iter()
-        .filter_map(|(window, workbench)| {
-            let workbench = workbench.upgrade()?;
-            (workbench.read(cx).unsaved_count(cx) > 0)
-                .then(|| Some((handle(*window, cx)?, workbench)))
+        .filter_map(|(window, view)| {
+            let editor = view.editor(cx)?;
+            (editor.read(cx).unsaved_count() > 0)
+                .then(|| Some((handle(*window, cx)?, editor)))
                 .flatten()
         })
         .collect()
@@ -303,10 +354,10 @@ fn unsaved_windows(cx: &App) -> Vec<(AnyWindowHandle, Entity<Workbench>)> {
 fn save_and_quit(cx: &mut App) {
     let flushes: Vec<Task<()>> = unsaved_windows(cx)
         .iter()
-        .filter_map(|(handle, workbench)| {
+        .filter_map(|(handle, editor)| {
             handle
                 .update(cx, |_, window, cx| {
-                    workbench.update(cx, |workbench, cx| workbench.flush(window, cx))
+                    editor.update(cx, |editor, cx| editor.flush(window, cx))
                 })
                 .ok()
         })
@@ -333,7 +384,7 @@ fn quit_if_saved(cx: &mut App) {
     };
     let count: usize = unsaved
         .iter()
-        .map(|(_, workbench)| workbench.read(cx).unsaved_count(cx))
+        .map(|(_, editor)| editor.read(cx).unsaved_count())
         .sum();
     first
         .update(cx, |_, window, cx| {
@@ -353,13 +404,13 @@ fn quit_if_saved(cx: &mut App) {
         .ok();
 }
 
-fn save_all_and_quit(unsaved: &[(AnyWindowHandle, Entity<Workbench>)], cx: &mut App) {
+fn save_all_and_quit(unsaved: &[(AnyWindowHandle, Entity<EditorTabs>)], cx: &mut App) {
     let saves: Vec<Task<bool>> = unsaved
         .iter()
-        .filter_map(|(handle, workbench)| {
+        .filter_map(|(handle, editor)| {
             handle
                 .update(cx, |_, window, cx| {
-                    workbench.update(cx, |workbench, cx| workbench.save_all(window, cx))
+                    editor.update(cx, |editor, cx| editor.save_all(window, cx))
                 })
                 .ok()
         })
@@ -413,6 +464,11 @@ fn open_welcome_on(display: Option<DisplayId>, error: Option<SharedString>, cx: 
 ///
 /// `root` がディレクトリとして開けなければ、何もせずにエラーを返す。
 pub fn open_project(root: &Path, cx: &mut App) -> io::Result<()> {
+    start_opening_project(root, cx).map(Task::detach)
+}
+
+/// [`open_project`] と同じ。返した `Task` は、ウィンドウが開くと終わる。
+fn start_opening_project(root: &Path, cx: &mut App) -> io::Result<Task<()>> {
     let root = root.canonicalize()?;
     if !root.is_dir() {
         return Err(io::Error::new(
@@ -422,27 +478,32 @@ pub fn open_project(root: &Path, cx: &mut App) -> io::Result<()> {
     }
     if let Some(window) = registry(cx).project_window(&root) {
         activate(window, cx);
-        return Ok(());
+        return Ok(Task::ready(()));
     }
 
     RecentProjectsStore::push(root.clone(), cx);
-    let welcome = registry(cx).welcome();
+    Ok(replace_welcome(|cx| open_project_window(root, cx), cx))
+}
+
+/// `open` でウィンドウを開き、開いたらウェルカム画面を閉じる。
+fn replace_welcome(
+    open: impl FnOnce(&mut App) -> Task<anyhow::Result<()>> + 'static,
+    cx: &mut App,
+) -> Task<()> {
     // 置き場所は開いているウィンドウから決める。ウィンドウの中（ウェルカム画面のクリックなど）から
     // 呼ばれると、そのウィンドウを読めないので後に回す。
     cx.spawn(async move |cx| {
-        let opening = cx.update(|cx| open_project_window(root, cx));
+        let opening = cx.update(open);
         match opening.await {
-            // プロジェクトが開く前に閉じると、プロジェクトなしで閉じたことになってアプリが終わる。
-            Ok(()) => {
-                if let Some(welcome) = welcome {
-                    cx.update(|cx| close(welcome, cx));
+            // 新しいウィンドウが開く前に閉じると、何も開かずに閉じたことになってアプリが終わる。
+            Ok(()) => cx.update(|cx| {
+                if let Some(welcome) = registry(cx).welcome() {
+                    close(welcome, cx);
                 }
-            }
-            Err(error) => eprintln!("プロジェクトのウィンドウを開けません: {error:#}"),
+            }),
+            Err(error) => eprintln!("ウィンドウを開けません: {error:#}"),
         }
     })
-    .detach();
-    Ok(())
 }
 
 /// 最近のプロジェクト `root` を開く。開けなければ一覧から外し、利用者に見せる文言を返す。
@@ -463,7 +524,7 @@ fn open_project_window(root: PathBuf, cx: &mut App) -> Task<anyhow::Result<()>> 
         |name| name.to_string_lossy().into_owned(),
     );
     let fallback = active_display(cx);
-    let open = open_project_windows(cx);
+    let open = open_editor_windows(cx);
     let placement = placement::place(
         WindowStateStore::get(&root, cx),
         &displays(cx),
@@ -485,34 +546,43 @@ fn open_project_window(root: PathBuf, cx: &mut App) -> Task<anyhow::Result<()>> 
         appearance::follow_system_appearance(window, cx);
         let workbench = cx.new(|cx| Workbench::new(root.clone(), shell, window, cx));
         cx.global_mut::<Windows>()
-            .workbenches
-            .insert(id, workbench.downgrade());
-        // 動かす・大きさを変える・フルスクリーンにするたびに覚える。
-        // ほかのディスプレイへ移ったときは、移動の知らせの時点では `Window::display` がまだ
-        // 前のディスプレイを指していることがある（知らせの順は決まっていない）。ディスプレイが
-        // 変わった知らせでも覚え直す。
-        workbench.update(cx, |_, cx| {
-            let bounds_root = root.clone();
-            cx.observe_window_bounds(window, move |_, window, cx| {
-                record_window_state(bounds_root.clone(), window, cx);
-            })
-            .detach();
-            cx.observe_window_display(window, move |_, window, cx| {
-                record_window_state(root.clone(), window, cx);
-            })
-            .detach();
-        });
+            .views
+            .insert(id, EditorWindow::Project(workbench.downgrade()));
+        remember_window(
+            &workbench,
+            move |saved, cx| WindowStateStore::record(root.clone(), saved, cx),
+            window,
+            cx,
+        );
         workbench
     });
     cx.spawn(async move |_| opening.await.map(|_| ()))
 }
 
-fn record_window_state(root: PathBuf, window: &Window, cx: &mut App) {
-    let display = window
-        .display(cx)
-        .and_then(|display| display.uuid().ok())
-        .map(|uuid| uuid.to_string());
-    WindowStateStore::record(root, SavedWindow::new(window.window_bounds(), display), cx);
+/// `view` のウィンドウを動かす・大きさを変える・フルスクリーンにするたびに、`record` で覚える。
+fn remember_window<V: 'static>(
+    view: &Entity<V>,
+    record: impl Fn(SavedWindow, &mut App) + Clone + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let record = move |window: &Window, cx: &mut App| {
+        let display = window
+            .display(cx)
+            .and_then(|display| display.uuid().ok())
+            .map(|uuid| uuid.to_string());
+        record(SavedWindow::new(window.window_bounds(), display), cx);
+    };
+    view.update(cx, |_, cx| {
+        let record_bounds = record.clone();
+        cx.observe_window_bounds(window, move |_, window, cx| record_bounds(window, cx))
+            .detach();
+        // ほかのディスプレイへ移ったときは、移動の知らせの時点では `Window::display` がまだ
+        // 前のディスプレイを指していることがある（知らせの順は決まっていない）。ディスプレイが
+        // 変わった知らせでも覚え直す。
+        cx.observe_window_display(window, move |_, window, cx| record(window, cx))
+            .detach();
+    });
 }
 
 /// つながっているディスプレイ。メインのディスプレイを先頭にする。
@@ -548,9 +618,9 @@ fn active_display(cx: &mut App) -> Option<DisplayId> {
         .flatten()
 }
 
-/// 開いているプロジェクトのウィンドウの、ディスプレイと位置。
-fn open_project_windows(cx: &mut App) -> Vec<OpenWindow> {
-    let windows: Vec<WindowId> = cx.global::<Windows>().workbenches.keys().copied().collect();
+/// 開いているプロジェクトと単体のファイルのウィンドウの、ディスプレイと位置。
+fn open_editor_windows(cx: &mut App) -> Vec<OpenWindow> {
+    let windows: Vec<WindowId> = cx.global::<Windows>().views.keys().copied().collect();
     windows
         .into_iter()
         .filter_map(|window| {
@@ -592,6 +662,86 @@ pub fn prompt_for_project(cx: &mut App) {
         });
     })
     .detach();
+}
+
+/// ファイルを選ぶダイアログを出し、選ばれたものを開く。
+pub fn prompt_for_files(cx: &mut App) {
+    let selection = cx.prompt_for_paths(PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: true,
+        prompt: Some("開く".into()),
+    });
+    cx.spawn(async move |cx| {
+        let Ok(selection) = selection.await else {
+            return;
+        };
+        match selection {
+            Ok(Some(paths)) => cx.update(|cx| open_paths(paths, cx)),
+            Ok(None) => {}
+            Err(error) => eprintln!("ファイルを選ぶダイアログを開けません: {error}"),
+        }
+    })
+    .detach();
+}
+
+/// 最も手前のウィンドウで、ターミナルから開くコマンドを入れる。
+fn install_command_line_tool(cx: &mut App) {
+    let (Ok(executable), Some(home)) = (std::env::current_exe(), home_dir()) else {
+        show_error(
+            "ホームディレクトリかアプリの場所が分からないため、コマンドラインツールを入れられません"
+                .into(),
+            cx,
+        );
+        return;
+    };
+    let setup = command_line_tool::Setup {
+        executable,
+        home,
+        shell: cx.global::<Windows>().shell.path.clone(),
+    };
+    let front = cx
+        .window_stack()
+        .unwrap_or_else(|| cx.windows())
+        .into_iter()
+        .next();
+    if let Some(front) = front {
+        front
+            .update(cx, |_, window, cx| {
+                command_line_tool::open(setup, window, cx);
+            })
+            .ok();
+    }
+}
+
+/// 開けなかったことを、ウェルカム画面か、最も手前のエディタのあるウィンドウで知らせる。
+/// どちらもなければウェルカム画面を開く。
+fn show_error(error: SharedString, cx: &mut App) {
+    let front = if registry(cx).welcome().is_some() {
+        None
+    } else {
+        front_editor_window(cx)
+    };
+    let Some((handle, view)) = front else {
+        open_welcome_on(None, Some(error), cx);
+        return;
+    };
+    handle
+        .update(cx, |_, window, cx| {
+            window.activate_window();
+            view.show_notice(Notice::error(error), window, cx);
+        })
+        .ok();
+}
+
+/// 最も手前にある、プロジェクトか単体のファイルのウィンドウ。
+fn front_editor_window(cx: &App) -> Option<(AnyWindowHandle, EditorWindow)> {
+    let views = &cx.global::<Windows>().views;
+    // アプリが背面にある間は `active_window` が取れないので、重なりの順で探す。
+    cx.window_stack()
+        .unwrap_or_else(|| cx.windows())
+        .into_iter()
+        .find_map(|handle| Some((handle, views.get(&handle.window_id())?.clone())))
 }
 
 fn close(window: WindowId, cx: &mut App) {
@@ -644,7 +794,7 @@ mod tests {
     use super::{CloseProject, CloseWindow, open_project, open_welcome};
     use crate::recent_projects::RecentProjectsStore;
     use crate::terminal::Program;
-    use crate::window_state::{SavedWindow, WindowMode, WindowStateStore};
+    use crate::window_state::{FileWindowStateStore, SavedWindow, WindowMode, WindowStateStore};
 
     pub(super) fn setup(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
@@ -653,6 +803,7 @@ mod tests {
         cx.update(|cx| RecentProjectsStore::init_with_file(None, cx));
         cx.update(|cx| crate::trust::TrustStore::init_with_file(None, cx));
         cx.update(|cx| WindowStateStore::init_with_file(None, cx));
+        cx.update(|cx| FileWindowStateStore::init_with_file(None, cx));
         cx.update(|cx| crate::workbench::PaneStateStore::init_with_file(None, cx));
         cx.update(|cx| crate::workbench::SessionStore::init_with_file(None, cx));
         cx.update(|cx| crate::exclusions::ExclusionStore::init_with_file(None, cx));

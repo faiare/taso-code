@@ -4,6 +4,7 @@
 
 mod commands;
 mod content;
+mod go_to_line;
 mod history;
 mod recent;
 mod revision;
@@ -22,7 +23,7 @@ use gpui_kit::component::input::{
 };
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
-    ActiveTheme as _, IconName, Selectable as _, Sizable as _, h_flex, v_flex,
+    ActiveTheme as _, IconName, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
     App, AppContext as _, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
@@ -51,6 +52,7 @@ pub use commands::{
     ToggleBlockComment, ToggleCase, ToggleLineComment, parse_position,
 };
 use content::{Content, OpenError};
+pub use go_to_line::prompt_for_line;
 use history::{History, Place};
 use recent::RecentFiles;
 use revision::Revision;
@@ -155,6 +157,7 @@ pub type Placement = Box<dyn FnOnce(&Rope) -> Position>;
 
 pub struct EditorTabs {
     /// プロジェクトのディレクトリ。プレビューのリンクと画像は、この中のファイルだけを扱う。
+    /// プロジェクトのない単体のファイルのウィンドウでは `None`。
     root: Option<PathBuf>,
     tabs: Tabs<OpenTab>,
     /// 読み込み中のファイル。続けてクリックされても 2 つ開かない。
@@ -709,6 +712,9 @@ impl EditorTabs {
 
     /// 前面のタブを見せる。まだ読んでいなければ読む。`focus` なら、フォーカスも移す。
     fn show_active(&mut self, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // CLI などから開くと、信頼の確認などのダイアログが出ていることがある。その裏のエディタに、
+        // 打った文字を届けない。
+        let focus = focus && !window.has_active_dialog(cx);
         match self.tabs.active_item() {
             Some(OpenTab::File(file)) if focus => match &file.preview {
                 Some(preview) => preview.focus_handle(cx).focus(window, cx),
@@ -1007,6 +1013,8 @@ impl EditorTabs {
             file.preview = None;
         } else if file.preview.is_none() {
             let (path, state) = (file.path.clone(), file.state.clone());
+            // プロジェクトがなければ、文書のあるディレクトリの中だけを扱う。
+            let root = root.or_else(|| path.parent().map(Path::to_path_buf));
             let view = cx.new(|cx| MarkdownPreview::new(path, root, state, cx));
             // 購読は、プレビューを捨てると一緒に消える。
             cx.subscribe_in(&view, window, |this, _, event, window, cx| {
@@ -1600,11 +1608,16 @@ impl Render for EditorTabs {
                         .bordered(false)
                         .context_menu({
                             let state = file.state.clone();
+                            // プロジェクトのウィンドウだけが受ける操作。
+                            let in_project = self.root.is_some();
                             move |menu, _, cx| {
-                                let menu = menu
-                                    .menu("使用箇所を検索", Box::new(FindUsages))
-                                    .menu("名前を変更…", Box::new(RenameSymbol))
-                                    .separator();
+                                let menu = if in_project {
+                                    menu.menu("使用箇所を検索", Box::new(FindUsages))
+                                        .menu("名前を変更…", Box::new(RenameSymbol))
+                                        .separator()
+                                } else {
+                                    menu
+                                };
                                 default_context_menu(
                                     menu,
                                     state.read(cx).context_menu_capabilities(),
@@ -1805,9 +1818,13 @@ pub(crate) mod tests {
         render(cx, handle);
     }
 
-    /// プレビューのリンクと画像が扱う、プロジェクトのディレクトリを決める。
-    pub(crate) fn set_root(cx: &mut TestAppContext, tabs: &Entity<EditorTabs>, root: &Path) {
-        cx.update(|cx| tabs.update(cx, |tabs, _| tabs.root = Some(root.to_path_buf())));
+    /// プロジェクトのディレクトリを決める。`None` なら、単体のファイルのウィンドウと同じ。
+    pub(crate) fn set_root(
+        cx: &mut TestAppContext,
+        tabs: &Entity<EditorTabs>,
+        root: Option<&Path>,
+    ) {
+        cx.update(|cx| tabs.update(cx, |tabs, _| tabs.root = root.map(Path::to_path_buf)));
     }
 
     /// 前面のファイルのプレビュー。エディタを出していれば `None`。

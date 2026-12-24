@@ -3,6 +3,7 @@ mod app_data;
 mod appearance;
 mod assets;
 mod child_process;
+mod command_line_tool;
 mod diff_view;
 mod document;
 mod download_dialog;
@@ -15,6 +16,7 @@ mod exclusions;
 mod file_ops;
 mod file_tree;
 mod file_watcher;
+mod file_window;
 mod formatter;
 mod git;
 mod git_dialogs;
@@ -48,6 +50,7 @@ mod unopenable;
 mod unsaved_dialog;
 mod usages;
 mod welcome;
+mod window_closing;
 mod window_state;
 mod windows;
 mod workbench;
@@ -55,30 +58,28 @@ mod workbench;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use futures::channel::mpsc;
 use gpui_kit::{App, QuitMode};
 
 use terminal::Program;
 
 fn main() -> ExitCode {
-    // 引数でディレクトリを渡されたら、ウェルカム画面を出さずにそれを開く。
-    let root = std::env::args_os().nth(1).map(PathBuf::from);
-    gpui_kit::application()
+    // 引数でディレクトリやファイルを渡されたら、ウェルカム画面を出さずにそれを開く。
+    let paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    let application = gpui_kit::application()
         // gpui-kit のコンポーネントが描くアイコンは、この Assets がないと空白になる。
         .with_assets(assets::Assets)
         // 終えるのはウェルカム画面を閉じたときと、終了を選んだときだけ（`windows` が決める）。
-        .with_quit_mode(QuitMode::Explicit)
-        .run(move |cx: &mut App| {
-            app::init(app_data::default_dir(), Program::login_shell(), cx);
-            match root {
-                Some(root) => {
-                    if let Err(error) = windows::open_project(&root, cx) {
-                        eprintln!("{} を開けません: {error}", root.display());
-                        windows::open_welcome(cx);
-                    }
-                }
-                None => windows::open_welcome(cx),
-            }
-            cx.activate(true);
-        });
+        .with_quit_mode(QuitMode::Explicit);
+    // Finder や `taso` コマンドから渡されたもの。起動が終わる前にも届くので、ためておく。
+    let (sender, opened_urls) = mpsc::unbounded();
+    application.on_open_urls(move |urls| {
+        sender.unbounded_send(urls).ok();
+    });
+    application.run(move |cx: &mut App| {
+        app::init(app_data::default_dir(), Program::login_shell(), cx);
+        windows::launch(paths, opened_urls, cx);
+        cx.activate(true);
+    });
     ExitCode::SUCCESS
 }

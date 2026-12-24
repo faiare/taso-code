@@ -26,6 +26,8 @@ cargo run --release -- path/to/project
 
 To build the macOS app, run `./macos/bundle.sh`. The app is written to `target/release`.
 
+The app can also install a `taso` command that opens directories and files from the terminal. Choose the only item in the ツール (Tools) menu.
+
 ## The name
 
 Taso stands for "Taso Ain't Slow, Okay?", and yes, the T stands for Taso.

@@ -8,7 +8,7 @@ use crate::exclusions::ExclusionStore;
 use crate::recent_projects::RecentProjectsStore;
 use crate::terminal::{self, Program};
 use crate::trust::TrustStore;
-use crate::window_state::WindowStateStore;
+use crate::window_state::{FileWindowStateStore, WindowStateStore};
 use crate::workbench::{PaneStateStore, SessionStore};
 use crate::{
     app_data, editor_tabs, file_tree, file_watcher, git_log, languages, shutdown, terminal_tabs,
@@ -34,6 +34,7 @@ pub fn init(data_dir: Option<PathBuf>, shell: Program, cx: &mut App) {
     RecentProjectsStore::init(cx);
     TrustStore::init(cx);
     WindowStateStore::init(cx);
+    FileWindowStateStore::init(cx);
     PaneStateStore::init(cx);
     SessionStore::init(cx);
     ExclusionStore::init(cx);

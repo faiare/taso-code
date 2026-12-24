@@ -1,4 +1,4 @@
-//! 開いているウィンドウ（ウェルカム画面とプロジェクト）の台帳と、閉じたあとにすることの判断。
+//! 開いているウィンドウ（ウェルカム画面・プロジェクト・単体のファイル）の台帳と、閉じたあとにすることの判断。
 
 use std::path::{Path, PathBuf};
 
@@ -8,9 +8,9 @@ use gpui_kit::WindowId;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AfterClose {
     Nothing,
-    /// 最後のプロジェクトが閉じたので、ウェルカム画面に戻る。
+    /// プロジェクトと単体のファイルの最後のウィンドウが閉じたので、ウェルカム画面に戻る。
     ShowWelcome,
-    /// プロジェクトを開かずにウェルカム画面が閉じたので、アプリを終える。
+    /// 何も開かずにウェルカム画面が閉じたので、アプリを終える。
     Quit,
 }
 
@@ -18,6 +18,8 @@ pub enum AfterClose {
 pub struct WindowRegistry {
     welcome: Option<WindowId>,
     projects: Vec<(WindowId, PathBuf)>,
+    /// 単体のファイルをまとめて開いているウィンドウ。
+    files: Option<WindowId>,
     /// 終了が決まった後は、ウィンドウが閉じても何もしない。
     quitting: bool,
 }
@@ -33,6 +35,23 @@ impl WindowRegistry {
 
     pub fn add_project(&mut self, window: WindowId, root: PathBuf) {
         self.projects.push((window, root));
+    }
+
+    pub fn files(&self) -> Option<WindowId> {
+        self.files
+    }
+
+    pub fn set_files(&mut self, window: WindowId) {
+        self.files = Some(window);
+    }
+
+    /// `path` を含むプロジェクトのウィンドウ。プロジェクトが入れ子なら、最も深いもの。
+    pub fn project_containing(&self, path: &Path) -> Option<WindowId> {
+        self.projects
+            .iter()
+            .filter(|(_, root)| path.starts_with(root))
+            .max_by_key(|(_, root)| root.components().count())
+            .map(|(window, _)| *window)
     }
 
     /// `root` を開いているウィンドウ。
@@ -67,13 +86,17 @@ impl WindowRegistry {
         }
         let projects_before = self.projects.len();
         self.projects.retain(|(open, _)| *open != window);
-        let was_project = self.projects.len() < projects_before;
+        let was_files = self.files == Some(window);
+        if was_files {
+            self.files = None;
+        }
+        let was_content = was_files || self.projects.len() < projects_before;
 
-        if self.quitting || !self.projects.is_empty() {
+        if self.quitting || !self.projects.is_empty() || self.files.is_some() {
             AfterClose::Nothing
         } else if was_welcome {
             AfterClose::Quit
-        } else if was_project && self.welcome.is_none() {
+        } else if was_content && self.welcome.is_none() {
             AfterClose::ShowWelcome
         } else {
             AfterClose::Nothing
@@ -133,6 +156,30 @@ mod tests {
     fn closing_an_unknown_window_does_nothing() {
         let mut registry = WindowRegistry::default();
         assert_eq!(registry.closed(id(9)), AfterClose::Nothing);
+    }
+
+    #[test]
+    fn the_file_window_counts_as_open_content() {
+        let mut registry = WindowRegistry::default();
+        registry.set_welcome(id(1));
+        registry.set_files(id(2));
+        registry.add_project(id(3), PathBuf::from("/p"));
+        assert_eq!(registry.closed(id(1)), AfterClose::Nothing);
+        assert_eq!(registry.closed(id(3)), AfterClose::Nothing);
+        assert_eq!(registry.closed(id(2)), AfterClose::ShowWelcome);
+        assert_eq!(registry.files(), None);
+    }
+
+    #[test]
+    fn a_path_belongs_to_the_deepest_project() {
+        let mut registry = WindowRegistry::default();
+        registry.add_project(id(2), PathBuf::from("/p"));
+        registry.add_project(id(3), PathBuf::from("/p/inner"));
+        registry.add_project(id(4), PathBuf::from("/p/inn"));
+        let window = |path: &str| registry.project_containing(Path::new(path));
+        assert_eq!(window("/p/inner/a.rs"), Some(id(3)));
+        assert_eq!(window("/p/a.rs"), Some(id(2)));
+        assert_eq!(window("/pp/a.rs"), None);
     }
 
     #[test]

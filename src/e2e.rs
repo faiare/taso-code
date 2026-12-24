@@ -10,6 +10,7 @@ mod code_actions;
 mod completion;
 mod editing;
 mod excluding;
+mod files;
 mod idle;
 mod indexes;
 mod markdown;

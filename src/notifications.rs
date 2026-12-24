@@ -2,7 +2,8 @@
 //!
 //! 知らせたいことがあるビューやエンティティは [`Notice`] をイベントとして発行するだけで、
 //! 出し方は決めない。`Workbench` がまとめて受け、[`Notifications`] が一時的な表示（トースト）と、
-//! 後から読み返せる通知のツールウィンドウの一覧の両方に出す。
+//! 後から読み返せる通知のツールウィンドウの一覧の両方に出す。ツールウィンドウのない単体のファイルの
+//! ウィンドウ（`FileWindow`）は、トーストだけを出す。
 
 use std::collections::VecDeque;
 
@@ -69,6 +70,11 @@ impl Notice {
         }
     }
 
+    /// 一覧に残さずに、トーストだけを出す。
+    pub fn show_toast(&self, window: &mut Window, cx: &mut App) {
+        window.push_notification(self.toast(), cx);
+    }
+
     fn toast(&self) -> Notification {
         let toast = Notification::new()
             .with_type(self.kind)
@@ -123,7 +129,7 @@ pub struct Notifications {
 impl Notifications {
     /// `notice` をトーストで出し、一覧の先頭に足す。
     pub fn push(&mut self, notice: Notice, window: &mut Window, cx: &mut Context<Self>) {
-        window.push_notification(notice.toast(), cx);
+        notice.show_toast(window, cx);
         self.entries.push_front(Entry {
             id: self.next_id,
             notice,
