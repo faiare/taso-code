@@ -186,7 +186,7 @@ impl TreeStatus {
 
 /// 濁点などを合成した形（NFC）に揃える。macOS では、`git` は合成した形で、ディレクトリの
 /// 一覧はファイルを作ったときの形で名前を返すので、そのままでは日本語の名前が一致しない。
-pub(super) fn compose(path: &str) -> Cow<'_, str> {
+pub fn compose(path: &str) -> Cow<'_, str> {
     if path.is_ascii() {
         return Cow::Borrowed(path);
     }

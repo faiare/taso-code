@@ -11,6 +11,7 @@ mod e2e;
 mod editing;
 mod editor_scroll;
 mod editor_tabs;
+mod exclusions;
 mod file_ops;
 mod file_tree;
 mod file_watcher;

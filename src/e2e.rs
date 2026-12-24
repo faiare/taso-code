@@ -8,6 +8,7 @@
 
 mod completion;
 mod editing;
+mod excluding;
 mod idle;
 mod projects;
 mod refactoring;

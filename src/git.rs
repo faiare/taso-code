@@ -33,7 +33,7 @@ pub use log::{
 pub use operation::{Operation, ResetMode, short_rev};
 pub use refs::{Head, LogScope, Ref, RefKind};
 pub use status::WorkingChanges;
-pub use tree_status::{PathStatus, Stage, TreeStatus};
+pub use tree_status::{PathStatus, Stage, TreeStatus, compose};
 
 /// 一覧に出す日時の書式。利用者の地域の時刻で出す。
 const DATE_FORMAT: &str = "--date=format-local:%Y/%m/%d %H:%M";

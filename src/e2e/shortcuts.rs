@@ -27,7 +27,7 @@ fn key(macos: &'static str, other: &'static str) -> &'static str {
 }
 
 /// macOS はキー `macos` を押し、キーのないほかの OS では `action` を直接送る。
-fn macos_key(cx: &mut TestAppContext, window: Win, macos: &str, action: impl Action) {
+pub(super) fn macos_key(cx: &mut TestAppContext, window: Win, macos: &str, action: impl Action) {
     if cfg!(target_os = "macos") {
         window.press(cx, macos);
     } else {
@@ -60,13 +60,13 @@ fn double_shift(cx: &mut TestAppContext, window: Win) {
 
 /// どこでも検索をキー（macOS は ⌘⇧O）で開いて、出るのを待つ。
 #[track_caller]
-fn open_search(cx: &mut TestAppContext, window: Win) {
+pub(super) fn open_search(cx: &mut TestAppContext, window: Win) {
     macos_key(cx, window, "cmd-shift-o", SearchEverywhere);
     window.wait(cx, "command");
 }
 
 /// 検索に出ている結果の名前（出ている順）。
-fn results(cx: &mut TestAppContext, window: Win) -> Vec<String> {
+pub(super) fn results(cx: &mut TestAppContext, window: Win) -> Vec<String> {
     let command = element_id("command");
     window.frame(cx, |window, _| {
         window
@@ -82,7 +82,7 @@ fn results(cx: &mut TestAppContext, window: Win) -> Vec<String> {
 
 /// 検索の先頭の結果が `name` になるのを待つ。
 #[track_caller]
-fn wait_first_result(cx: &mut TestAppContext, window: Win, name: &str) {
+pub(super) fn wait_first_result(cx: &mut TestAppContext, window: Win, name: &str) {
     wait_for(cx, &format!("先頭の結果「{name}」"), |cx| {
         results(cx, window)
             .first()

@@ -39,6 +39,7 @@ use std::path::{Path, PathBuf};
 
 use crate::download_dialog;
 use crate::editor_tabs::{CloseTab, EditorTabs, EditorTabsEvent, GoBack, GoForward};
+use crate::exclusions::Exclusions;
 use crate::file_tree::{FileTree, FileTreeEvent};
 use crate::file_watcher::{FileChanges, FileWatcher};
 use crate::git::{Head, Repository, UnmergedBranch};
@@ -87,6 +88,7 @@ pub struct Workbench {
     session: CurrentSession,
     file_tree: Entity<FileTree>,
     editor: Entity<EditorTabs>,
+    exclusions: Entity<Exclusions>,
     terminal: Entity<TerminalTabs>,
     status_bar: Entity<StatusBar>,
     notifications: Entity<Notifications>,
@@ -165,7 +167,13 @@ impl Workbench {
                 state.update(cx, GitState::refresh);
             }
         });
-        let file_tree = cx.new(|cx| FileTree::new(root.clone(), cx));
+        // ファイルの名前を見るだけなので、制限モードでも使う。
+        let exclusions = cx.new(|cx| Exclusions::new(root.clone(), cx));
+        let file_tree = cx.new(|cx| {
+            let mut tree = FileTree::new(root.clone(), cx);
+            tree.set_exclusions(exclusions.clone(), cx);
+            tree
+        });
         let editor = cx.new(EditorTabs::new);
         let open_file = cx.subscribe_in(&file_tree, window, Self::file_tree_event);
         let editor_events = cx.subscribe(&editor, Self::editor_event);
@@ -201,6 +209,7 @@ impl Workbench {
             session,
             file_tree,
             editor,
+            exclusions,
             terminal,
             status_bar,
             notifications,
@@ -351,9 +360,12 @@ impl Workbench {
             FileTreeEvent::Open(path) => self
                 .editor
                 .update(cx, |editor, cx| editor.open(path.clone(), window, cx)),
-            FileTreeEvent::Renamed { from, to } => self
-                .editor
-                .update(cx, |editor, cx| editor.path_renamed(from, to, cx)),
+            FileTreeEvent::Renamed { from, to } => {
+                self.editor
+                    .update(cx, |editor, cx| editor.path_renamed(from, to, cx));
+                self.exclusions
+                    .update(cx, |exclusions, cx| exclusions.renamed(from, to, cx));
+            }
             FileTreeEvent::Removed(path) => self
                 .editor
                 .update(cx, |editor, cx| editor.path_removed(path, window, cx)),
@@ -479,6 +491,8 @@ impl Workbench {
     ) {
         self.file_tree
             .update(cx, |tree, cx| tree.files_changed(changes, cx));
+        self.exclusions
+            .update(cx, |exclusions, cx| exclusions.files_changed(changes, cx));
         self.editor
             .update(cx, |editor, cx| editor.files_changed(changes, window, cx));
         if let GitIntegration::Repository { state, .. } = &self.git {
@@ -1406,6 +1420,7 @@ pub(crate) mod tests {
     use super::{
         DockSide, PaneStateStore, Program, SessionStore, ToolWindow, TrustStore, Workbench,
     };
+    use crate::exclusions::ExclusionStore;
 
     async fn open(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<Workbench>) {
         open_at(cx, PathBuf::from(env!("CARGO_MANIFEST_DIR"))).await
@@ -1429,6 +1444,7 @@ pub(crate) mod tests {
         cx.update(|cx| TrustStore::init_with_file(None, cx));
         cx.update(|cx| PaneStateStore::init_with_file(None, cx));
         cx.update(|cx| SessionStore::init_with_file(None, cx));
+        cx.update(|cx| ExclusionStore::init_with_file(None, cx));
         if trusted {
             cx.update(|cx| TrustStore::trust(root.clone(), cx));
         }
@@ -2130,6 +2146,7 @@ pub(crate) mod tests {
         cx.update(|cx| crate::window_state::WindowStateStore::init_with_file(None, cx));
         cx.update(|cx| PaneStateStore::init_with_file(None, cx));
         cx.update(|cx| SessionStore::init_with_file(None, cx));
+        cx.update(|cx| ExclusionStore::init_with_file(None, cx));
         cx.update(|cx| crate::windows::init(Program::login_shell(), cx));
         // 信頼の確認ダイアログが開いていると、キーはダイアログが受ける。
         cx.update(|cx| TrustStore::trust(root.clone(), cx));

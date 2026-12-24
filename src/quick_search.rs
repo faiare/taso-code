@@ -19,6 +19,7 @@ use gpui_kit::{
 };
 
 use crate::editor_tabs::parse_position;
+use crate::exclusions::ExcludedDirs;
 use crate::file_ops::display_name;
 use crate::file_tree::file_icon::file_icon;
 use crate::git::Repository;
@@ -41,6 +42,8 @@ pub enum Scope {
 /// 検索するもの。
 pub struct Sources {
     pub root: PathBuf,
+    /// ファイルを探さないディレクトリ。
+    pub excluded: Task<ExcludedDirs>,
     /// 最近のファイル。新しい順。
     pub recent: Vec<PathBuf>,
     pub repository: Option<Repository>,
@@ -98,11 +101,14 @@ impl QuickSearch {
         let listing = if scope == Scope::Everywhere {
             let root = sources.root.clone();
             let repository = sources.repository.clone();
+            let excluded =
+                std::mem::replace(&mut sources.excluded, Task::ready(ExcludedDirs::default()));
             cx.spawn_in(window, async move |this, cx| {
+                let excluded = excluded.await;
                 let files = cx
-                    .background_spawn(
-                        async move { project_files::list(&root, repository.as_ref()) },
-                    )
+                    .background_spawn(async move {
+                        project_files::list(&root, repository.as_ref(), &excluded)
+                    })
                     .await;
                 this.update_in(cx, |this, window, cx| {
                     this.files = Arc::new(files);
