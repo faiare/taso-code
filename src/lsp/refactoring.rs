@@ -41,7 +41,7 @@ use crate::file_ops::display_name;
 use crate::languages;
 
 /// サーバーの準備や答えを待つ上限。
-const TIMEOUT: Duration = Duration::from_mins(1);
+pub(super) const TIMEOUT: Duration = Duration::from_mins(1);
 
 /// 内容が変わったと断られたときに、尋ね直す回数。
 const RETRIES: usize = 3;
@@ -408,9 +408,7 @@ impl LanguageServers {
                 }
                 self.start(kinds, file.to_path_buf(), cx);
             }
-            Some(Server::Running(running))
-                if !running.loading && !running.unreported && running.indexing.is_none() =>
-            {
+            Some(Server::Running(running)) if running.is_ready() => {
                 return Readiness::Ready(Connection {
                     server: running.server.clone(),
                     encoding: running.encoding,
@@ -425,7 +423,7 @@ impl LanguageServers {
     }
 
     /// `kind` のサーバーに見せているファイルの、送った内容の版。
-    fn versions(&self, kind: ServerKind) -> HashMap<PathBuf, i32> {
+    pub(super) fn versions(&self, kind: ServerKind) -> HashMap<PathBuf, i32> {
         self.documents
             .iter()
             .filter_map(|document| {
@@ -436,7 +434,7 @@ impl LanguageServers {
     }
 
     /// 尋ねたとき（`before`）から、`edit` の変えるファイルが編集されていないことを確かめる。
-    fn check_unedited(
+    pub(super) fn check_unedited(
         &self,
         kind: ServerKind,
         before: &HashMap<PathBuf, i32>,

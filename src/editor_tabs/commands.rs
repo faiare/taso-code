@@ -5,6 +5,7 @@ use std::ops::Range;
 
 use gpui_kit::component::input::{
     EditorState, Enter, GoToDefinition, Position, ShowCompletions, ShowHover, TabSize,
+    ToggleCodeActions,
 };
 use gpui_kit::{
     App, Context, Entity, Focusable as _, InteractiveElement, KeyBinding, Window, actions,
@@ -88,6 +89,7 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-space", ShowCompletions, context),
         // macOS は、既定で ⌃Space を入力ソースの切り替えに使う。
         KeyBinding::new("alt-escape", ShowCompletions, context),
+        KeyBinding::new("alt-enter", ToggleCodeActions, context),
         KeyBinding::new("f1", ShowHover, context),
         KeyBinding::new(key("ctrl-j", "ctrl-q"), ShowHover, context),
         KeyBinding::new(key("cmd-d", "ctrl-d"), DuplicateLine, context),

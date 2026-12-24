@@ -1,0 +1,545 @@
+//! コードアクション（カーソルの位置で使える修正や変換）を、言語サーバーに尋ねる。
+//!
+//! 候補を並べるメニューと、キーを受けて尋ねるところは、エディタの部品が持つ。ここは候補を集め、
+//! 選ばれたものを編集とコマンドに直すまでを行う。ディスクへの反映は `Workbench` に頼む。
+
+use std::collections::{HashMap, VecDeque};
+use std::ops::Range as ByteRange;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::rc::Rc;
+
+use anyhow::{Context as _, Result, bail};
+use futures::FutureExt as _;
+use futures::future::{Either, join_all, select};
+use gpui_kit::component::input::{CodeActionProvider, EditorState, Rope};
+use gpui_kit::{App, AsyncApp, Context, Entity, SharedString, Task, WeakEntity, Window};
+use lsp_types::request::{CodeActionRequest, CodeActionResolveRequest, ExecuteCommand};
+use lsp_types::{
+    CodeAction, CodeActionCapabilityResolveSupport, CodeActionClientCapabilities,
+    CodeActionContext, CodeActionKind, CodeActionKindLiteralSupport, CodeActionLiteralSupport,
+    CodeActionOrCommand, CodeActionParams, CodeActionProviderCapability, CodeActionTriggerKind,
+    Command, Diagnostic, ExecuteCommandParams, PartialResultParams, Range, ServerCapabilities,
+    TextDocumentIdentifier, TextEdit, Uri, WorkDoneProgressParams, WorkspaceEdit,
+};
+use serde_json::{Value, json};
+
+use super::client::{AcceptedEdits, EditRequest, LanguageServer};
+use super::position::{self, Encoding};
+use super::problems::EDITOR_ENCODING;
+use super::refactoring::{TIMEOUT, ask};
+use super::workspace_edit::ProjectEdit;
+use super::{LanguageServers, LanguageServersEvent, Server, ServerKind, ServerView};
+use crate::notifications::Notice;
+
+/// CSS のサーバーが、クライアントに実行させるコマンド。引数は、ファイル・版・編集。
+const CSS_EDIT: &str = "_css.applyCodeAction";
+
+/// サーバーに宣言する、扱えること。使えない候補は出さないので、`disabled` は引き受けない。
+pub(super) fn client_capabilities() -> CodeActionClientCapabilities {
+    let kinds = [
+        CodeActionKind::EMPTY,
+        CodeActionKind::QUICKFIX,
+        CodeActionKind::REFACTOR,
+        CodeActionKind::REFACTOR_EXTRACT,
+        CodeActionKind::REFACTOR_INLINE,
+        CodeActionKind::REFACTOR_REWRITE,
+        CodeActionKind::SOURCE,
+        CodeActionKind::SOURCE_ORGANIZE_IMPORTS,
+        CodeActionKind::SOURCE_FIX_ALL,
+    ];
+    CodeActionClientCapabilities {
+        code_action_literal_support: Some(CodeActionLiteralSupport {
+            code_action_kind: CodeActionKindLiteralSupport {
+                value_set: kinds.iter().map(|kind| kind.as_str().to_owned()).collect(),
+            },
+        }),
+        is_preferred_support: Some(true),
+        data_support: Some(true),
+        resolve_support: Some(CodeActionCapabilityResolveSupport {
+            properties: vec!["edit".into(), "command".into()],
+        }),
+        ..CodeActionClientCapabilities::default()
+    }
+}
+
+/// サーバーがコードアクションについて宣言した能力。
+#[derive(Clone, Default)]
+pub(super) struct ActionSupport {
+    /// `textDocument/codeAction` に答える。
+    answers: bool,
+    /// 編集を後から尋ねられる（`codeAction/resolve`）。
+    resolves: bool,
+    /// サーバーが実行するコマンド。これにないものは、クライアントが実装するもの。
+    commands: Vec<String>,
+}
+
+impl ActionSupport {
+    pub fn declared(capabilities: &ServerCapabilities) -> Self {
+        let (answers, resolves) = match &capabilities.code_action_provider {
+            None => (false, false),
+            Some(CodeActionProviderCapability::Simple(answers)) => (*answers, false),
+            Some(CodeActionProviderCapability::Options(options)) => {
+                (true, options.resolve_provider == Some(true))
+            }
+        };
+        Self {
+            answers,
+            resolves,
+            commands: capabilities
+                .execute_command_provider
+                .as_ref()
+                .map_or_default(|provider| provider.commands.clone()),
+        }
+    }
+
+    fn runs(&self, command: &Command) -> bool {
+        self.commands.contains(&command.command)
+    }
+
+    /// 答えの 1 つを候補にする。使えないものなら `None`。
+    fn candidate(&self, answer: CodeActionOrCommand) -> Option<Candidate> {
+        let (action, unresolved) = match answer {
+            CodeActionOrCommand::Command(command) => (from_command(command), false),
+            CodeActionOrCommand::CodeAction(action) => {
+                let unresolved = self.resolves && action.edit.is_none();
+                (action, unresolved)
+            }
+        };
+        let runnable = action
+            .command
+            .as_ref()
+            .is_none_or(|command| self.runs(command));
+        let does_something = action.edit.is_some() || action.command.is_some() || unresolved;
+        (action.disabled.is_none() && runnable && does_something)
+            .then_some(Candidate { action, unresolved })
+    }
+}
+
+#[derive(Debug)]
+struct Candidate {
+    action: CodeAction,
+    /// 編集を `codeAction/resolve` で尋ねる。
+    unresolved: bool,
+}
+
+impl Candidate {
+    /// 並べる順。問題を直すもの、その中でもサーバーの勧めるものを先にする。
+    fn rank(&self) -> u8 {
+        let kind = self.action.kind.as_ref().map_or("", CodeActionKind::as_str);
+        let fixes = kind == "quickfix"
+            || kind.starts_with("quickfix.")
+            || (kind.is_empty() && self.action.diagnostics.is_some());
+        match (fixes, self.action.is_preferred == Some(true)) {
+            (true, true) => 0,
+            (true, false) => 1,
+            (false, _) => 2,
+        }
+    }
+}
+
+/// コマンドだけの答えを、候補の形に揃える。
+fn from_command(command: Command) -> CodeAction {
+    let title = command.title.clone();
+    match css_edit(&command) {
+        // CSS のサーバーは、診断を直すものしか返さない。
+        Some(edit) => CodeAction {
+            title,
+            kind: Some(CodeActionKind::QUICKFIX),
+            edit: Some(edit),
+            ..CodeAction::default()
+        },
+        None => CodeAction {
+            title,
+            command: Some(command),
+            ..CodeAction::default()
+        },
+    }
+}
+
+fn css_edit(command: &Command) -> Option<WorkspaceEdit> {
+    if command.command != CSS_EDIT {
+        return None;
+    }
+    let [uri, _version, edits] = command.arguments.as_deref()? else {
+        return None;
+    };
+    let uri: Uri = serde_json::from_value(uri.clone()).ok()?;
+    let edits: Vec<TextEdit> = serde_json::from_value(edits.clone()).ok()?;
+    // `Uri` をキーにする `changes` でなく、並びで持つ。
+    serde_json::from_value(json!({"documentChanges": [{
+        "textDocument": {"uri": uri, "version": null},
+        "edits": edits,
+    }]}))
+    .ok()
+}
+
+/// `view` の診断のうち、`range`（エディタの単位）に重なるもの。位置は、サーバーの単位に戻す。
+fn overlapping(
+    view: &ServerView,
+    text: &Rope,
+    range: Range,
+    encoding: Encoding,
+) -> Vec<Diagnostic> {
+    let to_server = |position| {
+        let offset = position::from_lsp(text, position, EDITOR_ENCODING);
+        position::to_lsp(text, offset, encoding)
+    };
+    let mut found: Vec<Diagnostic> = Vec::new();
+    for shown in view.published.iter().chain(&view.pulled) {
+        if shown.range.start > range.end || shown.range.end < range.start {
+            continue;
+        }
+        let mut diagnostic = (**shown).clone();
+        diagnostic.range = Range::new(to_server(shown.range.start), to_server(shown.range.end));
+        if !found.contains(&diagnostic) {
+            found.push(diagnostic);
+        }
+    }
+    found
+}
+
+/// メニューに出した候補。
+pub struct OfferedAction {
+    kind: ServerKind,
+    server: Rc<LanguageServer>,
+    encoding: Encoding,
+    support: ActionSupport,
+    /// 尋ねたファイルと、尋ねたときの、サーバーに見せているファイルの版。
+    path: PathBuf,
+    versions: HashMap<PathBuf, i32>,
+    candidate: Candidate,
+}
+
+impl OfferedAction {
+    pub fn title(&self) -> &str {
+        &self.candidate.action.title
+    }
+}
+
+/// 最後にメニューに出した候補。部品には番号だけを渡し、選ばれたらここから引く。
+#[derive(Default)]
+pub(super) struct Offers {
+    next: u64,
+    shown: HashMap<u64, Rc<OfferedAction>>,
+}
+
+impl Offers {
+    fn replace(&mut self, actions: Vec<OfferedAction>) -> Vec<CodeAction> {
+        self.shown.clear();
+        actions
+            .into_iter()
+            .map(|action| {
+                let id = self.next;
+                self.next += 1;
+                let item = CodeAction {
+                    title: action.title().to_owned(),
+                    data: Some(json!(id)),
+                    ..CodeAction::default()
+                };
+                self.shown.insert(id, Rc::new(action));
+                item
+            })
+            .collect()
+    }
+
+    fn take(&mut self, item: &CodeAction) -> Option<Rc<OfferedAction>> {
+        let id = item.data.as_ref().and_then(Value::as_u64)?;
+        self.shown.remove(&id)
+    }
+}
+
+/// 選ばれた候補の、行うこと。`edit` を済ませてから `command` を実行する。
+pub struct ActionPlan {
+    pub edit: Option<ProjectEdit>,
+    pub command: Option<Command>,
+}
+
+/// サーバーが実行しているコマンド。これを持っている間だけ、サーバーの求める編集を受け入れる。
+pub struct RunningCommand {
+    kind: ServerKind,
+    encoding: Encoding,
+    edits: AcceptedEdits,
+    answer: Pin<Box<dyn Future<Output = Result<Option<Value>>>>>,
+    /// 答えが届いた。
+    finished: Option<Result<()>>,
+    /// 最後に渡した編集が届いたときの版。
+    versions: HashMap<PathBuf, i32>,
+    /// 前の編集を行っている間に届いた編集と、そのときの版。
+    queued: VecDeque<(EditRequest, HashMap<PathBuf, i32>)>,
+    /// 編集を反映し終えた後の版。
+    latest: HashMap<PathBuf, i32>,
+}
+
+impl RunningCommand {
+    /// サーバーが次に求める編集。コマンドが終わったら `None`。
+    pub async fn next_edit(&mut self, cx: &AsyncApp) -> Result<Option<EditRequest>> {
+        if let Some((edit, versions)) = self.queued.pop_front() {
+            self.versions = versions;
+            return Ok(Some(edit));
+        }
+        self.versions.clone_from(&self.latest);
+        if self.finished.is_none() {
+            let timeout = cx.background_executor().timer(TIMEOUT);
+            let event = select(self.edits.next(), &mut self.answer);
+            match select(event, timeout.fuse()).await {
+                Either::Left((Either::Left((Some(edit), _)), _)) => return Ok(Some(edit)),
+                Either::Left((Either::Left((None, _)), _)) => bail!("言語サーバーが終了しました"),
+                Either::Left((Either::Right((answer, _)), _)) => {
+                    self.finished = Some(answer.map(|_| ()));
+                }
+                Either::Right(_) => bail!("言語サーバーが時間内に答えませんでした"),
+            }
+        }
+        // 答えより先に求められた編集は、すべて届いている。
+        if let Some(edit) = self.edits.received() {
+            return Ok(Some(edit));
+        }
+        self.finished.take().unwrap_or(Ok(())).map(|()| None)
+    }
+}
+
+/// エディタの部品が候補を尋ね、選ばれたものを渡してくる受け口。
+pub(super) struct ActionSource {
+    pub servers: WeakEntity<LanguageServers>,
+}
+
+impl CodeActionProvider for ActionSource {
+    fn id(&self) -> SharedString {
+        "language-servers".into()
+    }
+
+    fn code_actions(
+        &self,
+        state: Entity<EditorState>,
+        range: ByteRange<usize>,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<Vec<CodeAction>>> {
+        self.servers
+            .update(cx, |servers, cx| servers.list_actions(&state, range, cx))
+            .unwrap_or_else(|error| Task::ready(Err(error)))
+    }
+
+    /// エディタの更新の中で呼ばれるので、エディタには触れない。
+    fn perform_code_action(
+        &self,
+        _: Entity<EditorState>,
+        action: CodeAction,
+        _: bool,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<()>> {
+        Task::ready(self.servers.update(cx, |servers, cx| {
+            if let Some(action) = servers.offers.take(&action) {
+                cx.emit(LanguageServersEvent::ApplyAction(action));
+            }
+        }))
+    }
+}
+
+impl LanguageServers {
+    /// `editor` の `range`（バイト）で使える候補を、見せているすべてのサーバーに尋ねる。候補が
+    /// なければ、理由を知らせて空を返す。
+    fn list_actions(
+        &mut self,
+        editor: &Entity<EditorState>,
+        range: ByteRange<usize>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Vec<CodeAction>>> {
+        let nothing = Task::ready(Ok(Vec::new()));
+        let Some(document) = self
+            .documents
+            .iter()
+            .find(|document| document.editor == *editor)
+        else {
+            return nothing;
+        };
+        let text = editor.read(cx).text().clone();
+        let shown = Range::new(
+            position::to_lsp(&text, range.start, EDITOR_ENCODING),
+            position::to_lsp(&text, range.end, EDITOR_ENCODING),
+        );
+        let mut asked = Vec::new();
+        let mut preparing = false;
+        for view in &document.views {
+            let running = match self.servers.get(&view.kind) {
+                Some(Server::Running(running)) if running.is_ready() => running,
+                Some(Server::Running(_) | Server::Starting | Server::Downloading) => {
+                    preparing = true;
+                    continue;
+                }
+                _ => continue,
+            };
+            if view.provider.is_none() || !running.actions.answers {
+                continue;
+            }
+            let encoding = running.encoding;
+            let params = CodeActionParams {
+                text_document: TextDocumentIdentifier {
+                    uri: document.uri.clone(),
+                },
+                range: Range::new(
+                    position::to_lsp(&text, range.start, encoding),
+                    position::to_lsp(&text, range.end, encoding),
+                ),
+                context: CodeActionContext {
+                    diagnostics: overlapping(view, &text, shown, encoding),
+                    only: None,
+                    trigger_kind: Some(CodeActionTriggerKind::INVOKED),
+                },
+                work_done_progress_params: WorkDoneProgressParams::default(),
+                partial_result_params: PartialResultParams::default(),
+            };
+            let (kind, support) = (view.kind, running.actions.clone());
+            let (server, versions) = (running.server.clone(), self.versions(kind));
+            let path = document.path.clone();
+            let cx = cx.to_async();
+            asked.push(async move {
+                let answer = ask::<CodeActionRequest>(&server, &params, &cx).await?;
+                let offered = answer.unwrap_or_default().into_iter().filter_map(|answer| {
+                    Some(OfferedAction {
+                        kind,
+                        server: server.clone(),
+                        encoding,
+                        candidate: support.candidate(answer)?,
+                        support: support.clone(),
+                        path: path.clone(),
+                        versions: versions.clone(),
+                    })
+                });
+                anyhow::Ok(offered.collect::<Vec<_>>())
+            });
+        }
+        if asked.is_empty() {
+            cx.emit(Notice::info(if preparing {
+                "言語サーバーを準備しています。終わってから、もう一度行ってください。"
+            } else {
+                "このファイルの言語サーバーは、修正や変換の候補を出せません。"
+            }));
+            return nothing;
+        }
+        let editor = editor.clone();
+        cx.spawn(async move |this, cx| {
+            let answers = join_all(asked).await;
+            this.update(cx, |this, cx| {
+                // 待っている間に編集するかカーソルを動かしたら、もう要らない。
+                let state = editor.read(cx);
+                if *state.text() != text || state.selected_range() != range {
+                    return Vec::new();
+                }
+                let mut offered = Vec::new();
+                let mut failure = None;
+                for answer in answers {
+                    match answer {
+                        Ok(more) => offered.extend(more),
+                        Err(error) => failure = failure.or(Some(error)),
+                    }
+                }
+                if offered.is_empty() {
+                    cx.emit(match failure {
+                        Some(error) => Notice::error(error.to_string())
+                            .title("修正や変換の候補を調べられません"),
+                        None => Notice::info("ここで使える修正や変換の候補はありません。"),
+                    });
+                }
+                offered.sort_by_key(|action| action.candidate.rank());
+                this.offers.replace(offered)
+            })
+        })
+    }
+
+    /// 選ばれた候補の行うことを決める。編集がまだなければ、サーバーに尋ねる。
+    pub fn plan_action(
+        action: Rc<OfferedAction>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<ActionPlan>> {
+        cx.spawn(async move |this, cx| {
+            this.update(cx, |this, _| this.check_current(&action))??;
+            let chosen = if action.candidate.unresolved {
+                ask::<CodeActionResolveRequest>(&action.server, &action.candidate.action, cx)
+                    .await?
+            } else {
+                action.candidate.action.clone()
+            };
+            this.update(cx, |this, _| {
+                this.check_current(&action)?;
+                let edit = chosen
+                    .edit
+                    .map(|edit| {
+                        let mut project = ProjectEdit::new(this.root.clone(), Vec::new());
+                        project.add(edit, action.encoding)?;
+                        this.check_unedited(action.kind, &action.versions, &project)?;
+                        anyhow::Ok(project)
+                    })
+                    .transpose()?;
+                // 後から付いてきた、サーバーの実行しないコマンドは、編集があればなくてもよい。
+                let command = chosen
+                    .command
+                    .filter(|command| action.support.runs(command));
+                if edit.is_none() && command.is_none() {
+                    bail!("言語サーバーが、行うことを答えませんでした");
+                }
+                Ok(ActionPlan { edit, command })
+            })?
+        })
+    }
+
+    /// 候補を出してから、サーバーも、尋ねたファイルの中身も変わっていないことを確かめる。
+    fn check_current(&self, action: &OfferedAction) -> Result<()> {
+        let same_server = matches!(
+            self.servers.get(&action.kind),
+            Some(Server::Running(running)) if Rc::ptr_eq(&running.server, &action.server)
+        );
+        let now = self.versions(action.kind);
+        if !same_server || now.get(&action.path) != action.versions.get(&action.path) {
+            bail!("候補を出した後にファイルが変わりました。もう一度行ってください");
+        }
+        Ok(())
+    }
+
+    /// `action` を出したサーバーに、`command` を実行させる。
+    pub fn run_command(&self, action: &OfferedAction, command: Command) -> Result<RunningCommand> {
+        let edits = action
+            .server
+            .accept_edits()
+            .context("前に選んだ操作が終わっていません")?;
+        let answer = action
+            .server
+            .request::<ExecuteCommand>(&ExecuteCommandParams {
+                command: command.command,
+                arguments: command.arguments.unwrap_or_default(),
+                work_done_progress_params: WorkDoneProgressParams::default(),
+            });
+        Ok(RunningCommand {
+            kind: action.kind,
+            encoding: action.encoding,
+            edits,
+            answer: Box::pin(answer),
+            finished: None,
+            versions: HashMap::new(),
+            queued: VecDeque::new(),
+            latest: self.versions(action.kind),
+        })
+    }
+
+    /// 実行しているコマンドのために、サーバーが求めた編集。
+    pub fn requested_edit(
+        &self,
+        running: &RunningCommand,
+        edit: WorkspaceEdit,
+    ) -> Result<ProjectEdit> {
+        let mut project = ProjectEdit::new(self.root.clone(), Vec::new());
+        project.add(edit, running.encoding)?;
+        self.check_unedited(running.kind, &running.versions, &project)?;
+        Ok(project)
+    }
+
+    /// 求められた編集を、エディタにも反映し終えた。すでに届いている編集は、前の中身に対するもの。
+    pub fn edit_applied(&self, running: &mut RunningCommand) {
+        while let Some(edit) = running.edits.received() {
+            running.queued.push_back((edit, running.latest.clone()));
+        }
+        running.latest = self.versions(running.kind);
+    }
+}

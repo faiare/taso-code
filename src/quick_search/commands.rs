@@ -1,7 +1,7 @@
 //! 名前で探して実行できる操作。
 
 use gpui_kit::Action;
-use gpui_kit::component::input::{GoToDefinition, ShowCompletions, ShowHover};
+use gpui_kit::component::input::{GoToDefinition, ShowCompletions, ShowHover, ToggleCodeActions};
 
 use crate::editor_tabs::{
     CloseTab, CompleteStatement, DeleteLine, DuplicateLine, ExpandSelection, FindUsages, GoBack,
@@ -23,6 +23,7 @@ pub fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
         ("ブロックコメントの切り替え", Box::new(ToggleBlockComment)),
         ("候補を表示", Box::new(ShowCompletions)),
         ("説明を表示", Box::new(ShowHover)),
+        ("修正や変換の候補を表示", Box::new(ToggleCodeActions)),
         ("名前を変更…", Box::new(RenameSymbol)),
         ("宣言へ移動", Box::new(GoToDefinition)),
         ("使用箇所を検索", Box::new(FindUsages)),

@@ -19,7 +19,7 @@ use gpui_kit::{
 };
 
 use gpui_kit::component::TitleBar;
-use gpui_kit::component::input::{GoToDefinition, ShowCompletions, ShowHover};
+use gpui_kit::component::input::{GoToDefinition, ShowCompletions, ShowHover, ToggleCodeActions};
 
 use crate::app_data::home_dir;
 use crate::appearance;
@@ -140,7 +140,34 @@ pub fn init(shell: Program, cx: &mut App) {
     // アクションはウィンドウの更新の中で届き、その間はそのウィンドウを読み書きできない。
     // 確認を出すのも保存するのも、更新が終わってから行う。
     cx.on_action(|_: &Quit, cx| cx.defer(save_and_quit));
-    cx.set_menus([
+    cx.set_menus(menus());
+
+    dock_menu::init(cx);
+
+    // Dock やログアウトからの終了は、`Quit` を通らずにここへ届く。閉じていくウィンドウに反応せず、
+    // 待っている自動保存も済ませる。`Quit` を通っていれば、確かめた後に残る変更は書かない。
+    cx.on_app_quit(|cx| {
+        if !registry(cx).is_quitting() {
+            for workbench in cx.global::<Windows>().workbenches.values() {
+                if let Some(workbench) = workbench.upgrade() {
+                    workbench.read(cx).flush_now(cx);
+                }
+            }
+        }
+        registry(cx).start_quitting();
+        async {}
+    })
+    .detach();
+    cx.on_window_closed(|cx, window| {
+        cx.global_mut::<Windows>().workbenches.remove(&window);
+        after_close(window, cx);
+    })
+    .detach();
+}
+
+/// メニューバーの中身。
+fn menus() -> [Menu; 6] {
+    [
         Menu::new(APP_NAME).items([MenuItem::action(format!("{APP_NAME} を終了"), Quit)]),
         Menu::new("ファイル").items([
             MenuItem::action("開く…", OpenProject),
@@ -171,6 +198,7 @@ pub fn init(shell: Program, cx: &mut App) {
             MenuItem::action("ステートメントを補完", CompleteStatement),
             MenuItem::action("候補を表示", ShowCompletions),
             MenuItem::action("説明を表示", ShowHover),
+            MenuItem::action("修正や変換の候補を表示", ToggleCodeActions),
             MenuItem::separator(),
             MenuItem::action("コードを整形", ReformatCode),
             MenuItem::separator(),
@@ -190,29 +218,7 @@ pub fn init(shell: Program, cx: &mut App) {
             MenuItem::action("選択範囲を縮小", ShrinkSelection),
         ]),
         Menu::new("リファクタリング").items([MenuItem::action("名前を変更…", RenameSymbol)]),
-    ]);
-
-    dock_menu::init(cx);
-
-    // Dock やログアウトからの終了は、`Quit` を通らずにここへ届く。閉じていくウィンドウに反応せず、
-    // 待っている自動保存も済ませる。`Quit` を通っていれば、確かめた後に残る変更は書かない。
-    cx.on_app_quit(|cx| {
-        if !registry(cx).is_quitting() {
-            for workbench in cx.global::<Windows>().workbenches.values() {
-                if let Some(workbench) = workbench.upgrade() {
-                    workbench.read(cx).flush_now(cx);
-                }
-            }
-        }
-        registry(cx).start_quitting();
-        async {}
-    })
-    .detach();
-    cx.on_window_closed(|cx, window| {
-        cx.global_mut::<Windows>().workbenches.remove(&window);
-        after_close(window, cx);
-    })
-    .detach();
+    ]
 }
 
 fn after_close(window: WindowId, cx: &mut App) {

@@ -18,8 +18,11 @@ use std::time::Instant;
 
 use anyhow::{Result, anyhow};
 use futures::channel::{mpsc as async_mpsc, oneshot};
+use futures::{FutureExt as _, StreamExt as _};
 use lsp_types::notification::{Cancel, Exit, Notification};
-use lsp_types::request::{Request, Shutdown};
+use lsp_types::request::{ApplyWorkspaceEdit, Request, Shutdown};
+use lsp_types::{ApplyWorkspaceEditParams, WorkspaceEdit};
+use serde::Deserialize as _;
 use serde_json::{Value, json};
 
 use super::transport::{read_message, write_message};
@@ -39,6 +42,82 @@ pub enum ServerMessage {
 }
 
 type Pending = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value>>>>>;
+
+/// サーバーの求める編集の渡し先。受け入れている間だけある。
+type EditSink = Arc<Mutex<Option<async_mpsc::UnboundedSender<EditRequest>>>>;
+
+/// サーバーが求めた編集（`workspace/applyEdit`）。答えずに捨てると、断ったことにする。
+pub struct EditRequest {
+    id: Value,
+    edit: Option<WorkspaceEdit>,
+    /// 答えたら取り出す。
+    outgoing: Option<mpsc::Sender<Vec<u8>>>,
+}
+
+impl EditRequest {
+    /// 求められた編集。読めない要求なら `None`。
+    pub fn take_edit(&mut self) -> Option<WorkspaceEdit> {
+        self.edit.take()
+    }
+
+    pub fn accept(mut self) {
+        self.answer(&json!({"applied": true}));
+    }
+
+    pub fn refuse(mut self, reason: &str) {
+        self.answer(&json!({"applied": false, "failureReason": reason}));
+    }
+
+    fn answer(&mut self, result: &Value) {
+        if let Some(outgoing) = self.outgoing.take() {
+            let body = json!({"jsonrpc": "2.0", "id": self.id, "result": result});
+            outgoing.send(body.to_string().into_bytes()).ok();
+        }
+    }
+}
+
+impl Drop for EditRequest {
+    fn drop(&mut self) {
+        self.answer(&json!({
+            "applied": false,
+            "failureReason": "利用者が選んだ操作のほかでは、ファイルを書き換えません",
+        }));
+    }
+}
+
+/// サーバーの求める編集を受け取る。捨てると、受け入れるのをやめる。
+///
+/// 読むスレッドが直接渡すので、要求の答えが届いたときには、それより前に求められた編集も届いている。
+pub struct AcceptedEdits {
+    received: async_mpsc::UnboundedReceiver<EditRequest>,
+    sink: EditSink,
+}
+
+impl AcceptedEdits {
+    /// 次に求められる編集。サーバーが終わったら `None`。
+    pub fn next(
+        &mut self,
+    ) -> futures::stream::Next<'_, async_mpsc::UnboundedReceiver<EditRequest>> {
+        self.received.next()
+    }
+
+    /// 届いている編集。
+    pub fn received(&mut self) -> Option<EditRequest> {
+        self.received.next().now_or_never().flatten()
+    }
+}
+
+impl Drop for AcceptedEdits {
+    fn drop(&mut self) {
+        stop_accepting(&self.sink);
+    }
+}
+
+fn stop_accepting(sink: &EditSink) {
+    sink.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+}
 
 /// サーバーが、診断を問い合わせ直すよう頼む要求。応えたうえで、UI にも知らせる。
 pub const DIAGNOSTIC_REFRESH: &str = "workspace/diagnostic/refresh";
@@ -69,6 +148,7 @@ const STDERR_TAIL: usize = 4 * 1024;
 pub struct LanguageServer {
     outgoing: mpsc::Sender<Vec<u8>>,
     pending: Pending,
+    edits: EditSink,
     next_id: AtomicI64,
     /// 知らせを送った回数。
     notified: AtomicU64,
@@ -222,6 +302,7 @@ impl LanguageServer {
 
         let (outgoing, outgoing_rx) = mpsc::channel::<Vec<u8>>();
         let pending: Pending = Arc::default();
+        let edits: EditSink = Arc::default();
 
         thread::Builder::new()
             .name("lsp-writer".into())
@@ -258,14 +339,16 @@ impl LanguageServer {
         thread::Builder::new().name("lsp-reader".into()).spawn({
             let pending = pending.clone();
             let outgoing = outgoing.clone();
+            let edits = edits.clone();
             move || {
                 let mut stdout = BufReader::new(stdout);
                 while let Ok(Some(body)) = read_message(&mut stdout) {
                     let Ok(message) = serde_json::from_slice::<Value>(&body) else {
                         continue;
                     };
-                    dispatch(&message, &settings, &pending, &outgoing, &incoming);
+                    dispatch(&message, &settings, &pending, &edits, &outgoing, &incoming);
                 }
+                stop_accepting(&edits);
                 // 応答を待っているものには、終わったことを返す。
                 for (_, waiting) in pending
                     .lock()
@@ -291,6 +374,7 @@ impl LanguageServer {
         Ok(Self {
             outgoing,
             pending,
+            edits,
             next_id: AtomicI64::new(1),
             notified: AtomicU64::new(0),
             processes: Cell::new(Some(processes)),
@@ -336,6 +420,23 @@ impl LanguageServer {
         }
     }
 
+    /// サーバーの求める編集を受け入れ始める。すでに受け入れていれば `None`。
+    pub fn accept_edits(&self) -> Option<AcceptedEdits> {
+        let mut sink = self
+            .edits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if sink.is_some() {
+            return None;
+        }
+        let (sender, received) = async_mpsc::unbounded();
+        *sink = Some(sender);
+        Some(AcceptedEdits {
+            received,
+            sink: self.edits.clone(),
+        })
+    }
+
     /// 知らせを送る。
     pub fn notify<N: Notification>(&self, params: &N::Params) {
         self.notified.fetch_add(1, Ordering::Relaxed);
@@ -373,6 +474,7 @@ fn dispatch(
     message: &Value,
     settings: &Value,
     pending: &Pending,
+    edits: &EditSink,
     outgoing: &mpsc::Sender<Vec<u8>>,
     incoming: &async_mpsc::UnboundedSender<ServerMessage>,
 ) {
@@ -403,6 +505,23 @@ fn dispatch(
                 None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
             };
             waiting.send(result).ok();
+        }
+        // 受け入れていなければ、`request` が捨てられて断る。
+        (Some(ApplyWorkspaceEdit::METHOD), Some(id)) => {
+            let request = EditRequest {
+                id,
+                edit: message
+                    .get("params")
+                    .and_then(|params| ApplyWorkspaceEditParams::deserialize(params).ok())
+                    .map(|params| params.edit),
+                outgoing: Some(outgoing.clone()),
+            };
+            let sink = edits
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(sink) = &*sink {
+                sink.unbounded_send(request).ok();
+            }
         }
         // サーバーからの要求。応えないと待ち続けるサーバーがあるので、必ず応える。
         (Some(method), Some(id)) => {

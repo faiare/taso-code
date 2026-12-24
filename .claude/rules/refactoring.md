@@ -4,20 +4,32 @@ paths:
   - "src/file_ops.rs"
   - "src/file_tree/actions.rs"
   - "src/workbench/refactoring.rs"
+  - "src/workbench/code_actions.rs"
   - "src/lsp/refactoring.rs"
   - "src/lsp/refactoring_tests.rs"
   - "src/lsp/workspace_edit.rs"
+  - "src/lsp/code_actions.rs"
+  - "src/lsp/code_actions_tests.rs"
   - "src/lsp/moved_imports.rs"
   - "src/e2e/refactoring.rs"
+  - "src/e2e/code_actions.rs"
 ---
 
-# 名前の変更と、移したファイルへの参照の書き換え
+# 名前の変更・参照の書き換え・コードアクション
 
 - 言語サーバー（`lsp/refactoring.rs`）は編集を集めるだけで、`workbench/refactoring.rs` がファイルツリーの操作（`FileOperation`）としてディスクに行う。1 度に取り消せるよう、`begin_step`・`run_step`・`end_step` でまとめる。
-  - 開いているエディタを直接は変えず、ディスクの変更として反映する。そのため、尋ねる前に `flush` し、保存できていない変更のあるファイルは書き換えない。
+  - 開いているエディタを直接は変えず、ディスクの変更として反映する。そのため、尋ねる前（コードアクションは、選ばれた後）に `flush` し、保存できていない変更のあるファイルは書き換えない。
   - `Rewrite` は、中身が作ったときのままのファイルだけを書き換える。書き換えを含む操作は、1 つでも失敗したらすべて戻す（`run_all`）。
-  - サーバーの答えのうち、プロジェクトの外のファイル・ファイルの作成と削除は拒む（`ProjectEdit`）。
+  - サーバーの答えのうち、プロジェクトの外のファイル・ファイルの作成と削除は拒む（`ProjectEdit`）。すでにあるファイルへの `ignoreIfExists` 付きの作成だけは、何もせずに通す（vtsls が、編集するファイルに必ず付ける）。
 - ファイルツリーは、言語サーバーを使える間（`set_updates_references`）だけ、移動と名前の変更を `FileTreeEvent::Move` で `Workbench` に任せる。参照を書き換えられなくてもファイルは移し、書き換えていないことを必ず知らせる。
+
+## コードアクション
+
+- 尋ねるのは利用者が求めたとき（⌥Enter）だけにする。カーソルの動きに合わせて尋ねない（電球も出さない）。
+- メニューは部品のもの（`ToggleCodeActions`・`CodeActionProvider`）を使う。部品は、尋ねる先や候補がなくても何も言わないので、`Workbench::before_code_actions`（受け口がないとき）と `lsp/code_actions.rs`（候補がないとき）が知らせる。
+- 部品には番号だけを渡し、サーバーの答えは `Offers` に持つ。診断と候補の `data` は、変えずに返す。
+- コマンドは、サーバーが `executeCommandProvider` で宣言したものだけを実行する。ほかはクライアントが実装するものなので、候補から除く（CSS の `_css.applyCodeAction` だけは、編集に直す）。
+- サーバーの求める `workspace/applyEdit` は、選ばれたコマンドを実行している間（`AcceptedEdits` を持つ間）だけ受け入れる。答えるのは、エディタに反映し終えてから。反映する前に届いていた編集は、古い本文に対するものとして版を確かめる。
 
 ## サーバーごとの違い
 

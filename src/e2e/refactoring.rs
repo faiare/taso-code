@@ -59,7 +59,7 @@ fn answer_name(cx: &mut TestAppContext, window: Win, name: &str) {
 
 /// 通知の一覧に、`text` を含むものが出るまで待つ。一覧を開いたままにする。
 #[track_caller]
-fn wait_notice(cx: &mut TestAppContext, window: Win, text: &str) {
+pub(super) fn wait_notice(cx: &mut TestAppContext, window: Win, text: &str) {
     wait_for(cx, "知らせ", |cx| {
         window.frame(cx, |window, cx| !window.notifications(cx).is_empty())
     });
