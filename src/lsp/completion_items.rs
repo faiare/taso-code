@@ -6,7 +6,9 @@
 use std::ops::Range as ByteRange;
 
 use gpui_kit::component::input::{Rope, RopeExt as _, highlight_characters};
-use lsp_types::{CompletionItem, CompletionTextEdit, Range, TextEdit};
+use lsp_types::{CompletionItem, CompletionTextEdit, InsertTextFormat, Range, TextEdit};
+
+use super::snippet::{self, Expanded};
 
 /// 打ちかけの語との合い方。よいものほど小さい。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -60,6 +62,46 @@ pub fn with_edit(mut item: CompletionItem, text: &Rope, offset: usize) -> Comple
             new_text,
         )));
     }
+    item
+}
+
+/// スニペットの候補（範囲は [`with_edit`] で付けておく）を、平文の候補に直す。
+///
+/// エディタは確定すると、入れた文字の直後にカーソルを置く。入力する場所より後ろを別の編集に分けて、
+/// カーソルがそこに来るようにする（`align-items: $0;` なら `;` の前）。
+pub fn without_snippet(mut item: CompletionItem, text: &Rope) -> CompletionItem {
+    if item.insert_text_format != Some(InsertTextFormat::SNIPPET) {
+        return item;
+    }
+    let (new_text, range) = match item.text_edit.as_mut() {
+        Some(CompletionTextEdit::Edit(edit)) => (&mut edit.new_text, &mut edit.range),
+        Some(CompletionTextEdit::InsertAndReplace(edit)) => (&mut edit.new_text, &mut edit.replace),
+        None => return item,
+    };
+    let Expanded {
+        text: mut head,
+        cursor,
+    } = snippet::expand(new_text);
+    let mut tail = head.split_off(cursor);
+    if !tail.is_empty() && range.start == range.end {
+        // 何も置き換えないと、同じ位置に足す `tail` が前に入ってしまうので、前の 1 文字を含める。
+        let offset = text.position_to_offset(&range.start);
+        if let Some(before) = text.chars_at(offset).reversed().next() {
+            range.start = text.offset_to_position(offset - before.len_utf8());
+            head.insert(0, before);
+        } else {
+            head.push_str(&tail);
+            tail.clear();
+        }
+    }
+    *new_text = head;
+    if !tail.is_empty() {
+        let after = TextEdit::new(Range::new(range.end, range.end), tail);
+        item.additional_text_edits
+            .get_or_insert_default()
+            .push(after);
+    }
+    item.insert_text_format = None;
     item
 }
 

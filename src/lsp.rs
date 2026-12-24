@@ -21,6 +21,7 @@ mod refactoring;
 mod refactoring_tests;
 mod rust_files;
 mod servers;
+mod snippet;
 mod symbols;
 mod transport;
 mod uri;
@@ -1481,7 +1482,8 @@ fn typed_initialize_params(
                     ..Default::default()
                 }),
                 completion: Some(CompletionClientCapabilities {
-                    // スニペット（`$1` など）は展開できないので、受け取らない。
+                    // 入力する場所（`$1` など）を巡れないので、求めない。それでも返すサーバーの
+                    // 候補は、平文に直す（`snippet`）。
                     completion_item: Some(CompletionItemCapability {
                         snippet_support: Some(false),
                         ..Default::default()
