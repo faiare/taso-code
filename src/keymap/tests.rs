@@ -213,7 +213,7 @@ fn written_keys_are_used_and_unusable_ones_are_told(cx: &mut TestAppContext) {
             "goToLine": ["cmd-hoge", "alt-l", 3],
             "duplicateLine": null,
             "joinLines": "a",
-            "treeRename": "enter",
+            "treeMoveToTrash": "delete",
             "future": "alt-x",
         }}),
         cx,
@@ -223,7 +223,7 @@ fn written_keys_are_used_and_unusable_ones_are_told(cx: &mut TestAppContext) {
         assert!(!sends(&secondary("9"), "エディタ", &ToggleGit, cx));
         assert_eq!(texts(&operation("goToLine"), cx), ["alt-l"]);
         assert_eq!(texts(&operation("duplicateLine"), cx), [""; 0]);
-        assert_eq!(texts(&operation("treeRename"), cx), ["enter"]);
+        assert_eq!(texts(&operation("treeMoveToTrash"), cx), ["delete"]);
         // 使えるものが 1 つもなければ、組の既定のまま。
         assert_eq!(texts(&operation("joinLines"), cx), ["ctrl-shift-j"]);
         assert!(!is_changed(&operation("joinLines"), cx));
@@ -247,7 +247,7 @@ fn written_keys_are_used_and_unusable_ones_are_told(cx: &mut TestAppContext) {
             "toggleGit": "alt-g",
             "duplicateLine": null,
             "joinLines": "a",
-            "treeRename": "enter",
+            "treeMoveToTrash": "delete",
             "future": "alt-x",
             "save": ["alt-s", "alt-shift-s"],
         }})
