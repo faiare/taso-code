@@ -78,6 +78,7 @@ use serde_json::{Value, json};
 use crate::editor_scroll::center_cursor;
 use crate::file_watcher::FileChanges;
 use crate::notifications::Notice;
+use crate::settings::Settings;
 use crate::shutdown;
 use crate::{document, languages};
 use client::{LanguageServer, ServerMessage, StopOnDrop};
@@ -145,7 +146,8 @@ pub struct Download {
 /// 1 つのプロジェクトの言語サーバーと、それに見せているファイル。
 pub struct LanguageServers {
     root: PathBuf,
-    search_path: Vec<PathBuf>,
+    /// 設定で足したディレクトリを除いた、プログラムを探すディレクトリ。
+    base_search_path: Vec<PathBuf>,
     /// ダウンロードしたサーバーを置くディレクトリ。`None` ならダウンロードを使わない。
     servers_dir: Option<PathBuf>,
     /// Laravel LSP に見せるアプリのディレクトリ。最初に見つけたものにし、ほかのアプリの
@@ -357,13 +359,13 @@ impl EventEmitter<Notice> for LanguageServers {}
 
 impl LanguageServers {
     pub fn new(root: PathBuf, servers_dir: Option<PathBuf>) -> Self {
-        let search_path = servers::search_path(
+        let base_search_path = servers::search_path(
             std::env::var_os("PATH").as_deref(),
             crate::app_data::home_dir().as_deref(),
         );
         Self {
             root,
-            search_path,
+            base_search_path,
             servers_dir,
             laravel_app: None,
             announce_laravel: false,
@@ -381,9 +383,17 @@ impl LanguageServers {
         }
     }
 
-    /// プロジェクトの使うプログラムを探すディレクトリ。
-    pub fn search_path(&self) -> &[PathBuf] {
-        &self.search_path
+    /// プロジェクトの使うプログラムを探すディレクトリ。設定で足したものを先に探す。
+    ///
+    /// 設定はいつでも変わるので、覚えずに使うたびに求める。
+    pub fn search_path(&self, cx: &App) -> Vec<PathBuf> {
+        let mut dirs = Settings::tool_directories(cx);
+        for dir in &self.base_search_path {
+            if !dirs.contains(dir) {
+                dirs.push(dir.clone());
+            }
+        }
+        dirs
     }
 
     /// エディタで開いたファイルを、その言語のサーバーに見せる。サーバーがなければ何もしない。
@@ -578,7 +588,7 @@ impl LanguageServers {
         }
         let generation = self.generation;
         let root = self.root.clone();
-        let search_path = self.search_path.clone();
+        let search_path = self.search_path(cx);
         let servers_dir = self.servers_dir.clone();
         cx.spawn(async move |this, cx| {
             let located = cx
@@ -730,7 +740,7 @@ impl LanguageServers {
             self.servers.insert(*kind, Server::Downloading);
         }
         self.accept_definitions(&kinds, cx);
-        let search_path = self.search_path.clone();
+        let search_path = self.search_path(cx);
         self.set_download_progress(package, Some(artifact.first_step()), cx);
         let (report, mut progress) = async_mpsc::unbounded();
         cx.spawn(async move |this, cx| {
@@ -800,7 +810,7 @@ impl LanguageServers {
             &args,
             settings,
             &root,
-            &self.search_path,
+            &self.search_path(cx),
             incoming,
             shutdown::of(cx),
         ) {
@@ -1579,7 +1589,8 @@ fn show_message(kind: ServerKind, params: Value, cx: &mut Context<LanguageServer
 fn runtime_notice(kind: ServerKind, runtime: &str) -> Notice {
     let name = kind.name();
     Notice::warning(format!(
-        "{runtime} が見つかりません（PATH を探しました）。{name} を使うには {runtime} を入れてください"
+        "{runtime} が見つかりません（PATH を探しました）。{name} を使うには {runtime} を入れてください。\
+         ほかの場所に入れてあれば、「設定…」の「ツールの場所」に足せます"
     ))
     .title(format!("{name} を使えません"))
 }
@@ -1951,7 +1962,7 @@ pub(crate) mod tests {
         /// 利用者の `PATH` やダウンロードしたサーバーの代わりに、これを使わせる。サーバーを
         /// 起動する前に呼ぶ。
         pub(crate) fn serve(&self, servers: &mut LanguageServers) {
-            servers.search_path = vec![self.0.bin.clone()];
+            servers.base_search_path = vec![self.0.bin.clone()];
             servers.servers_dir = Some(self.0.servers_dir.clone());
         }
     }

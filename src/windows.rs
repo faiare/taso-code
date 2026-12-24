@@ -10,6 +10,7 @@ mod files;
 mod open_paths;
 mod placement;
 mod registry;
+mod settings_window;
 
 use std::collections::HashMap;
 use std::io;
@@ -37,6 +38,7 @@ use crate::file_window::{self, FileWindow};
 use crate::lsp::LanguageServers;
 use crate::notifications::Notice;
 use crate::recent_projects::RecentProjectsStore;
+use crate::settings::{self, Settings};
 use crate::terminal::Program;
 use crate::unsaved_dialog;
 use crate::welcome::{self, Welcome};
@@ -59,6 +61,8 @@ actions!(
         CloseProject,
         /// ウィンドウを閉じる。それぞれのウィンドウのビューが受ける。
         CloseWindow,
+        /// 設定の画面を開く。
+        OpenSettings,
         /// アプリを終える。
         Quit,
         /// 開いているプロジェクトの信頼を取り消して、制限モードに戻す。プロジェクトのウィンドウが受ける。
@@ -107,6 +111,8 @@ struct Windows {
     views: HashMap<WindowId, EditorWindow>,
     /// 開いているウェルカム画面のビュー。開けなかったプロジェクトを知らせるのに使う。
     welcome: Option<WeakEntity<Welcome>>,
+    /// 設定のウィンドウ。
+    settings: settings_window::State,
     /// プロジェクトのターミナルで動かすシェル。
     shell: Program,
 }
@@ -149,6 +155,7 @@ pub fn init(shell: Program, cx: &mut App) {
         registry: WindowRegistry::default(),
         views: HashMap::new(),
         welcome: None,
+        settings: settings_window::State::Closed,
         shell,
     });
     bind_keys(cx);
@@ -156,6 +163,7 @@ pub fn init(shell: Program, cx: &mut App) {
     cx.on_action(|_: &OpenProject, cx| prompt_for_project(cx));
     cx.on_action(|_: &OpenFiles, cx| prompt_for_files(cx));
     cx.on_action(|_: &InstallCommandLineTool, cx| cx.defer(install_command_line_tool));
+    cx.on_action(|_: &OpenSettings, cx| cx.defer(settings_window::open));
     // アクションはウィンドウの更新の中で届き、その間はそのウィンドウを読み書きできない。
     // 確認を出すのも保存するのも、更新が終わってから行う。
     cx.on_action(|_: &Quit, cx| cx.defer(save_and_quit));
@@ -179,6 +187,7 @@ pub fn init(shell: Program, cx: &mut App) {
     .detach();
     cx.on_window_closed(|cx, window| {
         cx.global_mut::<Windows>().views.remove(&window);
+        settings_window::closed(window, cx);
         after_close(window, cx);
     })
     .detach();
@@ -187,7 +196,11 @@ pub fn init(shell: Program, cx: &mut App) {
 /// メニューバーの中身。
 fn menus() -> [Menu; 7] {
     [
-        Menu::new(APP_NAME).items([MenuItem::action(format!("{APP_NAME} を終了"), Quit)]),
+        Menu::new(APP_NAME).items([
+            MenuItem::action("設定…", OpenSettings),
+            MenuItem::separator(),
+            MenuItem::action(format!("{APP_NAME} を終了"), Quit),
+        ]),
         Menu::new("ファイル").items([
             MenuItem::action("開く…", OpenProject),
             MenuItem::action("ファイルを開く…", OpenFiles),
@@ -263,16 +276,18 @@ fn view_menu() -> Menu {
 
 fn bind_keys(cx: &mut App) {
     // macOS は Command、ほかは Control を修飾キーにする。
-    let (open, close, quit) = if cfg!(target_os = "macos") {
-        ("cmd-o", "cmd-w", "cmd-q")
+    let (open, close, open_settings, quit) = if cfg!(target_os = "macos") {
+        ("cmd-o", "cmd-w", "cmd-,", "cmd-q")
     } else {
-        ("ctrl-o", "ctrl-w", "ctrl-q")
+        ("ctrl-o", "ctrl-w", "ctrl-,", "ctrl-q")
     };
     cx.bind_keys([
         KeyBinding::new(open, OpenProject, None),
+        KeyBinding::new(open_settings, OpenSettings, None),
         // 文脈のない割り当ては、どの文脈の割り当てよりも優先される（GPUI は、文脈のない
         // 割り当てを最も深い文脈と同じ深さとして扱う）。⌘W はウィンドウごとに分ける。
         KeyBinding::new(close, CloseWindow, Some(welcome::CONTEXT)),
+        KeyBinding::new(close, CloseWindow, Some(settings::view::CONTEXT)),
         // エディタのあるウィンドウでは、前面のタブを閉じる。タブがなければウィンドウを閉じる。
         KeyBinding::new(close, CloseTab, Some(workbench::CONTEXT)),
         KeyBinding::new(close, CloseTab, Some(file_window::CONTEXT)),
@@ -451,7 +466,8 @@ fn open_welcome_on(display: Option<DisplayId>, error: Option<SharedString>, cx: 
     );
     gpui_kit::open_window(options, cx, |window, cx| {
         registry(cx).set_welcome(window.window_handle().window_id());
-        appearance::follow_system_appearance(window, cx);
+        appearance::follow_system(window, cx);
+        tell_settings_problem(cx);
         let welcome = cx.new(|cx| Welcome::new(error, window, cx));
         cx.global_mut::<Windows>().welcome = Some(welcome.downgrade());
         welcome
@@ -543,7 +559,8 @@ fn open_project_window(root: PathBuf, cx: &mut App) -> Task<anyhow::Result<()>> 
     let opening = gpui_kit::open_window(options, cx, move |window, cx| {
         let id = window.window_handle().window_id();
         registry(cx).add_project(id, root.clone());
-        appearance::follow_system_appearance(window, cx);
+        appearance::follow_system(window, cx);
+        tell_settings_problem(cx);
         let workbench = cx.new(|cx| Workbench::new(root.clone(), shell, window, cx));
         cx.global_mut::<Windows>()
             .views
@@ -732,6 +749,14 @@ fn show_error(error: SharedString, cx: &mut App) {
             view.show_notice(Notice::error(error), window, cx);
         })
         .ok();
+}
+
+/// 設定ファイルを読めなかったことを、まだ知らせていなければ、開いたウィンドウで知らせる。
+fn tell_settings_problem(cx: &mut App) {
+    if let Some(problem) = Settings::take_untold_problem(cx) {
+        // ウィンドウを開いている最中なので、開いてから出す。
+        cx.defer(move |cx| show_error(problem, cx));
+    }
 }
 
 /// 最も手前にある、プロジェクトか単体のファイルのウィンドウ。

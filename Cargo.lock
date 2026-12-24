@@ -7092,6 +7092,7 @@ name = "taso-code"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "core-text",
  "futures",
  "gpui-kit",
  "icu_normalizer",

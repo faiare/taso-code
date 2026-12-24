@@ -37,6 +37,7 @@ mod quick_search;
 mod recent_projects;
 mod resource_usage;
 mod rewrite;
+mod settings;
 mod shutdown;
 mod status_bar;
 mod tabs;

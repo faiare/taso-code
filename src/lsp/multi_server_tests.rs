@@ -142,7 +142,7 @@ impl Fixture {
                 let mut servers =
                     LanguageServers::new(self.root.clone(), Some(self.servers_dir.clone()));
                 // 利用者の PHP や `PATH` を使わない。
-                servers.search_path = vec![self.bin.clone()];
+                servers.base_search_path = vec![self.bin.clone()];
                 servers
             })
         });
