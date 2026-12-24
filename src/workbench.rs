@@ -260,10 +260,15 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Subscription {
         cx.subscribe_in(source, window, |this, _, notice: &Notice, window, cx| {
-            this.notifications.update(cx, |notifications, cx| {
-                notifications.push(notice.clone(), window, cx);
-            });
+            this.show_notice(notice.clone(), window, cx);
         })
+    }
+
+    /// 知らせを、トーストと通知のツールウィンドウに出す。
+    pub fn show_notice(&self, notice: Notice, window: &mut Window, cx: &mut Context<Self>) {
+        self.notifications.update(cx, |notifications, cx| {
+            notifications.push(notice, window, cx);
+        });
     }
 
     /// 開いたときのペインの状態。覚えていなければ既定。
