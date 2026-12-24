@@ -340,6 +340,18 @@ fn ref_actions(menu: PopupMenu, target: &Target, r: &Ref, snapshot: &Snapshot) -
     kind_actions(menu, target, r, snapshot, is_current)
 }
 
+/// リモートブランチ `remote` と一緒に削除できるローカルブランチ。同じ名前でも、別のブランチを
+/// 上流にしているものは対応するとみなさない。
+fn deletable_local_branch<'a>(remote: &Ref, snapshot: &'a Snapshot) -> Option<&'a Ref> {
+    let (_, name) = remote.split_remote()?;
+    snapshot.local_branch(name).filter(|local| {
+        !local.checked_out()
+            && local
+                .upstream()
+                .is_none_or(|upstream| upstream == remote.name())
+    })
+}
+
 /// ブランチ・タグの種類ごとの操作（プッシュ・名前の変更・削除）を `menu` に足す。
 fn kind_actions(
     menu: PopupMenu,
@@ -372,7 +384,7 @@ fn kind_actions(
                             git_dialogs::confirm(
                                 state,
                                 format!("ブランチ「{name}」を削除しますか？"),
-                                "マージしていないコミットがあるときは削除しません。",
+                                "マージされていないときは、もう一度確かめます。",
                                 "削除",
                                 operation.clone(),
                                 window,
@@ -385,19 +397,17 @@ fn kind_actions(
         }
         RefKind::RemoteBranch => {
             if let Some((remote, branch)) = r.split_remote() {
-                let operation = Operation::DeleteRemoteBranch {
-                    remote: remote.to_owned(),
-                    name: branch.to_owned(),
-                };
+                let remote = remote.to_owned();
+                let branch = branch.to_owned();
+                let local = deletable_local_branch(r, snapshot).map(|r| r.name().to_owned());
                 menu = menu.separator().item(
                     target
                         .open("リモートから削除", move |state, window, cx| {
-                            git_dialogs::confirm(
+                            git_dialogs::delete_remote_branch(
                                 state,
-                                format!("リモートのブランチ「{name}」を削除しますか？"),
-                                "ほかの人もこのブランチを使えなくなります。",
-                                "削除",
-                                operation.clone(),
+                                remote.clone(),
+                                branch.clone(),
+                                local.clone(),
                                 window,
                                 cx,
                             );
@@ -717,8 +727,8 @@ mod tests {
     };
 
     use super::{
-        checkout_operation, commit_checkout_operation, file_items, push_operation,
-        toggle_staged_operation,
+        checkout_operation, commit_checkout_operation, deletable_local_branch, file_items,
+        push_operation, toggle_staged_operation,
     };
     use crate::git::test_repo::{commit, git, init};
     use crate::git::{Comparison, Operation, Ref, RefKind, Repository, Revisions, Stage};
@@ -1075,6 +1085,39 @@ mod tests {
     /// `main` の先頭を指す `refs/remotes/` の下のブランチを作る。
     fn remote_branch(dir: &Path, name: &str, start: &str) {
         git(dir, &["update-ref", &format!("refs/remotes/{name}"), start]);
+    }
+
+    #[gpui_kit::test]
+    fn a_remote_branch_is_deleted_with_its_own_local_branch_only(cx: &mut TestAppContext) {
+        let dir = init();
+        let path = dir.path();
+        for remote in ["origin", "fork"] {
+            git(path, &["remote", "add", remote, "."]);
+        }
+        for name in ["main", "tracked", "untracked", "forked", "remote-only"] {
+            remote_branch(path, &format!("origin/{name}"), "main");
+        }
+        remote_branch(path, "fork/forked", "main");
+        for name in ["tracked", "untracked", "forked"] {
+            git(path, &["branch", name]);
+        }
+        for (upstream, name) in [("origin/tracked", "tracked"), ("fork/forked", "forked")] {
+            let upstream = format!("--set-upstream-to={upstream}");
+            git(path, &["branch", "-q", &upstream, name]);
+        }
+        let loaded = loaded(cx, path);
+        let local = |name| {
+            let remote = find(&loaded, RefKind::RemoteBranch, name);
+            deletable_local_branch(remote, loaded.snapshot()).map(Ref::name)
+        };
+
+        assert_eq!(local("origin/tracked"), Some("tracked"));
+        assert_eq!(local("origin/untracked"), Some("untracked"));
+        assert_eq!(local("origin/forked"), None);
+        assert_eq!(local("fork/forked"), Some("forked"));
+        assert_eq!(local("origin/remote-only"), None);
+        // チェックアウト中。
+        assert_eq!(local("origin/main"), None);
     }
 
     #[gpui_kit::test]

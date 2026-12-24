@@ -11,8 +11,8 @@ use gpui_kit::{AppContext as _, Context, EventEmitter, Task};
 use crate::file_watcher::FileChanges;
 use crate::git::graph::{self, GraphRow};
 use crate::git::{
-    CommitDetails, Comparison, HistoryTarget, LogScope, Operation, PathHistory, Ref, Reload,
-    Repository, Snapshot, TreeStatus, WorkingChanges,
+    CommitDetails, Comparison, GitError, HistoryTarget, LogScope, Operation, PathHistory, Ref,
+    Reload, Repository, Snapshot, TreeStatus, UnmergedBranch, WorkingChanges,
 };
 use crate::notifications::Notice;
 
@@ -96,6 +96,15 @@ pub struct GitState {
 }
 
 impl EventEmitter<Notice> for GitState {}
+
+/// マージされていないので削除しなかったブランチ。受けた側が、強制的に削除するかを確かめる。
+impl EventEmitter<UnmergedBranch> for GitState {}
+
+/// 操作が成功しなかった理由。
+enum Failure {
+    Git(GitError),
+    Unmerged(UnmergedBranch),
+}
 
 impl GitState {
     pub fn new(repository: Repository, cx: &mut Context<Self>) -> Self {
@@ -222,6 +231,16 @@ impl GitState {
 
     /// 操作を実行し、終わったら結果を知らせて読み直す。ほかの操作の実行中は何もしない。
     pub fn run(&mut self, operation: Operation, cx: &mut Context<Self>) {
+        self.run_then(operation, None, cx);
+    }
+
+    /// `operation` を実行し、成功したときだけ、続けて `next` を実行する。
+    pub fn run_then(
+        &mut self,
+        operation: Operation,
+        next: Option<Operation>,
+        cx: &mut Context<Self>,
+    ) {
         if self.running.is_some() {
             return;
         }
@@ -231,7 +250,17 @@ impl GitState {
             let result = cx
                 .background_spawn({
                     let operation = operation.clone();
-                    async move { repository.run_operation(&operation) }
+                    async move {
+                        repository.run_operation(&operation).map_err(|error| {
+                            let unmerged = match &operation {
+                                Operation::DeleteBranch { name, force: false } => {
+                                    repository.unmerged_branch(name)
+                                }
+                                _ => None,
+                            };
+                            unmerged.map_or(Failure::Git(error), Failure::Unmerged)
+                        })
+                    }
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -241,8 +270,14 @@ impl GitState {
                         if let Some(label) = operation.success_label() {
                             cx.emit(Notice::success(label));
                         }
+                        if let Some(next) = next {
+                            // 読み直すのは、続きも終わってから。
+                            this.run(next, cx);
+                            return;
+                        }
                     }
-                    Err(error) => {
+                    Err(Failure::Unmerged(branch)) => cx.emit(branch),
+                    Err(Failure::Git(error)) => {
                         cx.emit(Notice::error(error.to_string()).title(failure_title(&operation)));
                     }
                 }
@@ -321,12 +356,15 @@ fn failure_title(operation: &Operation) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
     use gpui_kit::{AppContext as _, Entity, TestAppContext};
 
     use super::{GitState, failure_title};
     use crate::file_watcher::FileChanges;
     use crate::git::test_repo::{commit, git, init};
-    use crate::git::{Head, LogScope, Operation, RefKind, Repository, Stage};
+    use crate::git::{Head, LogScope, Operation, RefKind, Repository, Stage, UnmergedBranch};
     use crate::notifications::record_notices;
 
     fn open(cx: &mut TestAppContext, dir: &std::path::Path) -> Entity<GitState> {
@@ -399,6 +437,48 @@ mod tests {
                 Head::Branch { name, .. } if name == "topic"
             ));
         });
+    }
+
+    #[gpui_kit::test]
+    fn deleting_an_unmerged_branch_asks_instead_of_reporting_an_error(cx: &mut TestAppContext) {
+        let dir = init();
+        git(dir.path(), &["switch", "-q", "-c", "topic"]);
+        commit(dir.path(), "a.txt", "On topic");
+        git(dir.path(), &["switch", "-q", "main"]);
+        let state = open(cx, dir.path());
+        let notices = record_notices(&state, cx);
+        let asked = Rc::new(RefCell::new(Vec::new()));
+        cx.update(|cx| {
+            let asked = asked.clone();
+            cx.subscribe(&state, move |_, branch: &UnmergedBranch, _| {
+                asked.borrow_mut().push(branch.clone());
+            })
+            .detach();
+        });
+        let delete = |cx: &mut TestAppContext, name: &str, force| {
+            let name = name.to_owned();
+            state.update(cx, |state, cx| {
+                state.run(Operation::DeleteBranch { name, force }, cx);
+            });
+            cx.run_until_parked();
+        };
+
+        delete(cx, "topic", false);
+        let expected = UnmergedBranch {
+            name: "topic".into(),
+            lost_commits: 1,
+        };
+        assert_eq!(*asked.borrow(), [expected]);
+        assert!(notices.borrow().is_empty(), "{notices:?}");
+        cx.read(|cx| assert!(state.read(cx).running().is_none()));
+
+        delete(cx, "topic", true);
+        assert_eq!(*notices.borrow(), ["topic を削除しました"]);
+
+        // ほかの理由の失敗は、そのまま知らせる。
+        delete(cx, "main", false);
+        assert_eq!(asked.borrow().len(), 1);
+        assert_eq!(notices.borrow().len(), 2);
     }
 
     #[test]

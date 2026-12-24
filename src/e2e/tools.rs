@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::input::{AnyInputState, EditorState};
-use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
+use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
     App, ElementId, Entity, InputEvent as _, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
     NavigationDirection, TestAppContext, VisualTestContext, Window,
@@ -14,6 +14,7 @@ use lsp_types::{Hover, HoverContents, MarkedString};
 use serde_json::json;
 
 use super::{Dir, Win, open_trusted, start, wait_for, wait_for_watcher};
+use crate::git::test_repo::{commit, git};
 use crate::lsp::tests::{hold, logged, project as typescript_project};
 
 #[gpui_kit::test]
@@ -291,4 +292,53 @@ fn a_file_that_cannot_be_opened_stays_in_the_notifications_until_cleared(cx: &mu
     wait_for(cx, "通知の行が消えるの", |cx| {
         window.frame(cx, |window, _| window.try_find(row()).is_none())
     });
+}
+
+/// ラベルが `label` の要素が出るのを待って、`button` で押す。
+#[track_caller]
+fn press_label(cx: &mut TestAppContext, window: Win, label: &str, button: MouseButton) {
+    window.wait_for_label(cx, label);
+    window.frame(cx, |window, cx| {
+        let position = window.find_by_label(label).bounds().center();
+        window.pointer_down(position, button, cx);
+        window.pointer_up(position, button, cx);
+    });
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn deleting_a_remote_branch_asks_before_losing_the_unmerged_local_one(cx: &mut TestAppContext) {
+    let remote = Dir::empty();
+    git(&remote.path, &["init", "-q", "--bare", "-b", "main"]);
+    let project = Dir::repository(&[("a.txt", "a\n")]);
+    let has_topic = |dir: &Dir| !git(&dir.path, &["branch", "--list", "topic"]).is_empty();
+    let url = remote.path.to_str().unwrap();
+    git(&project.path, &["remote", "add", "origin", url]);
+    git(&project.path, &["switch", "-q", "-c", "topic"]);
+    commit(&project.path, "b.txt", "On topic");
+    git(
+        &project.path,
+        &["push", "-q", "-u", "origin", "main", "topic"],
+    );
+    git(&project.path, &["switch", "-q", "main"]);
+    let data = Dir::empty();
+    start(cx, &data.path);
+    let window = open_trusted(cx, &project.path);
+
+    press_label(cx, window, "リモート", MouseButton::Left);
+    press_label(cx, window, "origin/topic", MouseButton::Right);
+    press_label(cx, window, "リモートから削除", MouseButton::Left);
+    window.wait_for_label(cx, "ローカルブランチ「topic」も削除する");
+    window.click(cx, "ok");
+
+    // リモートは消え、ローカルは確かめるまで残る。
+    window.wait_for_label(cx, "強制的に削除");
+    assert!(!has_topic(&remote));
+    assert!(has_topic(&project));
+    press_label(cx, window, "強制的に削除", MouseButton::Left);
+
+    wait_for(cx, "ローカルブランチが消えるの", |_| {
+        !has_topic(&project)
+    });
+    window.wait_gone(cx, "ok");
 }
