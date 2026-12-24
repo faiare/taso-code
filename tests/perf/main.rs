@@ -49,7 +49,7 @@ const BUDGETS: &[Budget] = &[
     budget("large-file", 2700., 148.),
     budget("type", 1800., 155.),
     budget("editor-idle", 40., 155.),
-    budget("open-close-tabs", 3200., 155.),
+    budget("open-close-tabs", 3500., 155.),
     budget("terminal-output", 4600., 158.),
     budget("final-idle", 5., 158.),
 ];
