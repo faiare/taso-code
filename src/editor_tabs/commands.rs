@@ -330,6 +330,38 @@ impl EditorTabs {
             true
         })
     }
+
+    /// [`Self::replace_text`] と同じ。選択範囲だけの整形のためのもので、カーソルだけでなく、
+    /// すべての選択とその向きを保つ。
+    pub fn replace_text_keeping_selections(
+        state: &Entity<EditorState>,
+        before: &str,
+        text: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        let selections = state.update(cx, |state, cx| {
+            if state.is_composing() || *state.text() != *before {
+                return None;
+            }
+            let selections = state.selections();
+            let ranges: Vec<_> = selections.iter().map(|(range, _)| range.clone()).collect();
+            let Some(change) = TextChange::keeping_selections(before, text, &ranges) else {
+                return Some(selections);
+            };
+            let reversed = selections.iter().map(|(_, reversed)| *reversed);
+            let after = change.selections.iter().cloned().zip(reversed).collect();
+            let scroll = state.scroll_offset();
+            apply(state, change, window, cx);
+            state.set_scroll_offset(scroll, cx);
+            Some(after)
+        });
+        let Some(selections) = selections else {
+            return false;
+        };
+        select(state, selections, cx);
+        true
+    }
 }
 
 /// 見えている所を動かさずに選択を変え、部品が整えた後の選択を返す。

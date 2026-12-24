@@ -4,7 +4,10 @@
 //! ものは、偽の php-taso-lsp（`lsp::tests::FakePhpServer`）を使う。
 
 use std::fs;
+use std::ops::Range;
 
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::input::AnyInputState;
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _};
 use gpui_kit::{Action, Modifiers, Role, TestAppContext};
 use serde_json::{Value, json};
@@ -452,6 +455,160 @@ fn a_template_the_server_does_not_format_takes_the_indentation_of_editorconfig(
 #[gpui_kit::test]
 fn a_template_the_server_finds_well_formatted_keeps_its_indentation(cx: &mut TestAppContext) {
     reformat_template(cx, &json!([]), "<pre>\n\ta\n</pre>\n");
+}
+
+// ---- 選択範囲だけの整形 ----
+
+/// 前面のエディタの選択を `ranges`（バイトの範囲と、カーソルが先頭にあるか）にする。
+fn select(cx: &mut TestAppContext, window: Win, ranges: &[(Range<usize>, bool)]) {
+    window.frame(cx, |window, cx| {
+        let Some(AnyInputState::Editor(editor)) = window.focused_input(cx) else {
+            panic!("エディタにフォーカスがない");
+        };
+        editor.update(cx, |editor, cx| editor.set_selections(ranges.to_vec(), cx));
+    });
+}
+
+fn selections(cx: &mut TestAppContext, window: Win) -> Vec<(Range<usize>, bool)> {
+    window.frame(cx, |window, cx| match window.focused_input(cx) {
+        Some(AnyInputState::Editor(editor)) => editor.read(cx).selections(),
+        _ => panic!("エディタにフォーカスがない"),
+    })
+}
+
+const BLOCKS: &str = "a=1\n\nb=2\n\nc=3\n";
+
+/// Black の代わりに、`--line-ranges` の行（なければ全体）の `=` の前後に空白を入れる。`also` は、
+/// いつも一緒に変える行。
+fn black_project(cx: &mut TestAppContext, also: &str) -> (Dir, Dir, Win) {
+    let (project, data, window) = project(
+        cx,
+        &[("main.py", BLOCKS), ("pyproject.toml", "[tool.black]\n")],
+    );
+    fake_program(
+        &project,
+        ".venv/bin/black",
+        &format!(
+            "lines=1,99\nfor arg; do case $arg in --line-ranges=*) \
+             lines=$(echo \"${{arg#*=}}\" | tr - ,);; esac; done\n\
+             sed -e \"${{lines}}s/=/ = /\" {also}"
+        ),
+    );
+    open_file(cx, window, &project, "main.py");
+    (project, data, window)
+}
+
+#[gpui_kit::test]
+fn reformat_with_selections_changes_only_them_and_keeps_them(cx: &mut TestAppContext) {
+    let (_project, _data, window) = black_project(cx, "");
+    let before = [(10..13, false), (0..3, true)];
+    select(cx, window, &before);
+
+    reformat(cx, window);
+
+    window.wait_editor(cx, "a = 1\n\nb=2\n\nc = 3\n");
+    assert_eq!(selections(cx, window), [(12..17, false), (0..5, true)]);
+    window.press(cx, &secondary("z"));
+    window.wait_editor(cx, BLOCKS);
+    assert_eq!(selections(cx, window), before);
+}
+
+#[gpui_kit::test]
+fn a_selection_whose_formatting_changes_distant_lines_is_left_alone(cx: &mut TestAppContext) {
+    let (project, _data, window) = black_project(cx, "-e '1s/a/A/'");
+    select(cx, window, &[(10..13, false)]);
+
+    reformat(cx, window);
+
+    wait_notice(cx, window, "選択範囲から離れた所も変わる");
+    window.click(cx, &project.row("main.py"));
+    window.wait_editor(cx, BLOCKS);
+}
+
+#[gpui_kit::test]
+fn a_formatter_without_ranges_reports_it_unless_everything_is_selected(cx: &mut TestAppContext) {
+    let (project, _data, window) = project(cx, &[("main.yaml", "a: 1\nb: 2\n")]);
+    fake_prettier(&project, "tr a-z A-Z");
+    open_file(cx, window, &project, "main.yaml");
+    select(cx, window, &[(0..4, false)]);
+
+    reformat(cx, window);
+
+    wait_notice(cx, window, "Prettier は、この種類のファイルでは");
+    window.click(cx, &project.row("main.yaml"));
+    window.wait_editor(cx, "a: 1\nb: 2\n");
+    select(cx, window, &[(0..9, false)]);
+    reformat(cx, window);
+    window.wait_editor(cx, "A: 1\nB: 2\n");
+    assert_eq!(selections(cx, window), [(0..9, false)]);
+}
+
+#[gpui_kit::test]
+fn without_a_formatter_reformat_tidies_only_the_selected_lines(cx: &mut TestAppContext) {
+    let (project, _data, window) = project(cx, &[("main.py", "a = 1  \nb = 2  \nc = 3  ")]);
+    open_file(cx, window, &project, "main.py");
+    select(cx, window, &[(8..9, false)]);
+
+    reformat(cx, window);
+
+    window.wait_editor(cx, "a = 1  \nb = 2\nc = 3  ");
+}
+
+#[gpui_kit::test]
+fn the_language_server_formats_each_selection(cx: &mut TestAppContext) {
+    // どの範囲にも同じ答えが返るが、1 度だけ行う。
+    let edits = json!({"textDocument/rangeFormatting": [{
+        "range": {
+            "start": {"line": 1, "character": 0},
+            "end": {"line": 1, "character": 0}
+        },
+        "newText": "  "
+    }]});
+    let (_project, _data, php, window) = php_project(
+        cx,
+        &[("index.php", "<?php\necho 1;\necho 2;\necho 3;  \n")],
+        "index.php",
+        "documentRangeFormattingProvider",
+        &edits,
+    );
+    select(cx, window, &[(6..13, false), (14..21, false)]);
+
+    reformat(cx, window);
+
+    window.wait_editor(cx, "<?php\n  echo 1;\necho 2;\necho 3;  \n");
+    let asked = logged(php.log(), "textDocument/rangeFormatting");
+    let ranges: Vec<_> = asked
+        .iter()
+        .map(|asked| &asked["params"]["range"])
+        .collect();
+    let line = |line| {
+        json!({
+            "start": {"line": line, "character": 0},
+            "end": {"line": line, "character": 7}
+        })
+    };
+    assert_eq!(ranges, [&line(1), &line(2)]);
+}
+
+#[gpui_kit::test]
+fn a_language_server_without_ranges_is_named(cx: &mut TestAppContext) {
+    let (_project, _data, php, window) = php_project(
+        cx,
+        &[("index.php", "<?php\necho 1;  \necho 2;\n")],
+        "index.php",
+        "documentFormattingProvider",
+        &json!({"textDocument/formatting": []}),
+    );
+    select(cx, window, &[(6..13, false)]);
+
+    reformat(cx, window);
+
+    wait_notice(
+        cx,
+        window,
+        "php-taso-lsp は、選択範囲だけの整形に対応していません",
+    );
+    assert_eq!(logged(php.log(), "textDocument/formatting").len(), 0);
 }
 
 // ---- 検索 ----
