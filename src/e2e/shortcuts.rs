@@ -373,6 +373,42 @@ fn the_language_server_is_given_the_indentation_of_editorconfig(cx: &mut TestApp
     assert_eq!(asked[0]["params"]["options"]["insertSpaces"], false);
 }
 
+/// 字下げを空白 4 つとするプロジェクトで、タブで字下げしたテンプレートを整形する。偽の
+/// php-taso-lsp は `answer` を答え、エディタは `expected` になる。
+fn reformat_template(cx: &mut TestAppContext, answer: &Value, expected: &str) {
+    let (_project, _data, php, window) = php_project(
+        cx,
+        &[
+            (
+                ".editorconfig",
+                "root = true\n[*]\nindent_style = space\nindent_size = 4\n",
+            ),
+            ("home.blade.php", "<pre>\n\ta  \n</pre>"),
+        ],
+        "home.blade.php",
+        "documentFormattingProvider",
+        &json!({"textDocument/formatting": answer}),
+    );
+
+    reformat(cx, window);
+
+    window.wait_editor(cx, expected);
+    let asked = logged(php.log(), "textDocument/formatting");
+    assert_eq!(asked.len(), 1, "{asked:?}");
+}
+
+#[gpui_kit::test]
+fn a_template_the_server_does_not_format_takes_the_indentation_of_editorconfig(
+    cx: &mut TestAppContext,
+) {
+    reformat_template(cx, &Value::Null, "<pre>\n    a\n</pre>\n");
+}
+
+#[gpui_kit::test]
+fn a_template_the_server_finds_well_formatted_keeps_its_indentation(cx: &mut TestAppContext) {
+    reformat_template(cx, &json!([]), "<pre>\n\ta\n</pre>\n");
+}
+
 // ---- 検索 ----
 
 #[gpui_kit::test]
