@@ -24,6 +24,7 @@ mod image_file;
 mod image_view;
 mod languages;
 mod lsp;
+mod markdown_preview;
 mod name_dialog;
 mod notifications;
 mod problems;

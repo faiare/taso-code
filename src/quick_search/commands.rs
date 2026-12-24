@@ -7,7 +7,7 @@ use crate::editor_tabs::{
     CloseTab, CompleteStatement, DeleteLine, DuplicateLine, ExpandSelection, GoBack, GoForward,
     GoToLine, JoinLines, MoveLineDown, MoveLineUp, ReformatCode, RenameSymbol, Save,
     ShrinkSelection, StartNewLine, StartNewLineBefore, ToggleBlockComment, ToggleCase,
-    ToggleLineComment,
+    ToggleLineComment, TogglePreview,
 };
 use crate::windows::{
     CloseProject, OpenProject, RecentFiles, SelectOpenFile, ToggleGit, ToggleProject,
@@ -41,6 +41,10 @@ pub fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
         ("選択範囲を縮小", Box::new(ShrinkSelection)),
         ("保存", Box::new(Save)),
         ("タブを閉じる", Box::new(CloseTab)),
+        (
+            "マークダウンのエディタとプレビューの切り替え",
+            Box::new(TogglePreview),
+        ),
         ("プロジェクトのツリー", Box::new(ToggleProject)),
         ("Git", Box::new(ToggleGit)),
         ("ターミナル", Box::new(ToggleTerminal)),

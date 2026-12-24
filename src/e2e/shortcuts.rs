@@ -48,7 +48,7 @@ fn project(cx: &mut TestAppContext, files: &[(&str, &str)]) -> (Dir, Dir, Win) {
 }
 
 /// Shift を 2 度続けて押して離す。
-fn double_shift(cx: &mut TestAppContext, window: Win) {
+pub(super) fn double_shift(cx: &mut TestAppContext, window: Win) {
     window.frame(cx, |window, cx| {
         for _ in 0..2 {
             window.change_modifiers(Modifiers::shift(), cx);
@@ -82,7 +82,7 @@ fn results(cx: &mut TestAppContext, window: Win) -> Vec<String> {
 
 /// 検索の先頭の結果が `name` になるのを待つ。
 #[track_caller]
-fn wait_first_result(cx: &mut TestAppContext, window: Win, name: &str) {
+pub(super) fn wait_first_result(cx: &mut TestAppContext, window: Win, name: &str) {
     wait_for(cx, &format!("先頭の結果「{name}」"), |cx| {
         results(cx, window)
             .first()

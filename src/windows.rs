@@ -27,6 +27,7 @@ use crate::editor_tabs::{
     CloseTab, CompleteStatement, DeleteLine, DuplicateLine, ExpandSelection, GoBack, GoForward,
     GoToLine, JoinLines, MoveLineDown, MoveLineUp, ReformatCode, RenameSymbol, ShrinkSelection,
     StartNewLine, StartNewLineBefore, ToggleBlockComment, ToggleCase, ToggleLineComment,
+    TogglePreview,
 };
 use crate::recent_projects::RecentProjectsStore;
 use crate::terminal::Program;
@@ -149,12 +150,7 @@ pub fn init(shell: Program, cx: &mut App) {
             MenuItem::separator(),
             MenuItem::action("このプロジェクトの信頼を取り消す", RevokeTrust),
         ]),
-        Menu::new("表示").items([
-            MenuItem::action("開いているファイルをツリーで表示", SelectOpenFile),
-            MenuItem::action("プロジェクト", ToggleProject),
-            MenuItem::action("Git", ToggleGit),
-            MenuItem::action("ターミナル", ToggleTerminal),
-        ]),
+        view_menu(),
         Menu::new("移動").items([
             MenuItem::action("どこでも検索", SearchEverywhere),
             MenuItem::action("最近のファイル", RecentFiles),
@@ -211,6 +207,20 @@ pub fn init(shell: Program, cx: &mut App) {
         after_close(window, cx);
     })
     .detach();
+}
+
+fn view_menu() -> Menu {
+    Menu::new("表示").items([
+        MenuItem::action("開いているファイルをツリーで表示", SelectOpenFile),
+        MenuItem::action(
+            "マークダウンのエディタとプレビューの切り替え",
+            TogglePreview,
+        ),
+        MenuItem::separator(),
+        MenuItem::action("プロジェクト", ToggleProject),
+        MenuItem::action("Git", ToggleGit),
+        MenuItem::action("ターミナル", ToggleTerminal),
+    ])
 }
 
 fn after_close(window: WindowId, cx: &mut App) {
