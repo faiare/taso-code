@@ -58,7 +58,7 @@ impl Project {
         let root = temp.path().canonicalize().unwrap().join("project");
         fs::create_dir(&root).unwrap();
         let (handle, tabs) = setup(cx).await;
-        set_root(cx, &tabs, &root);
+        set_root(cx, &tabs, Some(&root));
         let project = Self {
             _temp: temp,
             root,
@@ -446,6 +446,36 @@ async fn web_links_open_in_the_browser_and_project_files_in_tabs(cx: &mut TestAp
     project.click_link(cx, &view, "sibling", MouseButton::Left);
     wait_until(cx, |cx| {
         project.active_path(cx) == Some(project.path("other file.txt"))
+    });
+}
+
+#[gpui_kit::test]
+async fn without_a_project_only_files_beside_the_document_are_used(cx: &mut TestAppContext) {
+    let project = Project::new(
+        cx,
+        &[
+            (
+                "docs/a.md",
+                "[outside](../c.txt)\n\n[beside](sub/b.txt)\n\n![in](in.png) ![out](../out.png)\n",
+            ),
+            ("docs/sub/b.txt", "b"),
+            ("c.txt", "c"),
+        ],
+    )
+    .await;
+    write_image(&project.path("docs/in.png"), 4, 4, ImageFormat::Png);
+    write_image(&project.path("out.png"), 4, 4, ImageFormat::Png);
+    set_root(cx, &project.tabs, None);
+    let notices = record_notices(&project.tabs, cx);
+    let view = project.open_preview(cx, "docs/a.md");
+    assert!(project.image(cx, &view, "in.png").is_some());
+    assert!(project.image(cx, &view, "../out.png").is_none());
+
+    project.click_link(cx, &view, "outside", MouseButton::Left);
+    wait_until(cx, |_| notices.borrow().len() == 1);
+    project.click_link(cx, &view, "beside", MouseButton::Left);
+    wait_until(cx, |cx| {
+        project.active_path(cx) == Some(project.path("docs/sub/b.txt"))
     });
 }
 

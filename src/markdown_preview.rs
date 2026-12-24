@@ -45,7 +45,8 @@ impl EventEmitter<Notice> for MarkdownPreview {}
 pub struct MarkdownPreview {
     /// 文書のパス。相対パスのリンクと画像の起点。
     path: PathBuf,
-    /// プロジェクト。リンクと画像は、この中のファイルだけを扱う。
+    /// プロジェクトか、単体のファイルなら文書のあるディレクトリ。リンクと画像は、この中の
+    /// ファイルだけを扱う。
     root: Option<PathBuf>,
     editor: Entity<EditorState>,
     text: Entity<TextViewState>,

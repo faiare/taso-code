@@ -81,7 +81,7 @@ pub fn join(document: &Path, relative: &str) -> PathBuf {
 #[derive(Debug)]
 pub enum ResolveError {
     Io(io::Error),
-    /// プロジェクトの外にある（シンボリックリンクの先も含む）。
+    /// プロジェクトか、単体で開いた文書のディレクトリの外にある（シンボリックリンクの先も含む）。
     Outside,
     /// ディレクトリや、名前付きパイプなど。
     NotFile,
@@ -94,7 +94,10 @@ impl std::fmt::Display for ResolveError {
                 write!(f, "ファイルが見つかりません")
             }
             Self::Io(error) => write!(f, "{error}"),
-            Self::Outside => write!(f, "プロジェクトの外のファイルは開きません"),
+            Self::Outside => write!(
+                f,
+                "プロジェクト（単体で開いた文書では、そのディレクトリ）の外のファイルは開きません"
+            ),
             Self::NotFile => write!(f, "ファイルではありません"),
         }
     }

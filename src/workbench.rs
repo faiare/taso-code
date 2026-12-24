@@ -13,7 +13,6 @@ mod double_shift;
 mod find_in_files;
 mod formatting;
 mod layout;
-mod navigation;
 mod refactoring;
 mod saved_panes;
 mod search;
@@ -33,14 +32,16 @@ use gpui_kit::{
     AnyElement, App, AppContext as _, Axis, Context, DragMoveEvent, Empty, Entity, EventEmitter,
     FocusHandle, Focusable as _, InteractiveElement as _, IntoElement, ModifiersChangedEvent,
     MouseButton, NavigationDirection, ParentElement as _, Pixels, Render, SharedString,
-    StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription, Task, Window, div,
+    StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription, Window, div,
     prelude::FluentBuilder as _, px,
 };
 
 use std::path::{Path, PathBuf};
 
 use crate::download_dialog;
-use crate::editor_tabs::{CloseTab, EditorTabs, EditorTabsEvent, FindUsages, GoBack, GoForward};
+use crate::editor_tabs::{
+    self, CloseTab, EditorTabs, EditorTabsEvent, FindUsages, GoBack, GoForward, GoToLine,
+};
 use crate::exclusions::Exclusions;
 use crate::file_tree::{FileTree, FileTreeEvent};
 use crate::file_watcher::{FileChanges, FileWatcher};
@@ -58,8 +59,8 @@ use crate::terminal::Program;
 use crate::terminal_tabs::{TerminalTabs, TerminalTabsEvent};
 use crate::text_search::{self, TextSearch};
 use crate::trust::TrustStore;
-use crate::unsaved_dialog;
 use crate::usages::{self, OpenUsage, Usages};
+use crate::window_closing;
 use crate::windows::{
     CloseProject, CloseWindow, RecentFiles, RevokeTrust, SearchEverywhere, SelectOpenFile,
     ToggleGit, ToggleProject, ToggleTerminal,
@@ -193,7 +194,7 @@ impl Workbench {
         );
         let keystrokes = Self::watch_keystrokes(cx);
         let session = CurrentSession::new(&editor, &file_tree, cx);
-        Self::save_before_closing(window, cx);
+        window_closing::save_before_closing(&editor, window, cx);
         Self {
             focus_handle,
             root,
@@ -274,15 +275,6 @@ impl Workbench {
                 this.double_shift.interrupt();
             }
         })
-    }
-
-    /// ウィンドウの閉じるボタンで、未保存の変更があれば、保存してから閉じる。
-    fn save_before_closing(window: &mut Window, cx: &mut Context<Self>) {
-        let this = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |window, cx| {
-            this.update(cx, |this, cx| this.close_if_saved(window, cx))
-                .unwrap_or(true)
-        });
     }
 
     /// `source` が発行した知らせを、トーストと通知のツールウィンドウに出す。
@@ -764,75 +756,13 @@ impl Workbench {
         )
     }
 
-    /// 未保存の変更があるファイルの数。
-    pub fn unsaved_count(&self, cx: &App) -> usize {
-        self.editor.read(cx).unsaved_count()
-    }
-
-    /// 未保存のファイルをすべて保存する。終わると、すべて保存できたかを返す。
-    pub fn save_all(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<bool> {
-        self.editor
-            .update(cx, |editor, cx| editor.save_all(window, cx))
-    }
-
-    /// 待っている自動保存をすぐに行う。自動では保存できない変更は、未保存のまま残る。
-    pub fn flush(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
-        self.editor
-            .update(cx, |editor, cx| editor.flush(window, cx))
-    }
-
-    /// 待っている自動保存を、返るまでに済ませる（[`EditorTabs::flush_now`]）。
-    pub fn flush_now(&self, cx: &App) {
-        self.editor.read(cx).flush_now(cx);
-    }
-
-    /// 未保存の変更がなければ `true`（そのまま閉じてよい）。あれば `false` を返し、保存してから
-    /// ウィンドウを閉じる。自動では保存できない変更が残れば、保存するかを確かめる。
-    fn close_if_saved(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.unsaved_count(cx) == 0 {
-            return true;
-        }
-        let flush = self.flush(window, cx);
-        cx.spawn_in(window, async move |this, cx| {
-            flush.await;
-            this.update_in(cx, |this, window, cx| match this.unsaved_count(cx) {
-                0 => window.remove_window(),
-                unsaved => Self::confirm_close(unsaved, window, cx),
-            })
-            .ok();
-        })
-        .detach();
-        false
-    }
-
-    /// 未保存の変更を保存するかを確かめ、選ばれたとおりに保存・破棄してからウィンドウを閉じる。
-    fn confirm_close(unsaved: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let this = cx.entity().downgrade();
-        unsaved_dialog::confirm(
-            format!("{unsaved} 件のファイルに未保存の変更があります"),
-            "保存しないで閉じると、変更は失われます。",
-            move |window, cx| {
-                let Ok(save) = this.update(cx, |this, cx| this.save_all(window, cx)) else {
-                    return;
-                };
-                window
-                    .spawn(cx, async move |cx| {
-                        if save.await {
-                            cx.update(|window, _| window.remove_window()).ok();
-                        }
-                    })
-                    .detach();
-            },
-            |window, _| window.remove_window(),
-            window,
-            cx,
-        );
+    /// 中央のペインのエディタ。
+    pub fn editor(&self) -> &Entity<EditorTabs> {
+        &self.editor
     }
 
     fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.close_if_saved(window, cx) {
-            window.remove_window();
-        }
+        window_closing::close_window(&self.editor, window, cx);
     }
 
     /// `root` が Git のリポジトリかをバックグラウンドで確かめ、そうなら Git の状態とツールウィンドウを作る。
@@ -1439,7 +1369,9 @@ impl Render for Workbench {
             .capture_any_mouse_down(cx.listener(|this, _, _, _| this.double_shift.interrupt()))
             .on_action(cx.listener(Self::rename_symbol))
             .capture_action(cx.listener(Self::before_code_actions))
-            .on_action(cx.listener(Self::go_to_line))
+            .on_action(cx.listener(|this, _: &GoToLine, window, cx| {
+                editor_tabs::prompt_for_line(&this.editor, window, cx);
+            }))
             .on_action(cx.listener(Self::find_usages))
             .on_action(cx.listener(Self::reformat_code))
             .on_action(cx.listener(|this, _: &GoBack, window, cx| this.go_back(window, cx)))

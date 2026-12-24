@@ -5,6 +5,8 @@ paths:
   - "src/windows.rs"
   - "src/windows/**"
   - "src/window_state.rs"
+  - "src/window_closing.rs"
+  - "src/file_window.rs"
   - "src/welcome.rs"
   - "src/welcome/**"
   - "src/workbench.rs"
@@ -15,13 +17,22 @@ paths:
 
 ## 開閉
 
-- ウィンドウは `src/windows.rs` の `open_welcome`・`open_project` だけで開く（中で `gpui_kit::open_window` を使う。直接呼ぶと `gpui-component` が要るルートビューが入らず、台帳にも載らない）。開閉の規則は次のとおりで、判断は `windows/registry.rs` の純粋なロジックに置いて単体テストする。
-  - プロジェクトのウィンドウが開いたら、ウェルカム画面を閉じる。同じディレクトリがすでに開いていれば、そのウィンドウを前面に出す。
-  - 最後のプロジェクトが閉じたらウェルカム画面を出す。プロジェクトなしでウェルカム画面が閉じたらアプリを終える。
+- ウィンドウは `src/windows.rs` の `open_welcome`・`open_project`・`open_paths` だけで開く（中で `gpui_kit::open_window` を使う。直接呼ぶと `gpui-component` が要るルートビューが入らず、台帳にも載らない）。開閉の規則は次のとおりで、判断は `windows/registry.rs` の純粋なロジックに置いて単体テストする。
+  - プロジェクトかファイルのウィンドウが開いたら、ウェルカム画面を閉じる。同じディレクトリがすでに開いていれば、そのウィンドウを前面に出す。
+  - 最後のプロジェクトかファイルのウィンドウが閉じたらウェルカム画面を出す。何も開かずにウェルカム画面が閉じたらアプリを終える。
   - 終了（メニュー・ショートカット・Dock）が決まった後は、ウィンドウが閉じても何もしない。
-- ウィンドウを閉じるアクション（`CloseWindow`・`CloseProject`）は、アプリ全体ではなく各ウィンドウのルートのビュー（`Welcome`・`Workbench`）が受ける。そのためビューは開いたときに自分にフォーカスを置く。`cx.active_window()` で閉じる先を探さない（driver で操作するとウィンドウが前面に出ず、取れない）。
+- ウィンドウを閉じるアクション（`CloseWindow`・`CloseProject`）は、アプリ全体ではなく各ウィンドウのルートのビュー（`Welcome`・`Workbench`・`FileWindow`）が受ける。そのためビューは開いたときに自分にフォーカスを置く。`cx.active_window()` で閉じる先を探さない（driver で操作するとウィンドウが前面に出ず、取れない）。
+- エディタのあるウィンドウ（`Workbench`・`FileWindow`）は、`windows.rs` の `views` に載せ（終了の前の保存と確認に使う）、閉じる処理は `src/window_closing.rs` に任せる。
+- パスから開くもの（「ファイルを開く…」など）は、`windows::open_paths` に渡す（`windows/open_paths.rs`。前のものが開くのを待って 1 つずつ開く。ウィンドウは頼んでから開くまでに間があり、並行して開くと同じウィンドウが 2 つできる）。
 - 最近のプロジェクトは、ウェルカム画面からも Dock のメニュー（`windows/dock_menu.rs`）からも `windows::open_recent` で開く。開けなければ一覧から外し、返した文言を呼んだ側が見せる。
 - Dock のメニューは `RecentProjectsStore` の変化に合わせて作り直す。GPUI は渡した項目のアクションを終了まで持ち続けるので、項目が変わったときだけ `set_dock_menu` を呼ぶ。Dock からは、アプリが背面のまま選ばれることがある。背面の間は `cx.active_window()` が取れないので、`cx.activate` で前面に出し、手前のウィンドウは `cx.window_stack()` で探す。
+
+## ファイルのウィンドウ
+
+- `src/file_window.rs` の `FileWindow` は、プロジェクトを開かずにファイルを編集するウィンドウ。`EditorTabs`（`with_root` を呼ばない）とステータスバーだけを持つ。プログラムを実行する機能を足さない（信頼を尋ねないため）。
+  - 単体のファイルは 1 つのウィンドウのタブにまとめる。開いているプロジェクトの中のファイルは、そのプロジェクト（入れ子なら最も深いもの）のウィンドウで開く（`windows/files.rs`）。
+  - 最近のプロジェクト・セッションには載せない。ウィンドウの状態は `FileWindowStateStore` に 1 つだけ覚える。
+  - 外での変更は、開いているファイルを 1 つずつ見張って知る（ディレクトリを見張ると、ホームディレクトリなどでは関係のない変更で起こされ続ける）。
 
 ## 置き場所の復元
 
