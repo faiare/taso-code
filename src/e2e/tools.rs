@@ -1,5 +1,6 @@
 //! ターミナル・言語サーバー・通知を、プロジェクトのウィンドウから使う流れ。
 
+use std::fs;
 use std::ops::Range;
 
 use gpui_kit::component::WindowExt as _;
@@ -10,12 +11,18 @@ use gpui_kit::{
     NavigationDirection, TestAppContext, VisualTestContext, Window,
 };
 
+use image::ImageFormat;
 use lsp_types::{Hover, HoverContents, MarkedString};
 use serde_json::json;
 
-use super::{Dir, Win, open_trusted, start, wait_for, wait_for_watcher};
+use super::{
+    Dir, Win, keep_restricted, open_trusted, start, wait_for, wait_for_project_window,
+    wait_for_watcher,
+};
 use crate::git::test_repo::{commit, git};
+use crate::image_file::tests::write_image;
 use crate::lsp::tests::{hold, logged, project as typescript_project};
+use crate::windows;
 
 #[gpui_kit::test]
 fn a_file_created_from_the_terminal_appears_in_the_tree_and_exit_closes_the_panel(
@@ -262,12 +269,14 @@ fn a_definition_click_reaches_the_word_under_the_hover_card_of_the_next_line(
 
 #[gpui_kit::test]
 fn a_file_that_cannot_be_opened_stays_in_the_notifications_until_cleared(cx: &mut TestAppContext) {
-    let project = Dir::with_files(&[("blob.bin", "\0\u{1}")]);
+    let project = Dir::empty();
+    // 指す先のないリンクは、ツリーには出るが読めない。
+    std::os::unix::fs::symlink(project.join("gone"), project.join("broken.txt")).unwrap();
     let data = Dir::empty();
     start(cx, &data.path);
     let window = open_trusted(cx, &project.path);
 
-    window.click(cx, &project.row("blob.bin"));
+    window.click(cx, &project.row("broken.txt"));
 
     wait_for(cx, "失敗のトースト", |cx| {
         window.frame(cx, |window, cx| window.notifications(cx).len() == 1)
@@ -283,7 +292,7 @@ fn a_file_that_cannot_be_opened_stays_in_the_notifications_until_cleared(cx: &mu
     });
     let label = label.expect("row label");
     assert!(
-        label.starts_with("エラー blob.bin を開けません バイナリファイルは開けません "),
+        label.starts_with("エラー broken.txt を開けません "),
         "{label}"
     );
 
@@ -292,6 +301,57 @@ fn a_file_that_cannot_be_opened_stays_in_the_notifications_until_cleared(cx: &mu
     wait_for(cx, "通知の行が消えるの", |cx| {
         window.frame(cx, |window, _| window.try_find(row()).is_none())
     });
+}
+
+#[gpui_kit::test]
+fn an_image_follows_the_disk_and_other_binaries_offer_another_way(cx: &mut TestAppContext) {
+    let project = Dir::with_files(&[("data.sqlite", "SQLite\0"), ("tool", "\0\u{1}")]);
+    write_image(&project.join("a.png"), 30, 20, ImageFormat::Png);
+    let data = Dir::empty();
+    start(cx, &data.path);
+    let window = open_trusted(cx, &project.path);
+    wait_for_watcher(cx, window, &project);
+    let shows = |cx: &mut TestAppContext, id: &str, text: &str| {
+        window
+            .label(cx, id)
+            .is_some_and(|label| label.starts_with(text))
+    };
+
+    window.click(cx, &project.row("a.png"));
+    wait_for(cx, "画像", |cx| shows(cx, "image-info", "30 × 20 "));
+    write_image(&project.join("a.png"), 64, 48, ImageFormat::Png);
+    wait_for(cx, "読み直した画像", |cx| {
+        shows(cx, "image-info", "64 × 48 ")
+    });
+    fs::remove_file(project.join("a.png")).unwrap();
+    wait_for(cx, "消えた知らせ", |cx| {
+        shows(cx, "image-problem", "ファイルが見つかりません")
+    });
+
+    window.click(cx, &project.row("tool"));
+    window.wait(cx, "reveal");
+    assert!(!window.has(cx, "open-with-default-app"));
+    window.click(cx, "cancel");
+    window.wait_dialog_closed(cx, "cancel");
+    window.click(cx, &project.row("data.sqlite"));
+    window.click(cx, "open-with-default-app");
+    assert_eq!(cx.opened_path(), Some(project.join("data.sqlite")));
+}
+
+#[gpui_kit::test]
+fn a_restricted_project_never_offers_the_default_app(cx: &mut TestAppContext) {
+    let project = Dir::with_files(&[("data.sqlite", "SQLite\0")]);
+    let data = Dir::empty();
+    start(cx, &data.path);
+    cx.update(|cx| windows::open_project(&project.path, cx))
+        .expect("open project");
+    let window = wait_for_project_window(cx, &[]);
+    keep_restricted(cx, window);
+
+    window.click(cx, &project.row("data.sqlite"));
+
+    window.wait(cx, "reveal");
+    assert!(!window.has(cx, "open-with-default-app"));
 }
 
 /// ラベルが `label` の要素が出るのを待って、`button` で押す。

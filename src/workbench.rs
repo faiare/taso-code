@@ -165,6 +165,7 @@ impl Workbench {
         });
         let file_tree = cx.new(|cx| FileTree::new(root.clone(), cx));
         let editor = cx.new(EditorTabs::new);
+        editor.update(cx, |editor, _| editor.set_offers_default_app(trusted));
         let open_file = cx.subscribe_in(&file_tree, window, Self::file_tree_event);
         let editor_events = cx.subscribe(&editor, Self::editor_event);
         // 見張るだけならプロジェクトの中身を実行しないので、制限モードでも使う。
@@ -524,6 +525,8 @@ impl Workbench {
         }
         TrustStore::trust(self.root.clone(), cx);
         self.trusted = true;
+        self.editor
+            .update(cx, |editor, _| editor.set_offers_default_app(true));
         self.git = GitIntegration::Discovering;
         Self::discover_git(self.root.clone(), window, cx);
         self.start_language_servers(window, cx);
@@ -596,8 +599,10 @@ impl Workbench {
         self.git = GitIntegration::Restricted;
         self.leave_branch(window, cx);
         self.file_tree.update(cx, |tree, cx| tree.set_git(None, cx));
-        self.editor
-            .update(cx, |editor, cx| editor.close_diffs(window, cx));
+        self.editor.update(cx, |editor, cx| {
+            editor.close_diffs(window, cx);
+            editor.set_offers_default_app(false);
+        });
         self.file_tree
             .update(cx, |tree, _| tree.set_updates_references(false));
         // 落とすと、言語サーバーのプロセスを止める。
