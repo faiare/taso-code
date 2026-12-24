@@ -10,7 +10,7 @@ use crate::editor_tabs::{
     ToggleLineComment,
 };
 use crate::windows::{
-    CloseProject, OpenProject, RecentFiles, SelectOpenFile, ToggleGit, ToggleProject,
+    CloseProject, FindInFiles, OpenProject, RecentFiles, SelectOpenFile, ToggleGit, ToggleProject,
     ToggleTerminal,
 };
 
@@ -42,6 +42,7 @@ pub fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
         ("保存", Box::new(Save)),
         ("タブを閉じる", Box::new(CloseTab)),
         ("プロジェクトのツリー", Box::new(ToggleProject)),
+        ("ファイルの中身を検索", Box::new(FindInFiles)),
         ("Git", Box::new(ToggleGit)),
         ("ターミナル", Box::new(ToggleTerminal)),
         ("開いているファイルをツリーで表示", Box::new(SelectOpenFile)),

@@ -12,6 +12,7 @@ mod excluding;
 mod idle;
 mod projects;
 mod refactoring;
+mod searching;
 mod sessions;
 mod shortcuts;
 mod tools;

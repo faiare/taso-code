@@ -40,6 +40,7 @@ mod terminal;
 mod terminal_tabs;
 #[cfg(test)]
 mod test_wait;
+mod text_search;
 mod trust;
 mod unopenable;
 mod unsaved_dialog;
