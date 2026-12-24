@@ -1,4 +1,6 @@
-//! 言語ごとのコメントの書き方。
+//! 言語ごとのコメントの書き方と、埋め込まれた言語の範囲。
+
+use std::ops::Range;
 
 /// 行のコメントの始まりと、範囲のコメントの始まりと終わり。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -31,19 +33,45 @@ pub fn comment_syntax(language: &str) -> CommentSyntax {
 
 /// `offset` の位置の言語。HTML・Vue・Blade の `<script>` と `<style>` の中なら、その言語。
 pub fn language_at(language: &'static str, text: &str, offset: usize) -> &'static str {
+    embedded_at(language, text, offset).map_or(language, |embedded| embedded.language)
+}
+
+/// `offset` の位置の言語と、その言語の続く範囲。埋め込まれていなければ `text` の全体。
+pub fn region_at(
+    language: &'static str,
+    text: &str,
+    offset: usize,
+) -> (&'static str, Range<usize>) {
+    let Some(embedded) = embedded_at(language, text, offset) else {
+        return (language, 0..text.len());
+    };
+    let end = text[offset..]
+        .find(&format!("</{}", embedded.tag))
+        .map_or(text.len(), |ix| offset + ix);
+    (embedded.language, embedded.start..end)
+}
+
+/// `<script>` か `<style>` の中身。
+struct Embedded {
+    tag: &'static str,
+    language: &'static str,
+    start: usize,
+}
+
+fn embedded_at(language: &str, text: &str, offset: usize) -> Option<Embedded> {
     if !matches!(language, "html" | "vue" | "blade") {
-        return language;
+        return None;
     }
     let before = &text[..offset];
-    let inside = |tag: &str| {
+    let inside = |tag: &'static str, language: &'static str| {
         let open = before.rfind(&format!("<{tag}"))?;
-        let content = open + before[open..].find('>')? + 1;
-        (!before[content..].contains(&format!("</{tag}"))).then_some(open)
+        let start = open + before[open..].find('>')? + 1;
+        (!before[start..].contains(&format!("</{tag}"))).then_some(Embedded {
+            tag,
+            language,
+            start,
+        })
     };
-    match (inside("script"), inside("style")) {
-        (Some(script), Some(style)) if style > script => "css",
-        (Some(_), _) => "typescript",
-        (None, Some(_)) => "css",
-        (None, None) => language,
-    }
+    let blocks = [inside("script", "typescript"), inside("style", "css")];
+    blocks.into_iter().flatten().max_by_key(|block| block.start)
 }

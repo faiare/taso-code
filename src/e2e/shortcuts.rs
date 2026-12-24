@@ -176,6 +176,31 @@ fn each_editing_key_changes_the_text_and_one_undo_restores_it(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
+fn the_selection_grows_and_shrinks_without_trusting_the_project(cx: &mut TestAppContext) {
+    let project = Dir::with_files(&[("main.rs", "f(値, b);\ng();\n")]);
+    let data = Dir::empty();
+    start(cx, &data.path);
+    let before = cx.windows();
+    cx.update(|cx| windows::open_project(&project.path, cx))
+        .expect("open project");
+    let window = wait_for_project_window(cx, &before);
+    keep_restricted(cx, window);
+    open_file(cx, window, &project, "main.rs");
+    window.press(cx, "right");
+    window.press(cx, "right");
+
+    window.press(cx, "alt-up");
+    window.wait_label(cx, "selection-size", "1 文字、1 行を選択");
+    window.press(cx, "alt-up");
+    window.wait_label(cx, "selection-size", "4 文字、1 行を選択");
+    window.press(cx, "alt-down");
+    window.wait_label(cx, "selection-size", "1 文字、1 行を選択");
+
+    window.input(cx, "a");
+    window.wait_editor(cx, "f(a, b);\ng();\n");
+}
+
+#[gpui_kit::test]
 fn editing_keys_leave_the_text_alone_while_the_find_field_has_focus(cx: &mut TestAppContext) {
     const TEXT: &str = "if x\nb = 2\n";
     let (project, _data, window) = project(cx, &[("main.py", TEXT)]);
@@ -193,6 +218,8 @@ fn editing_keys_leave_the_text_alone_while_the_find_field_has_focus(cx: &mut Tes
         key("cmd-backspace", "ctrl-shift-k").to_owned(),
         "alt-shift-down".to_owned(),
         "alt-shift-up".to_owned(),
+        "alt-up".to_owned(),
+        "alt-down".to_owned(),
         key("cmd-alt-l", "ctrl-alt-l").to_owned(),
     ] {
         window.press(cx, &keys);
