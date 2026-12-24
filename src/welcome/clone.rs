@@ -16,6 +16,7 @@ use gpui_kit::{
 
 use crate::app_data::home_dir;
 use crate::git;
+use crate::localization::{self, tr, tr_format};
 use crate::shutdown;
 use crate::windows;
 
@@ -26,7 +27,7 @@ pub fn open(window: &mut Window, cx: &mut App) {
         let cloning = form.read(cx).cloning;
         let ok_form = form.clone();
         dialog
-            .title("リポジトリをクローン")
+            .title(tr!("リポジトリをクローン", "Clone repository", "저장소 복제"))
             .w(gpui_kit::px(520.))
             .child(form.clone())
             .footer(
@@ -34,7 +35,7 @@ pub fn open(window: &mut Window, cx: &mut App) {
                     .child(
                         DialogClose::new().child(
                             Button::new("cancel")
-                                .label("キャンセル")
+                                .label(tr!("キャンセル", "Cancel", "취소"))
                                 .disabled(cloning),
                         ),
                     )
@@ -42,7 +43,7 @@ pub fn open(window: &mut Window, cx: &mut App) {
                         DialogAction::new().child(
                             Button::new("clone")
                                 .primary()
-                                .label("クローン")
+                                .label(tr!("クローン", "Clone", "복제"))
                                 .loading(cloning),
                         ),
                     ),
@@ -59,6 +60,14 @@ pub fn open(window: &mut Window, cx: &mut App) {
     });
 }
 
+fn parent_label() -> &'static str {
+    tr!(
+        "置き場所のディレクトリ",
+        "Parent directory",
+        "상위 디렉터리"
+    )
+}
+
 struct CloneForm {
     url: Entity<InputState>,
     parent: Entity<InputState>,
@@ -73,9 +82,10 @@ impl CloneForm {
             .new(|cx| InputState::new(window, cx).placeholder("https://github.com/owner/repo.git"));
         let parent_dir = home_dir().map(|dir| dir.display().to_string());
         let parent = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("置き場所のディレクトリ")
-                .default_value(parent_dir.unwrap_or_default())
+            let mut input =
+                InputState::new(window, cx).default_value(parent_dir.unwrap_or_default());
+            localization::set_placeholder(&mut input, parent_label, window, cx);
+            input
         });
         url.update(cx, |url, cx| url.focus(window, cx));
         // 入れ直したら、前の失敗の知らせは消す。
@@ -103,10 +113,16 @@ impl CloneForm {
     fn destination(&self, cx: &App) -> Result<(String, PathBuf), String> {
         let url = self.url.read(cx).value().trim().to_owned();
         if url.is_empty() {
-            return Err("URL を入れてください".to_owned());
+            return Err(tr!("URL を入れてください", "Enter a URL", "URL을 입력하세요").to_owned());
         }
-        let name = git::repository_name(&url)
-            .ok_or_else(|| "URL からリポジトリの名前が分かりません".to_owned())?;
+        let name = git::repository_name(&url).ok_or_else(|| {
+            tr!(
+                "URL からリポジトリの名前が分かりません",
+                "The URL doesn't include a repository name",
+                "URL에서 저장소 이름을 알 수 없습니다"
+            )
+            .to_owned()
+        })?;
         let parent = self.parent.read(cx).value().trim().to_owned();
         destination(&parent, name).map(|dest| (url, dest))
     }
@@ -139,8 +155,15 @@ impl CloneForm {
                     Ok(()) => match windows::open_project(&dest, cx) {
                         Ok(()) => window.close_dialog(cx),
                         Err(error) => {
-                            this.error =
-                                Some(format!("{} を開けません: {error}", dest.display()).into());
+                            let dest = dest.display();
+                            this.error = Some(
+                                tr_format!(
+                                    "{dest} を開けません: {error}",
+                                    "Couldn't open {dest}: {error}",
+                                    "{dest}을(를) 열 수 없습니다: {error}"
+                                )
+                                .into(),
+                            );
                         }
                     },
                     Err(error) => this.error = Some(error.to_string().into()),
@@ -159,7 +182,7 @@ impl CloneForm {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("選択".into()),
+            prompt: Some(tr!("選択", "Choose", "선택").into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = selection.await else {
@@ -183,7 +206,14 @@ impl Render for CloneForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let preview = match self.destination(cx) {
-            Ok((_, dest)) => format!("{} にクローンします", dest.display()),
+            Ok((_, dest)) => {
+                let dest = dest.display();
+                tr_format!(
+                    "{dest} にクローンします",
+                    "Will clone into {dest}",
+                    "{dest}에 복제합니다"
+                )
+            }
             Err(_) => String::new(),
         };
         v_flex()
@@ -197,7 +227,7 @@ impl Render for CloneForm {
             .child(
                 v_flex()
                     .gap_1()
-                    .child(div().text_sm().child("置き場所"))
+                    .child(div().text_sm().child(tr!("置き場所", "Location", "위치")))
                     .child(
                         h_flex()
                             .gap_2()
@@ -208,7 +238,7 @@ impl Render for CloneForm {
                             )
                             .child(
                                 Button::new("choose-parent")
-                                    .label("選択…")
+                                    .label(tr!("選択…", "Choose…", "선택…"))
                                     .disabled(self.cloning)
                                     .on_click(cx.listener(|_, _, window, cx| {
                                         Self::choose_parent(window, cx);
@@ -218,12 +248,11 @@ impl Render for CloneForm {
             )
             .child(div().text_xs().text_color(muted).child(preview))
             .when(self.cloning, |this| {
-                this.child(
-                    div()
-                        .text_sm()
-                        .text_color(muted)
-                        .child("クローンしています…"),
-                )
+                this.child(div().text_sm().text_color(muted).child(tr!(
+                    "クローンしています…",
+                    "Cloning…",
+                    "복제하는 중…"
+                )))
             })
             .when_some(self.error.clone(), |this, error| {
                 this.child(
@@ -240,15 +269,30 @@ impl Render for CloneForm {
 /// `parent` の下の `name` を、クローン先として確かめる。
 fn destination(parent: &str, name: &str) -> Result<PathBuf, String> {
     if parent.is_empty() {
-        return Err("置き場所を入れてください".to_owned());
+        return Err(tr!(
+            "置き場所を入れてください",
+            "Enter a location",
+            "위치를 입력하세요"
+        )
+        .to_owned());
     }
     let parent = Path::new(parent);
     if !parent.is_dir() {
-        return Err(format!("{} はディレクトリではありません", parent.display()));
+        let parent = parent.display();
+        return Err(tr_format!(
+            "{parent} はディレクトリではありません",
+            "{parent} is not a directory",
+            "{parent}은(는) 디렉터리가 아닙니다"
+        ));
     }
     let dest = parent.join(name);
     if dest.exists() {
-        return Err(format!("{} はすでにあります", dest.display()));
+        let dest = dest.display();
+        return Err(tr_format!(
+            "{dest} はすでにあります",
+            "{dest} already exists",
+            "{dest}이(가) 이미 있습니다"
+        ));
     }
     Ok(dest)
 }

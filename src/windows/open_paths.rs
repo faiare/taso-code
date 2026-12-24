@@ -13,6 +13,7 @@ use lsp_types::Uri;
 
 use super::{files, open_welcome, show_error, start_opening_project};
 use crate::app_data::home_dir;
+use crate::localization::tr_format;
 use crate::lsp::uri;
 use crate::welcome::display_path;
 
@@ -90,8 +91,16 @@ fn start_opening(path: &Path, cx: &mut App) -> io::Result<Task<()>> {
 fn describe(path: &Path, error: &io::Error) -> String {
     let path = display_path(path, home_dir().as_deref());
     if error.kind() == io::ErrorKind::NotFound {
-        format!("{path} がありません")
+        tr_format!(
+            "{path} がありません",
+            "{path} doesn't exist",
+            "{path}이(가) 없습니다"
+        )
     } else {
-        format!("{path} を開けません（{error}）")
+        tr_format!(
+            "{path} を開けません（{error}）",
+            "Couldn't open {path} ({error})",
+            "{path}을(를) 열 수 없습니다({error})"
+        )
     }
 }

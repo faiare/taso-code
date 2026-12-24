@@ -15,6 +15,7 @@ use gpui_kit::{
 use super::Workbench;
 use crate::app_data;
 use crate::image_view::file_size;
+use crate::localization::{tr, tr_format};
 use crate::lsp::{self, IndexDir, LanguageServers, Unremoved};
 use crate::notifications::Notice;
 use crate::windows::{self, ClearAllIndexes, ClearProjectIndexes};
@@ -33,7 +34,14 @@ impl Workbench {
             return;
         }
         self.show_notice(
-            Notice::info("制限モードでは言語サーバーが動かないので、作り直す索引がありません。"),
+            Notice::info(tr!(
+                "制限モードでは言語サーバーが動かないので、\
+                 作り直す索引がありません。",
+                "There are no indexes to rebuild, because language servers don't \
+                 run in restricted mode.",
+                "제한 모드에서는 언어 서버가 실행되지 않으므로 다시 만들 색인이 \
+                 없습니다."
+            )),
             window,
             cx,
         );
@@ -76,9 +84,23 @@ fn confirm(
 ) {
     window.open_dialog(cx, move |dialog, _, cx| {
         let (title, accept) = if found.is_empty() {
-            ("すべての索引を作り直しますか？", "作り直す")
+            (
+                tr!(
+                    "すべての索引を作り直しますか？",
+                    "Rebuild all indexes?",
+                    "모든 색인을 다시 만드시겠습니까?"
+                ),
+                tr!("作り直す", "Rebuild", "다시 만들기"),
+            )
         } else {
-            ("すべての索引を消しますか？", "消して作り直す")
+            (
+                tr!(
+                    "すべての索引を消しますか？",
+                    "Clear all indexes?",
+                    "모든 색인을 지우시겠습니까?"
+                ),
+                tr!("消して作り直す", "Clear and rebuild", "지우고 다시 만들기"),
+            )
         };
         let servers_dir = servers_dir.clone();
         let to_remove = found.clone();
@@ -89,7 +111,11 @@ fn confirm(
             .child(render_found(&found, cx))
             .footer(
                 DialogFooter::new()
-                    .child(DialogClose::new().child(Button::new("cancel").label("キャンセル")))
+                    .child(DialogClose::new().child(Button::new("cancel").label(tr!(
+                        "キャンセル",
+                        "Cancel",
+                        "취소"
+                    ))))
                     .child(
                         DialogAction::new()
                             .child(Button::new("clear-indexes").primary().label(accept)),
@@ -115,11 +141,18 @@ fn total(dirs: &[IndexDir]) -> u64 {
 fn render_found(found: &[IndexDir], cx: &App) -> impl IntoElement {
     let muted = cx.theme().muted_foreground;
     let summary = if found.is_empty() {
-        "ディスクに残っている索引はありません。".to_owned()
+        tr!(
+            "ディスクに残っている索引はありません。",
+            "There are no indexes left on disk.",
+            "디스크에 남아 있는 색인이 없습니다."
+        )
+        .to_owned()
     } else {
-        format!(
-            "前に使っていた言語サーバーの索引を消します（合計 {}）。",
-            file_size(total(found))
+        let size = file_size(total(found));
+        tr_format!(
+            "前に使っていた言語サーバーの索引を消します（合計 {size}）。",
+            "Indexes of previously used language servers will be cleared ({size} in total).",
+            "이전에 사용하던 언어 서버의 색인을 지웁니다(총 {size})."
         )
     };
     v_flex()
@@ -127,17 +160,21 @@ fn render_found(found: &[IndexDir], cx: &App) -> impl IntoElement {
         .text_sm()
         .child(summary)
         .children(found.iter().enumerate().map(|(ix, dir)| {
-            let size = file_size(dir.bytes);
+            let (label, size) = (dir.label, file_size(dir.bytes));
             v_flex()
                 .id(("index-dir", ix))
                 .role(Role::ListItem)
                 .test_support()
-                .aria_label(SharedString::from(format!("{}、{size}", dir.label)))
+                .aria_label(SharedString::from(tr_format!(
+                    "{label}、{size}",
+                    "{label}, {size}",
+                    "{label}, {size}"
+                )))
                 .child(
                     h_flex()
                         .justify_between()
                         .gap_2()
-                        .child(div().font_semibold().child(dir.label))
+                        .child(div().font_semibold().child(label))
                         .child(div().text_color(muted).child(size)),
                 )
                 .child(
@@ -147,10 +184,14 @@ fn render_found(found: &[IndexDir], cx: &App) -> impl IntoElement {
                         .child(dir.path.display().to_string()),
                 )
         }))
-        .child(div().text_xs().text_color(muted).child(
+        .child(div().text_xs().text_color(muted).child(tr!(
             "開いているすべてのプロジェクトの言語サーバーを起動し直して、索引を作り直します。\
              ダウンロードしたサーバーと設定は消しません。",
-        ))
+            "The language servers of all open projects will restart and rebuild their indexes. \
+             Downloaded servers and settings are kept.",
+            "열려 있는 모든 프로젝트의 언어 서버를 다시 시작하고 색인을 다시 만듭니다. \
+             다운로드한 서버와 설정은 지우지 않습니다."
+        )))
 }
 
 /// 開いているすべてのプロジェクトのサーバーが止まってから `found` を消し、起動し直す。
@@ -164,7 +205,15 @@ fn clear(
 ) {
     let waiting = workbench
         .update(cx, |_, cx| {
-            Workbench::tell_when_slow("索引を消しています…", window, cx)
+            Workbench::tell_when_slow(
+                tr!(
+                    "索引を消しています…",
+                    "Clearing indexes…",
+                    "색인을 지우는 중…"
+                ),
+                window,
+                cx,
+            )
         })
         .ok();
     let window = window.window_handle();
@@ -212,24 +261,43 @@ fn outcome(before: &[IndexDir], unremoved: &[Unremoved]) -> Notice {
         let list: Vec<_> = unremoved
             .iter()
             .map(|Unremoved { dir, left, error }| {
-                format!(
-                    "{}（{}、残り {}）: {error}",
-                    dir.label,
-                    dir.path.display(),
-                    file_size(*left)
+                let (label, path, left) = (dir.label, dir.path.display(), file_size(*left));
+                tr_format!(
+                    "{label}（{path}、残り {left}）: {error}",
+                    "{label} ({path}, {left} left): {error}",
+                    "{label}({path}, {left} 남음): {error}"
                 )
             })
             .collect();
-        return Notice::warning(format!("{removed} を消しました。残り: {}", list.join("、")))
-            .title("消せなかった索引があります");
+        let list = list.join(tr!("、", ", ", ", "));
+        return Notice::warning(tr_format!(
+            "{removed} を消しました。残り: {list}",
+            "Cleared {removed}. Still left: {list}",
+            "{removed}를 지웠습니다. 남은 항목: {list}"
+        ))
+        .title(tr!(
+            "消せなかった索引があります",
+            "Some indexes couldn't be cleared",
+            "지우지 못한 색인이 있습니다"
+        ));
     }
     if before.is_empty() {
-        return Notice::success("開いているプロジェクトの言語サーバーを起動し直しました。");
+        return Notice::success(tr!(
+            "開いているプロジェクトの言語サーバーを起動し直しました。",
+            "Restarted the language servers of the open projects.",
+            "열려 있는 프로젝트의 언어 서버를 다시 시작했습니다."
+        ));
     }
-    Notice::success(format!(
-        "{removed} を消し、開いているプロジェクトの言語サーバーを起動し直しました。"
+    Notice::success(tr_format!(
+        "{removed} を消し、開いているプロジェクトの言語サーバーを起動し直しました。",
+        "Cleared {removed} and restarted the language servers of the open projects.",
+        "{removed}를 지우고 열려 있는 프로젝트의 언어 서버를 다시 시작했습니다."
     ))
-    .title("すべての索引を消しました")
+    .title(tr!(
+        "すべての索引を消しました",
+        "All indexes cleared",
+        "모든 색인을 지웠습니다"
+    ))
 }
 
 #[cfg(test)]

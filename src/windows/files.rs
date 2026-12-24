@@ -13,6 +13,7 @@ use super::{
 };
 use crate::appearance;
 use crate::file_window::FileWindow;
+use crate::localization::tr;
 use crate::window_state::SavedFileWindow;
 
 const SIZES: WindowSizes = WindowSizes {
@@ -27,7 +28,7 @@ pub fn open(path: &Path, cx: &mut App) -> io::Result<Task<()>> {
     if !real.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "ファイルではありません",
+            tr!("ファイルではありません", "Not a file", "파일이 아닙니다"),
         ));
     }
     let in_project = names(path, &real)
