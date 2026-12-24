@@ -5,6 +5,7 @@
 
 use std::rc::Rc;
 
+use gpui_kit::base::{POPUP_PRIORITY, layer_priority};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
 use gpui_kit::component::input::{
@@ -604,26 +605,26 @@ impl Form {
                     }),
                 )
         });
-        Some(deferred(
-            v_flex()
-                .id("command-completions")
-                .role(Role::ListBox)
-                .aria_label("コマンドの候補")
-                .absolute()
-                .top_full()
-                .left_0()
-                .w_full()
-                .mt_1()
-                .p_1()
-                .occlude()
-                .bg(theme.popover)
-                .text_color(theme.popover_foreground)
-                .border_1()
-                .border_color(theme.border)
-                .rounded(theme.radius)
-                .shadow_md()
-                .children(rows),
-        ))
+        let list = v_flex()
+            .id("command-completions")
+            .role(Role::ListBox)
+            .aria_label("コマンドの候補")
+            .absolute()
+            .top_full()
+            .left_0()
+            .w_full()
+            .mt_1()
+            .p_1()
+            .occlude()
+            .bg(theme.popover)
+            .text_color(theme.popover_foreground)
+            .border_1()
+            .border_color(theme.border)
+            .rounded(theme.radius)
+            .shadow_md()
+            .children(rows);
+        // 優先度を付けないと、ダイアログの後ろに隠れる。
+        Some(deferred(list).with_priority(layer_priority(POPUP_PRIORITY)))
     }
 
     fn render_fields(&self, cx: &Context<Self>) -> AnyElement {
