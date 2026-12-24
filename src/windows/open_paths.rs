@@ -11,7 +11,7 @@ use futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use gpui_kit::{App, Global, SharedString, Task};
 use lsp_types::Uri;
 
-use super::{files, open_welcome, show_error, start_opening_project};
+use super::{files, open_first_welcome, show_error, start_opening_project};
 use crate::app_data::home_dir;
 use crate::localization::tr_format;
 use crate::lsp::uri;
@@ -53,7 +53,7 @@ pub fn launch(mut paths: Vec<PathBuf>, mut urls: UnboundedReceiver<Vec<String>>,
         paths.extend(file_paths(&urls));
     }
     if paths.is_empty() {
-        open_welcome(cx);
+        open_first_welcome(cx);
     } else {
         open_paths(paths, cx);
     }

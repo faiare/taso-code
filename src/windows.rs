@@ -43,7 +43,7 @@ use crate::recent_projects::RecentProjectsStore;
 use crate::settings::Settings;
 use crate::terminal::Program;
 use crate::unsaved_dialog;
-use crate::welcome::{self, Welcome};
+use crate::welcome::{self, Welcome, first_run};
 use crate::window_state::{SavedFileWindow, SavedWindow, WindowStateStore};
 use crate::workbench::Workbench;
 pub use open_paths::{launch, open_paths};
@@ -448,7 +448,7 @@ fn after_close(window: WindowId, cx: &mut App) {
         // ウィンドウを片付けている最中なので、開くのは後に回す。
         AfterClose::ShowWelcome => cx.defer(move |cx| {
             let display = display.and_then(|uuid| display_by_uuid(&uuid, cx));
-            open_welcome_on(display, None, cx);
+            open_welcome_on(display, None, false, cx);
         }),
         AfterClose::Quit => cx.quit(),
     }
@@ -573,13 +573,24 @@ fn save_all_and_quit(unsaved: &[(AnyWindowHandle, Entity<EditorTabs>)], cx: &mut
 }
 
 /// ウェルカム画面を開く。開いていれば前面に出す。
+#[cfg(test)]
 pub fn open_welcome(cx: &mut App) {
-    open_welcome_on(None, None, cx);
+    open_welcome_on(None, None, false, cx);
+}
+
+/// 起動したときのウェルカム画面を開く。初めて使うときは、言語などを尋ねる。
+fn open_first_welcome(cx: &mut App) {
+    open_welcome_on(None, None, first_run::is_needed(cx), cx);
 }
 
 /// ウェルカム画面を `display`（`None` ならメインのディスプレイ）の中央に開く。
 /// 開いていれば前面に出す。`error` があれば、画面の中で知らせる。
-fn open_welcome_on(display: Option<DisplayId>, error: Option<SharedString>, cx: &mut App) {
+fn open_welcome_on(
+    display: Option<DisplayId>,
+    error: Option<SharedString>,
+    is_first_run: bool,
+    cx: &mut App,
+) {
     if let Some(welcome) = registry(cx).welcome() {
         let view = cx.global::<Windows>().welcome.clone();
         if let (Some(view), Some(error)) = (view, error) {
@@ -593,7 +604,7 @@ fn open_welcome_on(display: Option<DisplayId>, error: Option<SharedString>, cx: 
         placement::place(None, &displays(cx), display, WELCOME_SIZES, &[]),
         WELCOME_SIZES.min,
     );
-    gpui_kit::open_window(options, cx, |window, cx| {
+    gpui_kit::open_window(options, cx, move |window, cx| {
         registry(cx).set_welcome(window.window_handle().window_id());
         appearance::follow_system(window, cx);
         tell_settings_problem(cx);
@@ -602,6 +613,10 @@ fn open_welcome_on(display: Option<DisplayId>, error: Option<SharedString>, cx: 
             Welcome::new(error, window, cx)
         });
         cx.global_mut::<Windows>().welcome = Some(welcome.downgrade());
+        if is_first_run {
+            // ダイアログは、ウィンドウができてから開ける。
+            window.defer(cx, first_run::open);
+        }
         welcome
     })
     .detach_and_log_err(cx);
@@ -885,7 +900,7 @@ fn show_error(error: SharedString, cx: &mut App) {
         front_editor_window(cx)
     };
     let Some((handle, view)) = front else {
-        open_welcome_on(None, Some(error), cx);
+        open_welcome_on(None, Some(error), false, cx);
         return;
     };
     handle
