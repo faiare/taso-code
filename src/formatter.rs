@@ -41,6 +41,79 @@ pub struct Formatter {
     part: PartOption,
 }
 
+/// 対応しているフォーマッタ。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tool {
+    Rustfmt,
+    Gofmt,
+    Ruff,
+    Black,
+    Pint,
+    PhpCsFixer,
+    Biome,
+    Prettier,
+}
+
+impl Tool {
+    const ALL: [Self; 8] = [
+        Self::Rustfmt,
+        Self::Gofmt,
+        Self::Ruff,
+        Self::Black,
+        Self::Pint,
+        Self::PhpCsFixer,
+        Self::Biome,
+        Self::Prettier,
+    ];
+
+    /// `language`（`languages::language_for`）を整形できるもの。
+    pub fn for_language(language: &str) -> Vec<Self> {
+        Self::ALL
+            .into_iter()
+            .filter(|tool| tool.supports(language))
+            .collect()
+    }
+
+    fn supports(self, language: &str) -> bool {
+        match self {
+            Self::Rustfmt => language == "rust",
+            Self::Gofmt => language == "go",
+            Self::Ruff | Self::Black => language == "python",
+            Self::Pint | Self::PhpCsFixer => language == "php",
+            Self::Biome => matches!(
+                language,
+                "typescript" | "tsx" | "javascript" | "json" | "css" | "graphql"
+            ),
+            Self::Prettier => matches!(
+                language,
+                "typescript"
+                    | "tsx"
+                    | "javascript"
+                    | "json"
+                    | "css"
+                    | "graphql"
+                    | "html"
+                    | "vue"
+                    | "yaml"
+                    | "markdown"
+            ),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Rustfmt => "rustfmt",
+            Self::Gofmt => "gofmt",
+            Self::Ruff => "Ruff",
+            Self::Black => "Black",
+            Self::Pint => "Pint",
+            Self::PhpCsFixer => "PHP CS Fixer",
+            Self::Biome => "Biome",
+            Self::Prettier => "Prettier",
+        }
+    }
+}
+
 /// ファイルの一部だけを整形させるオプション。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PartOption {
@@ -126,7 +199,15 @@ impl Formatter {
     /// `root` のプロジェクトの `path`（言語は `language`）に使うフォーマッタ。なければ `None`。
     ///
     /// `search_path` は、プロジェクトに入っていないもの（rustfmt など）を探すディレクトリ。
-    pub fn find(path: &Path, root: &Path, language: &str, search_path: &[PathBuf]) -> Option<Self> {
+    /// `chosen` があれば、それだけを探す（設定のファイルがなくても使う）。なければ、プロジェクトの
+    /// 設定から選ぶ。
+    pub fn find(
+        path: &Path,
+        root: &Path,
+        language: &str,
+        search_path: &[PathBuf],
+        chosen: Option<Tool>,
+    ) -> Option<Self> {
         // ファイルに近いディレクトリを優先する（モノレポのパッケージなど）。
         let dirs = || {
             path.ancestors()
@@ -146,7 +227,7 @@ impl Formatter {
                     args.extend(["--edition".into(), edition.into()]);
                 }
                 Some(Self {
-                    name: "rustfmt",
+                    name: Tool::Rustfmt.name(),
                     program: on_search_path("rustfmt", search_path)?,
                     args,
                     // `rustfmt.toml` と `rust-toolchain.toml` は、作業ディレクトリから探される。
@@ -157,18 +238,28 @@ impl Formatter {
             }
             // 設定を持たないので、Go のファイルならいつでも使う。
             "go" => Some(Self {
-                name: "gofmt",
+                name: Tool::Gofmt.name(),
                 program: on_search_path("gofmt", search_path)?,
                 args: Vec::new(),
                 dir: path.parent()?.to_path_buf(),
                 input: Input::Stdin,
                 part: PartOption::None,
             }),
-            "python" => python::find(path, &dirs().collect::<Vec<_>>(), search_path),
-            "php" => dirs().find_map(php_formatter),
+            "python" => python::find(path, &dirs().collect::<Vec<_>>(), search_path, chosen),
+            "php" => dirs().find_map(|dir| match chosen {
+                Some(Tool::Pint) => pint(dir),
+                Some(Tool::PhpCsFixer) => php_cs_fixer(dir, false),
+                _ => pint(dir).or_else(|| php_cs_fixer(dir, true)),
+            }),
             _ => dirs().find_map(|dir| {
                 let bin = dir.join("node_modules/.bin");
-                biome(path, root, &bin, language).or_else(|| prettier(path, dir, &bin, language))
+                let biome = |needs_config| biome(path, root, dir, &bin, language, needs_config);
+                let prettier = || prettier(path, dir, &bin, language);
+                match chosen {
+                    Some(Tool::Biome) => biome(false),
+                    Some(Tool::Prettier) => prettier(),
+                    _ => biome(true).or_else(prettier),
+                }
             }),
         }
     }
@@ -372,43 +463,59 @@ fn edition(manifest: &Path) -> Option<String> {
     })
 }
 
-fn php_formatter(dir: &Path) -> Option<Formatter> {
-    let formatter = |name, program: PathBuf, args: Vec<OsString>| Formatter {
-        name,
+/// 作業ディレクトリを `dir` にして動かす、PHP のフォーマッタ。
+fn php_formatter(tool: Tool, dir: &Path, program: PathBuf, args: Vec<OsString>) -> Formatter {
+    Formatter {
+        name: tool.name(),
         program,
         args,
         dir: dir.to_path_buf(),
         input: Input::File,
         part: PartOption::None,
-    };
-    let pint = dir.join("vendor/bin/pint");
-    if pint.is_file() {
-        return Some(formatter("Pint", pint, Vec::new()));
     }
-    let fixer = dir.join("vendor/bin/php-cs-fixer");
+}
+
+fn pint(dir: &Path) -> Option<Formatter> {
+    let program = dir.join("vendor/bin/pint");
+    program
+        .is_file()
+        .then(|| php_formatter(Tool::Pint, dir, program, Vec::new()))
+}
+
+/// `needs_config` なら、設定のファイルがあるときだけ使う。
+fn php_cs_fixer(dir: &Path, needs_config: bool) -> Option<Formatter> {
+    let program = dir.join("vendor/bin/php-cs-fixer");
     let config = [".php-cs-fixer.php", ".php-cs-fixer.dist.php"]
         .iter()
         .map(|name| dir.join(name))
-        .find(|config| config.is_file())?;
-    fixer.is_file().then(|| {
-        let mut config_arg = OsString::from("--config=");
-        config_arg.push(config);
-        formatter(
-            "PHP CS Fixer",
-            fixer,
-            vec!["fix".into(), "--using-cache=no".into(), config_arg],
-        )
+        .find(|config| config.is_file());
+    (program.is_file() && (config.is_some() || !needs_config)).then(|| {
+        let mut args = vec!["fix".into(), "--using-cache=no".into()];
+        if let Some(config) = config {
+            let mut config_arg = OsString::from("--config=");
+            config_arg.push(config);
+            args.push(config_arg);
+        }
+        php_formatter(Tool::PhpCsFixer, dir, program, args)
     })
 }
 
+/// `dir` の `bin` にある Biome。`needs_config` なら、設定のファイルがあるときだけ使う。
+///
 /// モノレポでは設定と `node_modules` の階層が違うことがあるので、設定は `bin` と別に探す。
-fn biome(path: &Path, root: &Path, bin: &Path, language: &str) -> Option<Formatter> {
-    let supported = matches!(
-        language,
-        "typescript" | "tsx" | "javascript" | "json" | "css" | "graphql"
-    );
+fn biome(
+    path: &Path,
+    root: &Path,
+    dir: &Path,
+    bin: &Path,
+    language: &str,
+    needs_config: bool,
+) -> Option<Formatter> {
     let program = bin.join("biome");
-    let dir = path
+    if !Tool::Biome.supports(language) || !program.is_file() {
+        return None;
+    }
+    let config_dir = path
         .ancestors()
         .skip(1)
         .take_while(|dir| dir.starts_with(root))
@@ -416,38 +523,24 @@ fn biome(path: &Path, root: &Path, bin: &Path, language: &str) -> Option<Formatt
             ["biome.json", "biome.jsonc"]
                 .iter()
                 .any(|name| dir.join(name).is_file())
-        })?;
-    (supported && program.is_file()).then(|| {
-        let mut file = OsString::from("--stdin-file-path=");
-        file.push(path);
-        Formatter {
-            name: "Biome",
-            program,
-            args: vec!["format".into(), file],
-            dir: dir.to_path_buf(),
-            input: Input::Stdin,
-            part: PartOption::None,
-        }
+        });
+    let dir = config_dir.or((!needs_config).then_some(dir))?;
+    let mut file = OsString::from("--stdin-file-path=");
+    file.push(path);
+    Some(Formatter {
+        name: Tool::Biome.name(),
+        program,
+        args: vec!["format".into(), file],
+        dir: dir.to_path_buf(),
+        input: Input::Stdin,
+        part: PartOption::None,
     })
 }
 
 fn prettier(path: &Path, dir: &Path, bin: &Path, language: &str) -> Option<Formatter> {
-    let supported = matches!(
-        language,
-        "typescript"
-            | "tsx"
-            | "javascript"
-            | "json"
-            | "css"
-            | "graphql"
-            | "html"
-            | "vue"
-            | "yaml"
-            | "markdown"
-    );
     let program = bin.join("prettier");
-    (supported && program.is_file()).then(|| Formatter {
-        name: "Prettier",
+    (Tool::Prettier.supports(language) && program.is_file()).then(|| Formatter {
+        name: Tool::Prettier.name(),
         program,
         args: vec!["--stdin-filepath".into(), path.into()],
         // `.prettierignore` は、作業ディレクトリから探される。

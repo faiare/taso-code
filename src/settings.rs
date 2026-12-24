@@ -6,6 +6,7 @@
 //! 使う側は、必要になるたびに [`Settings`] から読む。変わったことは `observe_global` で知る。
 
 pub mod fonts;
+pub mod formatting;
 pub mod view;
 
 use std::io;
@@ -30,6 +31,10 @@ pub enum Item {
     FontFamily,
     FontSize,
     ToolDirectories,
+    /// すべての言語の、整形の手段の順番。
+    FormattingOrder,
+    /// 言語ごとの整形の上書き。
+    LanguageFormatting,
 }
 
 impl Item {
@@ -40,6 +45,8 @@ impl Item {
             Self::FontFamily => "fontFamily",
             Self::FontSize => "fontSize",
             Self::ToolDirectories => "toolDirectories",
+            Self::FormattingOrder => "formattingOrder",
+            Self::LanguageFormatting => "languageFormatting",
         }
     }
 }
@@ -280,8 +287,14 @@ impl Settings {
 
     /// `item` を `value`（既定なら `None`）にして保存する。
     fn set(item: Item, value: Option<Value>, cx: &mut App) {
+        Self::update(item, |_| value, cx);
+    }
+
+    /// `item` を、いまの値（読み直したもの）から `change` が決めた値にして保存する。
+    fn update(item: Item, change: impl FnOnce(Option<Value>) -> Option<Value>, cx: &mut App) {
         cx.update_global::<Self, _>(|this, cx| {
             this.read_edits();
+            let value = change(this.values.get(item.key()).cloned());
             if this.values.get(item.key()) == value.as_ref() {
                 return;
             }

@@ -1,14 +1,14 @@
 //! コードの整形。
 //!
-//! プロジェクトのフォーマッタ、`.editorconfig`、標準の決まりの順に従う。フォーマッタがなければ、
-//! 残りの 2 つから決めた字下げで言語サーバーに整形させ、それもできなければ空白だけを整える。
+//! 設定の順（既定では、プロジェクトのフォーマッタ、言語サーバー、空白だけを整える）に、使える手段を
+//! 探す。言語サーバーに渡す字下げと空白の整え方は、`.editorconfig`、標準の決まりの順に従う。
 //! 選択があれば、同じ手段で選択範囲だけを整形する。その手段が範囲を指定できなければ、全体の整形や
 //! 別の手段に切り替えず、知らせる。
 
 use std::ops::Range;
 use std::path::PathBuf;
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use gpui_kit::component::input::{EditorState, TabSize};
 use gpui_kit::{AppContext as _, AsyncWindowContext, Context, Entity, Window};
 use lsp_types::FormattingOptions;
@@ -18,11 +18,13 @@ use super::refactoring::first_line;
 use crate::editing::reformat::{follow, stays_near, targets};
 use crate::editor_tabs::{EditorTabs, ReformatCode};
 use crate::file_ops::display_name;
-use crate::formatter::Formatter;
 use crate::formatter::editorconfig::{self, Style};
+use crate::formatter::{Formatter, Tool};
 use crate::languages;
 use crate::lsp::LanguageServers;
 use crate::notifications::Notice;
+use crate::settings::Settings;
+use crate::settings::formatting::Method;
 
 impl Workbench {
     /// 前面のファイルか、その選択範囲を整形する。結果はエディタの編集にするので、エディタで取り消せる。
@@ -57,9 +59,12 @@ impl Workbench {
         let parts = (has_selection && !covers_everything(&before, &parts)).then_some(parts);
         // フォーマッタはプロジェクトの設定に従って動くので、制限モードでは使わない。
         let servers = self.servers();
+        let language = languages::language_for(&path);
         let request = Request {
             root: self.root.clone(),
-            language: languages::language_for(&path),
+            language,
+            order: Settings::formatting_order(Some(language), cx),
+            chosen: Settings::chosen_formatter(language, cx),
             search_path: servers
                 .as_ref()
                 .map(|servers| servers.read(cx).search_path(cx)),
@@ -107,6 +112,10 @@ struct Request {
     path: PathBuf,
     root: PathBuf,
     language: &'static str,
+    /// 使う手段を、試す順に並べたもの。
+    order: Vec<Method>,
+    /// 設定で選んだフォーマッタ。
+    chosen: Option<Tool>,
     /// フォーマッタを探す場所。制限モードでは `None`。
     search_path: Option<Vec<PathBuf>>,
     before: String,
@@ -123,21 +132,30 @@ impl Request {
         servers: Option<&Entity<LanguageServers>>,
         cx: &mut AsyncWindowContext,
     ) -> Result<String> {
-        let (formatted, style) = cx
+        let style = cx
             .background_spawn({
-                let request = self.clone();
-                async move {
-                    let formatted = request.run_formatter();
-                    (formatted, editorconfig::style_for(&request.path))
-                }
+                let path = self.path.clone();
+                async move { editorconfig::style_for(&path) }
             })
             .await;
-        let formatted = match formatted {
-            Some(formatted) => formatted?,
-            None => {
-                self.format_without_formatter(&style, editor, servers, cx)
-                    .await?
+        let mut formatted = None;
+        for method in &self.order {
+            formatted = match method {
+                Method::Formatter => {
+                    let request = self.clone();
+                    cx.background_spawn(async move { request.run_formatter() })
+                        .await
+                        .transpose()?
+                }
+                Method::LanguageServer => self.ask_server(&style, editor, servers, cx).await?,
+                Method::Whitespace => Some(self.tidy(&self.before, self.parts.as_deref(), &style)),
+            };
+            if formatted.is_some() {
+                break;
             }
+        }
+        let Some(formatted) = formatted else {
+            bail!(self.nothing_to_use());
         };
         if let Some(parts) = &self.parts {
             ensure!(
@@ -151,41 +169,60 @@ impl Request {
     /// プロジェクトのフォーマッタで整形する。なければ `None`。
     fn run_formatter(&self) -> Option<Result<String>> {
         let search_path = self.search_path.as_deref()?;
-        let formatter = Formatter::find(&self.path, &self.root, self.language, search_path)?;
+        let formatter = Formatter::find(
+            &self.path,
+            &self.root,
+            self.language,
+            search_path,
+            self.chosen,
+        )?;
         Some(match &self.parts {
             Some(parts) => formatter.run_parts(&self.path, &self.before, parts, search_path),
             None => formatter.run(&self.path, &self.before, search_path),
         })
     }
 
-    /// 言語サーバーに整形させる。できなければ、空白だけを整える。
-    async fn format_without_formatter(
+    /// 使える手段がなかった理由。
+    fn nothing_to_use(&self) -> &'static str {
+        if self.order.is_empty() {
+            "設定の「コードの整形」で、この言語に使う手段がすべて外されています"
+        } else if self.search_path.is_none() {
+            "設定の「コードの整形」で選んだ手段は、制限モードでは使えません"
+        } else {
+            "設定の「コードの整形」で選んだ手段に、いま使えるものがありません"
+        }
+    }
+
+    /// 言語サーバーに整形させる。整形できるサーバーがないか、サーバーがこのファイルを整形しなければ
+    /// `None`。
+    async fn ask_server(
         &self,
         style: &Style,
         editor: &Entity<EditorState>,
         servers: Option<&Entity<LanguageServers>>,
         cx: &mut AsyncWindowContext,
-    ) -> Result<String> {
+    ) -> Result<Option<String>> {
         let options = FormattingOptions {
             tab_size: u32::try_from(style.width(self.tab_size.tab_size))?,
             insert_spaces: !style.hard_tabs.unwrap_or(self.tab_size.hard_tabs),
             ..FormattingOptions::default()
         };
-        let asked = servers.and_then(|servers| {
-            servers.update(cx, |servers, cx| {
-                // 編集されていれば、範囲がずれている。結果も反映しない。
-                if *editor.read(cx).text() != *self.before {
-                    return None;
-                }
-                servers.format(editor, self.parts.as_deref(), options, cx)
-            })
+        let Some(servers) = servers else {
+            return Ok(None);
+        };
+        // 編集されていれば、範囲がずれている。結果も反映しないので、尋ねない。
+        if cx.update(|_, cx| *editor.read(cx).text() != *self.before)? {
+            return Ok(Some(self.before.clone()));
+        }
+        let asked = servers.update(cx, |servers, cx| {
+            servers.format(editor, self.parts.as_deref(), options, cx)
         });
         let answer = match asked {
             Some(asked) => asked.await?,
             None => None,
         };
         let Some(answer) = answer else {
-            return Ok(self.tidy(&self.before, self.parts.as_deref(), style));
+            return Ok(None);
         };
         // 字下げはサーバーが決めたので、行末と最後の改行だけを揃える。
         let style = Style {
@@ -196,7 +233,7 @@ impl Request {
             .parts
             .as_ref()
             .map(|parts| targets(&answer, &follow(&self.before, &answer, parts)));
-        Ok(self.tidy(&answer, parts.as_deref(), &style))
+        Ok(Some(self.tidy(&answer, parts.as_deref(), &style)))
     }
 
     fn tidy(&self, text: &str, parts: Option<&[Range<usize>]>, style: &Style) -> String {
