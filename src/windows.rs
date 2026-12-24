@@ -26,6 +26,7 @@ use gpui_kit::component::input::{GoToDefinition, ShowCompletions, ShowHover, Tog
 
 use crate::app_data::home_dir;
 use crate::appearance;
+use crate::command_line_tool;
 use crate::editor_tabs::{
     CloseTab, CompleteStatement, DeleteLine, DuplicateLine, EditorTabs, ExpandSelection,
     FindUsages, GoBack, GoForward, GoToLine, JoinLines, MoveLineDown, MoveLineUp, ReformatCode,
@@ -40,7 +41,7 @@ use crate::unsaved_dialog;
 use crate::welcome::{self, Welcome};
 use crate::window_state::{SavedFileWindow, SavedWindow, WindowStateStore};
 use crate::workbench::{self, Workbench};
-pub use open_paths::open_paths;
+pub use open_paths::{launch, open_paths};
 use placement::{OpenWindow, WindowSizes};
 use registry::{AfterClose, WindowRegistry};
 
@@ -51,6 +52,8 @@ actions!(
         OpenProject,
         /// ファイルを選んで、プロジェクトを開かずに編集する。
         OpenFiles,
+        /// ターミナルから開くコマンド `taso` を入れる。
+        InstallCommandLineTool,
         /// プロジェクトを閉じる。プロジェクトのウィンドウが受ける。
         CloseProject,
         /// ウィンドウを閉じる。それぞれのウィンドウのビューが受ける。
@@ -145,6 +148,7 @@ pub fn init(shell: Program, cx: &mut App) {
     open_paths::init(cx);
     cx.on_action(|_: &OpenProject, cx| prompt_for_project(cx));
     cx.on_action(|_: &OpenFiles, cx| prompt_for_files(cx));
+    cx.on_action(|_: &InstallCommandLineTool, cx| cx.defer(install_command_line_tool));
     // アクションはウィンドウの更新の中で届き、その間はそのウィンドウを読み書きできない。
     // 確認を出すのも保存するのも、更新が終わってから行う。
     cx.on_action(|_: &Quit, cx| cx.defer(save_and_quit));
@@ -174,7 +178,7 @@ pub fn init(shell: Program, cx: &mut App) {
 }
 
 /// メニューバーの中身。
-fn menus() -> [Menu; 6] {
+fn menus() -> [Menu; 7] {
     [
         Menu::new(APP_NAME).items([MenuItem::action(format!("{APP_NAME} を終了"), Quit)]),
         Menu::new("ファイル").items([
@@ -223,6 +227,10 @@ fn menus() -> [Menu; 6] {
             MenuItem::action("選択範囲を縮小", ShrinkSelection),
         ]),
         Menu::new("リファクタリング").items([MenuItem::action("名前を変更…", RenameSymbol)]),
+        Menu::new("ツール").items([MenuItem::action(
+            "コマンドラインツールを入れる…",
+            InstallCommandLineTool,
+        )]),
     ]
 }
 
@@ -457,18 +465,17 @@ fn replace_welcome(
     open: impl FnOnce(&mut App) -> Task<anyhow::Result<()>> + 'static,
     cx: &mut App,
 ) -> Task<()> {
-    let welcome = registry(cx).welcome();
     // 置き場所は開いているウィンドウから決める。ウィンドウの中（ウェルカム画面のクリックなど）から
     // 呼ばれると、そのウィンドウを読めないので後に回す。
     cx.spawn(async move |cx| {
         let opening = cx.update(open);
         match opening.await {
             // 新しいウィンドウが開く前に閉じると、何も開かずに閉じたことになってアプリが終わる。
-            Ok(()) => {
-                if let Some(welcome) = welcome {
-                    cx.update(|cx| close(welcome, cx));
+            Ok(()) => cx.update(|cx| {
+                if let Some(welcome) = registry(cx).welcome() {
+                    close(welcome, cx);
                 }
-            }
+            }),
             Err(error) => eprintln!("ウィンドウを開けません: {error:#}"),
         }
     })
@@ -651,6 +658,35 @@ pub fn prompt_for_files(cx: &mut App) {
         }
     })
     .detach();
+}
+
+/// 最も手前のウィンドウで、ターミナルから開くコマンドを入れる。
+fn install_command_line_tool(cx: &mut App) {
+    let (Ok(executable), Some(home)) = (std::env::current_exe(), home_dir()) else {
+        show_error(
+            "ホームディレクトリかアプリの場所が分からないため、コマンドラインツールを入れられません"
+                .into(),
+            cx,
+        );
+        return;
+    };
+    let setup = command_line_tool::Setup {
+        executable,
+        home,
+        shell: cx.global::<Windows>().shell.path.clone(),
+    };
+    let front = cx
+        .window_stack()
+        .unwrap_or_else(|| cx.windows())
+        .into_iter()
+        .next();
+    if let Some(front) = front {
+        front
+            .update(cx, |_, window, cx| {
+                command_line_tool::open(setup, window, cx);
+            })
+            .ok();
+    }
 }
 
 /// 開けなかったことを、ウェルカム画面か、最も手前のエディタのあるウィンドウで知らせる。

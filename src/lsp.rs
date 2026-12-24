@@ -33,7 +33,7 @@ mod servers;
 mod snippet;
 mod symbols;
 mod transport;
-mod uri;
+pub mod uri;
 mod workspace_edit;
 
 use std::collections::HashMap;

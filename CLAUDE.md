@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## プロジェクトの現状と目標
 
-- 現状: `gpui-kit`（GPUI と UI コンポーネント集 `gpui-component` をまとめたクレート）で作った、JetBrains 系 IDE に倣う画面がある。起動するとウェルカム画面（プロジェクトを開く・ファイルだけを開く・Git でクローンする入口と最近のプロジェクト）が出て、プロジェクトを開くと画面の骨組み（タイトルバー、左右のアイコンストリップ、左・中央・右のペイン、下パネル、ステータスバー）のウィンドウになる。ツールウィンドウは、プロジェクトのファイルツリー（Git の状態の表示・ファイルの作成や移動などの操作を含む。移動では参照も書き換える。検索の対象から外すディレクトリもここで決める）と Git（ブランチとタグの一覧・グラフ付きのログ・絞り込みと検索・コミットの詳細・コミットしていない変更の一覧とステージ・ファイルごとの履歴）・ターミナル・通知（出した知らせの一覧）・問題（言語サーバーの診断の一覧）・使用箇所（カーソルの位置の名前を使っている所の一覧）・検索（ファイルの中身の検索）。タイトルバーには現在のブランチと、そのメニュー（プル・プッシュ・ブランチの操作など）を出す。中央のペインはタブで開くエディタ（ハイライト・自動保存、言語サーバーによる診断・補完・ホバー・定義へ移動・使用箇所の検索・名前の変更・コードアクション、JetBrains と同じキーの編集操作とコードの整形）と、マークダウンのプレビュー、画像の表示、ファイルの新旧の比較。Shift を 2 度押すと、ファイル・シンボル・操作をどこでも検索で探せる。下パネルのターミナルもタブで開く。言語サーバーは rust-analyzer、TypeScript 7 の `tsc --lsp`、vtsls（TypeScript 6 以前）、HTML・CSS・JSON（vscode-langservers-extracted）、php-taso-lsp（PHP と Blade。自作の `faiare/php-taso-lsp`）、Laravel LSP（公式の `laravel/lsp`）。信頼していないプロジェクトは制限モードで開く。プロジェクトを開かずに、ファイルだけをタブで編集する軽いウィンドウもある。Rust edition 2024。
+- 現状: `gpui-kit`（GPUI と UI コンポーネント集 `gpui-component` をまとめたクレート）で作った、JetBrains 系 IDE に倣う画面がある。起動するとウェルカム画面（プロジェクトを開く・ファイルだけを開く・Git でクローンする入口と最近のプロジェクト）が出て、プロジェクトを開くと画面の骨組み（タイトルバー、左右のアイコンストリップ、左・中央・右のペイン、下パネル、ステータスバー）のウィンドウになる。ツールウィンドウは、プロジェクトのファイルツリー（Git の状態の表示・ファイルの作成や移動などの操作を含む。移動では参照も書き換える。検索の対象から外すディレクトリもここで決める）と Git（ブランチとタグの一覧・グラフ付きのログ・絞り込みと検索・コミットの詳細・コミットしていない変更の一覧とステージ・ファイルごとの履歴）・ターミナル・通知（出した知らせの一覧）・問題（言語サーバーの診断の一覧）・使用箇所（カーソルの位置の名前を使っている所の一覧）・検索（ファイルの中身の検索）。タイトルバーには現在のブランチと、そのメニュー（プル・プッシュ・ブランチの操作など）を出す。中央のペインはタブで開くエディタ（ハイライト・自動保存、言語サーバーによる診断・補完・ホバー・定義へ移動・使用箇所の検索・名前の変更・コードアクション、JetBrains と同じキーの編集操作とコードの整形）と、マークダウンのプレビュー、画像の表示、ファイルの新旧の比較。Shift を 2 度押すと、ファイル・シンボル・操作をどこでも検索で探せる。下パネルのターミナルもタブで開く。言語サーバーは rust-analyzer、TypeScript 7 の `tsc --lsp`、vtsls（TypeScript 6 以前）、HTML・CSS・JSON（vscode-langservers-extracted）、php-taso-lsp（PHP と Blade。自作の `faiare/php-taso-lsp`）、Laravel LSP（公式の `laravel/lsp`）。信頼していないプロジェクトは制限モードで開く。プロジェクトを開かずに、ファイルだけをタブで編集する軽いウィンドウもある。ターミナルからは、アプリのメニューで入れる `taso` コマンドで開ける。Rust edition 2024。
 - 目標: GPUI ベースの超軽量 IDE。予定している主要機能は次の 3 つ。
   - ファイルツリー
   - Git ツリー（変更ファイル・ステータスの表示）
@@ -16,7 +16,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ```sh
 cargo build                 # ビルド
 cargo run                   # 起動（ウェルカム画面から始まる）
-cargo run -- <ディレクトリ>   # ウェルカム画面を出さずに、指定したディレクトリをプロジェクトとして開く
+cargo run -- <パス>...       # ウェルカム画面を出さずに、ディレクトリをプロジェクトとして、ファイルを単体で開く
 cargo test                  # 全テスト
 cargo test <名前の一部>      # 名前でテストを絞り込んで実行（`cargo test e2e` でアプリ全体を通すシナリオだけ）
 cargo perf                  # 起動したアプリの RSS と CPU の退行テスト（`-- --nocapture` で実測値を表示）
@@ -28,7 +28,7 @@ cargo fmt                   # 整形
 - macOS でビルドするには Xcode が要る。Metal Toolchain は要らない（`gpui-kit` が GPUI の `runtime_shaders` を有効にしていて、シェーダーは起動時にコンパイルされる）。
 - ビルドには Zig 0.17 も要る。ターミナルの `libghostty-vt` が Ghostty の libghostty-vt をビルドして静的に組み込むため。crates.io の版は Zig 0.15 を求めるので、上流のコミットに `rev` で固定している。上げるときは、その版が求める Zig を確かめる。
 - GPUI は `gpui-kit` 経由でだけ使う（`gpui`・`gpui_platform` を直接依存に加えず、`gpui_kit::*` から import する）。`gpui-kit` は既定フィーチャーを切り、`gpui-pre`・`component`・`assets` だけを有効にしている。`x11`・`web-threads` は Linux・wasm 向けなので入れていない。
-- 起動時は `gpui_kit::application().with_assets(assets::Assets).with_quit_mode(QuitMode::Explicit)` の中で `app::init`（`src/app.rs`。部品・キーの割り当て・保存した状態を決まった順に用意する）を呼び、最後に `windows::open_welcome` か `windows::open_project` でウィンドウを開く。初期化を足すときは `main` でなく `app::init` に足す（E2E のテストも同じ手順を通すため）。アセットがないとアイコンが描かれない。
+- 起動時は `gpui_kit::application().with_assets(assets::Assets).with_quit_mode(QuitMode::Explicit)` の中で `app::init`（`src/app.rs`。部品・キーの割り当て・保存した状態を決まった順に用意する）を呼び、最後に `windows::launch` でウィンドウを開く。初期化を足すときは `main` でなく `app::init` に足す（E2E のテストも同じ手順を通すため）。アセットがないとアイコンが描かれない。
 - 起動中のアプリを操作・撮影するときは、`driver` フィーチャーを付けて gpui-kit の driver を使う（`GPUI_KIT_DRIVER=stdin cargo run --features driver < 手順のファイル`）。driver の `drag` コマンドではペインの境界がつかめないので、境界は `move`・`down`・`move`・`up` に分けて動かす。
 - lint の設定は `Cargo.toml` の `[lints]`（clippy は `pedantic` まで有効）、整形の設定は `rustfmt.toml` に置く。
 - テストは macOS と Linux の CI で動く。

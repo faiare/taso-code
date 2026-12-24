@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use futures::channel::mpsc;
 use gpui_kit::{TestAppContext, VisualTestContext, px, size};
 
 use super::{
@@ -210,4 +211,72 @@ fn the_window_size_is_remembered_apart_from_projects(
     ] {
         assert_eq!(data.read(name), "", "{name}");
     }
+}
+
+/// OS が渡す URL の列に `paths` を入れたもの。空白などは `%20` の形になる。
+fn urls(paths: &[PathBuf]) -> Vec<String> {
+    paths
+        .iter()
+        .map(|path| format!("file://{}", path.display()).replace(' ', "%20"))
+        .collect()
+}
+
+#[gpui_kit::test]
+fn paths_handed_over_before_and_after_the_launch_are_opened(cx: &mut TestAppContext) {
+    let files = Dir::with_files(&[("a.txt", "one\n"), ("b c.txt", "two\n")]);
+    let project = Dir::with_files(&[("in.txt", "three\n")]);
+    let data = Dir::empty();
+    start(cx, &data.path);
+    let (sender, receiver) = mpsc::unbounded();
+    // 起動が終わる前に届いたもの。
+    sender
+        .unbounded_send(urls(&[files.join("b c.txt")]))
+        .unwrap();
+    let arguments = vec![files.join("a.txt")];
+    cx.update(|cx| windows::launch(arguments, receiver, cx));
+
+    wait_for(cx, "2 つのタブ", |cx| {
+        cx.windows().into_iter().any(|window| {
+            let window = Win(window);
+            window.has(cx, &files.tab("a.txt")) && window.has(cx, &files.tab("b c.txt"))
+        })
+    });
+    assert_eq!(cx.windows().len(), 1);
+
+    // 起動した後に、ディレクトリ（URL は `/` で終わる）とその中のファイルが届いた。
+    let mut opened = urls(&[project.path.clone(), project.join("in.txt")]);
+    opened[0].push('/');
+    opened.push("https://example.com/".to_owned());
+    sender.unbounded_send(opened).unwrap();
+    wait_for(cx, "プロジェクトのタブ", |cx| {
+        cx.windows()
+            .into_iter()
+            .any(|window| Win(window).has(cx, &project.tab("in.txt")))
+    });
+    assert_eq!(cx.windows().len(), 2);
+}
+
+#[gpui_kit::test]
+fn launching_without_paths_shows_the_welcome_window(cx: &mut TestAppContext) {
+    let data = Dir::empty();
+    start(cx, &data.path);
+    let (_sender, receiver) = mpsc::unbounded();
+    cx.update(|cx| windows::launch(Vec::new(), receiver, cx));
+    wait_for(cx, "ウェルカム画面", |cx| {
+        welcome_window(cx).is_some()
+    });
+    assert_eq!(cx.windows().len(), 1);
+}
+
+#[gpui_kit::test]
+fn a_development_build_explains_why_the_command_cannot_be_installed(cx: &mut TestAppContext) {
+    let data = Dir::empty();
+    start(cx, &data.path);
+    let welcome = open_welcome(cx);
+
+    cx.dispatch_action(welcome.0, windows::InstallCommandLineTool);
+
+    welcome.wait(cx, "command-line-tool-failure");
+    let reason = welcome.label(cx, "command-line-tool-failure").unwrap();
+    assert!(reason.contains("開発用のビルド"), "{reason}");
 }

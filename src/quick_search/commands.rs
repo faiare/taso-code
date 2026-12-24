@@ -10,8 +10,8 @@ use crate::editor_tabs::{
     ToggleLineComment, TogglePreview,
 };
 use crate::windows::{
-    CloseProject, FindInFiles, OpenFiles, OpenProject, RecentFiles, SelectOpenFile, ToggleGit,
-    ToggleProject, ToggleTerminal,
+    CloseProject, FindInFiles, InstallCommandLineTool, OpenFiles, OpenProject, RecentFiles,
+    SelectOpenFile, ToggleGit, ToggleProject, ToggleTerminal,
 };
 
 /// 操作の名前と、そのアクション。エディタにフォーカスを置いて送る。
@@ -55,5 +55,9 @@ pub fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
         ("プロジェクトを開く…", Box::new(OpenProject)),
         ("ファイルを開く…", Box::new(OpenFiles)),
         ("プロジェクトを閉じる", Box::new(CloseProject)),
+        (
+            "コマンドラインツールを入れる…",
+            Box::new(InstallCommandLineTool),
+        ),
     ]
 }

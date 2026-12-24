@@ -1,15 +1,19 @@
 //! ディレクトリとファイルを、パスから開く。ディレクトリはプロジェクトとして、ファイルは
-//! [`files`](super::files) が決めるウィンドウで開く。
+//! [`files`](super::files) が決めるウィンドウで開く。起動の引数と、OS（Finder・`taso` コマンド）から
+//! 渡されたものも、ここを通る。
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::str::FromStr as _;
 
 use futures::StreamExt as _;
-use futures::channel::mpsc::{self, UnboundedSender};
+use futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use gpui_kit::{App, Global, SharedString, Task};
+use lsp_types::Uri;
 
-use super::{files, show_error, start_opening_project};
+use super::{files, open_welcome, show_error, start_opening_project};
 use crate::app_data::home_dir;
+use crate::lsp::uri;
 use crate::welcome::display_path;
 
 /// 開くよう頼まれたパスの列。
@@ -39,6 +43,35 @@ pub fn init(cx: &mut App) {
         }
     })
     .detach();
+}
+
+/// 起動したときのウィンドウを開く。`paths` と、もう `urls` に届いているものを開き、どちらも
+/// なければウェルカム画面を出す。後から `urls` に届くものも、届くたびに開く。
+pub fn launch(mut paths: Vec<PathBuf>, mut urls: UnboundedReceiver<Vec<String>>, cx: &mut App) {
+    while let Ok(urls) = urls.try_recv() {
+        paths.extend(file_paths(&urls));
+    }
+    if paths.is_empty() {
+        open_welcome(cx);
+    } else {
+        open_paths(paths, cx);
+    }
+    cx.spawn(async move |cx| {
+        while let Some(urls) = urls.next().await {
+            cx.update(|cx| {
+                cx.activate(true);
+                open_paths(file_paths(&urls), cx);
+            });
+        }
+    })
+    .detach();
+}
+
+/// `file://` の URL のパス。ほかの URL は開けないので除く。
+fn file_paths(urls: &[String]) -> Vec<PathBuf> {
+    urls.iter()
+        .filter_map(|url| uri::to_path(&Uri::from_str(url).ok()?))
+        .collect()
 }
 
 /// `paths` を開く。開けないものは、画面で知らせる。

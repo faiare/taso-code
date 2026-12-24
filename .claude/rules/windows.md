@@ -7,6 +7,9 @@ paths:
   - "src/window_state.rs"
   - "src/window_closing.rs"
   - "src/file_window.rs"
+  - "src/command_line_tool.rs"
+  - "src/command_line_tool/**"
+  - "macos/taso"
   - "src/welcome.rs"
   - "src/welcome/**"
   - "src/workbench.rs"
@@ -23,7 +26,7 @@ paths:
   - 終了（メニュー・ショートカット・Dock）が決まった後は、ウィンドウが閉じても何もしない。
 - ウィンドウを閉じるアクション（`CloseWindow`・`CloseProject`）は、アプリ全体ではなく各ウィンドウのルートのビュー（`Welcome`・`Workbench`・`FileWindow`）が受ける。そのためビューは開いたときに自分にフォーカスを置く。`cx.active_window()` で閉じる先を探さない（driver で操作するとウィンドウが前面に出ず、取れない）。
 - エディタのあるウィンドウ（`Workbench`・`FileWindow`）は、`windows.rs` の `views` に載せ（終了の前の保存と確認に使う）、閉じる処理は `src/window_closing.rs` に任せる。
-- パスから開くもの（「ファイルを開く…」など）は、`windows::open_paths` に渡す（`windows/open_paths.rs`。前のものが開くのを待って 1 つずつ開く。ウィンドウは頼んでから開くまでに間があり、並行して開くと同じウィンドウが 2 つできる）。
+- パスから開くもの（「ファイルを開く…」・起動の引数・Finder と `taso` から届く URL）は、`windows::open_paths` に渡す（`windows/open_paths.rs`。前のものが開くのを待って 1 つずつ開く。ウィンドウは頼んでから開くまでに間があり、並行して開くと同じウィンドウが 2 つできる）。
 - 最近のプロジェクトは、ウェルカム画面からも Dock のメニュー（`windows/dock_menu.rs`）からも `windows::open_recent` で開く。開けなければ一覧から外し、返した文言を呼んだ側が見せる。
 - Dock のメニューは `RecentProjectsStore` の変化に合わせて作り直す。GPUI は渡した項目のアクションを終了まで持ち続けるので、項目が変わったときだけ `set_dock_menu` を呼ぶ。Dock からは、アプリが背面のまま選ばれることがある。背面の間は `cx.active_window()` が取れないので、`cx.activate` で前面に出し、手前のウィンドウは `cx.window_stack()` で探す。
 
@@ -33,6 +36,11 @@ paths:
   - 単体のファイルは 1 つのウィンドウのタブにまとめる。開いているプロジェクトの中のファイルは、そのプロジェクト（入れ子なら最も深いもの）のウィンドウで開く（`windows/files.rs`）。
   - 最近のプロジェクト・セッションには載せない。ウィンドウの状態は `FileWindowStateStore` に 1 つだけ覚える。
   - 外での変更は、開いているファイルを 1 つずつ見張って知る（ディレクトリを見張ると、ホームディレクトリなどでは関係のない変更で起こされ続ける）。
+
+## コマンドラインツールと Finder
+
+- `taso` コマンドの中身は `macos/taso`（アプリに同梱するシェルスクリプト）で、パスを確かめて絶対パスにし、`open -a` でアプリに渡す。起動中のアプリに渡すのも、2 つ目を起動しないのも、macOS に任せる（自前のソケットを作らない）。アプリは `main.rs` の `on_open_urls` で受け、`windows::launch` に渡す。起動が終わる前にも届く。
+- 入れるときは `src/command_line_tool.rs` が `~/.taso/bin/taso` にシンボリックリンクだけを作る。シェルの設定は書き換えない。テストは `Setup` で置き場所を差し替え、本物の `~/.taso` に触れない。
 
 ## 置き場所の復元
 
