@@ -204,7 +204,7 @@ mod tests {
         assert_eq!(layout.open_tool(DockSide::Left), None);
         assert_eq!(
             tools(&layout, DockSide::Bottom),
-            [Terminal, Problems, ToolWindow::Git]
+            [Terminal, Problems, ToolWindow::Git, ToolWindow::Usages]
         );
         assert_eq!(tools(&layout, DockSide::Left), [Project]);
         assert_eq!(tools(&layout, DockSide::Right), [Notifications]);

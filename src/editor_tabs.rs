@@ -41,7 +41,7 @@ use crate::notifications::Notice;
 use crate::tabs::Tabs;
 use crate::{document, languages, shutdown, unopenable, unsaved_dialog};
 pub use commands::{
-    CompleteStatement, DeleteLine, DuplicateLine, ExpandSelection, GoToLine, JoinLines,
+    CompleteStatement, DeleteLine, DuplicateLine, ExpandSelection, FindUsages, GoToLine, JoinLines,
     MoveLineDown, MoveLineUp, ReformatCode, ShrinkSelection, StartNewLine, StartNewLineBefore,
     ToggleBlockComment, ToggleCase, ToggleLineComment, parse_position,
 };
@@ -1395,8 +1395,10 @@ impl Render for EditorTabs {
                         .context_menu({
                             let state = file.state.clone();
                             move |menu, _, cx| {
-                                let menu =
-                                    menu.menu("名前を変更…", Box::new(RenameSymbol)).separator();
+                                let menu = menu
+                                    .menu("使用箇所を検索", Box::new(FindUsages))
+                                    .menu("名前を変更…", Box::new(RenameSymbol))
+                                    .separator();
                                 default_context_menu(
                                     menu,
                                     state.read(cx).context_menu_capabilities(),

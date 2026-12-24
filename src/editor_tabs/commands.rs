@@ -50,6 +50,8 @@ actions!(
         ShrinkSelection,
         /// ファイルを整形する。プロジェクトのウィンドウが受ける。
         ReformatCode,
+        /// カーソルの位置の名前を使っている所を一覧にする。プロジェクトのウィンドウが受ける。
+        FindUsages,
         /// 行の番号を尋ねて、そこへ移る。プロジェクトのウィンドウが受ける。
         GoToLine
     ]
@@ -81,6 +83,7 @@ pub(super) fn bind_keys(cx: &mut App) {
             context,
         ),
         KeyBinding::new(key("cmd-b", "ctrl-b"), GoToDefinition, context),
+        KeyBinding::new("alt-f7", FindUsages, context),
         KeyBinding::new("tab", AcceptCompletion, context),
         KeyBinding::new("ctrl-space", ShowCompletions, context),
         // macOS は、既定で ⌃Space を入力ソースの切り替えに使う。

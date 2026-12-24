@@ -24,9 +24,10 @@ use gpui_kit::component::input::{GoToDefinition, ShowCompletions, ShowHover};
 use crate::app_data::home_dir;
 use crate::appearance;
 use crate::editor_tabs::{
-    CloseTab, CompleteStatement, DeleteLine, DuplicateLine, ExpandSelection, GoBack, GoForward,
-    GoToLine, JoinLines, MoveLineDown, MoveLineUp, ReformatCode, RenameSymbol, ShrinkSelection,
-    StartNewLine, StartNewLineBefore, ToggleBlockComment, ToggleCase, ToggleLineComment,
+    CloseTab, CompleteStatement, DeleteLine, DuplicateLine, ExpandSelection, FindUsages, GoBack,
+    GoForward, GoToLine, JoinLines, MoveLineDown, MoveLineUp, ReformatCode, RenameSymbol,
+    ShrinkSelection, StartNewLine, StartNewLineBefore, ToggleBlockComment, ToggleCase,
+    ToggleLineComment,
 };
 use crate::recent_projects::RecentProjectsStore;
 use crate::terminal::Program;
@@ -163,6 +164,7 @@ pub fn init(shell: Program, cx: &mut App) {
             MenuItem::action("進む", GoForward),
             MenuItem::separator(),
             MenuItem::action("宣言へ移動", GoToDefinition),
+            MenuItem::action("使用箇所を検索", FindUsages),
             MenuItem::action("行へ移動…", GoToLine),
         ]),
         Menu::new("コード").items([

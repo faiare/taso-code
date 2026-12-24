@@ -4,8 +4,8 @@ use gpui_kit::Action;
 use gpui_kit::component::input::{GoToDefinition, ShowCompletions, ShowHover};
 
 use crate::editor_tabs::{
-    CloseTab, CompleteStatement, DeleteLine, DuplicateLine, ExpandSelection, GoBack, GoForward,
-    GoToLine, JoinLines, MoveLineDown, MoveLineUp, ReformatCode, RenameSymbol, Save,
+    CloseTab, CompleteStatement, DeleteLine, DuplicateLine, ExpandSelection, FindUsages, GoBack,
+    GoForward, GoToLine, JoinLines, MoveLineDown, MoveLineUp, ReformatCode, RenameSymbol, Save,
     ShrinkSelection, StartNewLine, StartNewLineBefore, ToggleBlockComment, ToggleCase,
     ToggleLineComment,
 };
@@ -25,6 +25,7 @@ pub fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
         ("説明を表示", Box::new(ShowHover)),
         ("名前を変更…", Box::new(RenameSymbol)),
         ("宣言へ移動", Box::new(GoToDefinition)),
+        ("使用箇所を検索", Box::new(FindUsages)),
         ("行へ移動…", Box::new(GoToLine)),
         ("戻る", Box::new(GoBack)),
         ("進む", Box::new(GoForward)),

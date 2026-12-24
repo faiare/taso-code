@@ -2,14 +2,17 @@
 paths:
   - "src/lsp.rs"
   - "src/lsp/definitions.rs"
+  - "src/lsp/references.rs"
   - "src/lsp/providers.rs"
   - "src/editor_tabs.rs"
   - "src/editor_tabs/history.rs"
   - "src/editor_scroll.rs"
+  - "src/usages.rs"
+  - "src/usages/**"
   - "src/workbench.rs"
 ---
 
-# 定義へ移動・戻る・進む
+# 定義へ移動・使用箇所・戻る・進む
 
 ## 定義へ移動
 
@@ -19,9 +22,16 @@ paths:
   - 準備中のサーバー（`Server::is_preparing`）があれば、空の答えを返さずに待ち、準備が進むたびに尋ね直す（`lsp/definitions.rs`）。読み込み中のサーバーは、実在する定義も「ない」と即座に答えるため。`content modified` のエラーも尋ね直す（rust-analyzer が、読み込み終えた直後に返す）。定義の受け口は、サーバーの起動前からエディタに付ける。
   - 準備の状態（`servers`・`indexing`・`loading`）を変えたら、必ず `readiness_changed` を呼ぶ（呼ばないと、待っている移動が進まず、ステータスバーの表示も残る）。rust-analyzer の読み込みは、進み具合でなく `experimental/serverStatus` の `quiescent` で知る。
 
+## 使用箇所
+
+- 使用箇所の検索（`FindUsages`。⌥F7）は、そのファイルを見ているすべてのサーバーに尋ね（`lsp/references.rs`）、下パネルの `src/usages.rs` に出す。準備中のサーバーは `connect` で待つ。
+  - 宣言は、定義の答えと始まりの位置を照らして見分ける（vtsls と CSS のサーバーは、`includeDeclaration` を下ろしても宣言を除かない）。
+  - サーバーごとに列の数え方が違うので、同じ場所かどうかは、本文でエディタの単位に直してから比べる。
+  - 一覧は尋ねたときの写しで、編集に合わせて尋ね直さない。行がファイルの外になっても出せるようにする。
+
 ## 戻る・進む
 
-- 戻る・進む（`GoBack`・`GoForward`。⌘[・⌘] と ⌘⌥←・⌘⌥→、タイトルバーのボタン、「移動」メニュー、マウスのサイドボタン）は、定義や問題へ移動した跡（`editor_tabs/history.rs`）を行き来する。タブは閉じず、閉じたタブは開き直す。
+- 戻る・進む（`GoBack`・`GoForward`。⌘[・⌘] と ⌘⌥←・⌘⌥→、タイトルバーのボタン、「移動」メニュー、マウスのサイドボタン）は、定義・問題・使用箇所へ移動した跡（`editor_tabs/history.rs`）を行き来する。タブは閉じず、閉じたタブは開き直す。
   - ⌘[・⌘] は、エディタの部品が字下げに割り当てているので、`EditorTabs > Input` の文脈にも割り当てて優先する（`EditorTabs` だけでは、より深い部品の割り当てが勝つ）。
   - 移動は `EditorTabs::jump_to`（ほかのファイル）か `jumped_within`（同じファイル）で記録する。`open_at` は記録しない。
   - 同じファイルの中の移動も、部品に任せずに `lsp.rs` の `open_location` が行う（部品に任せると、移動する前の位置が分からない）。
