@@ -134,6 +134,12 @@ impl SerialWriter {
         self.saving = Some(saving.shared());
     }
 
+    /// 頼まれた保存が、まだ終わっていないか。
+    pub fn is_saving(&self) -> bool {
+        self.pending()
+            .is_some_and(|saving| saving.now_or_never().is_none())
+    }
+
     /// 実行中の保存。終了時に待つのに使う。待っている間に頼まれた保存も、これの後に書く。
     pub fn pending(&self) -> Option<Shared<Task<()>>> {
         self.saving.clone()

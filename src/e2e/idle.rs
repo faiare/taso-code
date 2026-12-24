@@ -100,3 +100,13 @@ fn nothing_keeps_running_while_the_project_is_left_alone(cx: &mut TestAppContext
     });
     assert!(becomes_idle(cx), "ウェルカム画面");
 }
+
+#[gpui_kit::test]
+fn nothing_keeps_running_while_the_settings_are_open(cx: &mut TestAppContext) {
+    let data = Dir::empty();
+    start(cx, &data.path);
+    let welcome = super::open_welcome(cx);
+    welcome.press(cx, &secondary(","));
+    super::wait_for(cx, "設定のウィンドウ", |cx| cx.windows().len() == 2);
+    assert!(becomes_idle(cx), "設定の画面");
+}

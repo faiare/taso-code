@@ -18,6 +18,7 @@ mod projects;
 mod refactoring;
 mod searching;
 mod sessions;
+mod settings;
 mod shortcuts;
 mod tools;
 mod unsaved;

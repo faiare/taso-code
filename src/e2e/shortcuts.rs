@@ -266,14 +266,14 @@ fn fake_prettier(project: &Dir, body: &str) {
 }
 
 /// `relative` に、`body` を行う `sh` のスクリプトを置く。
-fn fake_program(project: &Dir, relative: &str, body: &str) {
+pub(super) fn fake_program(project: &Dir, relative: &str, body: &str) {
     use std::os::unix::fs::PermissionsExt as _;
     project.write(relative, &format!("#!/bin/sh\n{body}\n"));
     fs::set_permissions(project.join(relative), fs::Permissions::from_mode(0o755))
         .expect("make the program executable");
 }
 
-fn reformat(cx: &mut TestAppContext, window: Win) {
+pub(super) fn reformat(cx: &mut TestAppContext, window: Win) {
     window.press(cx, key("cmd-alt-l", "ctrl-alt-l"));
 }
 

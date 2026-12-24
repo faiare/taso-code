@@ -62,7 +62,7 @@ impl Workbench {
             language: languages::language_for(&path),
             search_path: servers
                 .as_ref()
-                .map(|servers| servers.read(cx).search_path().to_vec()),
+                .map(|servers| servers.read(cx).search_path(cx)),
             path: path.clone(),
             before: before.clone(),
             parts,
