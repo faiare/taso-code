@@ -18,10 +18,10 @@ use futures::StreamExt as _;
 use futures::channel::oneshot;
 use gpui_kit::{
     App, AppContext as _, Bounds, ClipboardItem, Context, CursorStyle, Entity, EntityInputHandler,
-    EventEmitter, FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyBinding,
-    KeyContext, KeyDownEvent, Modifiers, MouseButton as GpuiMouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point, Render, ScrollEvent,
-    SharedString, Styled as _, Subscription, Task, UTF16Selection, Window, actions, div,
+    EventEmitter, FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyContext,
+    KeyDownEvent, Modifiers, MouseButton as GpuiMouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement as _, Pixels, Point, Render, ScrollEvent, SharedString,
+    Styled as _, Subscription, Task, UTF16Selection, Window, actions, div,
 };
 use libghostty_vt::color::Rgb;
 use libghostty_vt::key::Mods;
@@ -50,26 +50,13 @@ const TERM: &str = "xterm-256color";
 pub const CONTEXT: &str = "Terminal";
 
 /// 終わったプログラムのターミナルが、`Terminal` に加えて持つキーの文脈。
-const EXITED_CONTEXT: &str = "exited";
+pub const EXITED_CONTEXT: &str = "exited";
 
 /// プログラムが途中で終わっても出力を読み返せるよう、マウスの報告と代替画面をやめ、カーソルを隠す。
 const RESET_MODES: &[u8] = b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1049l\x1b[?25l";
 
 /// 大きさが決まる（最初に描く）までの仮の大きさ。
 const INITIAL_SIZE: (u16, u16) = (80, 24);
-
-pub fn init(cx: &mut App) {
-    let (copy, paste) = if cfg!(target_os = "macos") {
-        ("cmd-c", "cmd-v")
-    } else {
-        // Ctrl+C・Ctrl+V はシェルが使う。
-        ("ctrl-shift-c", "ctrl-shift-v")
-    };
-    cx.bind_keys([
-        KeyBinding::new(copy, Copy, Some(CONTEXT)),
-        KeyBinding::new(paste, Paste, Some(CONTEXT)),
-    ]);
-}
 
 pub enum TerminalEvent {
     TitleChanged,

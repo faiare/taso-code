@@ -10,7 +10,7 @@ use gpui_kit::component::input::{EditorState, ToggleCodeActions};
 use gpui_kit::{AsyncWindowContext, Context, Entity, Focusable as _, WeakEntity, Window};
 
 use super::Workbench;
-use super::refactoring::{UNDO_HINT, first_line, rewritten};
+use super::refactoring::{first_line, rewritten, undo_hint};
 use crate::file_ops::{Done, FileOperation};
 use crate::file_tree::FileTree;
 use crate::file_watcher::FileChanges;
@@ -86,7 +86,8 @@ impl Workbench {
                 } else if count > 1 {
                     this.notify_user(
                         Notice::success(format!(
-                            "{count} 個のファイルを書き換えました。{UNDO_HINT}"
+                            "{count} 個のファイルを書き換えました。{}",
+                            undo_hint(cx)
                         )),
                         window,
                         cx,

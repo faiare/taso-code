@@ -13,7 +13,7 @@ use gpui_kit::{
 use lsp_types::Position;
 use serde_json::{Value, json};
 
-use super::{Answered, HINT, MAX_EXCERPT, OpenUsage, Usages, excerpt, rows, usages_in};
+use super::{Answered, MAX_EXCERPT, OpenUsage, Usages, excerpt, hint, rows, usages_in};
 use crate::editor_tabs::EditorTabs;
 use crate::lsp::tests::{Project, logged, project};
 use crate::lsp::{Encoding, LanguageServers, Reference};
@@ -286,7 +286,7 @@ async fn usages_are_listed_with_the_text_of_the_editor_or_the_disk(cx: &mut Test
         &json!({}),
     );
     let setup = Setup::new(cx, &project.root).await;
-    assert_eq!(setup.message(cx).as_deref(), Some(HINT));
+    assert_eq!(setup.message(cx), Some(cx.read(hint).to_string()));
     let editor = setup.open(cx, &main);
     // 保存していない変更も、エディタの本文から出す。
     cx.update_window(setup.window, |_, window, cx| {
@@ -434,5 +434,5 @@ async fn only_the_visible_rows_are_drawn_and_clearing_forgets_them(cx: &mut Test
     assert!((5..50).contains(&drawn), "{drawn}");
 
     cx.update(|cx| setup.usages.update(cx, Usages::clear));
-    assert_eq!(setup.message(cx).as_deref(), Some(HINT));
+    assert_eq!(setup.message(cx), Some(cx.read(hint).to_string()));
 }

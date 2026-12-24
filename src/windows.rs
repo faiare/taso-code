@@ -17,7 +17,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, DisplayId, Entity, Global, KeyBinding, Menu, MenuItem,
+    AnyWindowHandle, App, AppContext as _, DisplayId, Entity, Global, Menu, MenuItem,
     PathPromptOptions, SharedString, Size, Task, TaskExt as _, TitlebarOptions, WeakEntity, Window,
     WindowId, WindowOptions, actions, px, size,
 };
@@ -29,21 +29,22 @@ use crate::app_data::home_dir;
 use crate::appearance;
 use crate::command_line_tool;
 use crate::editor_tabs::{
-    CloseTab, CompleteStatement, DeleteLine, DuplicateLine, EditorTabs, ExpandSelection,
-    FindUsages, GoBack, GoForward, GoToLine, JoinLines, MoveLineDown, MoveLineUp, ReformatCode,
-    RenameSymbol, ShrinkSelection, StartNewLine, StartNewLineBefore, ToggleBlockComment,
-    ToggleCase, ToggleLineComment, TogglePreview,
+    CompleteStatement, DeleteLine, DuplicateLine, EditorTabs, ExpandSelection, FindUsages, GoBack,
+    GoForward, GoToLine, JoinLines, MoveLineDown, MoveLineUp, ReformatCode, RenameSymbol,
+    ShrinkSelection, StartNewLine, StartNewLineBefore, ToggleBlockComment, ToggleCase,
+    ToggleLineComment, TogglePreview,
 };
-use crate::file_window::{self, FileWindow};
+use crate::file_window::FileWindow;
+use crate::keymap::{self, Keymap};
 use crate::lsp::LanguageServers;
 use crate::notifications::Notice;
 use crate::recent_projects::RecentProjectsStore;
-use crate::settings::{self, Settings};
+use crate::settings::Settings;
 use crate::terminal::Program;
 use crate::unsaved_dialog;
 use crate::welcome::{self, Welcome};
 use crate::window_state::{SavedFileWindow, SavedWindow, WindowStateStore};
-use crate::workbench::{self, Workbench};
+use crate::workbench::Workbench;
 pub use open_paths::{launch, open_paths};
 use placement::{OpenWindow, WindowSizes};
 use registry::{AfterClose, WindowRegistry};
@@ -168,7 +169,6 @@ pub fn init(shell: Program, cx: &mut App) {
         settings: settings_window::State::Closed,
         shell,
     });
-    bind_keys(cx);
     open_paths::init(cx);
     cx.on_action(|_: &OpenProject, cx| prompt_for_project(cx));
     cx.on_action(|_: &OpenFiles, cx| prompt_for_files(cx));
@@ -178,6 +178,9 @@ pub fn init(shell: Program, cx: &mut App) {
     // 確認を出すのも保存するのも、更新が終わってから行う。
     cx.on_action(|_: &Quit, cx| cx.defer(save_and_quit));
     cx.set_menus(menus());
+    // メニューのキーは、渡したときの割り当てで決まる。
+    cx.observe_global::<Keymap>(|cx| cx.set_menus(menus()))
+        .detach();
 
     dock_menu::init(cx);
 
@@ -289,50 +292,6 @@ fn view_menu() -> Menu {
         MenuItem::action("Git", ToggleGit),
         MenuItem::action("ターミナル", ToggleTerminal),
     ])
-}
-
-fn bind_keys(cx: &mut App) {
-    // macOS は Command、ほかは Control を修飾キーにする。
-    let (open, close, open_settings, quit) = if cfg!(target_os = "macos") {
-        ("cmd-o", "cmd-w", "cmd-,", "cmd-q")
-    } else {
-        ("ctrl-o", "ctrl-w", "ctrl-,", "ctrl-q")
-    };
-    cx.bind_keys([
-        KeyBinding::new(open, OpenProject, None),
-        KeyBinding::new(open_settings, OpenSettings, None),
-        // 文脈のない割り当ては、どの文脈の割り当てよりも優先される（GPUI は、文脈のない
-        // 割り当てを最も深い文脈と同じ深さとして扱う）。⌘W はウィンドウごとに分ける。
-        KeyBinding::new(close, CloseWindow, Some(welcome::CONTEXT)),
-        KeyBinding::new(close, CloseWindow, Some(settings::view::CONTEXT)),
-        // エディタのあるウィンドウでは、前面のタブを閉じる。タブがなければウィンドウを閉じる。
-        KeyBinding::new(close, CloseTab, Some(workbench::CONTEXT)),
-        KeyBinding::new(close, CloseTab, Some(file_window::CONTEXT)),
-        // JetBrains 系 IDE と同じキー。
-        KeyBinding::new("alt-f1", SelectOpenFile, Some(workbench::CONTEXT)),
-        KeyBinding::new("alt-f12", ToggleTerminal, Some(workbench::CONTEXT)),
-        KeyBinding::new(quit, Quit, None),
-    ]);
-    // ターミナルの中では、シェルに渡すキー（Ctrl の組み合わせ）と重ならないものだけを割り当てる。
-    if cfg!(target_os = "macos") {
-        let context = Some(workbench::CONTEXT);
-        cx.bind_keys([
-            KeyBinding::new("cmd-1", ToggleProject, context),
-            KeyBinding::new("cmd-9", ToggleGit, context),
-            KeyBinding::new("cmd-e", RecentFiles, context),
-            KeyBinding::new("cmd-shift-f", FindInFiles, context),
-            // 入力欄の部品も同じキーを（置換に）割り当てているので、その文脈でも優先する。
-            KeyBinding::new("cmd-shift-f", FindInFiles, Some("Workbench > Input")),
-            KeyBinding::new("cmd-shift-r", ReplaceInFiles, context),
-            // JetBrains ではファイルと操作で画面が分かれるが、ここでは 1 つの検索で探せる。
-            KeyBinding::new("cmd-shift-a", SearchEverywhere, context),
-            KeyBinding::new("cmd-shift-o", SearchEverywhere, context),
-            // シェルは Ctrl+R を履歴の検索に使うので、動いているターミナルの中では割り当てない。
-            KeyBinding::new("ctrl-r", RunConfigured, Some("Workbench && !Terminal")),
-            KeyBinding::new("ctrl-r", RunConfigured, Some("Terminal && exited")),
-            KeyBinding::new("cmd-f2", StopRunning, context),
-        ]);
-    }
 }
 
 fn after_close(window: WindowId, cx: &mut App) {
@@ -775,7 +734,9 @@ fn show_error(error: SharedString, cx: &mut App) {
 
 /// 設定ファイルを読めなかったことを、まだ知らせていなければ、開いたウィンドウで知らせる。
 fn tell_settings_problem(cx: &mut App) {
-    if let Some(problem) = Settings::take_untold_problem(cx) {
+    if let Some(problem) =
+        Settings::take_untold_problem(cx).or_else(|| keymap::take_untold_problem(cx))
+    {
         // ウィンドウを開いている最中なので、開いてから出す。
         cx.defer(move |cx| show_error(problem, cx));
     }
@@ -845,7 +806,7 @@ mod tests {
 
     pub(super) fn setup(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        cx.update(crate::file_tree::init);
+        cx.update(crate::keymap::init);
         // 実際のユーザーデータには触れない。
         cx.update(|cx| RecentProjectsStore::init_with_file(None, cx));
         cx.update(|cx| crate::trust::TrustStore::init_with_file(None, cx));
@@ -1069,8 +1030,6 @@ mod tests {
     }
     #[gpui_kit::test]
     fn close_shortcut_closes_the_welcome_window(cx: &mut TestAppContext) {
-        // 実際のキー割り当て（`main` と同じ順）を通す。
-        cx.update(crate::editor_tabs::init);
         setup(cx);
         cx.update(open_welcome);
         let all = windows(cx);

@@ -282,10 +282,9 @@ impl QuickSearch {
             Hit::Symbol(symbol) => (None, symbol.name.clone(), shown(&symbol.path, root), None),
             Hit::Command(ix) => {
                 let (name, action) = &self.commands[*ix];
-                let key =
-                    self.sources.editor.as_ref().and_then(|editor| {
-                        Kbd::binding_for_action_in(action.as_ref(), editor, window)
-                    });
+                let key = self.sources.editor.as_ref().and_then(|editor| {
+                    window.highest_precedence_binding_for_action_in(action.as_ref(), editor)
+                });
                 (None, (*name).to_owned(), String::new(), key)
             }
         };
@@ -313,7 +312,12 @@ impl QuickSearch {
                         .text_color(cx.theme().muted_foreground)
                         .child(detail.clone()),
                 )
-                .children(key.clone())
+                .children(key.iter().flat_map(|key| {
+                    // 続けて押すキーは、すべて並べる。
+                    key.keystrokes()
+                        .iter()
+                        .map(|stroke| Kbd::new(stroke.inner().clone()))
+                }))
         })
     }
 }

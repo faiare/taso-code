@@ -7,7 +7,7 @@
 
 mod branch_list;
 mod branch_rows;
-mod change_list;
+pub mod change_list;
 mod commit_filter;
 mod graph_cell;
 
@@ -29,10 +29,10 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClickEvent, Context, ElementId, Entity, EventEmitter,
-    FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyBinding, MouseButton,
-    ParentElement as _, Pixels, Render, Role, ScrollStrategy, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _,
-    UniformListScrollHandle, Window, actions, div, prelude::FluentBuilder as _, px, uniform_list,
+    FocusHandle, Focusable, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
+    Pixels, Render, Role, ScrollStrategy, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, TestSupportExt as _, UniformListScrollHandle, Window, actions,
+    div, prelude::FluentBuilder as _, px, uniform_list,
 };
 
 use crate::git::{
@@ -57,7 +57,7 @@ actions!(
     ]
 );
 
-const CONTEXT: &str = "GitLog";
+pub const CONTEXT: &str = "GitLog";
 
 /// 絞り込んでいるときに、続きから一度に探すコミットの数。合うものが少なくても、
 /// 何度も「さらに読み込む」を押さずに済むようにする。
@@ -68,21 +68,6 @@ const AUTHORS_IN_MENU: usize = 15;
 
 /// ログの 1 行の高さ。
 const ROW_HEIGHT: f32 = 24.;
-
-pub fn init(cx: &mut App) {
-    change_list::init(cx);
-    let find = if cfg!(target_os = "macos") {
-        "cmd-f"
-    } else {
-        "ctrl-f"
-    };
-    cx.bind_keys([
-        KeyBinding::new("up", SelectPrevious, Some(CONTEXT)),
-        KeyBinding::new("down", SelectNext, Some(CONTEXT)),
-        KeyBinding::new("enter", Activate, Some(CONTEXT)),
-        KeyBinding::new(find, FocusSearch, Some(CONTEXT)),
-    ]);
-}
 
 pub enum GitLogEvent {
     /// 変更の一覧で選んだファイルの新旧を比べる。
@@ -1332,7 +1317,7 @@ mod tests {
         dir: &std::path::Path,
     ) -> (AnyWindowHandle, Entity<GitLog>) {
         cx.update(gpui_kit::init);
-        cx.update(super::init);
+        cx.update(crate::keymap::init);
         let repository = Repository::discover(dir).unwrap();
         let (handle, log) = cx
             .update(|cx| {

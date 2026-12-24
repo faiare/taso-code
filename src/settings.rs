@@ -6,6 +6,7 @@
 //! 使う側は、必要になるたびに [`Settings`] から読む。変わったことは `observe_global` で知る。
 
 pub mod fonts;
+mod keymap_view;
 pub mod view;
 
 use std::io;
@@ -30,6 +31,8 @@ pub enum Item {
     FontFamily,
     FontSize,
     ToolDirectories,
+    Keymap,
+    Keys,
 }
 
 impl Item {
@@ -40,6 +43,8 @@ impl Item {
             Self::FontFamily => "fontFamily",
             Self::FontSize => "fontSize",
             Self::ToolDirectories => "toolDirectories",
+            Self::Keymap => "keymap",
+            Self::Keys => "keys",
         }
     }
 }
@@ -62,6 +67,26 @@ impl ThemeChoice {
             Self::System => "system",
             Self::Light => "light",
             Self::Dark => "dark",
+        }
+    }
+}
+
+/// キーの割り当ての組。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KeymapScheme {
+    #[default]
+    JetBrains,
+    VsCode,
+}
+
+impl KeymapScheme {
+    pub const ALL: [Self; 2] = [Self::JetBrains, Self::VsCode];
+
+    /// ファイルでの値。
+    fn key(self) -> &'static str {
+        match self {
+            Self::JetBrains => "jetbrains",
+            Self::VsCode => "vscode",
         }
     }
 }
@@ -202,6 +227,23 @@ impl Settings {
         dirs
     }
 
+    /// キーの割り当ての組。
+    pub fn keymap(cx: &App) -> KeymapScheme {
+        Self::value(Item::Keymap, cx)
+            .and_then(scheme)
+            .unwrap_or_default()
+    }
+
+    /// ファイルに書いてある、知らないキーの組。
+    pub fn unknown_keymap(cx: &App) -> Option<&Value> {
+        Self::value(Item::Keymap, cx).filter(|value| scheme(value).is_none())
+    }
+
+    /// 操作ごとに変えたキー。書いてあるままで、読むのは `keymap`。
+    pub fn keys(cx: &App) -> Option<&Value> {
+        Self::value(Item::Keys, cx)
+    }
+
     /// 既定から変えているか。
     pub fn is_changed(item: Item, cx: &App) -> bool {
         Self::value(item, cx).is_some()
@@ -268,6 +310,39 @@ impl Settings {
         Self::set(Item::ToolDirectories, value, cx);
     }
 
+    pub fn set_keymap(scheme: KeymapScheme, cx: &mut App) {
+        let value = (scheme != KeymapScheme::default()).then(|| scheme.key().into());
+        Self::set(Item::Keymap, value, cx);
+    }
+
+    /// 操作ごとのキーを変える。`None` なら組の既定に戻す。1 つだけのキーは、配列にせずに書く。
+    pub fn set_keys(
+        changes: impl IntoIterator<Item = (&'static str, Option<Vec<String>>)>,
+        cx: &mut App,
+    ) {
+        Self::edit(Item::Keys, cx, |saved| {
+            let mut saved = match saved {
+                Some(Value::Object(saved)) => saved.clone(),
+                _ => Map::new(),
+            };
+            for (operation, keys) in changes {
+                match keys {
+                    Some(keys) => {
+                        let value = match <[String; 1]>::try_from(keys) {
+                            Ok([key]) => key.into(),
+                            Err(keys) => keys.into(),
+                        };
+                        saved.insert(operation.to_owned(), value);
+                    }
+                    None => {
+                        saved.remove(operation);
+                    }
+                }
+            }
+            (!saved.is_empty()).then_some(Value::Object(saved))
+        });
+    }
+
     /// 既定に戻す。
     pub fn reset(item: Item, cx: &mut App) {
         Self::set(item, None, cx);
@@ -280,8 +355,14 @@ impl Settings {
 
     /// `item` を `value`（既定なら `None`）にして保存する。
     fn set(item: Item, value: Option<Value>, cx: &mut App) {
+        Self::edit(item, cx, |_| value);
+    }
+
+    /// `item` を、ファイルを読み直した後の値から `change` が作った値（既定なら `None`）にして保存する。
+    fn edit(item: Item, cx: &mut App, change: impl FnOnce(Option<&Value>) -> Option<Value>) {
         cx.update_global::<Self, _>(|this, cx| {
             this.read_edits();
+            let value = change(this.values.get(item.key()));
             if this.values.get(item.key()) == value.as_ref() {
                 return;
             }
@@ -363,6 +444,13 @@ impl Settings {
         self.known = Some(text.clone());
         self.writer.write(text, cx);
     }
+}
+
+fn scheme(value: &Value) -> Option<KeymapScheme> {
+    let key = value.as_str()?;
+    KeymapScheme::ALL
+        .into_iter()
+        .find(|scheme| scheme.key() == key)
 }
 
 /// 検索パスに入れられるか。相対パスと、`PATH` の区切りの文字を含むものは入れられない。

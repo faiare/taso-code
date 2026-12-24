@@ -1,10 +1,13 @@
 //! 設定の画面を開き、変えた項目が開いているウィンドウに効く流れ。
 
 use gpui_kit::component::{ActiveTheme as _, ThemeMode};
-use gpui_kit::{MouseButton, TestAppContext, px};
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{MouseButton, ScrollDelta, TestAppContext, point, px};
 use serde_json::{Value, json};
 
-use super::shortcuts::{fake_program, open_search, reformat, wait_first_result, wait_notice};
+use super::shortcuts::{
+    double_shift, fake_program, open_search, reformat, results, wait_first_result, wait_notice,
+};
 use super::tools::press_label;
 use super::{
     Dir, Win, open_file, open_trusted, open_welcome, secondary, start, wait_for, welcome_window,
@@ -35,6 +38,26 @@ fn open_settings(cx: &mut TestAppContext, from: Win) -> Win {
 fn choose(cx: &mut TestAppContext, window: Win, button: &str, label: &str) {
     window.click(cx, button);
     press_label(cx, window, label, MouseButton::Left);
+}
+
+/// 設定の画面を、キーマップが見えるまで送る。
+fn show_keymap(cx: &mut TestAppContext, settings: Win) {
+    settings.frame(cx, |window, cx| {
+        let top = window.find("keymap").bounds().origin.y;
+        window.scroll(
+            "theme",
+            ScrollDelta::Pixels(point(px(0.), px(60.) - top)),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+}
+
+/// 操作の一覧を `text` で絞り込む。
+fn filter_operations(cx: &mut TestAppContext, settings: Win, text: &str) {
+    press_label(cx, settings, "操作の名前で絞り込む", MouseButton::Left);
+    settings.press(cx, &secondary("a"));
+    settings.input(cx, text);
 }
 
 fn saved(data: &Dir) -> Value {
@@ -194,4 +217,107 @@ fn language_servers_restart_from_the_settings(cx: &mut TestAppContext) {
     settings.click(cx, "restart-language-servers");
     wait_for(cx, "言語サーバーの起動し直し", opened(2));
     assert_eq!(logged(&project.log, "exit").len(), 1);
+}
+
+#[gpui_kit::test]
+fn choosing_the_vs_code_keymap_works_at_once_everywhere(cx: &mut TestAppContext) {
+    let project = Dir::with_files(&[("a.txt", "one\ntwo\n")]);
+    let data = Dir::empty();
+    start(cx, &data.path);
+    let window = open_trusted(cx, &project.path);
+    open_file(cx, window, &project, "a.txt");
+    let settings = open_settings(cx, window);
+    show_keymap(cx, settings);
+    choose(cx, settings, "keymap", "VS Code");
+    wait_for(cx, "設定の保存", |_| {
+        saved(&data) == json!({"keymap": "vscode"})
+    });
+
+    // 開いているウィンドウの、エディタ・ツール・続けて押すキー。
+    window.press(cx, "alt-down");
+    window.wait_editor(cx, "two\none\n");
+    window.press(cx, &secondary("shift-e"));
+    assert!(window.editor_text(cx).is_none());
+    window.press(cx, &secondary("shift-e"));
+    assert!(!window.tool_open(cx, "project"));
+    // Shift の 2 度押しは変わらない。操作には、新しいキーを出す。
+    double_shift(cx, window);
+    window.wait(cx, "command");
+    window.input(cx, "プロジェクトを閉じる");
+    wait_first_result(cx, window, "プロジェクトを閉じる");
+    assert_eq!(results(cx, window)[0], "プロジェクトを閉じる");
+    window.press(cx, "escape");
+    window.press(cx, &secondary("k"));
+    window.press(cx, "f");
+    wait_for(cx, "プロジェクトが閉じるの", |cx| {
+        !window.is_open(cx)
+    });
+}
+
+#[gpui_kit::test]
+fn a_pressed_key_is_assigned_after_asking_about_the_one_using_it(cx: &mut TestAppContext) {
+    let project = Dir::with_files(&[("a.txt", "one\ntwo\n")]);
+    let data = Dir::empty();
+    start(cx, &data.path);
+    let window = open_trusted(cx, &project.path);
+    open_file(cx, window, &project, "a.txt");
+    let settings = open_settings(cx, window);
+    show_keymap(cx, settings);
+    filter_operations(cx, settings, "行へ");
+    assert!(settings.has(cx, "operation:goToLine"));
+    assert!(!settings.has(cx, "operation:save"));
+
+    // 待っている間は、文字のキーを断り、Esc でやめる。
+    let shown = |cx: &mut TestAppContext| settings.label(cx, "keys:goToLine").unwrap();
+    let before = shown(cx);
+    settings.click(cx, "keys:goToLine");
+    settings.press(cx, "x");
+    assert!(shown(cx).contains("使えません"), "{}", shown(cx));
+    settings.press(cx, "escape");
+    assert_eq!(shown(cx), before);
+    // 割り当て済みのキーも、その操作を行わずに受け取る。
+    settings.click(cx, "keys:goToLine");
+    settings.press(cx, &secondary("w"));
+    assert!(settings.is_open(cx));
+    settings.click(cx, "cancel");
+    settings.wait_dialog_closed(cx, "ok");
+    assert_eq!(shown(cx), before);
+
+    let duplicate = secondary("d");
+    settings.click(cx, "keys:goToLine");
+    settings.press(cx, &duplicate);
+    settings.wait_for_label(cx, "ほかから外して割り当てる");
+    settings.click(cx, "ok");
+    settings.wait_dialog_closed(cx, "ok");
+    wait_for(cx, "設定の保存", |_| {
+        saved(&data) == json!({"keys": {"goToLine": duplicate, "duplicateLine": []}})
+    });
+    window.press(cx, &duplicate);
+    window.wait(cx, "ok");
+    window.press(cx, "escape");
+    window.wait_dialog_closed(cx, "ok");
+
+    settings.click(cx, "reset-keys:goToLine");
+    filter_operations(cx, settings, "行を複製");
+    settings.click(cx, "reset-keys:duplicateLine");
+    wait_for(cx, "設定の保存", |_| saved(&data) == json!({}));
+    window.press(cx, &duplicate);
+    window.wait_editor(cx, "one\none\ntwo\n");
+    settings.click(cx, "clear-keys:duplicateLine");
+    wait_for(cx, "設定の保存", |_| {
+        saved(&data) == json!({"keys": {"duplicateLine": []}})
+    });
+    window.press(cx, &duplicate);
+    window.wait_editor(cx, "one\none\ntwo\n");
+}
+
+#[gpui_kit::test]
+fn unusable_keys_in_the_file_are_told_where_the_app_opens(cx: &mut TestAppContext) {
+    let project = Dir::with_files(&[("a.txt", "one\n")]);
+    let data = Dir::with_files(&[("settings.json", r#"{"keys": {"save": "cmd-hoge"}}"#)]);
+    start(cx, &data.path);
+    let window = open_trusted(cx, &project.path);
+    wait_notice(cx, window, "cmd-hoge");
+    let settings = open_settings(cx, window);
+    settings.wait(cx, "keymap-problem");
 }

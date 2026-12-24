@@ -7,7 +7,7 @@ use gpui_kit::{App, AppContext as _, Context, Entity, Focusable as _, Subscripti
 use lsp_types::Position;
 
 use super::Workbench;
-use super::refactoring::UNDO_HINT;
+use super::refactoring::undo_hint;
 use super::tool_window::ToolWindow;
 use crate::file_ops::{Done, FileOperation};
 use crate::file_tree::FileTree;
@@ -191,7 +191,7 @@ impl Workbench {
                 tree.end_step(format!("{} か所の置換", report.places), &done);
             });
             this.update_in(cx, |this, window, cx| {
-                if let Some(notice) = report.notice(&this.root, target) {
+                if let Some(notice) = report.notice(&this.root, target, cx) {
                     this.notify_user(notice, window, cx);
                 }
                 this.text_search
@@ -214,10 +214,12 @@ struct Report {
 
 impl Report {
     /// 利用者に知らせること。1 行の置換は、済んだことが一覧で分かるので、残ったときだけ知らせる。
-    fn notice(&self, root: &Path, target: Target) -> Option<Notice> {
+    fn notice(&self, root: &Path, target: Target, cx: &App) -> Option<Notice> {
         let done = format!(
-            "{} か所（{} ファイル）を置き換えました。{UNDO_HINT}",
-            self.places, self.files
+            "{} か所（{} ファイル）を置き換えました。{}",
+            self.places,
+            self.files,
+            undo_hint(cx)
         );
         if self.left.is_empty() {
             let is_line = matches!(target, Target::Line { .. });
