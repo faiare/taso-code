@@ -102,3 +102,30 @@ fn a_program_that_cannot_be_started_is_an_error() {
     let error = run(&formatter, "abc").unwrap_err().to_string();
     assert!(error.contains("fake"), "{error}");
 }
+
+#[test]
+fn an_empty_output_does_not_erase_the_text() {
+    let (_temp, formatter) = fake(Input::Stdin, "cat > /dev/null");
+    assert_eq!(run(&formatter, "a = 1 ").unwrap(), "a = 1 ");
+    // 空白だけのファイルは、空にしてよい。
+    assert_eq!(run(&formatter, " \n").unwrap(), "");
+}
+
+/// 本物の gofmt で整形する。CI の Linux などにはないので、なければ確かめない。
+#[test]
+fn gofmt_formats_go_and_reports_syntax_errors() {
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    let search_path: Vec<PathBuf> = std::env::split_paths(&path_var).collect();
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("main.go");
+    let Some(formatter) = Formatter::find(&path, temp.path(), "go", &search_path) else {
+        return;
+    };
+    let run = |text| formatter.run(&path, text, &search_path);
+    assert_eq!(
+        run("package main\nfunc main(){\nx:=1\n}").unwrap(),
+        "package main\n\nfunc main() {\n\tx := 1\n}\n"
+    );
+    let error = run("package main\nfunc {").unwrap_err().to_string();
+    assert!(error.starts_with("gofmt: "), "{error}");
+}

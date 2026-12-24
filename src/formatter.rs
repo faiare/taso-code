@@ -1,10 +1,12 @@
 //! プロジェクトのフォーマッタによる整形。
 //!
 //! 使うのは、プロジェクトに入っているもの（`node_modules` の Prettier・Biome、`vendor` の Pint・
-//! PHP CS Fixer）と、Cargo のプロジェクトの rustfmt。どれもプロジェクトの設定に従ってプログラムを
-//! 動かすので、信頼したプロジェクトでだけ使う。ないときの整形の決まりは [`editorconfig`] が読む。
+//! PHP CS Fixer）、Cargo のプロジェクトの rustfmt、Go の gofmt と、設定のある Python の Ruff・Black
+//! （[`python`]）。プロジェクトの設定に従ったり、プロジェクトの中のプログラムを動かしたりするので、
+//! 信頼したプロジェクトでだけ使う。ないときの整形の決まりは [`editorconfig`] が読む。
 
 pub mod editorconfig;
+mod python;
 
 use std::ffi::OsString;
 use std::fs;
@@ -45,7 +47,7 @@ enum Input {
 impl Formatter {
     /// `root` のプロジェクトの `path`（言語は `language`）に使うフォーマッタ。なければ `None`。
     ///
-    /// `search_path` は、プロジェクトに入っていないもの（rustfmt）を探すディレクトリ。
+    /// `search_path` は、プロジェクトに入っていないもの（rustfmt など）を探すディレクトリ。
     pub fn find(path: &Path, root: &Path, language: &str, search_path: &[PathBuf]) -> Option<Self> {
         // ファイルに近いディレクトリを優先する（モノレポのパッケージなど）。
         let dirs = || {
@@ -67,16 +69,22 @@ impl Formatter {
                 }
                 Some(Self {
                     name: "rustfmt",
-                    program: search_path
-                        .iter()
-                        .map(|dir| dir.join("rustfmt"))
-                        .find(|program| program.is_file())?,
+                    program: on_search_path("rustfmt", search_path)?,
                     args,
                     // `rustfmt.toml` と `rust-toolchain.toml` は、作業ディレクトリから探される。
                     dir: dir.to_path_buf(),
                     input: Input::Stdin,
                 })
             }
+            // 設定を持たないので、Go のファイルならいつでも使う。
+            "go" => Some(Self {
+                name: "gofmt",
+                program: on_search_path("gofmt", search_path)?,
+                args: Vec::new(),
+                dir: path.parent()?.to_path_buf(),
+                input: Input::Stdin,
+            }),
+            "python" => python::find(path, &dirs().collect::<Vec<_>>(), search_path),
             "php" => dirs().find_map(php_formatter),
             _ => dirs().find_map(|dir| {
                 let bin = dir.join("node_modules/.bin");
@@ -93,7 +101,16 @@ impl Formatter {
             .current_dir(&self.dir)
             .env("PATH", std::env::join_paths(search_path)?);
         match self.input {
-            Input::Stdin => self.output(command, Some(text)),
+            Input::Stdin => {
+                let output = self.output(command, Some(text))?;
+                // 除外の設定に当たるファイルに、何も出さずに成功するものがある（Black 25.1 など）。
+                // そのまま使うと、中身が消える。
+                Ok(if output.is_empty() && !text.trim().is_empty() {
+                    text.to_owned()
+                } else {
+                    output
+                })
+            }
             Input::File => {
                 let scratch = Scratch::new()?;
                 // ファイルの名前で決まりを変えるフォーマッタがあるので、名前は揃える。
@@ -170,6 +187,13 @@ impl Formatter {
             Ok(String::from_utf8(output)?)
         })
     }
+}
+
+fn on_search_path(program: &str, search_path: &[PathBuf]) -> Option<PathBuf> {
+    search_path
+        .iter()
+        .map(|dir| dir.join(program))
+        .find(|program| program.is_file())
 }
 
 fn read_all(pipe: Option<impl std::io::Read>) -> Vec<u8> {
