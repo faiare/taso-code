@@ -8,7 +8,7 @@ use tempfile::TempDir;
 use super::write;
 use crate::formatter::{Formatter, Input};
 
-/// プロジェクト（`project`）と、rustfmt のある `bin` を持つ一時ディレクトリ。
+/// プロジェクト（`project`）と、rustfmt・gofmt・ruff・black のある `bin` を持つ一時ディレクトリ。
 struct Project {
     temp: TempDir,
 }
@@ -16,7 +16,9 @@ struct Project {
 impl Project {
     fn new(files: &[&str]) -> Self {
         let temp = tempfile::tempdir().unwrap();
-        write(temp.path(), "bin/rustfmt", "");
+        for program in ["rustfmt", "gofmt", "ruff", "black"] {
+            write(temp.path(), &format!("bin/{program}"), "");
+        }
         let project = Self { temp };
         std::fs::create_dir_all(project.root()).unwrap();
         for file in files {
@@ -101,10 +103,16 @@ fn nothing_outside_the_project_root_is_used() {
         "Cargo.toml",
         "node_modules/.bin/prettier",
         "vendor/bin/pint",
+        "ruff.toml",
     ] {
         write(project.temp.path(), file, "");
     }
-    for (file, language) in [("a.rs", "rust"), ("a.ts", "typescript"), ("a.php", "php")] {
+    for (file, language) in [
+        ("a.rs", "rust"),
+        ("a.ts", "typescript"),
+        ("a.php", "php"),
+        ("a.py", "python"),
+    ] {
         assert_eq!(project.find(file, language), None, "{language}");
     }
 }
@@ -188,4 +196,201 @@ fn php_cs_fixer_is_used_only_with_a_config() {
         assert_eq!(formatter.name, "PHP CS Fixer", "{config}");
         assert_eq!(formatter.input, Input::File);
     }
+}
+
+#[test]
+fn go_uses_gofmt_without_any_configuration() {
+    let project = Project::new(&[]);
+    let formatter = project.find("cmd/main.go", "go").unwrap();
+    assert_eq!(formatter.name, "gofmt");
+    assert_eq!(formatter.program, project.temp.path().join("bin/gofmt"));
+    assert_eq!(formatter.args, Vec::<OsString>::new());
+    assert_eq!(formatter.dir, project.path("cmd"));
+    assert_eq!(formatter.input, Input::Stdin);
+}
+
+#[test]
+fn go_without_gofmt_on_the_search_path_has_no_formatter() {
+    let project = Project::new(&["go.mod"]);
+    assert_eq!(
+        Formatter::find(&project.path("a.go"), &project.root(), "go", &[]),
+        None
+    );
+}
+
+/// 設定のファイル `configs`（名前と中身）を置いたプロジェクトで、`relative` に使うものの名前。
+fn python_formatter(configs: &[(&str, &str)], relative: &str) -> Option<&'static str> {
+    let project = Project::new(&[]);
+    for (name, contents) in configs {
+        write(&project.root(), name, contents);
+    }
+    project
+        .find(relative, "python")
+        .map(|formatter| formatter.name)
+}
+
+#[test]
+fn python_uses_the_configured_formatter() {
+    for (name, contents, expected) in [
+        ("ruff.toml", "", Some("Ruff")),
+        (".ruff.toml", "line-length = 100\n", Some("Ruff")),
+        ("pyproject.toml", "[tool.ruff]\n", Some("Ruff")),
+        ("pyproject.toml", "[tool.ruff.format]\n", Some("Ruff")),
+        ("pyproject.toml", "[tool.ruff.lint]\n", Some("Ruff")),
+        (
+            "pyproject.toml",
+            "[ tool . \"ruff\" ] # 設定\r\n",
+            Some("Ruff"),
+        ),
+        (
+            "pyproject.toml",
+            "[tool]\nruff.line-length = 88\n",
+            Some("Ruff"),
+        ),
+        ("pyproject.toml", "[tool.black]\n", Some("Black")),
+        (
+            "pyproject.toml",
+            "[tool]\nblack = { line-length = 88 }\n",
+            Some("Black"),
+        ),
+        ("pyproject.toml", "", None),
+        (
+            "pyproject.toml",
+            "[project]\ndependencies = [\"ruff\", \"black\"]\n",
+            None,
+        ),
+        (
+            "pyproject.toml",
+            "# [tool.ruff]\n[tool.ruff-extra]\n[tool.poetry]\nblack = \"*\"\n",
+            None,
+        ),
+    ] {
+        assert_eq!(
+            python_formatter(&[(name, contents)], "src/a.py"),
+            expected,
+            "{name}: {contents}"
+        );
+    }
+}
+
+#[test]
+fn python_without_a_configuration_has_no_formatter() {
+    let project = Project::new(&[".venv/bin/ruff", ".venv/bin/black"]);
+    assert_eq!(project.find("a.py", "python"), None);
+}
+
+#[test]
+fn black_wins_over_ruff_unless_ruff_is_configured_to_format() {
+    for (configs, expected) in [
+        // lint は Ruff、整形は Black。
+        (
+            vec![("pyproject.toml", "[tool.ruff.lint]\n[tool.black]\n")],
+            "Black",
+        ),
+        (
+            vec![
+                ("ruff.toml", "[lint]\n"),
+                ("pyproject.toml", "[tool.black]"),
+            ],
+            "Black",
+        ),
+        (
+            vec![("pyproject.toml", "[tool.black]\n[tool.ruff.format]\n")],
+            "Ruff",
+        ),
+        (
+            vec![
+                ("ruff.toml", "[format]\n"),
+                ("pyproject.toml", "[tool.black]"),
+            ],
+            "Ruff",
+        ),
+        // `ruff.toml` があれば、Ruff は `pyproject.toml` を読まない。
+        (
+            vec![
+                ("ruff.toml", ""),
+                ("pyproject.toml", "[tool.black]\n[tool.ruff.format]\n"),
+            ],
+            "Black",
+        ),
+    ] {
+        assert_eq!(
+            python_formatter(&configs, "a.py"),
+            Some(expected),
+            "{configs:?}"
+        );
+    }
+}
+
+#[test]
+fn the_nearest_configuration_that_formats_python_wins() {
+    let formats = ("pyproject.toml", "[tool.ruff.format]\n");
+    let black = ("pyproject.toml", "[tool.black]\n");
+    for (configs, expected) in [
+        ([formats, ("a/pyproject.toml", "[tool.black]\n")], "Black"),
+        ([black, ("a/ruff.toml", "[format]\n")], "Ruff"),
+        // 下のディレクトリで lint の決まりだけを変えても、整形するものは変わらない。
+        ([black, ("a/ruff.toml", "[lint]\n")], "Black"),
+    ] {
+        assert_eq!(
+            python_formatter(&configs, "a/b/x.py"),
+            Some(expected),
+            "{configs:?}"
+        );
+    }
+}
+
+#[test]
+fn python_formatters_read_standard_input_and_are_told_the_file_name() {
+    for (config, program, options) in [
+        (
+            "[tool.ruff]",
+            "ruff",
+            &["format", "--quiet", "--force-exclude"][..],
+        ),
+        ("[tool.black]", "black", &["--quiet"][..]),
+    ] {
+        let project = Project::new(&[]);
+        write(&project.root(), "pyproject.toml", config);
+        let formatter = project.find("src/a.pyi", "python").unwrap();
+        let mut args: Vec<OsString> = options.iter().map(OsString::from).collect();
+        args.extend([
+            "--stdin-filename".into(),
+            project.path("src/a.pyi").into(),
+            "-".into(),
+        ]);
+        assert_eq!(formatter.args, args);
+        assert_eq!(
+            formatter.program,
+            project.temp.path().join("bin").join(program)
+        );
+        assert_eq!(formatter.dir, project.root());
+        assert_eq!(formatter.input, Input::Stdin);
+    }
+}
+
+#[test]
+fn the_nearest_virtual_environment_wins_over_the_search_path() {
+    for (programs, expected) in [
+        (&["venv/bin/ruff"][..], "venv/bin/ruff"),
+        (&["venv/bin/ruff", ".venv/bin/ruff"], ".venv/bin/ruff"),
+        (&[".venv/bin/ruff", "a/venv/bin/ruff"], "a/venv/bin/ruff"),
+    ] {
+        let project = Project::new(programs);
+        write(&project.root(), "ruff.toml", "");
+        assert_eq!(
+            project.find("a/x.py", "python").unwrap().program,
+            project.path(expected)
+        );
+    }
+}
+
+#[test]
+fn python_does_not_fall_back_to_the_formatter_that_is_not_chosen() {
+    let project = Project::new(&[".venv/bin/black"]);
+    write(&project.root(), "pyproject.toml", "[tool.ruff]");
+    assert_eq!(
+        Formatter::find(&project.path("a.py"), &project.root(), "python", &[]),
+        None
+    );
 }
