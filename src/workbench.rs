@@ -664,6 +664,11 @@ impl Workbench {
             .update(cx, |editor, cx| editor.flush(window, cx))
     }
 
+    /// 待っている自動保存を、返るまでに済ませる（[`EditorTabs::flush_now`]）。
+    pub fn flush_now(&self, cx: &App) {
+        self.editor.read(cx).flush_now(cx);
+    }
+
     /// 未保存の変更がなければ `true`（そのまま閉じてよい）。あれば `false` を返し、保存してから
     /// ウィンドウを閉じる。自動では保存できない変更が残れば、保存するかを確かめる。
     fn close_if_saved(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {

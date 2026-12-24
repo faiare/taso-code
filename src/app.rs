@@ -10,7 +10,8 @@ use crate::trust::TrustStore;
 use crate::window_state::WindowStateStore;
 use crate::workbench::{PaneStateStore, SessionStore};
 use crate::{
-    app_data, editor_tabs, file_tree, file_watcher, git_log, languages, terminal_tabs, windows,
+    app_data, editor_tabs, file_tree, file_watcher, git_log, languages, shutdown, terminal_tabs,
+    windows,
 };
 
 /// ウィンドウを開く前に、部品・キーの割り当て・保存した状態を用意する。
@@ -21,6 +22,7 @@ pub fn init(data_dir: Option<PathBuf>, shell: Program, cx: &mut App) {
     // 部品の文言も、アプリの画面に合わせて日本語で出す。
     gpui_kit::component::set_locale("ja");
     app_data::init(data_dir, cx);
+    shutdown::init(cx);
     languages::grammars::init();
     file_watcher::init(cx);
     file_tree::init(cx);

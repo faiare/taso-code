@@ -16,9 +16,12 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context as _, Result, bail};
+use rustix::io::Errno;
+use rustix::process::{Pid, test_kill_process};
 use sha2::{Sha256, Sha512};
 
 use super::servers::find_executable;
+use crate::child_process::ProcessGroup;
 
 /// ダウンロードして使うサーバー。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -412,6 +415,7 @@ pub fn install(
     }
     let parent = base.join(artifact.slug);
     fs::create_dir_all(&parent).with_context(|| format!("{} を作れません", parent.display()))?;
+    remove_abandoned(&parent);
     // 途中で失敗しても、インストール先に壊れたものが残らないよう、隣で作ってから置き換える。
     let staging = parent.join(format!(
         ".{}-{}-{}",
@@ -443,6 +447,24 @@ pub fn install(
         }
     }
     finished
+}
+
+/// インストールの途中でアプリが終わって残ったものを、`parent` から消す。名前は
+/// `.<バージョン>-<アプリのプロセスの番号>-<連番>`。
+fn remove_abandoned(parent: &Path) {
+    for entry in fs::read_dir(parent).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let owner = name
+            .to_str()
+            .filter(|name| name.starts_with('.'))
+            .and_then(|name| name.rsplit('-').nth(1))
+            .and_then(|pid| pid.parse().ok())
+            .and_then(Pid::from_raw);
+        // 権限がなくて確かめられないものは、動いているとみなす。
+        if owner.is_some_and(|pid| test_kill_process(pid) == Err(Errno::SRCH)) {
+            fs::remove_dir_all(entry.path()).ok();
+        }
+    }
 }
 
 /// `staging` に `artifact` の中身を用意する。
@@ -496,20 +518,20 @@ fn npm_ci(dir: &Path, search_path: &[PathBuf]) -> Result<()> {
     // npm は `#!/usr/bin/env node` で動くので、GUI から起動して PATH に Node がなくても
     // 見つかるよう、探した場所を PATH にする。
     let path = std::env::join_paths(search_path).context("PATH を作れません")?;
-    let output = Command::new(npm)
-        .args([
-            "ci",
-            "--ignore-scripts",
-            "--omit=dev",
-            "--no-audit",
-            "--no-fund",
-        ])
-        .args(["--no-update-notifier", "--loglevel=error"])
-        .current_dir(dir)
-        .env("PATH", path)
-        .stdin(Stdio::null())
-        .output()
-        .context("npm を実行できません")?;
+    let output = ProcessGroup::output(
+        Command::new(npm)
+            .args([
+                "ci",
+                "--ignore-scripts",
+                "--omit=dev",
+                "--no-audit",
+                "--no-fund",
+            ])
+            .args(["--no-update-notifier", "--loglevel=error"])
+            .current_dir(dir)
+            .env("PATH", path),
+    )
+    .context("npm を実行できません")?;
     if !output.status.success() {
         bail!(
             "npm でインストールできません: {}",
@@ -521,7 +543,9 @@ fn npm_ci(dir: &Path, search_path: &[PathBuf]) -> Result<()> {
 
 /// `url`（https のみ）を `to` に保存する。取得した割合（%）が変わるたびに `report` を呼ぶ。
 fn fetch(url: &str, to: &Path, report: impl FnMut(u8)) -> Result<()> {
-    let mut curl = Command::new("curl")
+    let mut group = ProcessGroup::new()?;
+    let mut command = Command::new("curl");
+    command
         .args(["--fail", "--progress-bar", "--show-error", "--location"])
         // リダイレクトの先も https に限る。
         .args(["--proto", "=https", "--proto-redir", "=https", "--tlsv1.2"])
@@ -532,9 +556,8 @@ fn fetch(url: &str, to: &Path, report: impl FnMut(u8)) -> Result<()> {
         .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("curl を実行できません")?;
+        .stderr(Stdio::piped());
+    let curl = group.spawn(&mut command).context("curl を実行できません")?;
     let stderr = curl.stderr.take().expect("標準エラー出力はパイプにした");
     let error = read_curl_output(stderr, report);
     let status = curl.wait().context("curl を実行できません")?;
@@ -627,13 +650,16 @@ fn unpack(download: &Path, format: &Format, file: &str, staging: &Path) -> Resul
         Format::Plain => fs::rename(download, staging.join(file))?,
         Format::Gzip => {
             let output = fs::File::create(staging.join(file))?;
-            let status = Command::new("gunzip")
-                .arg("--stdout")
-                .arg("--")
-                .arg(download)
-                .stdin(Stdio::null())
-                .stdout(output)
-                .status()
+            let status = ProcessGroup::new()?
+                .spawn(
+                    Command::new("gunzip")
+                        .arg("--stdout")
+                        .arg("--")
+                        .arg(download)
+                        .stdin(Stdio::null())
+                        .stdout(output),
+                )
+                .and_then(|gunzip| Ok(gunzip.wait()?))
                 .context("gunzip を実行できません")?;
             if !status.success() {
                 bail!("展開できません（gunzip）");
@@ -641,15 +667,15 @@ fn unpack(download: &Path, format: &Format, file: &str, staging: &Path) -> Resul
         }
         Format::TarGz | Format::WrappedTarGz => {
             let wrapped = matches!(format, Format::WrappedTarGz);
-            let output = Command::new("tar")
-                .arg("-xzf")
-                .arg(download)
-                .arg("-C")
-                .arg(staging)
-                .args(wrapped.then_some("--strip-components=1"))
-                .stdin(Stdio::null())
-                .output()
-                .context("tar を実行できません")?;
+            let output = ProcessGroup::output(
+                Command::new("tar")
+                    .arg("-xzf")
+                    .arg(download)
+                    .arg("-C")
+                    .arg(staging)
+                    .args(wrapped.then_some("--strip-components=1")),
+            )
+            .context("tar を実行できません")?;
             if !output.status.success() {
                 bail!(
                     "展開できません（tar）: {}",
@@ -920,8 +946,13 @@ mod tests {
         ] {
             fs::create_dir_all(base.join(old)).unwrap();
         }
-        // ほかのウィンドウが、インストールしている途中のもの。
+        // ほかに動いているアプリが、インストールしている途中のもの。
         fs::create_dir_all(base.join("vtsls/.0.0.2-1-0")).unwrap();
+        // 途中で終わったアプリが残したもの。
+        let mut ended = Command::new("/bin/sh").args(["-c", ":"]).spawn().unwrap();
+        ended.wait().unwrap();
+        let abandoned = base.join(format!("vtsls/.0.0.2-{}-0/node_modules", ended.id()));
+        fs::create_dir_all(&abandoned).unwrap();
         let marker = std::path::Path::new(artifact.marker);
         let npm = fake_npm(
             dir.path(),
@@ -939,6 +970,7 @@ mod tests {
         assert!(!base.join("vtsls/0.0.1").exists());
         assert!(!base.join("vtsls/0.0.2").exists());
         assert!(base.join("vtsls/.0.0.2-1-0").exists());
+        assert!(!abandoned.parent().unwrap().exists());
         assert!(base.join("typescript/0.0.1").exists());
     }
 

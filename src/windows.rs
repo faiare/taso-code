@@ -189,8 +189,16 @@ pub fn init(shell: Program, cx: &mut App) {
 
     dock_menu::init(cx);
 
-    // Dock などから終了したときも、閉じていくウィンドウに反応しない。
+    // Dock やログアウトからの終了は、`Quit` を通らずにここへ届く。閉じていくウィンドウに反応せず、
+    // 待っている自動保存も済ませる。`Quit` を通っていれば、確かめた後に残る変更は書かない。
     cx.on_app_quit(|cx| {
+        if !registry(cx).is_quitting() {
+            for workbench in cx.global::<Windows>().workbenches.values() {
+                if let Some(workbench) = workbench.upgrade() {
+                    workbench.read(cx).flush_now(cx);
+                }
+            }
+        }
         registry(cx).start_quitting();
         async {}
     })

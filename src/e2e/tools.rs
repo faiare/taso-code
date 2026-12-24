@@ -14,6 +14,7 @@ use lsp_types::{Hover, HoverContents, MarkedString};
 use serde_json::json;
 
 use super::{Dir, Win, open_trusted, start, wait_for, wait_for_watcher};
+use crate::child_process::tests::{wait_for as wait_until, wait_for_pids, wait_until_gone};
 use crate::git::test_repo::{commit, git};
 use crate::lsp::tests::{hold, logged, project as typescript_project};
 
@@ -42,6 +43,50 @@ fn a_file_created_from_the_terminal_appears_in_the_tree_and_exit_closes_the_pane
 
     window.wait_gone(cx, "new-terminal");
     assert!(!window.tool_open(cx, "terminal"));
+}
+
+#[gpui_kit::test]
+fn quitting_shuts_down_the_language_server_and_the_shell(cx: &mut TestAppContext) {
+    shuts_down_child_processes(cx, |cx, _| cx.quit());
+}
+
+#[gpui_kit::test]
+fn closing_a_project_shuts_down_the_language_server_and_the_shell(cx: &mut TestAppContext) {
+    shuts_down_child_processes(cx, |cx, window| {
+        window.frame(cx, |window, _| window.remove_window());
+        cx.run_until_parked();
+    });
+}
+
+/// 言語サーバーとシェルを動かしてから `end` を行い、どちらも終わることを確かめる。
+#[track_caller]
+fn shuts_down_child_processes(cx: &mut TestAppContext, end: impl FnOnce(&mut TestAppContext, Win)) {
+    let project = typescript_project("7.1.2");
+    let data = Dir::empty();
+    start(cx, &data.path);
+    let window = open_trusted(cx, &project.root);
+    window.click(cx, &project.root.join("src").display().to_string());
+    window.click(cx, &project.file.display().to_string());
+    wait_for(cx, "言語サーバーがファイルを開くの", |_| {
+        !logged(&project.log, "textDocument/didOpen").is_empty()
+    });
+    window.press(cx, "alt-f12");
+    window.wait(cx, "new-terminal");
+    window.input(cx, "unset HISTFILE; echo $$ > tmp; mv tmp pids; sleep 60");
+    window.press(cx, "enter");
+    let shell = {
+        let pids = project.root.join("pids");
+        wait_for(cx, "シェルの番号", |_| pids.exists());
+        wait_for_pids(&pids)
+    };
+
+    end(cx, window);
+
+    wait_until_gone(&shell);
+    wait_until("サーバーが `exit` を受けるの", || {
+        (logged(&project.log, "exit").len() == 1).then_some(())
+    });
+    assert_eq!(logged(&project.log, "shutdown").len(), 1);
 }
 
 #[gpui_kit::test]

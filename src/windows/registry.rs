@@ -51,6 +51,10 @@ impl WindowRegistry {
             .map(|(_, root)| root.as_path())
     }
 
+    pub fn is_quitting(&self) -> bool {
+        self.quitting
+    }
+
     pub fn start_quitting(&mut self) {
         self.quitting = true;
     }
