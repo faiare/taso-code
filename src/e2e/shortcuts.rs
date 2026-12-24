@@ -17,6 +17,8 @@ use super::{
     wait_for_project_window,
 };
 use crate::lsp::tests::{FakePhpServer, logged};
+use crate::settings::Settings;
+use crate::settings::formatting::Method;
 use crate::windows::{self, RecentFiles, SearchEverywhere, ToggleGit, ToggleProject};
 use crate::workbench::tests::language_servers;
 
@@ -419,6 +421,72 @@ fn the_language_server_is_given_the_indentation_of_editorconfig(cx: &mut TestApp
     assert_eq!(asked.len(), 1, "{asked:?}");
     assert_eq!(asked[0]["params"]["options"]["tabSize"], 8);
     assert_eq!(asked[0]["params"]["options"]["insertSpaces"], false);
+}
+
+/// Pint のあるプロジェクトで、言語サーバーを先に試す。偽の php-taso-lsp は `answer` を答え、
+/// エディタは `expected` になる。
+fn reformat_with_the_server_first(cx: &mut TestAppContext, answer: &Value, expected: &str) {
+    let (project, _data, _php, window) = php_project(
+        cx,
+        &[("index.php", "<?php\necho 1;\n")],
+        "index.php",
+        "documentFormattingProvider",
+        &json!({"textDocument/formatting": answer}),
+    );
+    // 一時ファイルを書き換える。
+    fake_program(
+        &project,
+        "vendor/bin/pint",
+        "for file; do :; done\necho '<?php // pint' > \"$file\"",
+    );
+    cx.update(|cx| {
+        let order = [Method::LanguageServer, Method::Formatter];
+        Settings::set_formatting_order(Some("php"), &order, cx);
+    });
+
+    reformat(cx, window);
+
+    window.wait_editor(cx, expected);
+}
+
+#[gpui_kit::test]
+fn the_language_server_formats_before_the_formatter_when_ordered(cx: &mut TestAppContext) {
+    let edit = json!([{
+        "range": {
+            "start": {"line": 1, "character": 0},
+            "end": {"line": 1, "character": 0}
+        },
+        "newText": "  "
+    }]);
+    reformat_with_the_server_first(cx, &edit, "<?php\n  echo 1;\n");
+}
+
+#[gpui_kit::test]
+fn a_file_the_server_does_not_format_goes_to_the_next_method(cx: &mut TestAppContext) {
+    reformat_with_the_server_first(cx, &Value::Null, "<?php // pint\n");
+}
+
+#[gpui_kit::test]
+fn in_restricted_mode_a_chosen_formatter_is_not_run_but_told(cx: &mut TestAppContext) {
+    let project = Dir::with_files(&[("main.yaml", YAML)]);
+    let marker = project.join("ran");
+    fake_prettier(&project, &format!(": > '{}'", marker.display()));
+    let data = Dir::with_files(&[(
+        "settings.json",
+        r#"{"languageFormatting": {"yaml": {"order": ["formatter"], "formatter": "prettier"}}}"#,
+    )]);
+    start(cx, &data.path);
+    let before = cx.windows();
+    cx.update(|cx| windows::open_project(&project.path, cx))
+        .expect("open project");
+    let window = wait_for_project_window(cx, &before);
+    keep_restricted(cx, window);
+    open_file(cx, window, &project, "main.yaml");
+
+    reformat(cx, window);
+
+    wait_notice(cx, window, "制限モードでは使えません");
+    assert!(!marker.exists(), "制限モードでフォーマッタを実行した");
 }
 
 /// 字下げを空白 4 つとするプロジェクトで、タブで字下げしたテンプレートを整形する。偽の

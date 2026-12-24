@@ -10,8 +10,7 @@ use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, v_flex};
 use gpui_kit::{
     App, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement as _,
-    IntoElement, KeyBinding, ParentElement as _, Render, Styled as _, Subscription, Window,
-    actions, div,
+    IntoElement, ParentElement as _, Render, Styled as _, Subscription, Window, actions, div,
 };
 
 use crate::notifications::Notice;
@@ -32,32 +31,7 @@ actions!(
     ]
 );
 
-const CONTEXT: &str = "TerminalTabs";
-
-pub fn init(cx: &mut App) {
-    let new = if cfg!(target_os = "macos") {
-        "cmd-t"
-    } else {
-        "ctrl-shift-t"
-    };
-    cx.bind_keys([KeyBinding::new(new, NewTab, Some(CONTEXT))]);
-    bind_tab_keys(CONTEXT, cx);
-}
-
-/// ターミナルを並べたタブを閉じる・切り替えるキーを、`context` に割り当てる。
-pub fn bind_tab_keys(context: &str, cx: &mut App) {
-    let (close, next, previous) = if cfg!(target_os = "macos") {
-        ("cmd-w", "cmd-shift-]", "cmd-shift-[")
-    } else {
-        // Ctrl だけの組み合わせはシェルが使う。
-        ("ctrl-shift-w", "ctrl-pagedown", "ctrl-pageup")
-    };
-    cx.bind_keys([
-        KeyBinding::new(close, CloseTab, Some(context)),
-        KeyBinding::new(next, NextTab, Some(context)),
-        KeyBinding::new(previous, PreviousTab, Some(context)),
-    ]);
-}
+pub const CONTEXT: &str = "TerminalTabs";
 
 pub enum TerminalTabsEvent {
     /// 最後のタブが閉じた。
@@ -298,8 +272,7 @@ mod tests {
         // シェルの出力は PTY を読むスレッドから届く。
         cx.executor().allow_parking();
         cx.update(gpui_kit::init);
-        cx.update(crate::terminal::init);
-        cx.update(super::init);
+        cx.update(crate::keymap::init);
         let cwd = tempfile::tempdir().unwrap();
         let program = Program {
             path: "/bin/sh".into(),

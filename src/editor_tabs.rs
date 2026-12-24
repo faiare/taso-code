@@ -27,9 +27,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     App, AppContext as _, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, KeyBinding, MouseButton, MouseDownEvent,
-    ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, TestSupportExt as _,
-    Window, actions, div, prelude::FluentBuilder as _,
+    InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, ParentElement as _, Render,
+    SharedString, Styled as _, Subscription, Task, TestSupportExt as _, Window, actions, div,
+    prelude::FluentBuilder as _,
 };
 
 use crate::diff_view::DiffView;
@@ -47,9 +47,9 @@ use crate::notifications::Notice;
 use crate::tabs::Tabs;
 use crate::{document, languages, markdown_preview, shutdown, unopenable, unsaved_dialog};
 pub use commands::{
-    CompleteStatement, DeleteLine, DuplicateLine, ExpandSelection, FindUsages, GoToLine, JoinLines,
-    MoveLineDown, MoveLineUp, ReformatCode, ShrinkSelection, StartNewLine, StartNewLineBefore,
-    ToggleBlockComment, ToggleCase, ToggleLineComment, parse_position,
+    AcceptCompletion, CompleteStatement, DeleteLine, DuplicateLine, ExpandSelection, FindUsages,
+    GoToLine, JoinLines, MoveLineDown, MoveLineUp, ReformatCode, ShrinkSelection, StartNewLine,
+    StartNewLineBefore, ToggleBlockComment, ToggleCase, ToggleLineComment, parse_position,
 };
 use content::{Content, OpenError};
 pub use go_to_line::prompt_for_line;
@@ -80,59 +80,13 @@ actions!(
     ]
 );
 
-const CONTEXT: &str = "EditorTabs";
+pub const CONTEXT: &str = "EditorTabs";
 
 /// ハイライトしない言語の名前。
 const PLAIN_TEXT: &str = "text";
 
 /// 編集が止まってから、自動で保存するまでの時間。
 pub(crate) const AUTO_SAVE_DELAY: Duration = Duration::from_secs(1);
-
-pub fn init(cx: &mut App) {
-    let (save, close, next, previous) = if cfg!(target_os = "macos") {
-        ("cmd-s", "cmd-w", "cmd-shift-]", "cmd-shift-[")
-    } else {
-        ("ctrl-s", "ctrl-w", "ctrl-pagedown", "ctrl-pageup")
-    };
-    // JetBrains 系 IDE と同じキー。
-    let (back, forward) = if cfg!(target_os = "macos") {
-        ("cmd-alt-left", "cmd-alt-right")
-    } else {
-        ("ctrl-alt-left", "ctrl-alt-right")
-    };
-    // JetBrains には決まったキーがないので、VS Code と同じキーにする。
-    let preview = if cfg!(target_os = "macos") {
-        "cmd-shift-v"
-    } else {
-        "ctrl-shift-v"
-    };
-    // エディタにフォーカスがある間は、ウィンドウではなくタブを閉じる。プロジェクトの
-    // ウィンドウのほかの場所でも同じにする（`windows::init` が `Workbench` に割り当てる）。
-    cx.bind_keys([
-        KeyBinding::new(save, Save, Some(CONTEXT)),
-        KeyBinding::new(close, CloseTab, Some(CONTEXT)),
-        // ターミナルのタブと同じキー。フォーカスのある側のタブに効く。
-        KeyBinding::new(next, NextTab, Some(CONTEXT)),
-        KeyBinding::new(previous, PreviousTab, Some(CONTEXT)),
-        KeyBinding::new(preview, TogglePreview, Some(CONTEXT)),
-        KeyBinding::new(back, GoBack, Some(CONTEXT)),
-        KeyBinding::new(forward, GoForward, Some(CONTEXT)),
-        // ファイルツリーの名前の変更と同じキー。
-        KeyBinding::new("shift-f6", RenameSymbol, Some(CONTEXT)),
-        KeyBinding::new("f2", RenameSymbol, Some(CONTEXT)),
-    ]);
-    if cfg!(target_os = "macos") {
-        // エディタの部品は、⌘[ と ⌘] を字下げに割り当てている。同じ深さの文脈に後から割り当てて、
-        // こちらを優先する（字下げは Tab と ⇧Tab で行う）。
-        for context in [CONTEXT, "EditorTabs > Input"] {
-            cx.bind_keys([
-                KeyBinding::new("cmd-[", GoBack, Some(context)),
-                KeyBinding::new("cmd-]", GoForward, Some(context)),
-            ]);
-        }
-    }
-    commands::bind_keys(cx);
-}
 
 /// 開いたファイルの出来事。言語サーバーなど、ファイルの中身を見るものに知らせる。
 pub enum EditorTabsEvent {
@@ -1707,7 +1661,7 @@ pub(crate) mod tests {
 
     pub(crate) async fn setup(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<EditorTabs>) {
         cx.update(gpui_kit::init);
-        cx.update(super::init);
+        cx.update(crate::keymap::init);
         // windows::init と同じ、コンテキストなしのウィンドウを閉じるキー。
         cx.update(|cx| {
             cx.bind_keys([KeyBinding::new(

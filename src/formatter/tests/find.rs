@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use tempfile::TempDir;
 
 use super::write;
-use crate::formatter::{Formatter, Input, PartOption};
+use crate::formatter::{Formatter, Input, PartOption, Tool};
 
 /// プロジェクト（`project`）と、rustfmt・gofmt・ruff・black のある `bin` を持つ一時ディレクトリ。
 struct Project {
@@ -36,11 +36,21 @@ impl Project {
     }
 
     fn find(&self, relative: &str, language: &str) -> Option<Formatter> {
+        self.find_chosen(relative, language, None)
+    }
+
+    fn find_chosen(
+        &self,
+        relative: &str,
+        language: &str,
+        chosen: Option<Tool>,
+    ) -> Option<Formatter> {
         Formatter::find(
             &self.path(relative),
             &self.root(),
             language,
             &[self.temp.path().join("bin")],
+            chosen,
         )
     }
 }
@@ -91,7 +101,7 @@ fn the_workspace_edition_is_used_when_the_nearest_manifest_has_none() {
 fn rust_without_rustfmt_on_the_search_path_has_no_formatter() {
     let project = Project::new(&["Cargo.toml"]);
     assert_eq!(
-        Formatter::find(&project.path("a.rs"), &project.root(), "rust", &[]),
+        Formatter::find(&project.path("a.rs"), &project.root(), "rust", &[], None),
         None
     );
 }
@@ -213,7 +223,7 @@ fn go_uses_gofmt_without_any_configuration() {
 fn go_without_gofmt_on_the_search_path_has_no_formatter() {
     let project = Project::new(&["go.mod"]);
     assert_eq!(
-        Formatter::find(&project.path("a.go"), &project.root(), "go", &[]),
+        Formatter::find(&project.path("a.go"), &project.root(), "go", &[], None),
         None
     );
 }
@@ -390,7 +400,7 @@ fn python_does_not_fall_back_to_the_formatter_that_is_not_chosen() {
     let project = Project::new(&[".venv/bin/black"]);
     write(&project.root(), "pyproject.toml", "[tool.ruff]");
     assert_eq!(
-        Formatter::find(&project.path("a.py"), &project.root(), "python", &[]),
+        Formatter::find(&project.path("a.py"), &project.root(), "python", &[], None),
         None
     );
 }
@@ -408,7 +418,7 @@ fn only_some_formatters_can_format_a_part() {
         write(root, &format!("{dir}/{program}"), "");
     }
     let part = |name: &str, language| {
-        Formatter::find(&root.join(name), root, language, &[])
+        Formatter::find(&root.join(name), root, language, &[], None)
             .unwrap()
             .part
     };
@@ -422,4 +432,77 @@ fn only_some_formatters_can_format_a_part() {
     write(root, "biome.json", "{}");
     write(root, "node_modules/.bin/biome", "");
     assert_eq!(part("a.ts", "typescript"), PartOption::None);
+}
+
+/// 設定の画面で選んだときに使うものの名前。
+fn chosen_name(project: &Project, file: &str, language: &str, tool: Tool) -> Option<&'static str> {
+    project
+        .find_chosen(file, language, Some(tool))
+        .map(|formatter| formatter.name)
+}
+
+#[test]
+fn the_chosen_formatter_wins_over_the_one_the_project_prefers() {
+    let project = Project::new(&[
+        "vendor/bin/pint",
+        "vendor/bin/php-cs-fixer",
+        ".php-cs-fixer.php",
+        "node_modules/.bin/biome",
+        "node_modules/.bin/prettier",
+        "biome.json",
+    ]);
+    write(
+        &project.root(),
+        "pyproject.toml",
+        "[tool.black]\n[tool.ruff.format]\n",
+    );
+    for (file, language, tool) in [
+        ("a.php", "php", Tool::Pint),
+        ("a.php", "php", Tool::PhpCsFixer),
+        ("a.ts", "typescript", Tool::Biome),
+        ("a.ts", "typescript", Tool::Prettier),
+        ("a.py", "python", Tool::Ruff),
+        ("a.py", "python", Tool::Black),
+    ] {
+        assert_eq!(
+            chosen_name(&project, file, language, tool),
+            Some(tool.name())
+        );
+    }
+}
+
+#[test]
+fn the_chosen_formatter_needs_no_configuration() {
+    let project = Project::new(&[
+        "packages/a/vendor/bin/php-cs-fixer",
+        "packages/a/node_modules/.bin/biome",
+    ]);
+    let fixer = project
+        .find_chosen("packages/a/x.php", "php", Some(Tool::PhpCsFixer))
+        .unwrap();
+    assert_eq!(fixer.args, ["fix", "--using-cache=no"]);
+    let biome = project
+        .find_chosen("packages/a/src/x.ts", "typescript", Some(Tool::Biome))
+        .unwrap();
+    assert_eq!(biome.dir, project.path("packages/a"));
+    for tool in [Tool::Ruff, Tool::Black] {
+        let formatter = project
+            .find_chosen("src/a.py", "python", Some(tool))
+            .unwrap();
+        assert_eq!(formatter.name, tool.name());
+        assert_eq!(formatter.dir, project.root());
+    }
+}
+
+#[test]
+fn another_formatter_is_not_used_when_the_chosen_one_is_missing() {
+    let project = Project::new(&["vendor/bin/pint", "node_modules/.bin/prettier"]);
+    assert_eq!(
+        chosen_name(&project, "a.php", "php", Tool::PhpCsFixer),
+        None
+    );
+    assert_eq!(
+        chosen_name(&project, "a.ts", "typescript", Tool::Biome),
+        None
+    );
 }

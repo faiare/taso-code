@@ -3,23 +3,27 @@
 use std::path::PathBuf;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex,
 };
 use gpui_kit::{
     AppContext as _, Context, Div, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, Styled as _, Subscription, Window, div, px,
+    ParentElement as _, SharedString, Styled as _, Subscription, Task, WeakEntity, Window, div, px,
 };
 
 use super::Workbench;
 use super::tool_window::ToolWindow;
+use crate::run_configurations::detection::{self, Candidate};
 use crate::run_configurations::{
     RunConfiguration, RunConfigurationId, RunConfigurationStore, RunConfigurations, dialog,
 };
 use crate::run_tabs::{RunTabs, RunTabsEvent};
 use crate::terminal::Program;
 use crate::windows::{EditRunConfigurations, RunConfigured, StopRunning};
+
+/// 構成を選ぶメニューに出す、見つけたコマンドの数の上限。残りは、構成のダイアログで選べる。
+const MAX_FOUND: usize = 10;
 
 impl Workbench {
     /// 実行のツールウィンドウと、その変化を受ける購読を作る。
@@ -83,6 +87,29 @@ impl Workbench {
         }
     }
 
+    /// プロジェクトの中から、構成にできるコマンドを探す。
+    fn detect_commands(&self, cx: &mut Context<Self>) -> Task<Vec<Candidate>> {
+        let excluded = self
+            .exclusions
+            .update(cx, |exclusions, cx| exclusions.settled(cx));
+        let root = self.root.clone();
+        cx.background_spawn(async move { detection::detect(&root, &excluded.await) })
+    }
+
+    /// 見つけたコマンドを構成に足して選び、実行する。
+    fn run_candidate(
+        &mut self,
+        candidate: &Candidate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut configurations = self.run_configurations(cx);
+        configurations.add(candidate);
+        RunConfigurationStore::record(self.root.clone(), configurations, cx);
+        cx.notify();
+        self.run_configured(&RunConfigured, window, cx);
+    }
+
     /// 構成を編集するダイアログを開く。
     fn edit_run_configurations(
         &mut self,
@@ -91,8 +118,10 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let this = cx.entity().downgrade();
+        let detected = self.detect_commands(cx);
         dialog::open(
             &self.run_configurations(cx),
+            detected,
             move |configurations, _, cx| {
                 this.update(cx, |this, cx| {
                     RunConfigurationStore::record(this.root.clone(), configurations, cx);
@@ -191,11 +220,7 @@ impl Workbench {
     ) -> impl IntoElement {
         let this = cx.entity().downgrade();
         let selected_id = selected.id;
-        let items: Vec<(RunConfigurationId, SharedString)> = self
-            .run_configurations(cx)
-            .iter()
-            .map(|item| (item.id, item.name.clone().into()))
-            .collect();
+        let configurations = self.run_configurations(cx);
         let name = SharedString::from(selected.name.clone());
         Button::new("run-configurations")
             .ghost()
@@ -204,29 +229,87 @@ impl Workbench {
             .child(div().max_w(px(200.)).truncate().child(name))
             .dropdown_caret(true)
             .tooltip("実行の構成")
-            .dropdown_menu(move |menu, _, _| {
-                let mut menu = menu.scrollable(true).max_h(px(560.));
-                for (id, name) in &items {
-                    let (id, this) = (*id, this.clone());
-                    menu = menu.item(
-                        PopupMenuItem::new(name.clone())
-                            .checked(id == selected_id)
-                            .on_click(move |_, _, cx| {
-                                this.update(cx, |this, cx| this.select_configuration(id, cx))
-                                    .ok();
-                            }),
-                    );
-                }
-                let this = this.clone();
-                menu.separator()
-                    .item(
-                        PopupMenuItem::new("構成を編集…").on_click(move |_, window, cx| {
-                            this.update(cx, |this, cx| {
-                                this.edit_run_configurations(&EditRunConfigurations, window, cx);
-                            })
-                            .ok();
-                        }),
-                    )
+            .dropdown_menu(move |menu, window, cx| {
+                // 開いてから探し、見つかったら下に足す（上の項目の位置は変わらない）。
+                let (this, configurations) = (this.clone(), configurations.clone());
+                let found = this.clone();
+                let shown = configurations.clone();
+                cx.spawn_in(window, async move |menu, cx| {
+                    let Ok(detected) = found.update(cx, |this, cx| this.detect_commands(cx)) else {
+                        return;
+                    };
+                    let mut candidates = detected.await;
+                    candidates.retain(|candidate| !shown.contains(candidate));
+                    if candidates.is_empty() {
+                        return;
+                    }
+                    menu.update_in(cx, |menu, window, cx| {
+                        menu.rebuild(window, cx, |menu, _, _| {
+                            let menu = configuration_items(menu, &found, &shown, selected_id);
+                            candidate_items(menu, &found, candidates)
+                        });
+                    })
+                    .ok();
+                })
+                .detach();
+                configuration_items(
+                    menu.scrollable(true).max_h(px(560.)),
+                    &this,
+                    &configurations,
+                    selected_id,
+                )
             })
     }
+}
+
+/// 構成を選ぶ項目と、編集する項目。
+fn configuration_items(
+    mut menu: PopupMenu,
+    workbench: &WeakEntity<Workbench>,
+    configurations: &RunConfigurations,
+    selected: RunConfigurationId,
+) -> PopupMenu {
+    for item in configurations.iter() {
+        let (id, this) = (item.id, workbench.clone());
+        menu = menu.item(
+            PopupMenuItem::new(item.name.clone())
+                .checked(id == selected)
+                .on_click(move |_, _, cx| {
+                    this.update(cx, |this, cx| this.select_configuration(id, cx))
+                        .ok();
+                }),
+        );
+    }
+    let this = workbench.clone();
+    menu.separator().item(
+        PopupMenuItem::new("構成を編集…").on_click(move |_, window, cx| {
+            this.update(cx, |this, cx| {
+                this.edit_run_configurations(&EditRunConfigurations, window, cx);
+            })
+            .ok();
+        }),
+    )
+}
+
+/// まだ構成にしていない、見つけたコマンドの項目。
+fn candidate_items(
+    menu: PopupMenu,
+    workbench: &WeakEntity<Workbench>,
+    candidates: Vec<Candidate>,
+) -> PopupMenu {
+    let has_more = candidates.len() > MAX_FOUND;
+    let mut menu = menu.separator().label("構成に追加して実行");
+    for candidate in candidates.into_iter().take(MAX_FOUND) {
+        let this = workbench.clone();
+        menu = menu.item(
+            PopupMenuItem::new(candidate.label()).on_click(move |_, window, cx| {
+                this.update(cx, |this, cx| this.run_candidate(&candidate, window, cx))
+                    .ok();
+            }),
+        );
+    }
+    if has_more {
+        menu = menu.label("ほかは「構成を編集…」の「追加」から選べます");
+    }
+    menu
 }

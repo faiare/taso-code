@@ -49,6 +49,28 @@ fn focus_output(cx: &mut TestAppContext, window: Win) {
     cx.run_until_parked();
 }
 
+/// ラベルが `label` の要素が出るのを待ってクリックする。
+#[track_caller]
+fn click_label(cx: &mut TestAppContext, window: Win, label: &str) {
+    window.wait_for_label(cx, label);
+    window.frame(cx, |window, cx| {
+        let item = window.find_by_label(label).bounds().center();
+        window.pointer_down(item, MouseButton::Left, cx);
+        window.pointer_up(item, MouseButton::Left, cx);
+    });
+    cx.run_until_parked();
+}
+
+/// 実行できるシェルスクリプト `name` を置く。動かすと `runs` に作業ディレクトリの名前を書く。
+fn add_script(project: &Dir, name: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+    project.write(
+        name,
+        "#!/bin/sh\nbasename \"$PWD\" >> \"$(dirname \"$0\")/runs\"\n",
+    );
+    fs::set_permissions(project.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 /// タイトルバーから、最初の構成を足す。
 #[track_caller]
 fn add_first(cx: &mut TestAppContext, window: Win, name: &str, command: &str) {
@@ -124,16 +146,101 @@ fn keys_still_work_after_a_dialog_opened_from_a_menu_closes(cx: &mut TestAppCont
     window.wait_editor(cx, "abc");
 
     window.click(cx, "run-configurations");
-    window.wait_for_label(cx, "構成を編集…");
-    window.frame(cx, |window, cx| {
-        let item = window.find_by_label("構成を編集…").bounds().center();
-        window.pointer_down(item, MouseButton::Left, cx);
-        window.pointer_up(item, MouseButton::Left, cx);
-    });
+    click_label(cx, window, "構成を編集…");
     window.click(cx, "cancel");
 
     // 閉じたメニューでなく、エディタにフォーカスが戻る。
     window.wait_editor(cx, "abc");
+}
+
+#[gpui_kit::test]
+fn a_found_command_is_added_from_the_dialog_without_running(cx: &mut TestAppContext) {
+    let project = Dir::with_files(&[("a.txt", "")]);
+    add_script(&project, "web/scripts/say hi.sh");
+    let data = Dir::empty();
+    let window = open(cx, &project, &data);
+
+    window.click(cx, "add-first-run-configuration");
+    window.click(cx, "add-run-configuration");
+    click_label(cx, window, "'./scripts/say hi.sh'");
+    // 書いていない構成が残っていれば、保存できない。
+    window.click(cx, "ok");
+    window.wait_dialog_closed(cx, "ok");
+    window.wait_label(cx, "run-configurations", "say hi.sh (web)");
+    assert!(!project.join("web/scripts/runs").exists());
+
+    window.click(cx, "run-selected");
+    window.wait_label(cx, "run-status", "終了コード 0");
+    assert_eq!(project.read("web/scripts/runs"), "web\n");
+}
+
+#[gpui_kit::test]
+fn the_command_is_completed_with_the_keys(cx: &mut TestAppContext) {
+    let project = Dir::with_files(&[("web/Makefile", "build:\nserve:\n")]);
+    let data = Dir::empty();
+    let window = open(cx, &project, &data);
+
+    window.click(cx, "add-first-run-configuration");
+    window.wait(cx, "add-run-configuration");
+    window.press(cx, "tab");
+    window.input(cx, "mak");
+    window.wait_for_label(cx, "make build (web)");
+    // Esc は、候補だけを閉じる。
+    window.press(cx, "escape");
+    assert!(!window.has_label(cx, "make build (web)"));
+    window.press(cx, "down");
+    window.press(cx, "down");
+    window.press(cx, "enter");
+    assert!(!window.has_label(cx, "make serve (web)"));
+    // 続けて引数を書き、Enter で保存する。
+    window.input(cx, " -j2");
+    window.press(cx, "enter");
+    window.wait_dialog_closed(cx, "ok");
+
+    window.wait_label(cx, "run-configurations", "serve (web)");
+    let saved = data.join("run-configurations");
+    wait_for(cx, "構成の保存", |_| saved.exists());
+    let saved = data.read("run-configurations");
+    assert!(saved.contains("make serve -j2"), "{saved}");
+}
+
+#[gpui_kit::test]
+fn clicking_a_completion_fills_the_fields(cx: &mut TestAppContext) {
+    let project = Dir::with_files(&[("Makefile", "build:\nserve:\n")]);
+    let data = Dir::empty();
+    let window = open(cx, &project, &data);
+
+    window.click(cx, "add-first-run-configuration");
+    window.wait(cx, "add-run-configuration");
+    window.press(cx, "tab");
+    window.input(cx, "serve");
+    click_label(cx, window, "make serve");
+    window.press(cx, "enter");
+    window.wait_dialog_closed(cx, "ok");
+    window.wait_label(cx, "run-configurations", "serve");
+}
+
+#[gpui_kit::test]
+fn a_found_command_runs_from_the_title_bar_menu(cx: &mut TestAppContext) {
+    let project = Dir::with_files(&[("a.txt", "")]);
+    add_script(&project, "scripts/hello");
+    let data = Dir::empty();
+    let window = open(cx, &project, &data);
+    add_first(cx, window, "build", "true");
+
+    window.click(cx, "run-configurations");
+    window.wait_for_label(cx, "./scripts/hello");
+    assert!(!project.join("scripts/runs").exists());
+    click_label(cx, window, "./scripts/hello");
+    window.wait_label(cx, "run-configurations", "hello");
+    window.wait_label(cx, "run-status", "終了コード 0");
+    assert!(project.join("scripts/runs").exists());
+
+    // 構成にしたものは、もう候補に出さない。
+    window.click(cx, "run-configurations");
+    window.wait_for_label(cx, "構成を編集…");
+    cx.run_until_parked();
+    assert!(!window.has_label(cx, "./scripts/hello"));
 }
 
 #[gpui_kit::test]

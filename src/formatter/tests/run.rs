@@ -121,7 +121,7 @@ fn gofmt_formats_go_and_reports_syntax_errors() {
     let search_path: Vec<PathBuf> = std::env::split_paths(&path_var).collect();
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("main.go");
-    let Some(formatter) = Formatter::find(&path, temp.path(), "go", &search_path) else {
+    let Some(formatter) = Formatter::find(&path, temp.path(), "go", &search_path, None) else {
         return;
     };
     let run = |text| formatter.run(&path, text, &search_path);
@@ -244,7 +244,7 @@ fn rustfmt_formats_only_the_part_or_says_it_cannot() {
     let temp = tempfile::tempdir().unwrap();
     write(temp.path(), "Cargo.toml", "edition = \"2024\"\n");
     let path = temp.path().join("main.rs");
-    let Some(formatter) = Formatter::find(&path, temp.path(), "rust", &search_path) else {
+    let Some(formatter) = Formatter::find(&path, temp.path(), "rust", &search_path, None) else {
         return;
     };
     let text = "fn a(){}\n\nfn b(){}\n";

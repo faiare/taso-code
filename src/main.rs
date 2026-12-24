@@ -26,6 +26,7 @@ mod git_state;
 mod grouped_rows;
 mod image_file;
 mod image_view;
+mod keymap;
 mod languages;
 mod lost_focus;
 mod lsp;

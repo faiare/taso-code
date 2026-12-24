@@ -8,12 +8,15 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Result, bail};
-use gpui_kit::{AppContext as _, AsyncWindowContext, Context, Entity, Task, WeakEntity, Window};
+use gpui_kit::{
+    App, AppContext as _, AsyncWindowContext, Context, Entity, Task, WeakEntity, Window,
+};
 
 use super::Workbench;
 use crate::editor_tabs::RenameSymbol;
 use crate::file_ops::{Done, FileOperation, display_name};
 use crate::file_tree::FileTree;
+use crate::keymap;
 use crate::lsp::{LanguageServers, Move, ProjectEdit, Symbol};
 use crate::name_dialog::{self, NamePrompt};
 use crate::notifications::Notice;
@@ -24,11 +27,13 @@ const PATIENCE: Duration = Duration::from_secs(2);
 /// 参照を書き換えられなかった理由を並べる数。
 const MAX_WARNINGS: usize = 5;
 
-pub(super) const UNDO_HINT: &str = if cfg!(target_os = "macos") {
-    "プロジェクトのツリーで ⌘Z を押すと、まとめて取り消せます。"
-} else {
-    "プロジェクトのツリーで Ctrl+Z を押すと、まとめて取り消せます。"
-};
+pub(super) fn undo_hint(cx: &App) -> String {
+    let how = keymap::label("treeUndo", cx).map_or_else(
+        || "右クリックのメニューから取り消す".to_owned(),
+        |key| format!("{key} を押す"),
+    );
+    format!("プロジェクトのツリーで{how}と、まとめて取り消せます。")
+}
 
 impl Workbench {
     pub(super) fn notify_user(&self, notice: Notice, window: &mut Window, cx: &mut Context<Self>) {
@@ -145,7 +150,8 @@ impl Workbench {
                     // 開いていないファイルも変わったことが分かるようにする。
                     this.notify_user(
                         Notice::success(format!(
-                            "{count} 個のファイルを書き換えました。{UNDO_HINT}"
+                            "{count} 個のファイルを書き換えました。{}",
+                            undo_hint(cx)
                         )),
                         window,
                         cx,
@@ -225,7 +231,8 @@ impl Workbench {
         if count > 0 {
             self.notify_user(
                 Notice::success(format!(
-                    "{count} 個のファイルの参照を書き換えました。{UNDO_HINT}"
+                    "{count} 個のファイルの参照を書き換えました。{}",
+                    undo_hint(cx)
                 )),
                 window,
                 cx,

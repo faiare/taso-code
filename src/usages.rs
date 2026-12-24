@@ -12,9 +12,9 @@ use gpui_kit::component::list::ListItem;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, ElementId, Entity, EventEmitter, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, Role, ScrollStrategy, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Task, TestSupportExt as _,
+    AnyElement, App, AppContext as _, Context, ElementId, Entity, EventEmitter,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, Role, ScrollStrategy,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Task, TestSupportExt as _,
     UniformListScrollHandle, Window, div, px, uniform_list,
 };
 use lsp_types::Position;
@@ -22,6 +22,7 @@ use lsp_types::Position;
 use crate::document;
 use crate::editor_tabs::EditorTabs;
 use crate::grouped_rows::{self, ROW_HEIGHT, file_row};
+use crate::keymap;
 use crate::lsp::{Encoding, LanguageServers, Reference, to_editor_position};
 
 /// 行の文を出す長さの上限（文字）。1 行に詰めたファイルでも、一覧を軽く保つ。
@@ -30,11 +31,13 @@ const MAX_EXCERPT: usize = 200;
 /// 使用箇所がこれより右にある行は、その手前から出す（文字）。
 const MAX_LEAD: usize = 100;
 
-const HINT: &str = if cfg!(target_os = "macos") {
-    "エディタで名前にカーソルを置いて ⌥F7 を押すと、使っている所を一覧にします"
-} else {
-    "エディタで名前にカーソルを置いて Alt+F7 を押すと、使っている所を一覧にします"
-};
+fn hint(cx: &App) -> SharedString {
+    let how = keymap::label("findUsages", cx).map_or_else(
+        || "「使用箇所を検索」を選ぶ".to_owned(),
+        |key| format!("{key} を押す"),
+    );
+    format!("エディタで名前にカーソルを置いて{how}と、使っている所を一覧にします").into()
+}
 
 /// 選んだ使用箇所へ移動する。
 pub struct OpenUsage {
@@ -69,6 +72,8 @@ struct Answered {
 }
 
 enum State {
+    /// 使い方。
+    Hint,
     /// 一覧の代わりに文を出す。
     Message(SharedString),
     Found {
@@ -91,7 +96,7 @@ impl Usages {
         Self {
             root,
             tabs,
-            state: State::Message(HINT.into()),
+            state: State::Hint,
             search: None,
             scroll_handle: UniformListScrollHandle::default(),
         }
@@ -143,7 +148,8 @@ impl Usages {
     /// 一覧を捨て、尋ねている最中なら取りやめる。
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.search = None;
-        self.show_message(HINT, cx);
+        self.state = State::Hint;
+        cx.notify();
     }
 
     fn show_message(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
@@ -359,6 +365,7 @@ fn excerpt(text: &Rope, position: Position) -> String {
 impl Render for Usages {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (summary, count) = match &self.state {
+            State::Hint => return message(hint(cx), cx),
             State::Message(text) => return message(text.clone(), cx),
             State::Found { summary, rows } => (summary.clone(), rows.len()),
         };

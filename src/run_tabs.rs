@@ -21,14 +21,10 @@ use crate::notifications::Notice;
 use crate::run_configurations::{RunConfiguration, RunConfigurationId, RunConfigurationStore};
 use crate::tabs::Tabs;
 use crate::terminal::{Exit, Program, TerminalEvent, TerminalView};
-use crate::terminal_tabs::{self, CloseTab, NextTab, PreviousTab};
+use crate::terminal_tabs::{CloseTab, NextTab, PreviousTab};
 use crate::windows::{RunConfigured, StopRunning};
 
-const CONTEXT: &str = "RunTabs";
-
-pub fn init(cx: &mut App) {
-    terminal_tabs::bind_tab_keys(CONTEXT, cx);
-}
+pub const CONTEXT: &str = "RunTabs";
 
 pub enum RunTabsEvent {
     /// 最後のタブが閉じた。
@@ -517,8 +513,7 @@ mod tests {
         // シェルの出力は PTY を読むスレッドから届く。
         cx.executor().allow_parking();
         cx.update(gpui_kit::init);
-        cx.update(crate::terminal::init);
-        cx.update(super::init);
+        cx.update(crate::keymap::init);
         cx.update(|cx| RunConfigurationStore::init_with_file(None, cx));
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
