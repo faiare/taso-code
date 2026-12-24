@@ -424,7 +424,7 @@ impl Settings {
                     tr_format!(
                         "設定のファイル {file} を読めないため、使っていません（{reason}）。\
                          設定を変えると、いまのファイルを別の名前で残してから書き直します。",
-                        "The settings file {file} could not be read and is not used ({reason}). \
+                        "The settings file {file} couldn't be read and is not used ({reason}). \
                          When you change a setting, the current file is kept under another name \
                          and a new one is written.",
                         "설정 파일 {file}을(를) 읽을 수 없어 사용하지 않습니다({reason}). \
@@ -469,7 +469,7 @@ impl Settings {
                             "読めない設定のファイル {file} を別の名前で残せないため（{error}）、\
                              変更を保存していません。アプリを終えると元に戻ります。",
                             "Your changes are not saved, because the unreadable settings file \
-                             {file} could not be kept under another name ({error}). They will be \
+                             {file} couldn't be kept under another name ({error}). They will be \
                              lost when you quit.",
                             "읽을 수 없는 설정 파일 {file}을(를) 다른 이름으로 보관할 수 없어({error}) \
                              변경 사항을 저장하지 않았습니다. 앱을 종료하면 원래대로 돌아갑니다."

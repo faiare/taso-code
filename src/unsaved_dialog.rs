@@ -8,6 +8,8 @@ use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::{App, ParentElement as _, SharedString, Styled as _, Window, div, px};
 
+use crate::localization::tr;
+
 type Choice = Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// 「保存」「保存しない」「キャンセル」を選ばせる。キャンセルなら何もしない。
@@ -37,17 +39,27 @@ pub fn confirm(
             )
             .footer(
                 DialogFooter::new()
-                    .child(DialogClose::new().child(Button::new("cancel").label("キャンセル")))
+                    .child(DialogClose::new().child(Button::new("cancel").label(tr!(
+                        "キャンセル",
+                        "Cancel",
+                        "취소"
+                    ))))
                     .child(
                         Button::new("discard")
                             .danger()
-                            .label("保存しない")
+                            .label(tr!("保存しない", "Don't save", "저장 안 함"))
                             .on_click(move |_, window, cx| {
                                 window.close_dialog(cx);
                                 on_discard(window, cx);
                             }),
                     )
-                    .child(DialogAction::new().child(Button::new("save").primary().label("保存"))),
+                    .child(
+                        DialogAction::new().child(
+                            Button::new("save")
+                                .primary()
+                                .label(tr!("保存", "Save", "저장")),
+                        ),
+                    ),
             )
             .on_ok(move |_, window, cx| {
                 on_save(window, cx);

@@ -8,10 +8,17 @@ use super::replacement::{Change, Replacer};
 use crate::document;
 use crate::file_ops::FileOperation;
 use crate::git::{GrepFile, GrepLine, GrepResult};
+use crate::localization::{plural, tr, tr_format};
 use crate::rewrite::Rewrite;
 
-const CHANGED: &str = "検索した後に中身が変わっています";
-const UNSAVED: &str = "保存できていない変更があります";
+fn changed() -> String {
+    tr!(
+        "検索した後に中身が変わっています",
+        "The contents have changed since the search",
+        "검색한 뒤에 내용이 변경되었습니다"
+    )
+    .to_owned()
+}
 
 /// 置き換える所。値は `GrepResult` の中の番号。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,7 +124,12 @@ impl Replacement {
             let places = count(|change| matches!(change, Change::Replace { .. }));
             if places > 0 {
                 let rewrite = if unsaved.contains(path) {
-                    Err(UNSAVED.to_owned())
+                    Err(tr!(
+                        "保存できていない変更があります",
+                        "There are changes that couldn't be saved",
+                        "저장하지 못한 변경 사항이 있습니다"
+                    )
+                    .to_owned())
                 } else {
                     rewrite(path, lines, changes.iter())
                 };
@@ -137,8 +149,13 @@ impl Replacement {
             });
             if let Some(reason) = refused.next() {
                 let count = 1 + refused.count();
-                plan.left
-                    .push((path.clone(), format!("{count} か所は、{reason}")));
+                let matches = plural(count, "match", "matches");
+                let text = tr_format!(
+                    "{count} か所は、{reason}",
+                    "{count} {matches} skipped ({reason})",
+                    "{count}곳을 건너뛰었습니다({reason})"
+                );
+                plan.left.push((path.clone(), text));
             }
         }
         plan
@@ -163,13 +180,13 @@ fn rewrite<'a>(
         let (start, found) = in_file
             .find(|(number, _)| *number == line.line)
             .map(|(_, found)| found)
-            .ok_or(CHANGED)?;
+            .ok_or_else(changed)?;
         // 切った行は比べられない。そこは置き換えない。
         let Some(source) = &line.source else {
             continue;
         };
         if found != source.text {
-            return Err(CHANGED.to_owned());
+            return Err(changed());
         }
         replacements.extend(changes.iter().filter_map(|change| match change {
             Change::Replace { range, new } => {

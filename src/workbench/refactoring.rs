@@ -130,7 +130,7 @@ impl Workbench {
         let old_name = symbol.name.clone();
         let label = tr_format!(
             "「{old_name}」から「{new_name}」への名前の変更",
-            "Rename “{old_name}” to “{new_name}”",
+            "rename of “{old_name}” to “{new_name}”",
             "‘{old_name}’에서 ‘{new_name}’(으)로 이름 바꾸기"
         );
         let saved = self

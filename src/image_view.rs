@@ -10,13 +10,14 @@ use gpui_kit::{
     StyledImage as _, Task, TestSupportExt as _, Window, div, img,
 };
 
-use crate::image_file::{self, LoadedImage, Stamp};
+use crate::image_file::{self, ImageError, LoadedImage, Stamp};
+use crate::localization::tr_format;
 
 pub struct ImageView {
     image: Arc<RenderImage>,
     stamp: Stamp,
     /// ディスクの今のファイルを表示できない理由。その間は、最後に読んだ画像を出しておく。
-    problem: Option<SharedString>,
+    problem: Option<ImageError>,
     /// 読み直しの途中。次の読み直しで置き換える。
     reloading: Option<Task<()>>,
 }
@@ -51,8 +52,7 @@ impl ImageView {
                         this.problem = None;
                     }
                     Err(error) => {
-                        this.problem =
-                            Some(format!("{error}（最後に読んだ画像を表示しています）").into());
+                        this.problem = Some(error);
                     }
                 }
                 cx.notify();
@@ -69,13 +69,24 @@ impl ImageView {
     /// 画素の大きさとファイルの大きさ。
     fn info(&self) -> SharedString {
         let size = self.image.size(0);
-        format!(
-            "{} × {} ピクセル、{}",
-            i32::from(size.width),
-            i32::from(size.height),
-            file_size(self.stamp.bytes)
+        let (width, height) = (i32::from(size.width), i32::from(size.height));
+        let bytes = file_size(self.stamp.bytes);
+        tr_format!(
+            "{width} × {height} ピクセル、{bytes}",
+            "{width} × {height} pixels, {bytes}",
+            "{width} × {height}픽셀, {bytes}"
         )
         .into()
+    }
+
+    fn problem(&self) -> Option<SharedString> {
+        let error = self.problem.as_ref()?;
+        let text = tr_format!(
+            "{error}（最後に読んだ画像を表示しています）",
+            "{error} (showing the last version that was read)",
+            "{error}(마지막으로 읽은 이미지를 표시하고 있습니다)"
+        );
+        Some(text.into())
     }
 }
 
@@ -84,7 +95,10 @@ pub fn file_size(bytes: u64) -> String {
     const KB: u64 = 1024;
     const MB: u64 = 1024 * KB;
     let (unit, name) = match bytes {
-        0..KB => return format!("{bytes} バイト"),
+        0..KB => {
+            let unit = if bytes == 1 { "byte" } else { "bytes" };
+            return tr_format!("{bytes} バイト", "{bytes} {unit}", "{bytes}바이트");
+        }
         KB..MB => (KB, "KB"),
         _ => (MB, "MB"),
     };
@@ -128,7 +142,7 @@ impl Render for ImageView {
                             .aria_label(info.clone())
                             .child(info),
                     )
-                    .children(self.problem.clone().map(|problem| {
+                    .children(self.problem().map(|problem| {
                         div()
                             .id("image-problem")
                             .role(Role::Label)

@@ -9,15 +9,23 @@ use super::actions::{
     Rename, RevealInFileManager, Undo, can_paste,
 };
 use super::{FileTree, FileTreeEvent, ToggleSelected};
+use crate::file_ops::OperationLabel;
 use crate::git::{ChangedFile, HistoryTarget, PathStatus, Stage};
 use crate::git_menus;
 use crate::git_state::GitState;
+use crate::localization::{tr, tr_format};
 
-pub const REVEAL_LABEL: &str = if cfg!(target_os = "macos") {
-    "Finder で表示"
-} else {
-    "ファイルマネージャーで表示"
-};
+pub fn reveal_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        tr!("Finder で表示", "Reveal in Finder", "Finder에서 보기")
+    } else {
+        tr!(
+            "ファイルマネージャーで表示",
+            "Show in file manager",
+            "파일 관리자에서 보기"
+        )
+    }
+}
 
 fn item(label: &'static str, action: impl Action) -> PopupMenuItem {
     PopupMenuItem::new(label).action(Box::new(action))
@@ -36,47 +44,95 @@ pub fn build(
     let is_dir = row.dir_state().is_some();
     let is_root = row.path() == Some(&this.root);
     let many = this.rows.has_multiple_selected();
-    let undo = this.undo.next_undo().map(|step| step.label().to_owned());
+    let undo = this.undo.next_undo().map(|step| step.label().clone());
     let mut menu = menu.action_context(this.focus_handle.clone());
     if many {
         return many_menu(menu, undo, tree, window, cx);
     }
     if !is_dir {
-        menu = menu.item(item("開く", ToggleSelected));
+        menu = menu.item(item(tr!("開く", "Open", "열기"), ToggleSelected));
     }
     menu = menu
-        .item(item("新しいファイル…", NewFile))
-        .item(item("新しいディレクトリ…", NewDirectory))
+        .item(item(
+            tr!("新しいファイル…", "New file…", "새 파일…"),
+            NewFile,
+        ))
+        .item(item(
+            tr!("新しいディレクトリ…", "New directory…", "새 디렉터리…"),
+            NewDirectory,
+        ))
         .separator();
     if !is_root {
-        menu = menu.item(item("切り取り", Cut)).item(item("コピー", Copy));
+        menu = menu
+            .item(item(tr!("切り取り", "Cut", "잘라내기"), Cut))
+            .item(item(tr!("コピー", "Copy", "복사"), Copy));
     }
-    menu = menu.item(item("貼り付け", Paste).disabled(!can_paste(cx)));
+    menu = menu.item(item(tr!("貼り付け", "Paste", "붙여넣기"), Paste).disabled(!can_paste(cx)));
     if !is_root {
         menu = menu
-            .item(item("複製", Duplicate))
-            .item(item("名前を変更…", Rename))
-            .item(item("ゴミ箱に移す…", MoveToTrash).danger());
+            .item(item(tr!("複製", "Duplicate", "복제"), Duplicate))
+            .item(item(tr!("名前を変更…", "Rename…", "이름 바꾸기…"), Rename))
+            .item(
+                item(
+                    tr!("ゴミ箱に移す…", "Move to Trash…", "휴지통으로 이동…"),
+                    MoveToTrash,
+                )
+                .danger(),
+            );
     }
     menu = undo_item(menu, undo);
-    menu = menu.separator().item(item("パスをコピー", CopyPath));
+    menu = menu.separator().item(item(
+        tr!("パスをコピー", "Copy path", "경로 복사"),
+        CopyPath,
+    ));
     if !is_root {
-        menu = menu.item(item("相対パスをコピー", CopyRelativePath));
+        menu = menu.item(item(
+            tr!("相対パスをコピー", "Copy relative path", "상대 경로 복사"),
+            CopyRelativePath,
+        ));
     }
     menu = git_submenu(menu, tree, window, cx);
     menu = menu
         .separator()
-        .item(item(REVEAL_LABEL, RevealInFileManager));
+        .item(item(reveal_label(), RevealInFileManager));
     if !is_dir {
-        menu = menu.item(item("既定のアプリで開く", OpenWithSystem));
+        menu = menu.item(item(
+            tr!(
+                "既定のアプリで開く",
+                "Open with default app",
+                "기본 앱으로 열기"
+            ),
+            OpenWithSystem,
+        ));
     }
-    menu = menu.item(item("ターミナルで開く", OpenInTerminal));
+    menu = menu.item(item(
+        tr!("ターミナルで開く", "Open in terminal", "터미널에서 열기"),
+        OpenInTerminal,
+    ));
     if is_dir {
-        menu = menu.item(item("この中を検索", FindInDirectory));
-        menu = exclusion_items(menu, tree, cx).submenu("ツリー", window, cx, |menu, _, _| {
-            menu.item(item("すべて折りたたむ", CollapseAll))
-                .item(item("ディスクから読み直す", Reload))
-        });
+        menu = menu.item(item(
+            tr!("この中を検索", "Find in directory", "디렉터리에서 찾기"),
+            FindInDirectory,
+        ));
+        menu = exclusion_items(menu, tree, cx).submenu(
+            tr!("ツリー", "Tree", "트리"),
+            window,
+            cx,
+            |menu, _, _| {
+                menu.item(item(
+                    tr!("すべて折りたたむ", "Collapse all", "모두 접기"),
+                    CollapseAll,
+                ))
+                .item(item(
+                    tr!(
+                        "ディスクから読み直す",
+                        "Reload from disk",
+                        "디스크에서 다시 불러오기"
+                    ),
+                    Reload,
+                ))
+            },
+        );
     }
     menu
 }
@@ -86,10 +142,13 @@ fn exclusion_items(menu: PopupMenu, tree: &Entity<FileTree>, cx: &App) -> PopupM
     let (exclude, include) = tree.read(cx).exclusion_targets(cx);
     let mut menu = menu;
     if !exclude.is_empty() {
-        menu = menu.item(item("除外する", Exclude));
+        menu = menu.item(item(tr!("除外する", "Exclude", "제외"), Exclude));
     }
     if !include.is_empty() {
-        menu = menu.item(item("除外を解除", Include));
+        menu = menu.item(item(
+            tr!("除外を解除", "Cancel exclusion", "제외 취소"),
+            Include,
+        ));
     }
     menu
 }
@@ -97,7 +156,7 @@ fn exclusion_items(menu: PopupMenu, tree: &Entity<FileTree>, cx: &App) -> PopupM
 /// 複数を選んでいるときのメニュー。1 つを対象にする操作は出さない。
 fn many_menu(
     menu: PopupMenu,
-    undo: Option<String>,
+    undo: Option<OperationLabel>,
     tree: &Entity<FileTree>,
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
@@ -109,25 +168,40 @@ fn many_menu(
         .any(|row| row.dir_state().is_none());
     let mut menu = menu;
     if has_file {
-        menu = menu.item(item("開く", ToggleSelected)).separator();
+        menu = menu
+            .item(item(tr!("開く", "Open", "열기"), ToggleSelected))
+            .separator();
     }
     menu = menu
-        .item(item("切り取り", Cut))
-        .item(item("コピー", Copy))
-        .item(item("複製", Duplicate))
-        .item(item("ゴミ箱に移す…", MoveToTrash).danger());
+        .item(item(tr!("切り取り", "Cut", "잘라내기"), Cut))
+        .item(item(tr!("コピー", "Copy", "복사"), Copy))
+        .item(item(tr!("複製", "Duplicate", "복제"), Duplicate))
+        .item(
+            item(
+                tr!("ゴミ箱に移す…", "Move to Trash…", "휴지통으로 이동…"),
+                MoveToTrash,
+            )
+            .danger(),
+        );
     menu = undo_item(menu, undo)
         .separator()
-        .item(item("パスをコピー", CopyPath))
-        .item(item("相対パスをコピー", CopyRelativePath));
+        .item(item(
+            tr!("パスをコピー", "Copy path", "경로 복사"),
+            CopyPath,
+        ))
+        .item(item(
+            tr!("相対パスをコピー", "Copy relative path", "상대 경로 복사"),
+            CopyRelativePath,
+        ));
     menu = exclusion_items(menu, tree, cx);
     git_submenu(menu, tree, window, cx)
 }
 
-fn undo_item(menu: PopupMenu, undo: Option<String>) -> PopupMenu {
+fn undo_item(menu: PopupMenu, undo: Option<OperationLabel>) -> PopupMenu {
     match undo {
         Some(label) => {
-            menu.item(PopupMenuItem::new(format!("{label}を取り消す")).action(Box::new(Undo)))
+            let text = tr_format!("{label}を取り消す", "Undo {label}", "{label} 실행 취소");
+            menu.item(PopupMenuItem::new(text).action(Box::new(Undo)))
         }
         None => menu,
     }
@@ -175,10 +249,14 @@ fn git_submenu(
         let mut menu = menu;
         if let Some(target) = history.clone() {
             let tree = tree.clone();
-            menu = menu.item(PopupMenuItem::new("履歴を表示").on_click(move |_, _, cx| {
-                let event = FileTreeEvent::ShowHistory(target.clone());
-                tree.update(cx, |_, cx| cx.emit(event)).ok();
-            }));
+            menu = menu.item(
+                PopupMenuItem::new(tr!("履歴を表示", "Show history", "기록 보기")).on_click(
+                    move |_, _, cx| {
+                        let event = FileTreeEvent::ShowHistory(target.clone());
+                        tree.update(cx, |_, cx| cx.emit(event)).ok();
+                    },
+                ),
+            );
         }
         git_menus::file_items(
             menu,

@@ -29,7 +29,6 @@ fn text_is_shown_in_the_current_language() {
 
 /// `src` の画面の文が、すべて訳してあるか。
 #[test]
-#[ignore = "訳し終わるまで"]
 fn every_text_on_the_screen_is_translated() {
     let mut found = Vec::new();
     for file in sources(Path::new(env!("CARGO_MANIFEST_DIR")).join("src")) {

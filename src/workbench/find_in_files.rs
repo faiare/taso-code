@@ -9,8 +9,9 @@ use lsp_types::Position;
 use super::Workbench;
 use super::refactoring::undo_hint;
 use super::tool_window::ToolWindow;
-use crate::file_ops::{Done, FileOperation};
+use crate::file_ops::{Done, FileOperation, OperationLabel};
 use crate::file_tree::FileTree;
+use crate::localization::{plural, tr, tr_format};
 use crate::lsp::Encoding;
 use crate::notifications::Notice;
 use crate::text_search::{OpenMatch, Replacement, Target, TextSearch};
@@ -144,7 +145,15 @@ impl Workbench {
             .update(cx, |editor, cx| editor.flush(window, cx));
         let tree = self.file_tree.clone();
         tree.update(cx, |tree, _| tree.begin_step());
-        let waiting = Self::tell_when_slow("ファイルを置き換えています…", window, cx);
+        let waiting = Self::tell_when_slow(
+            tr!(
+                "ファイルを置き換えています…",
+                "Replacing in files…",
+                "파일에서 바꾸는 중…"
+            ),
+            window,
+            cx,
+        );
         cx.spawn_in(window, async move |this, cx| {
             saved.await;
             // 待つ間に信頼を取り消していたら、行わない。
@@ -188,7 +197,7 @@ impl Workbench {
             }
             drop(waiting);
             tree.update(cx, |tree, _| {
-                tree.end_step(format!("{} か所の置換", report.places), &done);
+                tree.end_step(OperationLabel::Replacement(report.places), &done);
             });
             this.update_in(cx, |this, window, cx| {
                 if let Some(notice) = report.notice(&this.root, target, cx) {
@@ -215,11 +224,14 @@ struct Report {
 impl Report {
     /// 利用者に知らせること。1 行の置換は、済んだことが一覧で分かるので、残ったときだけ知らせる。
     fn notice(&self, root: &Path, target: Target, cx: &App) -> Option<Notice> {
-        let done = format!(
-            "{} か所（{} ファイル）を置き換えました。{}",
-            self.places,
-            self.files,
-            undo_hint(cx)
+        let Self { places, files, .. } = self;
+        let matches = plural(*places, "match", "matches");
+        let files_noun = plural(*files, "file", "files");
+        let hint = undo_hint(cx);
+        let done = tr_format!(
+            "{places} か所（{files} ファイル）を置き換えました。{hint}",
+            "Replaced {places} {matches} in {files} {files_noun}. {hint}",
+            "파일 {files}개에서 {places}곳을 바꿨습니다. {hint}"
         );
         if self.left.is_empty() {
             let is_line = matches!(target, Target::Line { .. });
@@ -234,8 +246,18 @@ impl Report {
             format!("{}: {reason}", path.display())
         }));
         if self.left.len() > MAX_LEFT {
-            lines.push(format!("ほか {} ファイル", self.left.len() - MAX_LEFT));
+            let rest = self.left.len() - MAX_LEFT;
+            let files = plural(rest, "file", "files");
+            lines.push(tr_format!(
+                "ほか {rest} ファイル",
+                "and {rest} more {files}",
+                "외 파일 {rest}개"
+            ));
         }
-        Some(Notice::warning(lines.join("\n")).title("置き換えていない所があります"))
+        Some(Notice::warning(lines.join("\n")).title(tr!(
+            "置き換えていない所があります",
+            "Some matches were not replaced",
+            "바꾸지 않은 곳이 있습니다"
+        )))
     }
 }

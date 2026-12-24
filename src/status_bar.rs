@@ -16,6 +16,7 @@ use gpui_kit::{
 };
 
 use crate::editor_tabs::EditorTabs;
+use crate::localization::{plural, tr, tr_format};
 use crate::lsp::{Download, DownloadProgress, LanguageServers};
 use crate::resource_usage::{self, CpuMeter};
 
@@ -126,8 +127,12 @@ impl Render for StatusBar {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut bar = Bar::new().flex_none().w_full().py_0p5().left(
             item("resource-usage", self.usage.label()).tooltip(|window, cx| {
-                Tooltip::new("このアプリの使用量（CPU は 1 コアを使い切ると 100%）")
-                    .build(window, cx)
+                Tooltip::new(tr!(
+                    "このアプリの使用量（CPU は 1 コアを使い切ると 100%）",
+                    "Resources used by this app (100% CPU is one full core)",
+                    "이 앱의 사용량(CPU는 코어 하나를 모두 쓰면 100%)"
+                ))
+                .build(window, cx)
             }),
         );
         if let Some(language) = &self.language_servers {
@@ -137,9 +142,15 @@ impl Render for StatusBar {
             }
             let preparing = servers.preparing();
             if !preparing.is_empty() {
+                let names = preparing.join(tr!("、", ", ", ", "));
+                let servers = plural(preparing.len(), "server", "servers");
                 bar = bar.left(item(
                     "preparing-servers",
-                    format!("言語サーバーを準備中（{}）", preparing.join("、")),
+                    tr_format!(
+                        "言語サーバーを準備中（{names}）",
+                        "Preparing language {servers} ({names})",
+                        "언어 서버 준비 중({names})"
+                    ),
                 ));
             }
         }
@@ -150,9 +161,14 @@ impl Render for StatusBar {
                 bar = bar.right(item("selection-size", selection.label()));
             }
             let position = editor.cursor_position();
+            let (line, column) = (position.line + 1, position.character + 1);
             bar = bar.right(item(
                 "cursor-position",
-                format!("{} 行、{} 列", position.line + 1, position.character + 1),
+                tr_format!(
+                    "{line} 行、{column} 列",
+                    "Ln {line}, Col {column}",
+                    "줄 {line}, 열 {column}"
+                ),
             ));
         }
         bar
@@ -178,11 +194,23 @@ fn item(
 fn download_label(download: &Download) -> String {
     let name = download.name;
     match download.progress {
-        DownloadProgress::Downloading(None) => format!("{name} をダウンロード中"),
+        DownloadProgress::Downloading(None) => tr_format!(
+            "{name} をダウンロード中",
+            "Downloading {name}",
+            "{name} 다운로드 중"
+        ),
         DownloadProgress::Downloading(Some(percent)) => {
-            format!("{name} をダウンロード中 {percent}%")
+            tr_format!(
+                "{name} をダウンロード中 {percent}%",
+                "Downloading {name} {percent}%",
+                "{name} 다운로드 중 {percent}%"
+            )
         }
-        DownloadProgress::Installing => format!("{name} をインストール中"),
+        DownloadProgress::Installing => tr_format!(
+            "{name} をインストール中",
+            "Installing {name}",
+            "{name} 설치 중"
+        ),
     }
 }
 
@@ -201,7 +229,11 @@ impl Usage {
         let memory = self
             .memory_mb
             .map_or_else(|| "–".to_owned(), |mb| format!("{mb} MB"));
-        format!("CPU {cpu}　メモリ {memory}")
+        tr_format!(
+            "CPU {cpu}　メモリ {memory}",
+            "CPU {cpu}  Memory {memory}",
+            "CPU {cpu}  메모리 {memory}"
+        )
     }
 }
 
@@ -254,7 +286,14 @@ impl SelectionSize {
     }
 
     fn label(self) -> String {
-        format!("{} 文字、{} 行を選択", self.chars, self.lines)
+        let Self { chars, lines } = self;
+        let characters = plural(chars, "char", "chars");
+        let rows = plural(lines, "line", "lines");
+        tr_format!(
+            "{chars} 文字、{lines} 行を選択",
+            "{chars} {characters}, {lines} {rows} selected",
+            "{chars}자, {lines}줄 선택"
+        )
     }
 }
 

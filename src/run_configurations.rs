@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::localization::tr_format;
 use crate::project_states::{ProjectState, ProjectStateStore};
 use detection::Candidate;
 
@@ -144,16 +145,26 @@ fn parse_environment(text: &str) -> Result<Vec<(String, String)>, String> {
         // 値は秘密かもしれないので、理由には行の番号だけを出す。
         let row = ix + 1;
         let Some((name, value)) = line.split_once('=') else {
-            return Err(format!(
-                "環境変数の {row} 行目を「名前=値」の形で書いてください"
+            return Err(tr_format!(
+                "環境変数の {row} 行目を「名前=値」の形で書いてください",
+                "Environment variables, line {row}: use the form NAME=value",
+                "환경 변수 {row}번째 줄을 ‘이름=값’ 형식으로 입력하세요"
             ));
         };
         let name = name.trim();
         if name.is_empty() || name.contains(char::is_whitespace) || line.contains('\0') {
-            return Err(format!("環境変数の {row} 行目の名前が正しくありません"));
+            return Err(tr_format!(
+                "環境変数の {row} 行目の名前が正しくありません",
+                "Environment variables, line {row}: the name is not valid",
+                "환경 변수 {row}번째 줄의 이름이 올바르지 않습니다"
+            ));
         }
         if environment.iter().any(|(other, _)| other == name) {
-            return Err(format!("環境変数の {row} 行目の名前は、前の行にもあります"));
+            return Err(tr_format!(
+                "環境変数の {row} 行目の名前は、前の行にもあります",
+                "Environment variables, line {row}: the name is already used on an earlier line",
+                "환경 변수 {row}번째 줄의 이름이 앞줄에도 있습니다"
+            ));
         }
         environment.push((name.to_owned(), value.to_owned()));
     }
@@ -172,7 +183,7 @@ fn format_environment(environment: &[(String, String)]) -> String {
 pub mod tests {
     use std::path::Path;
 
-    use super::detection::Candidate;
+    use super::detection::{Candidate, Source};
     use super::{RunConfiguration, RunConfigurations, format_environment, parse_environment};
     use crate::project_states::ProjectState as _;
 
@@ -221,7 +232,7 @@ pub mod tests {
             name: "dev".into(),
             command: "npm run dev".into(),
             directory: "web".into(),
-            source: "web/package.json".into(),
+            source: Source::Path("web/package.json".into()),
         };
         let mut saved = configurations(&[("dev", "npm run dev"), ("b", "b")]);
         assert!(!saved.contains(&candidate));
