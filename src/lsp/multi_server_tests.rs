@@ -848,6 +848,38 @@ async fn missing_servers_are_offered_for_download_together_and_both_start_after_
     assert_eq!(session.laravel_enabled(), 1);
 }
 
+/// 本物と同じ流れでインストールさせるため、`npm` と Node を偽物にして、npm で入れるサーバーを使う。
+#[gpui_kit::test]
+async fn a_server_of_another_version_is_replaced_without_asking(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let fixture = Fixture::empty();
+    let log = fixture.root.with_file_name("css.log");
+    script(&fixture.bin.join("node"), &log, &json!({}));
+    let npm = fixture.bin.join("npm");
+    let bin = "node_modules/vscode-langservers-extracted/bin";
+    fs::write(
+        &npm,
+        format!("#!/bin/sh\n/bin/mkdir -p {bin}\necho > {bin}/vscode-html-language-server\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&npm, fs::Permissions::from_mode(0o755)).unwrap();
+    let old = fixture
+        .servers_dir
+        .join("vscode-langservers-extracted/0.0.1");
+    fs::create_dir_all(&old).unwrap();
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+
+    session.open(cx, window, &fixture.root.join("a.css"), "a {}\n");
+    wait_until(cx, |_| opened(&log) == ["a.css"]);
+
+    assert_eq!(*session.events.borrow(), []);
+    assert!(!old.exists());
+    let artifact = download::artifact(Package::WebServers).unwrap();
+    assert!(artifact.installed(&fixture.servers_dir).is_some());
+    cx.update(|cx| assert!(session.servers.read(cx).downloads().is_empty()));
+}
+
 #[gpui_kit::test]
 async fn the_download_button_takes_every_offered_server(cx: &mut TestAppContext) {
     let fixture = Fixture::empty();

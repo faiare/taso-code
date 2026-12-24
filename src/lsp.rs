@@ -129,8 +129,8 @@ pub struct LanguageServers {
     /// Laravel LSP に見せるアプリのディレクトリ。最初に見つけたものにし、ほかのアプリの
     /// ファイルは見せない（1 つのサーバーは 1 つのアプリしか扱えない）。
     laravel_app: Option<PathBuf>,
-    /// Laravel LSP が次に起動したら、使えるようになったことを知らせる。ダウンロードした直後だけ
-    /// 立てる（プロジェクトを開くたびや、起動し直したときには知らせない）。
+    /// Laravel LSP が次に起動したら、使えるようになったことを知らせる。初めてダウンロードした
+    /// 直後だけ立てる（プロジェクトを開くたびや、更新・起動し直したときには知らせない）。
     announce_laravel: bool,
     /// 変更が落ち着いたら起動し直すサーバー。
     restarts: HashMap<ServerKind, Task<()>>,
@@ -157,7 +157,7 @@ const LOADING_GRACE: Duration = Duration::from_secs(3);
 const RESTART_DELAY: Duration = Duration::from_secs(1);
 
 enum Server {
-    /// 許可を受けて、ダウンロードしている。終わったら起動する。
+    /// ダウンロードしている（許可を受けたか、前に入れたものの更新）。終わったら起動する。
     Downloading,
     /// 探している・起動して初期化している。
     Starting,
@@ -494,7 +494,8 @@ impl LanguageServers {
     }
 
     /// `kinds` のサーバーを探して起動する。プロジェクトや `PATH` になく、ダウンロードした
-    /// ものもなければ、ダウンロードしてよいかをまとめて尋ねる。
+    /// ものもなければ、ダウンロードしてよいかをまとめて尋ねる。前にダウンロードしたものの版が
+    /// 違うだけなら、尋ねずに入れ替える。
     fn start(&mut self, kinds: Vec<ServerKind>, file: PathBuf, cx: &mut Context<Self>) {
         for kind in &kinds {
             self.servers.insert(*kind, Server::Starting);
@@ -523,16 +524,21 @@ impl LanguageServers {
                 .await;
             this.update(cx, |this, cx| {
                 let mut downloads = Vec::new();
+                let mut updates: HashMap<Package, Vec<ServerKind>> = HashMap::new();
                 for (kind, located) in located {
                     match located {
                         Located::Ready(launch) => this.run(kind, launch, cx),
                         Located::Download(package) => downloads.push((kind, package)),
+                        Located::Update(package) => updates.entry(package).or_default().push(kind),
                         Located::NeedsRuntime(runtime) => {
                             this.unavailable(kind, None, cx);
                             cx.emit(runtime_notice(kind, runtime));
                         }
                         Located::Unavailable => this.unavailable(kind, None, cx),
                     }
+                }
+                for (package, kinds) in updates {
+                    this.install(package, kinds, false, cx);
                 }
                 this.offer_downloads(downloads, cx);
             })
@@ -616,20 +622,31 @@ impl LanguageServers {
 
     /// 尋ねた `package` をダウンロードして、それを待っているサーバーを起動する。
     pub fn download(&mut self, package: Package, cx: &mut Context<Self>) {
-        let (Some(servers_dir), Some(artifact)) =
-            (self.servers_dir.clone(), download::artifact(package))
-        else {
-            return;
-        };
         let kinds: Vec<ServerKind> = self
             .servers
             .iter()
             .filter(|(_, server)| matches!(server, Server::Offered(offered) if *offered == package))
             .map(|(kind, _)| *kind)
             .collect();
-        if kinds.is_empty() {
-            return;
+        if !kinds.is_empty() {
+            self.install(package, kinds, true, cx);
         }
+    }
+
+    /// `package` をダウンロードして、`kinds` のサーバーを起動する。`first` は、更新でなく
+    /// 初めて入れるとき。
+    fn install(
+        &mut self,
+        package: Package,
+        kinds: Vec<ServerKind>,
+        first: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(servers_dir), Some(artifact)) =
+            (self.servers_dir.clone(), download::artifact(package))
+        else {
+            return;
+        };
         for kind in &kinds {
             self.servers.insert(*kind, Server::Downloading);
         }
@@ -664,7 +681,7 @@ impl LanguageServers {
                 this.set_download_progress(package, None, cx);
                 match installed {
                     Ok(launches) => {
-                        this.announce_laravel |= package == Package::LaravelLsp;
+                        this.announce_laravel |= first && package == Package::LaravelLsp;
                         for (kind, launch) in launches {
                             this.servers.insert(kind, Server::Starting);
                             this.readiness_changed(cx);
