@@ -7,6 +7,7 @@
 
 pub mod fonts;
 pub mod formatting;
+mod keymap_view;
 pub mod view;
 
 use std::io;
@@ -35,6 +36,8 @@ pub enum Item {
     FormattingOrder,
     /// 言語ごとの整形の上書き。
     LanguageFormatting,
+    Keymap,
+    Keys,
 }
 
 impl Item {
@@ -47,6 +50,8 @@ impl Item {
             Self::ToolDirectories => "toolDirectories",
             Self::FormattingOrder => "formattingOrder",
             Self::LanguageFormatting => "languageFormatting",
+            Self::Keymap => "keymap",
+            Self::Keys => "keys",
         }
     }
 }
@@ -69,6 +74,26 @@ impl ThemeChoice {
             Self::System => "system",
             Self::Light => "light",
             Self::Dark => "dark",
+        }
+    }
+}
+
+/// キーの割り当ての組。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KeymapScheme {
+    #[default]
+    JetBrains,
+    VsCode,
+}
+
+impl KeymapScheme {
+    pub const ALL: [Self; 2] = [Self::JetBrains, Self::VsCode];
+
+    /// ファイルでの値。
+    fn key(self) -> &'static str {
+        match self {
+            Self::JetBrains => "jetbrains",
+            Self::VsCode => "vscode",
         }
     }
 }
@@ -209,6 +234,23 @@ impl Settings {
         dirs
     }
 
+    /// キーの割り当ての組。
+    pub fn keymap(cx: &App) -> KeymapScheme {
+        Self::value(Item::Keymap, cx)
+            .and_then(scheme)
+            .unwrap_or_default()
+    }
+
+    /// ファイルに書いてある、知らないキーの組。
+    pub fn unknown_keymap(cx: &App) -> Option<&Value> {
+        Self::value(Item::Keymap, cx).filter(|value| scheme(value).is_none())
+    }
+
+    /// 操作ごとに変えたキー。書いてあるままで、読むのは `keymap`。
+    pub fn keys(cx: &App) -> Option<&Value> {
+        Self::value(Item::Keys, cx)
+    }
+
     /// 既定から変えているか。
     pub fn is_changed(item: Item, cx: &App) -> bool {
         Self::value(item, cx).is_some()
@@ -273,6 +315,43 @@ impl Settings {
         let value =
             (!dirs.is_empty()).then(|| dirs.iter().filter_map(|dir| dir.to_str()).collect());
         Self::set(Item::ToolDirectories, value, cx);
+    }
+
+    pub fn set_keymap(scheme: KeymapScheme, cx: &mut App) {
+        let value = (scheme != KeymapScheme::default()).then(|| scheme.key().into());
+        Self::set(Item::Keymap, value, cx);
+    }
+
+    /// 操作ごとのキーを変える。`None` なら組の既定に戻す。1 つだけのキーは、配列にせずに書く。
+    pub fn set_keys(
+        changes: impl IntoIterator<Item = (&'static str, Option<Vec<String>>)>,
+        cx: &mut App,
+    ) {
+        Self::update(
+            Item::Keys,
+            |saved| {
+                let mut saved = match saved {
+                    Some(Value::Object(saved)) => saved,
+                    _ => Map::new(),
+                };
+                for (operation, keys) in changes {
+                    match keys {
+                        Some(keys) => {
+                            let value = match <[String; 1]>::try_from(keys) {
+                                Ok([key]) => key.into(),
+                                Err(keys) => keys.into(),
+                            };
+                            saved.insert(operation.to_owned(), value);
+                        }
+                        None => {
+                            saved.remove(operation);
+                        }
+                    }
+                }
+                (!saved.is_empty()).then_some(Value::Object(saved))
+            },
+            cx,
+        );
     }
 
     /// 既定に戻す。
@@ -376,6 +455,13 @@ impl Settings {
         self.known = Some(text.clone());
         self.writer.write(text, cx);
     }
+}
+
+fn scheme(value: &Value) -> Option<KeymapScheme> {
+    let key = value.as_str()?;
+    KeymapScheme::ALL
+        .into_iter()
+        .find(|scheme| scheme.key() == key)
 }
 
 /// 検索パスに入れられるか。相対パスと、`PATH` の区切りの文字を含むものは入れられない。

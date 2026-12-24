@@ -2190,10 +2190,7 @@ pub(crate) mod tests {
         std::fs::write(root.join("b.txt"), "b").unwrap();
         let root = root.canonicalize().unwrap();
         cx.update(gpui_kit::init);
-        cx.update(crate::file_tree::init);
-        cx.update(crate::editor_tabs::init);
-        cx.update(crate::terminal::init);
-        cx.update(crate::terminal_tabs::init);
+        cx.update(crate::keymap::init);
         cx.update(|cx| crate::recent_projects::RecentProjectsStore::init_with_file(None, cx));
         cx.update(|cx| TrustStore::init_with_file(None, cx));
         cx.update(|cx| crate::window_state::WindowStateStore::init_with_file(None, cx));

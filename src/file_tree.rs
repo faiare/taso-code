@@ -4,7 +4,7 @@
 //! 描くのは画面に入っている行だけなので、`node_modules` のような巨大なディレクトリを
 //! 開いても、読み込み・描画・メモリが開いた分にしか比例しない。
 
-mod actions;
+pub mod actions;
 pub mod file_icon;
 mod listing;
 mod menu;
@@ -25,10 +25,10 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex};
 use gpui_kit::{
     App, AppContext as _, ClickEvent, Context, ElementId, Entity, EventEmitter, ExternalPaths,
-    FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent,
-    Modifiers, MouseButton, MouseDownEvent, ParentElement as _, Render, Role, ScrollStrategy,
-    SharedString, StatefulInteractiveElement, Styled as _, Subscription, UniformListScrollHandle,
-    Window, actions, div, prelude::FluentBuilder as _, px, uniform_list,
+    FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyDownEvent, Modifiers,
+    MouseButton, MouseDownEvent, ParentElement as _, Render, Role, ScrollStrategy, SharedString,
+    StatefulInteractiveElement, Styled as _, Subscription, UniformListScrollHandle, Window,
+    actions, div, prelude::FluentBuilder as _, px, uniform_list,
 };
 
 use crate::exclusions::Exclusions;
@@ -37,10 +37,6 @@ use crate::file_watcher::FileChanges;
 use crate::git::{Comparison, HistoryTarget, PathStatus};
 use crate::git_state::GitState;
 use crate::notifications::Notice;
-use actions::{
-    Copy, CopyPath, Cut, Duplicate, ExtendNext, ExtendPrevious, MoveToTrash, NewFile, Paste, Redo,
-    Rename, SelectAll, SelectOnlyCurrent, Undo,
-};
 use file_icon::{directory_icon, file_icon};
 use listing::read_listing;
 pub use menu::REVEAL_LABEL;
@@ -61,7 +57,7 @@ actions!(
     ]
 );
 
-const CONTEXT: &str = "FileTree";
+pub const CONTEXT: &str = "FileTree";
 
 /// 1 つのディレクトリの直下から読むエントリの上限。超えた分は件数だけを出す。
 const ENTRY_LIMIT: usize = 5_000;
@@ -74,56 +70,6 @@ const TYPE_AHEAD: Duration = Duration::from_secs(1);
 
 /// 1 段深くなるごとの字下げ。
 const INDENT: f32 = 14.;
-
-/// macOS では `mac`、ほかの OS では `other` のキー。
-fn secondary(mac: &'static str, other: &'static str) -> &'static str {
-    if cfg!(target_os = "macos") {
-        mac
-    } else {
-        other
-    }
-}
-
-pub fn init(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("up", SelectPrevious, Some(CONTEXT)),
-        KeyBinding::new("down", SelectNext, Some(CONTEXT)),
-        KeyBinding::new("right", ExpandOrDescend, Some(CONTEXT)),
-        KeyBinding::new("left", CollapseOrAscend, Some(CONTEXT)),
-        KeyBinding::new("enter", ToggleSelected, Some(CONTEXT)),
-        KeyBinding::new("shift-up", ExtendPrevious, Some(CONTEXT)),
-        KeyBinding::new("shift-down", ExtendNext, Some(CONTEXT)),
-        KeyBinding::new("escape", SelectOnlyCurrent, Some(CONTEXT)),
-        KeyBinding::new("home", SelectFirst, Some(CONTEXT)),
-        KeyBinding::new("end", SelectLast, Some(CONTEXT)),
-        // JetBrains 系 IDE と同じキー。
-        KeyBinding::new("shift-f6", Rename, Some(CONTEXT)),
-        KeyBinding::new("f2", Rename, Some(CONTEXT)),
-        KeyBinding::new("delete", MoveToTrash, Some(CONTEXT)),
-    ]);
-    cx.bind_keys([
-        KeyBinding::new(secondary("cmd-n", "ctrl-n"), NewFile, Some(CONTEXT)),
-        KeyBinding::new(secondary("cmd-x", "ctrl-x"), Cut, Some(CONTEXT)),
-        KeyBinding::new(secondary("cmd-c", "ctrl-c"), Copy, Some(CONTEXT)),
-        KeyBinding::new(secondary("cmd-v", "ctrl-v"), Paste, Some(CONTEXT)),
-        KeyBinding::new(secondary("cmd-d", "ctrl-d"), Duplicate, Some(CONTEXT)),
-        KeyBinding::new(secondary("cmd-a", "ctrl-a"), SelectAll, Some(CONTEXT)),
-        KeyBinding::new(secondary("cmd-z", "ctrl-z"), Undo, Some(CONTEXT)),
-        KeyBinding::new(
-            secondary("cmd-shift-z", "ctrl-shift-z"),
-            Redo,
-            Some(CONTEXT),
-        ),
-        KeyBinding::new(
-            secondary("cmd-shift-c", "ctrl-shift-c"),
-            CopyPath,
-            Some(CONTEXT),
-        ),
-    ]);
-    if cfg!(target_os = "macos") {
-        cx.bind_keys([KeyBinding::new("cmd-backspace", MoveToTrash, Some(CONTEXT))]);
-    }
-}
 
 pub enum FileTreeEvent {
     /// ファイルの行をクリックしたか、選んで Enter を押したか、ファイルを作った。
@@ -846,7 +792,7 @@ mod tests {
     };
 
     use super::rows::{DirState, RowKind};
-    use super::{FileTree, FileTreeEvent, MAX_OPEN, init};
+    use super::{FileTree, FileTreeEvent, MAX_OPEN};
     use crate::file_watcher::FileChanges;
 
     /// ```text
@@ -866,7 +812,7 @@ mod tests {
     async fn open(cx: &mut TestAppContext, root: &Path) -> (AnyWindowHandle, Entity<FileTree>) {
         cx.update(|cx| {
             gpui_kit::init(cx);
-            init(cx);
+            crate::keymap::init(cx);
         });
         let root = root.to_path_buf();
         let (handle, tree) = cx

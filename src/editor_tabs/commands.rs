@@ -3,13 +3,8 @@
 
 use std::ops::Range;
 
-use gpui_kit::component::input::{
-    EditorState, Enter, GoToDefinition, Position, ShowCompletions, ShowHover, TabSize,
-    ToggleCodeActions,
-};
-use gpui_kit::{
-    App, Context, Entity, Focusable as _, InteractiveElement, KeyBinding, Window, actions,
-};
+use gpui_kit::component::input::{EditorState, Enter, Position, TabSize};
+use gpui_kit::{App, Context, Entity, Focusable as _, InteractiveElement, Window, actions};
 
 use super::{EditorTabs, OpenFile};
 use crate::editing::lines::{self, Direction};
@@ -57,59 +52,6 @@ actions!(
         GoToLine
     ]
 );
-
-/// `JetBrains` 系 IDE と同じキーを割り当てる。
-pub(super) fn bind_keys(cx: &mut App) {
-    // 部品が使っているキー（⌘⌫ など）より優先するよう、部品と同じ深さの文脈に割り当てる。
-    // エディタの中の検索欄にも届くが、`change_text` がエディタにフォーカスがあるときだけ受ける。
-    let context = Some("EditorTabs > Input");
-    let key = |macos: &'static str, other: &'static str| {
-        if cfg!(target_os = "macos") {
-            macos
-        } else {
-            other
-        }
-    };
-    cx.bind_keys([
-        KeyBinding::new(
-            key("cmd-shift-enter", "ctrl-shift-enter"),
-            CompleteStatement,
-            context,
-        ),
-        KeyBinding::new(key("cmd-alt-l", "ctrl-alt-l"), ReformatCode, context),
-        KeyBinding::new(key("cmd-/", "ctrl-/"), ToggleLineComment, context),
-        KeyBinding::new(
-            key("cmd-alt-/", "ctrl-shift-/"),
-            ToggleBlockComment,
-            context,
-        ),
-        KeyBinding::new(key("cmd-b", "ctrl-b"), GoToDefinition, context),
-        KeyBinding::new("alt-f7", FindUsages, context),
-        KeyBinding::new("tab", AcceptCompletion, context),
-        KeyBinding::new("ctrl-space", ShowCompletions, context),
-        // macOS は、既定で ⌃Space を入力ソースの切り替えに使う。
-        KeyBinding::new("alt-escape", ShowCompletions, context),
-        KeyBinding::new("alt-enter", ToggleCodeActions, context),
-        KeyBinding::new("f1", ShowHover, context),
-        KeyBinding::new(key("ctrl-j", "ctrl-q"), ShowHover, context),
-        KeyBinding::new(key("cmd-d", "ctrl-d"), DuplicateLine, context),
-        // JetBrains の Ctrl+Y は、macOS 以外の部品がやり直しに使っている。
-        KeyBinding::new(key("cmd-backspace", "ctrl-shift-k"), DeleteLine, context),
-        KeyBinding::new("alt-shift-up", MoveLineUp, context),
-        KeyBinding::new("alt-shift-down", MoveLineDown, context),
-        KeyBinding::new("ctrl-shift-j", JoinLines, context),
-        KeyBinding::new("shift-enter", StartNewLine, context),
-        KeyBinding::new(
-            key("cmd-alt-enter", "ctrl-alt-enter"),
-            StartNewLineBefore,
-            context,
-        ),
-        KeyBinding::new(key("cmd-shift-u", "ctrl-shift-u"), ToggleCase, context),
-        KeyBinding::new("alt-up", ExpandSelection, context),
-        KeyBinding::new("alt-down", ShrinkSelection, context),
-        KeyBinding::new(key("cmd-l", "ctrl-g"), GoToLine, context),
-    ]);
-}
 
 /// 編集操作に渡す、前面のファイルの状態。
 struct Editing<'a> {

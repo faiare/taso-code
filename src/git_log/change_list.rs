@@ -15,10 +15,10 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClickEvent, Context, ElementId, Entity, EventEmitter,
-    FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyBinding, MouseButton,
-    ParentElement as _, Render, Role, ScrollStrategy, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, UniformListScrollHandle,
-    WeakEntity, Window, actions, div, prelude::FluentBuilder as _, px, uniform_list,
+    FocusHandle, Focusable, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
+    Render, Role, ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, UniformListScrollHandle, WeakEntity, Window, actions, div,
+    prelude::FluentBuilder as _, px, uniform_list,
 };
 
 use super::{Activate, FocusSearch, ROW_HEIGHT, SelectNext, SelectPrevious, message};
@@ -28,11 +28,7 @@ use crate::git_state::GitState;
 
 actions!(git_changes, [ToggleStaged]);
 
-const CONTEXT: &str = "GitChanges";
-
-pub fn init(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new("space", ToggleStaged, Some(CONTEXT))]);
-}
+pub const CONTEXT: &str = "GitChanges";
 
 pub enum ChangeListEvent {
     /// 選んだファイルの新旧を比べる。

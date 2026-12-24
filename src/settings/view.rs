@@ -18,9 +18,11 @@ use gpui_kit::{
     div, prelude::FluentBuilder as _,
 };
 
-use super::{Item, MAX_FONT_SIZE, MIN_FONT_SIZE, Settings, ThemeChoice, fonts};
+use super::keymap_view::KeymapView;
+use super::{Item, KeymapScheme, MAX_FONT_SIZE, MIN_FONT_SIZE, Settings, ThemeChoice, fonts};
 use crate::app_data::home_dir;
 use crate::appearance::default_font_family;
+use crate::keymap;
 use crate::lsp::LanguageServers;
 use crate::notifications::Notice;
 use crate::welcome::display_path;
@@ -32,6 +34,7 @@ pub const CONTEXT: &str = "Settings";
 pub struct SettingsView {
     focus_handle: FocusHandle,
     font_size: Entity<InputState>,
+    keymap: Entity<KeymapView>,
     /// 選べるフォント。調べ終わるまでは `None`。
     families: Option<Vec<SharedString>>,
     home: Option<PathBuf>,
@@ -74,6 +77,7 @@ impl SettingsView {
         Self {
             focus_handle,
             font_size,
+            keymap: cx.new(|cx| KeymapView::new(window, cx)),
             families: None,
             home: home_dir(),
             formatting_language: None,
@@ -203,6 +207,33 @@ impl SettingsView {
                 })
             });
         Self::row(Item::Theme, "テーマ", control, cx)
+    }
+
+    fn render_keymap(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = Settings::keymap(cx);
+        let control = Button::new("keymap")
+            .outline()
+            .small()
+            .label(keymap_name(current))
+            .accessibility_label(format!("キーの組: {}", keymap_name(current)))
+            .dropdown_caret(true)
+            .dropdown_menu(move |menu, _, _| {
+                KeymapScheme::ALL.into_iter().fold(menu, |menu, scheme| {
+                    menu.item(
+                        PopupMenuItem::new(keymap_name(scheme))
+                            .checked(scheme == current)
+                            .on_click(move |_, _, cx| Settings::set_keymap(scheme, cx)),
+                    )
+                })
+            });
+        v_flex()
+            .gap_3()
+            .child(Self::row(Item::Keymap, "キーの組", control, cx))
+            .children(
+                keymap::problem(cx)
+                    .map(|problem| message("keymap-problem", problem, cx.theme().warning)),
+            )
+            .child(self.keymap.clone())
     }
 
     fn render_font_family(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -352,6 +383,13 @@ fn theme_name(theme: ThemeChoice) -> &'static str {
     }
 }
 
+fn keymap_name(scheme: KeymapScheme) -> &'static str {
+    match scheme {
+        KeymapScheme::JetBrains => "JetBrains",
+        KeymapScheme::VsCode => "VS Code",
+    }
+}
+
 fn default_font_label() -> SharedString {
     format!("既定（{}）", default_font_family()).into()
 }
@@ -427,7 +465,8 @@ impl Render for SettingsView {
                                 self.render_font(cx),
                             ))
                             .child(section("ツールの場所", self.render_tools(cx)))
-                            .child(section("コードの整形", self.render_formatting(cx))),
+                            .child(section("コードの整形", self.render_formatting(cx)))
+                            .child(section("キーマップ", self.render_keymap(cx))),
                     ),
             )
     }
