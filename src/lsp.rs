@@ -5,6 +5,7 @@
 
 mod client;
 mod combined;
+mod completion_items;
 mod definitions;
 mod download;
 mod formatting;
@@ -1015,6 +1016,7 @@ impl LanguageServers {
         };
         document.editor.update(cx, |editor, cx| {
             let lsp = editor.lsp_mut();
+            lsp.set_completion_highlighter(Rc::new(completion_items::highlight));
             // 準備ができるまで待つのは定義だけなので、ほかの受け口は、答えるサーバーがあれば付ける。
             lsp.completion_provider = answers.then(|| provider.clone() as _);
             lsp.hover_provider = answers.then_some(provider as _);

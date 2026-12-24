@@ -13,11 +13,9 @@ use futures::future::join_all;
 use futures::stream::FuturesUnordered;
 use gpui_kit::component::input::{CompletionProvider, HoverProvider, Rope};
 use gpui_kit::{App, AppContext as _, Task, Window};
-use lsp_types::{
-    CompletionContext, CompletionItem, CompletionList, CompletionResponse, Hover,
-    ShowDocumentParams,
-};
+use lsp_types::{CompletionContext, CompletionItem, CompletionResponse, Hover, ShowDocumentParams};
 
+use super::completion_items::arrange;
 use super::position::Encoding;
 use super::providers::DocumentProvider;
 
@@ -69,16 +67,13 @@ fn name(label: &str) -> &str {
 /// すべてのサーバーの候補を、サーバーの順に並べる。前のサーバーと同じ名前の候補は、後のものを
 /// 除く（ルートの名前などは、php-taso-lsp と Laravel LSP の両方が答える）。答えたサーバーが
 /// なければ失敗を返す。
-fn merge_completions(answers: Vec<Result<CompletionResponse>>) -> Result<CompletionResponse> {
+fn merge_completions(answers: Vec<Result<Vec<CompletionItem>>>) -> Result<Vec<CompletionItem>> {
     let mut items: Vec<CompletionItem> = Vec::new();
     let mut answered = false;
     let mut failure = None;
     for answer in answers {
         match answer {
-            Ok(
-                CompletionResponse::Array(more)
-                | CompletionResponse::List(CompletionList { items: more, .. }),
-            ) => {
+            Ok(more) => {
                 answered = true;
                 // 1 つのサーバーの中の同じ名前（別の名前空間のクラスなど）は、別のものなので残す。
                 let known: HashSet<String> = items
@@ -95,7 +90,7 @@ fn merge_completions(answers: Vec<Result<CompletionResponse>>) -> Result<Complet
     }
     match failure {
         Some(error) if !answered => Err(error),
-        _ => Ok(CompletionResponse::Array(items)),
+        _ => Ok(items),
     }
 }
 
@@ -105,23 +100,38 @@ impl CompletionProvider for CombinedProvider {
         text: &Rope,
         offset: usize,
         trigger: CompletionContext,
-        window: &mut Window,
+        _: &mut Window,
         cx: &mut App,
     ) -> Task<Result<CompletionResponse>> {
         // ほかのサーバーのための文字では尋ねない。
-        let requests: Vec<_> = self
+        let asked: Vec<_> = self
             .providers
             .iter()
-            .filter(|provider| provider.wants(&trigger))
-            .map(|provider| provider.completions(text, offset, trigger.clone(), window, cx))
+            .filter_map(|provider| {
+                let context = provider.completion_context(text, offset, trigger.trigger_kind)?;
+                Some((provider.clone(), context))
+            })
             .collect();
-        cx.background_spawn(async move { merge_completions(join_all(requests).await) })
+        let text = text.clone();
+        cx.spawn(async move |cx| {
+            // エディタは、編集を知らせ終える前にここを呼ぶ。更新が終わってから尋ねて、打った文字
+            // （`didChange`）を先にサーバーに届ける。
+            let requests: Vec<_> = asked
+                .into_iter()
+                .map(|(provider, context)| provider.completions(&text, offset, context))
+                .collect();
+            cx.background_spawn(async move {
+                let items = merge_completions(join_all(requests).await)?;
+                Ok(CompletionResponse::Array(arrange(items, &text, offset)))
+            })
+            .await
+        })
     }
 
-    fn is_completion_trigger(&self, offset: usize, new_text: &str, cx: &mut App) -> bool {
+    fn is_completion_trigger(&self, _: usize, new_text: &str, _: &mut App) -> bool {
         self.providers
             .iter()
-            .any(|provider| provider.is_completion_trigger(offset, new_text, cx))
+            .any(|provider| provider.starts_completion(new_text))
     }
 }
 
@@ -148,7 +158,7 @@ mod tests {
     use futures::FutureExt as _;
     use futures::executor::block_on;
     use futures::future::{pending, ready};
-    use lsp_types::{CompletionItem, CompletionList, CompletionResponse};
+    use lsp_types::CompletionItem;
 
     use super::{first_found, merge_completions};
 
@@ -195,8 +205,8 @@ mod tests {
             .collect()
     }
 
-    fn labels(answer: Result<CompletionResponse>) -> Vec<String> {
-        let Ok(CompletionResponse::Array(items)) = answer else {
+    fn labels(answer: Result<Vec<CompletionItem>>) -> Vec<String> {
+        let Ok(items) = answer else {
             panic!("{answer:?}");
         };
         items.into_iter().map(|item| item.label).collect()
@@ -204,29 +214,21 @@ mod tests {
 
     #[test]
     fn completions_are_listed_in_the_order_of_the_servers() {
-        let merged = merge_completions(vec![
-            Ok(CompletionResponse::List(CompletionList {
-                is_incomplete: true,
-                items: items(&["b", "a"]),
-            })),
-            Ok(CompletionResponse::Array(items(&["c", "a"]))),
-        ]);
+        let merged = merge_completions(vec![Ok(items(&["b", "a"])), Ok(items(&["c", "a"]))]);
         assert_eq!(labels(merged), ["b", "a", "c"]);
     }
 
     #[test]
     fn a_later_candidate_of_the_same_name_is_dropped_despite_the_at_and_the_arguments() {
         let merged = merge_completions(vec![
-            Ok(CompletionResponse::Array(items(&[
-                "foreach", "@auth", "route",
-            ]))),
-            Ok(CompletionResponse::Array(items(&[
+            Ok(items(&["foreach", "@auth", "route"])),
+            Ok(items(&[
                 "@foreach(...)",
                 "auth",
                 "route('home')",
                 "@forelse(...)",
                 "for",
-            ]))),
+            ])),
         ]);
         // 残るのは、前のサーバーのもの。
         assert_eq!(
@@ -238,28 +240,19 @@ mod tests {
     #[test]
     fn candidates_of_the_same_name_from_one_server_are_all_kept() {
         let same = ["User", "User", "@if", "if(...)"];
-        let merged = merge_completions(vec![Ok(CompletionResponse::Array(items(&same)))]);
+        let merged = merge_completions(vec![Ok(items(&same))]);
         assert_eq!(labels(merged), same);
-        let merged = merge_completions(vec![
-            Ok(CompletionResponse::Array(Vec::new())),
-            Ok(CompletionResponse::Array(items(&same))),
-        ]);
+        let merged = merge_completions(vec![Ok(Vec::new()), Ok(items(&same))]);
         assert_eq!(labels(merged), same);
     }
 
     #[test]
     fn a_failure_of_one_server_is_ignored() {
-        let merged = merge_completions(vec![
-            Err(anyhow!("失敗")),
-            Ok(CompletionResponse::Array(items(&["a"]))),
-        ]);
+        let merged = merge_completions(vec![Err(anyhow!("失敗")), Ok(items(&["a"]))]);
         assert_eq!(labels(merged), ["a"]);
 
         // 答えたサーバーに候補がなくても、失敗にはしない。
-        let merged = merge_completions(vec![
-            Ok(CompletionResponse::Array(Vec::new())),
-            Err(anyhow!("失敗")),
-        ]);
+        let merged = merge_completions(vec![Ok(Vec::new()), Err(anyhow!("失敗"))]);
         assert_eq!(labels(merged), [] as [String; 0]);
     }
 
