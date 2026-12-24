@@ -1,13 +1,16 @@
 //! 実行の構成を編集するダイアログ。
 //!
 //! 左の一覧で選んだ構成を、右の欄で直す。「保存」を押すまでは写しを変えるだけで、「キャンセル」で
-//! すべて捨てる。
+//! すべて捨てる。プロジェクトから見つけたコマンドは、「追加」のメニューと、コマンドの欄の補完に出す。
 
 use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
-use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{
+    Enter, Escape, Input, InputEvent, InputState, MoveDown, MoveUp, Textarea, TextareaState,
+};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, WindowExt as _,
@@ -15,13 +18,19 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, ElementId, Entity, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, TestSupportExt as _, Window, div, prelude::FluentBuilder as _, px,
+    IntoElement, MouseButton, ParentElement as _, Render, Role, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _,
+    WeakEntity, Window, deferred, div, prelude::FluentBuilder as _, px,
 };
 
+use super::detection::{Candidate, matching};
 use super::{
     RunConfiguration, RunConfigurationId, RunConfigurations, format_environment, parse_environment,
+    unused_name,
 };
+
+/// コマンドの欄の下に出す候補の数の上限。
+const MAX_COMPLETIONS: usize = 8;
 
 type Save = Rc<dyn Fn(RunConfigurations, &mut Window, &mut App)>;
 
@@ -44,6 +53,18 @@ impl Draft {
             directory: configuration.directory.clone(),
             environment: format_environment(&configuration.environment),
         }
+    }
+
+    /// まだ何も書いていないか。
+    fn is_blank(&self) -> bool {
+        [
+            &self.name,
+            &self.command,
+            &self.directory,
+            &self.environment,
+        ]
+        .iter()
+        .all(|field| field.trim().is_empty())
     }
 
     fn finish(&self) -> Result<RunConfiguration, String> {
@@ -117,12 +138,32 @@ impl Drafts {
             return;
         };
         let base = format!("{} のコピー", draft.name.trim());
-        let names: Vec<&str> = self.items.iter().map(|item| item.name.trim()).collect();
-        draft.name = std::iter::once(base.clone())
-            .chain((2..=names.len() + 1).map(|n| format!("{base} {n}")))
-            .find(|name| !names.contains(&&**name))
-            .unwrap_or(base);
+        draft.name = self.unused_name(&base);
         self.insert(draft);
+    }
+
+    fn unused_name(&self, base: &str) -> String {
+        unused_name(base, self.items.iter().map(|item| item.name.trim()))
+    }
+
+    /// 見つけた `candidate` の構成を足す。選んでいるものにまだ何も書いていなければ、そこに入れる。
+    fn add_candidate(&mut self, candidate: &Candidate) {
+        if !self.current().is_some_and(Draft::is_blank) {
+            self.add();
+        }
+        self.complete(candidate);
+    }
+
+    /// 選んでいる構成のコマンドと作業ディレクトリを `candidate` のものにする。名前は、なければ入れる。
+    fn complete(&mut self, candidate: &Candidate) {
+        let name = self.unused_name(&candidate.name);
+        if let Some(draft) = self.current_mut() {
+            candidate.command.clone_into(&mut draft.command);
+            candidate.directory.clone_into(&mut draft.directory);
+            if draft.name.trim().is_empty() {
+                draft.name = name;
+            }
+        }
     }
 
     fn remove(&mut self) {
@@ -176,31 +217,69 @@ impl Drafts {
     }
 }
 
+/// コマンドの欄の下に出している候補。
+struct Completions {
+    /// [`Form::candidates`] の番号。
+    items: Vec<usize>,
+    /// ↑・↓ で選んだもの。選ぶまでは、Enter はダイアログの「保存」になる。
+    selected: Option<usize>,
+}
+
 struct Form {
     drafts: Drafts,
+    /// プロジェクトから見つけたコマンド。探している間は `None`。
+    candidates: Option<Rc<[Candidate]>>,
+    completions: Option<Completions>,
     name: Entity<InputState>,
     command: Entity<InputState>,
     directory: Entity<InputState>,
     environment: Entity<TextareaState>,
     error: Option<SharedString>,
     save: Save,
-    _changes: [Subscription; 4],
+    _changes: [Subscription; 5],
+    _detecting: Task<()>,
 }
 
 impl Form {
-    fn new(drafts: Drafts, save: Save, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        drafts: Drafts,
+        detected: Task<Vec<Candidate>>,
+        save: Save,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let input = |placeholder: &'static str, window: &mut Window, cx: &mut Context<Self>| {
             cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
         };
         let name = input("開発サーバー", window, cx);
-        let command = input("npm run dev -- --port 3000", window, cx);
+        let command = input("npm run dev -- --port 3000（↓ で候補）", window, cx);
         let directory = input("プロジェクトのルート", window, cx);
         let environment =
             cx.new(|cx| TextareaState::new(window, cx).placeholder("APP_ENV=local\nDEBUG=1"));
         let changes = [
             Self::follow(&name, |draft| &mut draft.name, cx),
-            Self::follow(&command, |draft| &mut draft.command, cx),
+            cx.subscribe(&command, |this, input, event: &InputEvent, cx| {
+                let value = input.read(cx).value();
+                if matches!(event, InputEvent::Change)
+                    && let Some(draft) = this.drafts.current_mut()
+                    // 候補から入れた変更では、もう一度候補を出さない。
+                    && draft.command != *value
+                {
+                    draft.command = value.to_string();
+                    this.completions = None;
+                    if !value.trim().is_empty() {
+                        this.show_completions();
+                    }
+                    cx.notify();
+                }
+            }),
             Self::follow(&directory, |draft| &mut draft.directory, cx),
+            cx.subscribe(&command, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Blur) {
+                    this.completions = None;
+                    cx.notify();
+                }
+            }),
             cx.subscribe(&environment, |this, input, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change)
                     && let Some(draft) = this.drafts.current_mut()
@@ -209,8 +288,18 @@ impl Form {
                 }
             }),
         ];
+        let detecting = cx.spawn(async move |this, cx| {
+            let candidates = detected.await;
+            this.update(cx, |this, cx| {
+                this.candidates = Some(candidates.into());
+                cx.notify();
+            })
+            .ok();
+        });
         let mut this = Self {
             drafts,
+            candidates: None,
+            completions: None,
             name,
             command,
             directory,
@@ -218,6 +307,7 @@ impl Form {
             error: None,
             save,
             _changes: changes,
+            _detecting: detecting,
         };
         this.show_selected(window, cx);
         this
@@ -240,8 +330,65 @@ impl Form {
         })
     }
 
+    /// 書いているコマンドに合う候補を出す。合うものがなければ出さない。
+    fn show_completions(&mut self) {
+        let (Some(candidates), Some(draft)) = (&self.candidates, self.drafts.current()) else {
+            return;
+        };
+        let items: Vec<usize> = matching(candidates, &draft.command)
+            .into_iter()
+            .filter(|ix| {
+                // もう書き終えているものは出さない。
+                let candidate = &candidates[*ix];
+                candidate.command != draft.command.trim()
+                    || candidate.directory != draft.directory.trim()
+            })
+            .take(MAX_COMPLETIONS)
+            .collect();
+        self.completions = (!items.is_empty()).then_some(Completions {
+            items,
+            selected: None,
+        });
+    }
+
+    /// 候補の中で、選ぶものを `step` だけ動かす。候補を出していなければ、出して先頭を選ぶ。
+    fn move_completion(&mut self, step: isize, cx: &mut Context<Self>) {
+        if self.completions.is_none() {
+            self.show_completions();
+        }
+        if let Some(completions) = &mut self.completions {
+            let last = completions.items.len() - 1;
+            completions.selected = Some(match completions.selected {
+                None if step > 0 => 0,
+                None => last,
+                Some(ix) => ix
+                    .checked_add_signed(step)
+                    .map_or(last, |ix| if ix > last { 0 } else { ix }),
+            });
+        }
+        cx.notify();
+    }
+
+    /// 出している候補の `ix` 番目を、選んでいる構成に入れる。
+    fn accept_completion(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let candidate = self
+            .completions
+            .take()
+            .and_then(|completions| completions.items.get(ix).copied())
+            .and_then(|ix| self.candidates.as_ref()?.get(ix).cloned());
+        let Some(candidate) = candidate else {
+            return;
+        };
+        self.change(|drafts| drafts.complete(&candidate), window, cx);
+        // 続けて引数を書けるよう、カーソルを末尾に置く。
+        self.command.update(cx, |input, cx| {
+            input.replace_all(candidate.command, window, cx);
+        });
+    }
+
     /// 選んでいる構成を欄に出す。
     fn show_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.completions = None;
         if let Some(draft) = self.drafts.current().cloned() {
             for (input, value) in [
                 (&self.name, draft.name),
@@ -296,12 +443,10 @@ impl Form {
         h_flex()
             .gap_1()
             .child(
-                button("add-run-configuration", IconName::Plus, "追加").on_click(cx.listener(
-                    |this, _, window, cx| {
-                        this.change(Drafts::add, window, cx);
-                        this.focus_name(window, cx);
-                    },
-                )),
+                button("add-run-configuration", IconName::Plus, "追加").dropdown_menu({
+                    let form = cx.entity().downgrade();
+                    move |menu, window, cx| add_menu(menu, &form, window, cx)
+                }),
             )
             .child(
                 button("remove-run-configuration", IconName::Minus, "削除")
@@ -377,6 +522,110 @@ impl Form {
             )
     }
 
+    /// コマンドの欄と、その下に重ねる候補。
+    fn render_command(&self, cx: &Context<Self>) -> AnyElement {
+        div()
+            .relative()
+            // 入力欄とダイアログより先に受ける。
+            .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
+                cx.stop_propagation();
+                this.move_completion(1, cx);
+            }))
+            .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
+                if this.completions.is_some() {
+                    cx.stop_propagation();
+                    this.move_completion(-1, cx);
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &Escape, _, cx| {
+                if this.completions.take().is_some() {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &Enter, window, cx| {
+                if let Some(ix) = this.completions.as_ref().and_then(|shown| shown.selected) {
+                    cx.stop_propagation();
+                    this.accept_completion(ix, window, cx);
+                }
+            }))
+            .child(Input::new(&self.command).aria_label("コマンド"))
+            .children(self.render_completions(cx))
+            .into_any_element()
+    }
+
+    fn render_completions(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+        let completions = self.completions.as_ref()?;
+        let candidates = self.candidates.as_ref()?;
+        let theme = cx.theme();
+        let rows = completions.items.iter().enumerate().map(|(row, ix)| {
+            let candidate = &candidates[*ix];
+            let is_selected = completions.selected == Some(row);
+            h_flex()
+                .id(ElementId::NamedInteger(
+                    "command-completion".into(),
+                    row as u64,
+                ))
+                .role(Role::ListBoxOption)
+                .test_support()
+                .aria_label(candidate.label())
+                .aria_selected(is_selected)
+                .w_full()
+                .gap_2()
+                .px_2()
+                .py_1()
+                .rounded(theme.radius)
+                .when(is_selected, |this| {
+                    this.bg(theme.accent).text_color(theme.accent_foreground)
+                })
+                .hover(|this| this.bg(theme.accent))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(candidate.command.clone()),
+                )
+                .child(
+                    div()
+                        .max_w(px(200.))
+                        .truncate()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(candidate.source.clone()),
+                )
+                // 押した時点で入れ、フォーカスは入力欄に残す（移ると候補が消え、クリックにならない）。
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        this.accept_completion(row, window, cx);
+                    }),
+                )
+        });
+        Some(deferred(
+            v_flex()
+                .id("command-completions")
+                .role(Role::ListBox)
+                .aria_label("コマンドの候補")
+                .absolute()
+                .top_full()
+                .left_0()
+                .w_full()
+                .mt_1()
+                .p_1()
+                .occlude()
+                .bg(theme.popover)
+                .text_color(theme.popover_foreground)
+                .border_1()
+                .border_color(theme.border)
+                .rounded(theme.radius)
+                .shadow_md()
+                .children(rows),
+        ))
+    }
+
     fn render_fields(&self, cx: &Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
         let content = v_flex().flex_1().min_w_0().h_full();
@@ -408,9 +657,7 @@ impl Form {
             ))
             .child(field(
                 "コマンド",
-                Input::new(&self.command)
-                    .aria_label("コマンド")
-                    .into_any_element(),
+                self.render_command(cx),
                 Some("引数も続けて書きます。ターミナルと同じシェルで動かします。"),
             ))
             .child(field(
@@ -459,10 +706,67 @@ impl Render for Form {
     }
 }
 
+/// 「追加」のメニュー。空の構成と、見つけたコマンドを、見つけたファイルごとに並べる。
+fn add_menu(
+    menu: PopupMenu,
+    form: &WeakEntity<Form>,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let menu = menu.scrollable(true).max_h(px(400.));
+    let Some(entity) = form.upgrade() else {
+        return menu;
+    };
+    let candidates = entity.read(cx).candidates.clone();
+    if candidates.is_none() {
+        // 見つけ終わったら、開いたままのメニューに出す。
+        let mut is_waiting = true;
+        cx.observe_in(&entity, window, move |menu, form, window, cx| {
+            if is_waiting && form.read(cx).candidates.is_some() {
+                is_waiting = false;
+                let form = form.downgrade();
+                menu.rebuild(window, cx, |menu, window, cx| {
+                    add_menu(menu, &form, window, cx)
+                });
+            }
+        })
+        .detach();
+    }
+    let add = |label: String, change: Box<dyn Fn(&mut Drafts)>| {
+        let form = form.clone();
+        PopupMenuItem::new(label).on_click(move |_, window, cx| {
+            form.update(cx, |form, cx| {
+                form.change(&change, window, cx);
+                form.focus_name(window, cx);
+            })
+            .ok();
+        })
+    };
+    let mut menu = menu.item(add("空の構成".into(), Box::new(Drafts::add)));
+    let Some(candidates) = candidates else {
+        return menu.separator().label("コマンドを探しています…");
+    };
+    let mut source = None;
+    for candidate in candidates.iter() {
+        if source != Some(&candidate.source) {
+            source = Some(&candidate.source);
+            menu = menu.separator().label(candidate.source.clone());
+        }
+        let label = candidate.command.clone();
+        let candidate = candidate.clone();
+        menu = menu.item(add(
+            label,
+            Box::new(move |drafts| drafts.add_candidate(&candidate)),
+        ));
+    }
+    menu
+}
+
 /// `configurations` を編集するダイアログを開く。1 つもなければ、新しい構成を足した状態で開く。
-/// 保存すると、編集した結果を `save` に渡す。
+/// `detected` で見つけたコマンドを候補に出す。保存すると、編集した結果を `save` に渡す。
 pub fn open(
     configurations: &RunConfigurations,
+    detected: Task<Vec<Candidate>>,
     save: impl Fn(RunConfigurations, &mut Window, &mut App) + 'static,
     window: &mut Window,
     cx: &mut App,
@@ -471,7 +775,7 @@ pub fn open(
     if drafts.items.is_empty() {
         drafts.add();
     }
-    let form = cx.new(|cx| Form::new(drafts, Rc::new(save), window, cx));
+    let form = cx.new(|cx| Form::new(drafts, detected, Rc::new(save), window, cx));
     window.open_dialog(cx, {
         let form = form.clone();
         move |dialog, _, _| {
@@ -497,7 +801,7 @@ pub fn open(
 #[cfg(test)]
 mod tests {
     use super::super::tests::configurations;
-    use super::Drafts;
+    use super::{Candidate, Drafts};
 
     fn names(drafts: &Drafts) -> Vec<&str> {
         drafts.items.iter().map(|item| &*item.name).collect()
@@ -528,6 +832,41 @@ mod tests {
         }
         assert_eq!(drafts.selected, None);
         assert_eq!(drafts.finish().unwrap().selected(), None);
+    }
+
+    fn candidate(name: &str, command: &str, directory: &str) -> Candidate {
+        Candidate {
+            name: name.into(),
+            command: command.into(),
+            directory: directory.into(),
+            source: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_found_command_fills_a_blank_draft_or_adds_one() {
+        let dev = candidate("dev", "npm run dev", "web");
+        let mut drafts = Drafts::new(&configurations(&[]));
+        drafts.add();
+        drafts.add_candidate(&dev);
+        assert_eq!(names(&drafts), ["dev"]);
+        drafts.add_candidate(&dev);
+        assert_eq!(names(&drafts), ["dev", "dev 2"]);
+        let saved = drafts.finish().unwrap();
+        let added = saved.selected().unwrap();
+        assert_eq!((&*added.command, &*added.directory), ("npm run dev", "web"));
+    }
+
+    #[test]
+    fn completing_the_command_keeps_the_name_already_written() {
+        let mut drafts = Drafts::new(&configurations(&[("a", "1")]));
+        drafts.items[0].directory = "api".into();
+        drafts.complete(&candidate("dev", "npm run dev", ""));
+        let draft = drafts.current().unwrap();
+        assert_eq!(
+            (&*draft.name, &*draft.command, &*draft.directory),
+            ("a", "npm run dev", "")
+        );
     }
 
     #[test]

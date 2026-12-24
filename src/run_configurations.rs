@@ -2,6 +2,7 @@
 //!
 //! 環境変数には秘密が入りうる。値をログ・知らせ・`Debug` の出力に出さない。
 
+pub mod detection;
 pub mod dialog;
 
 use std::fmt;
@@ -10,6 +11,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::project_states::{ProjectState, ProjectStateStore};
+use detection::Candidate;
 
 /// アプリ全体で 1 つの、プロジェクトごとの実行の構成。
 pub type RunConfigurationStore = ProjectStateStore<RunConfigurations>;
@@ -84,6 +86,37 @@ impl RunConfigurations {
     pub fn select(&mut self, id: RunConfigurationId) {
         self.selected = Some(id);
     }
+
+    /// 見つけた `candidate` を最後に足して選ぶ。
+    pub fn add(&mut self, candidate: &Candidate) {
+        let id = self.next_id;
+        self.next_id += 1;
+        let name = unused_name(&candidate.name, self.items.iter().map(|item| &*item.name));
+        self.items.push(RunConfiguration {
+            id,
+            name,
+            command: candidate.command.clone(),
+            directory: candidate.directory.clone(),
+            environment: Vec::new(),
+        });
+        self.selected = Some(id);
+    }
+
+    /// `candidate` と同じコマンドを、同じ作業ディレクトリで動かす構成があるか。
+    pub fn contains(&self, candidate: &Candidate) -> bool {
+        self.items
+            .iter()
+            .any(|item| item.command == candidate.command && item.directory == candidate.directory)
+    }
+}
+
+/// `base` か、`names` にあれば番号を付けた、使っていない名前。
+fn unused_name<'a>(base: &str, names: impl Iterator<Item = &'a str>) -> String {
+    let names: Vec<&str> = names.collect();
+    std::iter::once(base.to_owned())
+        .chain((2..=names.len() + 1).map(|n| format!("{base} {n}")))
+        .find(|name| !names.contains(&&**name))
+        .unwrap_or_else(|| base.to_owned())
 }
 
 /// 欄は 1 つで、JSON で書く（JSON はタブ・改行をエスケープする）。
@@ -139,6 +172,7 @@ fn format_environment(environment: &[(String, String)]) -> String {
 pub mod tests {
     use std::path::Path;
 
+    use super::detection::Candidate;
     use super::{RunConfiguration, RunConfigurations, format_environment, parse_environment};
     use crate::project_states::ProjectState as _;
 
@@ -179,6 +213,23 @@ pub mod tests {
         saved.items.pop();
         assert_eq!(saved.selected().unwrap().name, "a");
         assert!(RunConfigurations::default().selected().is_none());
+    }
+
+    #[test]
+    fn a_found_command_is_added_under_an_unused_name_and_selected() {
+        let candidate = Candidate {
+            name: "dev".into(),
+            command: "npm run dev".into(),
+            directory: "web".into(),
+            source: "web/package.json".into(),
+        };
+        let mut saved = configurations(&[("dev", "npm run dev"), ("b", "b")]);
+        assert!(!saved.contains(&candidate));
+        saved.add(&candidate);
+        assert!(saved.contains(&candidate));
+        let added = saved.selected().unwrap();
+        assert_eq!((added.id, &*added.name), (2, "dev 2"));
+        assert_eq!((&*added.command, &*added.directory), ("npm run dev", "web"));
     }
 
     #[test]
