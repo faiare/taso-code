@@ -1,5 +1,7 @@
 //! リポジトリを変える操作。
 
+use crate::localization::{tr, tr_format};
+
 /// `reset` で、作業ツリーとインデックスをどこまで戻すか。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResetMode {
@@ -160,63 +162,359 @@ impl Operation {
     }
 
     /// 実行中に出す説明。
+    #[expect(clippy::too_many_lines, reason = "操作ごとに 1 つの文を並べるだけ")]
     pub fn progress_label(&self) -> String {
         match self {
-            Self::Checkout { branch } => format!("{branch} をチェックアウトしています…"),
-            Self::CheckoutRemote { remote_branch, .. } => {
-                format!("{remote_branch} をチェックアウトしています…")
-            }
+            Self::Checkout { branch } => tr_format!(
+                "{branch} をチェックアウトしています…",
+                "Checking out {branch}…",
+                "{branch} 체크아웃 중…"
+            ),
+            Self::CheckoutRemote { remote_branch, .. } => tr_format!(
+                "{remote_branch} をチェックアウトしています…",
+                "Checking out {remote_branch}…",
+                "{remote_branch} 체크아웃 중…"
+            ),
             Self::CheckoutRevision { rev } => {
-                format!("{} をチェックアウトしています…", short_rev(rev))
+                let rev = short_rev(rev);
+                tr_format!(
+                    "{rev} をチェックアウトしています…",
+                    "Checking out {rev}…",
+                    "{rev} 체크아웃 중…"
+                )
             }
-            Self::CreateBranch { name, .. } => format!("ブランチ {name} を作っています…"),
-            Self::RenameBranch { from, .. } => format!("{from} の名前を変えています…"),
-            Self::DeleteBranch { name, .. } => format!("{name} を削除しています…"),
-            Self::DeleteRemoteBranch { remote, name } => {
-                format!("{remote}/{name} を削除しています…")
+            Self::CreateBranch { name, .. } => tr_format!(
+                "ブランチ {name} を作っています…",
+                "Creating branch {name}…",
+                "브랜치 {name} 만드는 중…"
+            ),
+            Self::RenameBranch { from, .. } => tr_format!(
+                "{from} の名前を変えています…",
+                "Renaming {from}…",
+                "{from} 이름 변경 중…"
+            ),
+            Self::DeleteBranch { name, .. } => tr_format!(
+                "{name} を削除しています…",
+                "Deleting {name}…",
+                "{name} 삭제 중…"
+            ),
+            Self::DeleteRemoteBranch { remote, name } => tr_format!(
+                "{remote}/{name} を削除しています…",
+                "Deleting {remote}/{name}…",
+                "{remote}/{name} 삭제 중…"
+            ),
+            Self::Merge { rev } => {
+                let rev = short_rev(rev);
+                tr_format!(
+                    "{rev} をマージしています…",
+                    "Merging {rev}…",
+                    "{rev} 병합 중…"
+                )
             }
-            Self::Merge { rev } => format!("{} をマージしています…", short_rev(rev)),
-            Self::Rebase { onto } => format!("{} にリベースしています…", short_rev(onto)),
-            Self::Push { branch, .. } => format!("{branch} をプッシュしています…"),
-            Self::Pull => "プルしています…".to_owned(),
-            Self::Fetch => "フェッチしています…".to_owned(),
-            Self::CreateTag { name, .. } => format!("タグ {name} を作っています…"),
-            Self::CherryPick { rev } => format!("{} をチェリーピックしています…", short_rev(rev)),
-            Self::Revert { rev } => format!("{} を元に戻しています…", short_rev(rev)),
-            Self::Reset { rev, .. } => format!("{} にリセットしています…", short_rev(rev)),
-            Self::Stage { paths } => format!("{}をステージしています…", summarize(paths)),
+            Self::Rebase { onto } => {
+                let onto = short_rev(onto);
+                tr_format!(
+                    "{onto} にリベースしています…",
+                    "Rebasing onto {onto}…",
+                    "{onto}(으)로 리베이스 중…"
+                )
+            }
+            Self::Push { branch, .. } => tr_format!(
+                "{branch} をプッシュしています…",
+                "Pushing {branch}…",
+                "{branch} 푸시 중…"
+            ),
+            Self::Pull => tr!("プルしています…", "Pulling…", "풀 중…").to_owned(),
+            Self::Fetch => tr!("フェッチしています…", "Fetching…", "페치 중…").to_owned(),
+            Self::CreateTag { name, .. } => tr_format!(
+                "タグ {name} を作っています…",
+                "Creating tag {name}…",
+                "태그 {name} 만드는 중…"
+            ),
+            Self::CherryPick { rev } => {
+                let rev = short_rev(rev);
+                tr_format!(
+                    "{rev} をチェリーピックしています…",
+                    "Cherry-picking {rev}…",
+                    "{rev} 체리픽 중…"
+                )
+            }
+            Self::Revert { rev } => {
+                let rev = short_rev(rev);
+                tr_format!(
+                    "{rev} を元に戻しています…",
+                    "Reverting {rev}…",
+                    "{rev} 되돌리는 중…"
+                )
+            }
+            Self::Reset { rev, .. } => {
+                let rev = short_rev(rev);
+                tr_format!(
+                    "{rev} にリセットしています…",
+                    "Resetting to {rev}…",
+                    "{rev}(으)로 재설정 중…"
+                )
+            }
+            Self::Stage { paths } => {
+                let files = summarize(paths);
+                tr_format!(
+                    "{files}をステージしています…",
+                    "Staging {files}…",
+                    "{files} 스테이지 중…"
+                )
+            }
             Self::Unstage { paths } => {
-                format!("{}をアンステージしています…", summarize(paths))
+                let files = summarize(paths);
+                tr_format!(
+                    "{files}をアンステージしています…",
+                    "Unstaging {files}…",
+                    "{files} 스테이지 해제 중…"
+                )
             }
-            Self::Discard { paths } => format!("{}の変更を破棄しています…", summarize(paths)),
+            Self::Discard { paths } => {
+                let files = summarize(paths);
+                tr_format!(
+                    "{files}の変更を破棄しています…",
+                    "Discarding changes to {files}…",
+                    "{files}의 변경 사항 버리는 중…"
+                )
+            }
         }
     }
 
     /// 成功したときに出す説明。結果がファイルツリーなどにすぐ現れる操作なら `None`。
+    #[expect(clippy::too_many_lines, reason = "操作ごとに 1 つの文を並べるだけ")]
     pub fn success_label(&self) -> Option<String> {
         let label = match self {
-            Self::Checkout { branch } => format!("{branch} をチェックアウトしました"),
-            Self::CheckoutRemote { local, .. } => format!("{local} をチェックアウトしました"),
+            Self::Checkout { branch } => tr_format!(
+                "{branch} をチェックアウトしました",
+                "Checked out {branch}",
+                "{branch}을(를) 체크아웃했습니다"
+            ),
+            Self::CheckoutRemote { local, .. } => tr_format!(
+                "{local} をチェックアウトしました",
+                "Checked out {local}",
+                "{local}을(를) 체크아웃했습니다"
+            ),
             Self::CheckoutRevision { rev } => {
-                format!("{} をチェックアウトしました", short_rev(rev))
+                let rev = short_rev(rev);
+                tr_format!(
+                    "{rev} をチェックアウトしました",
+                    "Checked out {rev}",
+                    "{rev}을(를) 체크아웃했습니다"
+                )
             }
-            Self::CreateBranch { name, .. } => format!("ブランチ {name} を作りました"),
-            Self::RenameBranch { from, to } => format!("{from} を {to} に名前を変えました"),
-            Self::DeleteBranch { name, .. } => format!("{name} を削除しました"),
-            Self::DeleteRemoteBranch { remote, name } => format!("{remote}/{name} を削除しました"),
-            Self::Merge { rev } => format!("{} をマージしました", short_rev(rev)),
-            Self::Rebase { onto } => format!("{} にリベースしました", short_rev(onto)),
-            Self::Push { branch, remote, .. } => format!("{branch} を {remote} にプッシュしました"),
-            Self::Pull => "プルしました".to_owned(),
-            Self::Fetch => "フェッチしました".to_owned(),
-            Self::CreateTag { name, .. } => format!("タグ {name} を作りました"),
-            Self::CherryPick { rev } => format!("{} をチェリーピックしました", short_rev(rev)),
-            Self::Revert { rev } => format!("{} を元に戻すコミットを作りました", short_rev(rev)),
-            Self::Reset { rev, .. } => format!("{} にリセットしました", short_rev(rev)),
-            Self::Discard { paths } => format!("{}の変更を破棄しました", summarize(paths)),
+            Self::CreateBranch { name, .. } => tr_format!(
+                "ブランチ {name} を作りました",
+                "Created branch {name}",
+                "브랜치 {name}을(를) 만들었습니다"
+            ),
+            Self::RenameBranch { from, to } => tr_format!(
+                "{from} を {to} に名前を変えました",
+                "Renamed {from} to {to}",
+                "{from}의 이름을 {to}(으)로 변경했습니다"
+            ),
+            Self::DeleteBranch { name, .. } => tr_format!(
+                "{name} を削除しました",
+                "Deleted {name}",
+                "{name}을(를) 삭제했습니다"
+            ),
+            Self::DeleteRemoteBranch { remote, name } => tr_format!(
+                "{remote}/{name} を削除しました",
+                "Deleted {remote}/{name}",
+                "{remote}/{name}을(를) 삭제했습니다"
+            ),
+            Self::Merge { rev } => {
+                let rev = short_rev(rev);
+                tr_format!(
+                    "{rev} をマージしました",
+                    "Merged {rev}",
+                    "{rev}을(를) 병합했습니다"
+                )
+            }
+            Self::Rebase { onto } => {
+                let onto = short_rev(onto);
+                tr_format!(
+                    "{onto} にリベースしました",
+                    "Rebased onto {onto}",
+                    "{onto}(으)로 리베이스했습니다"
+                )
+            }
+            Self::Push { branch, remote, .. } => tr_format!(
+                "{branch} を {remote} にプッシュしました",
+                "Pushed {branch} to {remote}",
+                "{branch}을(를) {remote}에 푸시했습니다"
+            ),
+            Self::Pull => tr!("プルしました", "Pulled", "풀했습니다").to_owned(),
+            Self::Fetch => tr!("フェッチしました", "Fetched", "페치했습니다").to_owned(),
+            Self::CreateTag { name, .. } => tr_format!(
+                "タグ {name} を作りました",
+                "Created tag {name}",
+                "태그 {name}을(를) 만들었습니다"
+            ),
+            Self::CherryPick { rev } => {
+                let rev = short_rev(rev);
+                tr_format!(
+                    "{rev} をチェリーピックしました",
+                    "Cherry-picked {rev}",
+                    "{rev}을(를) 체리픽했습니다"
+                )
+            }
+            Self::Revert { rev } => {
+                let rev = short_rev(rev);
+                tr_format!(
+                    "{rev} を元に戻すコミットを作りました",
+                    "Created a commit that reverts {rev}",
+                    "{rev}을(를) 되돌리는 커밋을 만들었습니다"
+                )
+            }
+            Self::Reset { rev, .. } => {
+                let rev = short_rev(rev);
+                tr_format!(
+                    "{rev} にリセットしました",
+                    "Reset to {rev}",
+                    "{rev}(으)로 재설정했습니다"
+                )
+            }
+            Self::Discard { paths } => {
+                let files = summarize(paths);
+                tr_format!(
+                    "{files}の変更を破棄しました",
+                    "Discarded changes to {files}",
+                    "{files}의 변경 사항을 버렸습니다"
+                )
+            }
             Self::Stage { .. } | Self::Unstage { .. } => return None,
         };
         Some(label)
+    }
+
+    /// 失敗したときの知らせの題。
+    #[expect(clippy::too_many_lines, reason = "操作ごとに 1 つの文を並べるだけ")]
+    pub fn failure_label(&self) -> String {
+        match self {
+            Self::Checkout { branch } => tr_format!(
+                "{branch} をチェックアウトできませんでした",
+                "Couldn’t check out {branch}",
+                "{branch}을(를) 체크아웃할 수 없습니다"
+            ),
+            Self::CheckoutRemote { remote_branch, .. } => tr_format!(
+                "{remote_branch} をチェックアウトできませんでした",
+                "Couldn’t check out {remote_branch}",
+                "{remote_branch}을(를) 체크아웃할 수 없습니다"
+            ),
+            Self::CheckoutRevision { rev } => {
+                let rev = short_rev(rev);
+                tr_format!(
+                    "{rev} をチェックアウトできませんでした",
+                    "Couldn’t check out {rev}",
+                    "{rev}을(를) 체크아웃할 수 없습니다"
+                )
+            }
+            Self::CreateBranch { name, .. } => tr_format!(
+                "Git の操作に失敗しました",
+                "Couldn’t create branch {name}",
+                "브랜치 {name}을(를) 만들 수 없습니다"
+            ),
+            Self::RenameBranch { from, .. } => tr_format!(
+                "Git の操作に失敗しました",
+                "Couldn’t rename {from}",
+                "{from}의 이름을 변경할 수 없습니다"
+            ),
+            Self::DeleteBranch { name, .. } => tr_format!(
+                "{name} を削除できませんでした",
+                "Couldn’t delete {name}",
+                "{name}을(를) 삭제할 수 없습니다"
+            ),
+            Self::DeleteRemoteBranch { remote, name } => tr_format!(
+                "{remote}/{name} を削除できませんでした",
+                "Couldn’t delete {remote}/{name}",
+                "{remote}/{name}을(를) 삭제할 수 없습니다"
+            ),
+            Self::Merge { rev } => {
+                let rev = short_rev(rev);
+                tr_format!(
+                    "{rev} をマージできませんでした",
+                    "Couldn’t merge {rev}",
+                    "{rev}을(를) 병합할 수 없습니다"
+                )
+            }
+            Self::Rebase { onto } => {
+                let onto = short_rev(onto);
+                tr_format!(
+                    "{onto} にリベースできませんでした",
+                    "Couldn’t rebase onto {onto}",
+                    "{onto}(으)로 리베이스할 수 없습니다"
+                )
+            }
+            Self::Push { branch, .. } => tr_format!(
+                "{branch} をプッシュできませんでした",
+                "Couldn’t push {branch}",
+                "{branch}을(를) 푸시할 수 없습니다"
+            ),
+            Self::Pull => {
+                tr!("プルできませんでした", "Couldn’t pull", "풀할 수 없습니다").to_owned()
+            }
+            Self::Fetch => tr!(
+                "フェッチできませんでした",
+                "Couldn’t fetch",
+                "페치할 수 없습니다"
+            )
+            .to_owned(),
+            Self::CreateTag { name, .. } => tr_format!(
+                "Git の操作に失敗しました",
+                "Couldn’t create tag {name}",
+                "태그 {name}을(를) 만들 수 없습니다"
+            ),
+            Self::CherryPick { rev } => {
+                let rev = short_rev(rev);
+                tr_format!(
+                    "{rev} をチェリーピックできませんでした",
+                    "Couldn’t cherry-pick {rev}",
+                    "{rev}을(를) 체리픽할 수 없습니다"
+                )
+            }
+            Self::Revert { rev } => {
+                let rev = short_rev(rev);
+                tr_format!(
+                    "{rev} を元に戻できませんでした",
+                    "Couldn’t revert {rev}",
+                    "{rev}을(를) 되돌릴 수 없습니다"
+                )
+            }
+            Self::Reset { rev, .. } => {
+                let rev = short_rev(rev);
+                tr_format!(
+                    "{rev} にリセットできませんでした",
+                    "Couldn’t reset to {rev}",
+                    "{rev}(으)로 재설정할 수 없습니다"
+                )
+            }
+            Self::Stage { paths } => {
+                let files = summarize(paths);
+                tr_format!(
+                    "{files}をステージできませんでした",
+                    "Couldn’t stage {files}",
+                    "{files}을(를) 스테이지할 수 없습니다"
+                )
+            }
+            Self::Unstage { paths } => {
+                let files = summarize(paths);
+                tr_format!(
+                    "{files}をアンステージできませんでした",
+                    "Couldn’t unstage {files}",
+                    "{files}을(를) 스테이지 해제할 수 없습니다"
+                )
+            }
+            Self::Discard { paths } => {
+                let files = summarize(paths);
+                tr_format!(
+                    "{files}の変更を破棄できませんでした",
+                    "Couldn’t discard changes to {files}",
+                    "{files}의 변경 사항을 버릴 수 없습니다"
+                )
+            }
+        }
     }
 }
 
@@ -229,12 +527,19 @@ fn with_paths<'a>(command: &[&'a str], paths: &'a [String]) -> Vec<&'a str> {
     args
 }
 
-/// 説明に出す、パスの並びの短い書き方。すぐ後に助詞を続ける。
+/// 説明に出す、パスの並びの短い書き方。日本語では、すぐ後に助詞を続ける。
 fn summarize(paths: &[String]) -> String {
     match paths {
         [] => String::new(),
-        [path] => format!("{path} "),
-        [first, ..] => format!("{first} など"),
+        [path] => tr_format!("{path} ", "{path}", "{path}"),
+        [first, rest @ ..] => {
+            let others = rest.len();
+            tr_format!(
+                "{first} など",
+                "{first} and {others} more",
+                "{first} 외 {others}개"
+            )
+        }
     }
 }
 
@@ -250,7 +555,11 @@ pub fn short_rev(rev: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::TestAppContext;
+
     use super::{Operation, ResetMode};
+    use crate::localization::{self, Language};
+    use crate::settings::Settings;
 
     #[test]
     fn names_from_the_user_cannot_become_options() {
@@ -378,5 +687,34 @@ mod tests {
             one.success_label().as_deref(),
             Some("a.txt の変更を破棄しました")
         );
+    }
+
+    #[test]
+    fn failures_name_what_could_not_be_done() {
+        assert_eq!(Operation::Pull.failure_label(), "プルできませんでした");
+        let discard = Operation::Discard {
+            paths: vec!["a.txt".into(), "b.txt".into()],
+        };
+        assert_eq!(
+            discard.failure_label(),
+            "a.txt などの変更を破棄できませんでした"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn labels_count_the_other_paths_in_english_and_korean(cx: &mut TestAppContext) {
+        let stage = |paths: &[&str]| Operation::Stage {
+            paths: paths.iter().map(ToString::to_string).collect(),
+        };
+        let (one, three) = (stage(&["a.txt"]), stage(&["a.txt", "b.txt", "c.txt"]));
+        cx.update(|cx| {
+            Settings::init_with_file(None, cx);
+            localization::follow_settings(cx);
+        });
+        cx.update(|cx| Settings::set_language(Some(Language::English), cx));
+        assert_eq!(one.progress_label(), "Staging a.txt…");
+        assert_eq!(three.progress_label(), "Staging a.txt and 2 more…");
+        cx.update(|cx| Settings::set_language(Some(Language::Korean), cx));
+        assert_eq!(three.progress_label(), "a.txt 외 2개 스테이지 중…");
     }
 }

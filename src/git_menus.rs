@@ -11,13 +11,13 @@ use gpui_kit::{
     App, ClipboardItem, Context, Entity, IntoElement, ParentElement as _, Styled as _, Window,
 };
 
-use crate::file_ops::describe_paths;
 use crate::git::{
     ChangeKind, Comparison, Operation, Ref, RefKind, ResetMode, Revisions, Snapshot, Stage,
     WorkingChanges,
 };
-use crate::git_dialogs;
+use crate::git_dialogs::{self, Confirmation};
 use crate::git_state::{GitState, Loaded};
+use crate::localization::{tr, tr_format};
 
 /// メニューの項目が操作を始めるのに要るもの。
 #[derive(Clone)]
@@ -77,30 +77,33 @@ pub fn branch_popup(
         .max_h(gpui_kit::px(560.))
         .item(
             target
-                .run("プル", Operation::Pull)
+                .run(tr!("プル", "Pull", "풀"), Operation::Pull)
                 .icon(IconName::ArrowDown)
                 .disabled(target.busy || current.is_none()),
         )
         .item(push_current(&target, snapshot).icon(IconName::ArrowUp))
         .item(
             target
-                .run("フェッチ", Operation::Fetch)
+                .run(tr!("フェッチ", "Fetch", "페치"), Operation::Fetch)
                 .icon(IconName::RefreshCw)
                 .disabled(target.busy || snapshot.remotes().is_empty()),
         )
         .item({
             let start = current.clone().or(head.clone()).unwrap_or_default();
             target
-                .open("新しいブランチ…", move |state, window, cx| {
-                    git_dialogs::new_branch(state, start.clone(), window, cx);
-                })
+                .open(
+                    tr!("新しいブランチ…", "New branch…", "새 브랜치…"),
+                    move |state, window, cx| {
+                        git_dialogs::new_branch(state, start.clone(), window, cx);
+                    },
+                )
                 .icon(IconName::Plus)
                 .disabled(target.busy || head.is_none())
         });
 
     for (kind, heading) in [
-        (RefKind::LocalBranch, "ローカル"),
-        (RefKind::RemoteBranch, "リモート"),
+        (RefKind::LocalBranch, tr!("ローカル", "Local", "로컬")),
+        (RefKind::RemoteBranch, tr!("リモート", "Remote", "원격")),
     ] {
         let branches: Vec<&Ref> = snapshot
             .refs()
@@ -186,13 +189,13 @@ pub fn sync_buttons(state: &Entity<GitState>, cx: &App) -> impl IntoElement {
         .child(button(
             "fetch",
             IconName::CloudDownload,
-            "フェッチ".to_owned(),
+            tr!("フェッチ", "Fetch", "페치").to_owned(),
             (!snapshot.remotes().is_empty()).then_some(Operation::Fetch),
         ))
         .child(button(
             "pull",
             IconName::ArrowDown,
-            counted("プル", branch.map_or(0, Ref::behind)),
+            counted(tr!("プル", "Pull", "풀"), branch.map_or(0, Ref::behind)),
             branch
                 .filter(|branch| branch.upstream().is_some())
                 .map(|_| Operation::Pull),
@@ -200,7 +203,10 @@ pub fn sync_buttons(state: &Entity<GitState>, cx: &App) -> impl IntoElement {
         .child(button(
             "push",
             IconName::ArrowUp,
-            counted("プッシュ", branch.map_or(0, Ref::ahead)),
+            counted(
+                tr!("プッシュ", "Push", "푸시"),
+                branch.map_or(0, Ref::ahead),
+            ),
             branch.and_then(|branch| push_operation(branch, snapshot)),
         ))
 }
@@ -208,8 +214,8 @@ pub fn sync_buttons(state: &Entity<GitState>, cx: &App) -> impl IntoElement {
 /// 今のブランチをプッシュする項目。
 fn push_current(target: &Target, snapshot: &Snapshot) -> PopupMenuItem {
     match current_branch(snapshot).and_then(|branch| push_operation(branch, snapshot)) {
-        Some(operation) => target.run("プッシュ", operation),
-        None => PopupMenuItem::new("プッシュ").disabled(true),
+        Some(operation) => target.run(tr!("プッシュ", "Push", "푸시"), operation),
+        None => PopupMenuItem::new(tr!("プッシュ", "Push", "푸시")).disabled(true),
     }
 }
 
@@ -314,12 +320,16 @@ fn ref_actions(menu: PopupMenu, target: &Target, r: &Ref, snapshot: &Snapshot) -
     let mut menu = menu;
 
     if let Some(operation) = checkout_operation(r, snapshot) {
-        menu = menu.item(target.run("チェックアウト", operation));
+        menu = menu.item(target.run(tr!("チェックアウト", "Check out", "체크아웃"), operation));
     }
     menu = menu.item({
         let start = name.clone();
         target.open(
-            format!("「{name}」から新しいブランチ…"),
+            tr_format!(
+                "「{name}」から新しいブランチ…",
+                "New branch from “{name}”…",
+                "“{name}”에서 새 브랜치…"
+            ),
             move |state, window, cx| {
                 git_dialogs::new_branch(state, start.clone(), window, cx);
             },
@@ -328,11 +338,19 @@ fn ref_actions(menu: PopupMenu, target: &Target, r: &Ref, snapshot: &Snapshot) -
     if let Some(current) = current.filter(|_| !is_current) {
         menu = menu
             .item(target.run(
-                format!("「{name}」を「{current}」にマージ"),
+                tr_format!(
+                    "「{name}」を「{current}」にマージ",
+                    "Merge “{name}” into “{current}”",
+                    "“{name}”을(를) “{current}”에 병합"
+                ),
                 Operation::Merge { rev: name.clone() },
             ))
             .item(target.run(
-                format!("「{current}」を「{name}」にリベース"),
+                tr_format!(
+                    "「{current}」を「{name}」にリベース",
+                    "Rebase “{current}” onto “{name}”",
+                    "“{current}”을(를) “{name}”(으)로 리베이스"
+                ),
                 Operation::Rebase { onto: name.clone() },
             ));
     }
@@ -365,13 +383,16 @@ fn kind_actions(
     match r.kind() {
         RefKind::LocalBranch => {
             if let Some(operation) = push_operation(r, snapshot) {
-                menu = menu.item(target.run("プッシュ", operation));
+                menu = menu.item(target.run(tr!("プッシュ", "Push", "푸시"), operation));
             }
             menu = menu.item({
                 let from = name.clone();
-                target.open("名前を変更…", move |state, window, cx| {
-                    git_dialogs::rename_branch(state, from.clone(), window, cx);
-                })
+                target.open(
+                    tr!("名前を変更…", "Rename…", "이름 변경…"),
+                    move |state, window, cx| {
+                        git_dialogs::rename_branch(state, from.clone(), window, cx);
+                    },
+                )
             });
             if !is_current {
                 let operation = Operation::DeleteBranch {
@@ -380,17 +401,19 @@ fn kind_actions(
                 };
                 menu = menu.separator().item(
                     target
-                        .open("削除", move |state, window, cx| {
-                            git_dialogs::confirm(
-                                state,
-                                format!("ブランチ「{name}」を削除しますか？"),
-                                "マージされていないときは、もう一度確かめます。",
-                                "削除",
-                                operation.clone(),
-                                window,
-                                cx,
-                            );
-                        })
+                        .open(
+                            tr!("削除", "Delete", "삭제"),
+                            move |state, window, cx| {
+                                let name = name.clone();
+                                git_dialogs::confirm(
+                                    state,
+                                    move || delete_confirmation(&name),
+                                    operation.clone(),
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )
                         .danger(),
                 );
             }
@@ -402,16 +425,19 @@ fn kind_actions(
                 let local = deletable_local_branch(r, snapshot).map(|r| r.name().to_owned());
                 menu = menu.separator().item(
                     target
-                        .open("リモートから削除", move |state, window, cx| {
-                            git_dialogs::delete_remote_branch(
-                                state,
-                                remote.clone(),
-                                branch.clone(),
-                                local.clone(),
-                                window,
-                                cx,
-                            );
-                        })
+                        .open(
+                            tr!("リモートから削除", "Delete from remote", "원격에서 삭제"),
+                            move |state, window, cx| {
+                                git_dialogs::delete_remote_branch(
+                                    state,
+                                    remote.clone(),
+                                    branch.clone(),
+                                    local.clone(),
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )
                         .danger(),
                 );
             }
@@ -419,6 +445,23 @@ fn kind_actions(
         RefKind::Tag => {}
     }
     menu
+}
+
+fn delete_confirmation(name: &str) -> Confirmation {
+    Confirmation {
+        title: tr_format!(
+            "ブランチ「{name}」を削除しますか？",
+            "Delete the branch “{name}”?",
+            "브랜치 “{name}”을(를) 삭제하시겠습니까?"
+        ),
+        description: tr!(
+            "マージされていないときは、もう一度確かめます。",
+            "If it is not merged, you will be asked again.",
+            "병합되지 않은 경우 다시 확인합니다."
+        )
+        .to_owned(),
+        ok_label: tr!("削除", "Delete", "삭제"),
+    }
 }
 
 /// ブランチかタグの右クリックメニュー。
@@ -444,52 +487,59 @@ pub fn commit_menu(
         .item({
             let start = rev.clone();
             target
-                .open("新しいブランチ…", move |state, window, cx| {
-                    git_dialogs::new_branch(state, start.clone(), window, cx);
-                })
+                .open(
+                    tr!("新しいブランチ…", "New branch…", "새 브랜치…"),
+                    move |state, window, cx| {
+                        git_dialogs::new_branch(state, start.clone(), window, cx);
+                    },
+                )
                 .icon(IconName::GitBranch)
         })
         .item({
             let rev = rev.clone();
             target
-                .open("新しいタグ…", move |state, window, cx| {
-                    git_dialogs::new_tag(state, rev.clone(), window, cx);
-                })
+                .open(
+                    tr!("新しいタグ…", "New tag…", "새 태그…"),
+                    move |state, window, cx| {
+                        git_dialogs::new_tag(state, rev.clone(), window, cx);
+                    },
+                )
                 .icon(IconName::Tag)
         })
         .item(target.run(
-            "リビジョンをチェックアウト",
+            tr!(
+                "リビジョンをチェックアウト",
+                "Check out revision",
+                "리비전 체크아웃"
+            ),
             Operation::CheckoutRevision { rev: rev.clone() },
         ))
         .separator()
-        .item(target.run("チェリーピック", Operation::CherryPick { rev: rev.clone() }))
-        .item(target.run("コミットを元に戻す", Operation::Revert { rev: rev.clone() }));
+        .item(target.run(
+            tr!("チェリーピック", "Cherry-pick", "체리픽"),
+            Operation::CherryPick { rev: rev.clone() },
+        ))
+        .item(target.run(
+            tr!("コミットを元に戻す", "Revert commit", "커밋 되돌리기"),
+            Operation::Revert { rev: rev.clone() },
+        ));
     if has_branch {
         let target = target.clone();
         let rev = rev.clone();
         menu = menu.submenu(
-            "現在のブランチをここにリセット",
+            tr!(
+                "現在のブランチをここにリセット",
+                "Reset current branch to here",
+                "현재 브랜치를 여기로 재설정"
+            ),
             window,
             cx,
-            move |menu, _, _| {
-                [
-                    (ResetMode::Soft, "ソフト（変更をインデックスに残す）"),
-                    (ResetMode::Mixed, "混合（変更を作業ツリーに残す）"),
-                    (ResetMode::Hard, "ハード（変更を捨てる）…"),
-                ]
-                .into_iter()
-                .fold(menu, |menu, (mode, label)| {
-                    let rev = rev.clone();
-                    menu.item(target.open(label, move |state, window, cx| {
-                        git_dialogs::reset(state, &rev, mode, window, cx);
-                    }))
-                })
-            },
+            move |menu, _, _| reset_items(menu, &target, &rev),
         );
     }
     menu = menu.separator().item({
         let oid = rev.clone();
-        PopupMenuItem::new("ハッシュをコピー")
+        PopupMenuItem::new(tr!("ハッシュをコピー", "Copy hash", "해시 복사"))
             .icon(IconName::Copy)
             .on_click(move |_, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(oid.clone()));
@@ -516,6 +566,43 @@ pub fn commit_menu(
         }
     }
     menu
+}
+
+/// 現在のブランチを `rev` にリセットする項目。
+fn reset_items(menu: PopupMenu, target: &Target, rev: &str) -> PopupMenu {
+    [
+        (
+            ResetMode::Soft,
+            tr!(
+                "ソフト（変更をインデックスに残す）",
+                "Soft (keep changes staged)",
+                "소프트(변경 사항을 스테이지에 유지)"
+            ),
+        ),
+        (
+            ResetMode::Mixed,
+            tr!(
+                "混合（変更を作業ツリーに残す）",
+                "Mixed (keep changes in working tree)",
+                "혼합(변경 사항을 작업 트리에 유지)"
+            ),
+        ),
+        (
+            ResetMode::Hard,
+            tr!(
+                "ハード（変更を捨てる）…",
+                "Hard (discard changes)…",
+                "하드(변경 사항 버리기)…"
+            ),
+        ),
+    ]
+    .into_iter()
+    .fold(menu, |menu, (mode, label)| {
+        let rev = rev.to_owned();
+        menu.item(target.open(label, move |state, window, cx| {
+            git_dialogs::reset(state, &rev, mode, window, cx);
+        }))
+    })
 }
 
 /// ファイルツリーの右クリックメニューに足す、`paths`（リポジトリの最上位からの相対パスと、
@@ -547,12 +634,20 @@ pub fn file_items(
     if let [(path, _)] = paths {
         for (label, revisions, file) in [
             (
-                "作業ツリーの変更を比較",
+                tr!(
+                    "作業ツリーの変更を比較",
+                    "Show unstaged diff",
+                    "작업 트리 차이 보기"
+                ),
                 Revisions::Unstaged,
                 changes.unstaged_file(path),
             ),
             (
-                "ステージ済みの変更を比較",
+                tr!(
+                    "ステージ済みの変更を比較",
+                    "Show staged diff",
+                    "스테이지된 차이 보기"
+                ),
                 Revisions::Staged,
                 changes.staged_file(path),
             ),
@@ -575,19 +670,16 @@ pub fn file_items(
         Stage::Conflicted,
     ]);
     if !stageable.is_empty() {
-        let label = if conflicted.is_empty() {
-            "ステージ"
-        } else if conflicted.len() == stageable.len() {
-            "解決済みとしてステージ"
-        } else {
-            "ステージ（競合は解決済みにする）"
-        };
+        let label = stage_label(conflicted.len(), stageable.len());
         menu = menu.item(target.run(label, Operation::Stage { paths: stageable }));
     }
     let staged = paths_in(&[Stage::Staged, Stage::Partial]);
     if !staged.is_empty() {
         let paths = with_old_paths(staged, changes);
-        menu = menu.item(target.run("アンステージ", Operation::Unstage { paths }));
+        menu = menu.item(target.run(
+            tr!("アンステージ", "Unstage", "스테이지 해제"),
+            Operation::Unstage { paths },
+        ));
     }
     let discardable = paths_in(&[Stage::Unstaged, Stage::Partial]);
     if !discardable.is_empty() {
@@ -599,11 +691,37 @@ pub fn file_items(
         .map(|(entry, _)| (*entry).clone())
         .collect();
     if !untracked.is_empty() {
-        menu = menu.item(target.open(".gitignore に追加", move |state, _, cx| {
-            state.update(cx, |state, cx| state.ignore(untracked.clone(), cx));
-        }));
+        menu = menu.item(target.open(
+            tr!(
+                ".gitignore に追加",
+                "Add to .gitignore",
+                ".gitignore에 추가"
+            ),
+            move |state, _, cx| {
+                state.update(cx, |state, cx| state.ignore(untracked.clone(), cx));
+            },
+        ));
     }
     menu
+}
+
+/// `all` 件のうち `conflicted` 件が競合しているファイルを、ステージする項目の名前。
+fn stage_label(conflicted: usize, all: usize) -> &'static str {
+    if conflicted == 0 {
+        tr!("ステージ", "Stage", "스테이지")
+    } else if conflicted == all {
+        tr!(
+            "解決済みとしてステージ",
+            "Stage as resolved",
+            "해결됨으로 스테이지"
+        )
+    } else {
+        tr!(
+            "ステージ（競合は解決済みにする）",
+            "Stage (mark conflicts as resolved)",
+            "스테이지(충돌은 해결됨으로 표시)"
+        )
+    }
 }
 
 /// 同じ見出しの下の `comparisons` を、ステージするかステージを取り消す。コミットの変更には何もしない。
@@ -652,21 +770,35 @@ pub fn change_items(
     let path = file.path().to_owned();
     let menu = menu.separator();
     if *comparison.revisions() == Revisions::Staged {
-        return menu.item(target.run("アンステージ", operation));
+        return menu.item(target.run(tr!("アンステージ", "Unstage", "스테이지 해제"), operation));
     }
     match file.kind() {
-        ChangeKind::Unmerged => menu.item(target.run("解決済みとしてステージ", operation)),
+        ChangeKind::Unmerged => menu.item(target.run(
+            tr!(
+                "解決済みとしてステージ",
+                "Stage as resolved",
+                "해결됨으로 스테이지"
+            ),
+            operation,
+        )),
         ChangeKind::Untracked => {
-            menu.item(target.run("ステージ", operation))
-                .item(target.open(".gitignore に追加", move |state, _, cx| {
-                    // 入れ子のリポジトリは `/` で終わる。
-                    let is_dir = path.ends_with('/');
-                    let path = path.trim_end_matches('/').to_owned();
-                    state.update(cx, |state, cx| state.ignore(vec![(path, is_dir)], cx));
-                }))
+            menu.item(target.run(tr!("ステージ", "Stage", "스테이지"), operation))
+                .item(target.open(
+                    tr!(
+                        ".gitignore に追加",
+                        "Add to .gitignore",
+                        ".gitignore에 추가"
+                    ),
+                    move |state, _, cx| {
+                        // 入れ子のリポジトリは `/` で終わる。
+                        let is_dir = path.ends_with('/');
+                        let path = path.trim_end_matches('/').to_owned();
+                        state.update(cx, |state, cx| state.ignore(vec![(path, is_dir)], cx));
+                    },
+                ))
         }
         _ => menu
-            .item(target.run("ステージ", operation))
+            .item(target.run(tr!("ステージ", "Stage", "스테이지"), operation))
             .item(discard_item(&target, vec![path])),
     }
 }
@@ -689,26 +821,55 @@ fn with_old_paths(mut paths: Vec<String>, changes: &WorkingChanges) -> Vec<Strin
     paths
 }
 
+fn discard_confirmation(paths: &[String]) -> Confirmation {
+    let title = if let [path] = paths {
+        // 元に戻せないので、同じ名前のファイルと取り違えないようにパスで出す。
+        tr_format!(
+            "「{path}」の変更を破棄しますか？",
+            "Discard changes to “{path}”?",
+            "“{path}”의 변경 사항을 버리시겠습니까?"
+        )
+    } else {
+        let count = paths.len();
+        tr_format!(
+            "{count} 個の項目の変更を破棄しますか？",
+            "Discard changes to {count} items?",
+            "항목 {count}개의 변경 사항을 버리시겠습니까?"
+        )
+    };
+    Confirmation {
+        title,
+        description: tr!(
+            "ステージしていない変更は失われ、元に戻せません。ステージ済みの変更と、\
+             追跡していないファイルは残ります。",
+            "Unstaged changes will be lost and can’t be recovered. Staged changes and \
+             untracked files are kept.",
+            "스테이지되지 않은 변경 사항은 사라지며 복구할 수 없습니다. 스테이지된 변경 사항과 \
+             추적되지 않는 파일은 유지됩니다."
+        )
+        .to_owned(),
+        ok_label: tr!("破棄", "Discard", "버리기"),
+    }
+}
+
 fn discard_item(target: &Target, paths: Vec<String>) -> PopupMenuItem {
     target
-        .open("変更を破棄…", move |state, window, cx| {
-            git_dialogs::confirm(
-                state,
-                match &paths[..] {
-                    // 元に戻せないので、同じ名前のファイルと取り違えないようにパスで出す。
-                    [path] => format!("「{path}」の変更を破棄しますか？"),
-                    _ => format!("{}の変更を破棄しますか？", describe_paths(&paths)),
-                },
-                "ステージしていない変更は失われ、元に戻せません。ステージ済みの変更と、\
-                 追跡していないファイルは残ります。",
-                "破棄",
-                Operation::Discard {
+        .open(
+            tr!("変更を破棄…", "Discard changes…", "변경 사항 버리기…"),
+            move |state, window, cx| {
+                let operation = Operation::Discard {
                     paths: paths.clone(),
-                },
-                window,
-                cx,
-            );
-        })
+                };
+                let paths = paths.clone();
+                git_dialogs::confirm(
+                    state,
+                    move || discard_confirmation(&paths),
+                    operation,
+                    window,
+                    cx,
+                );
+            },
+        )
         .danger()
 }
 

@@ -1,5 +1,7 @@
 //! コミットのログと、1 つのコミットの詳細。
 
+use crate::localization::{tr, tr_format};
+
 /// `log -z` の書式。コミットを NUL で、項目を US（0x1f）で区切る。
 pub(super) const FORMAT: &str = "--format=%H%x1f%P%x1f%an%x1f%at%x1f%ad%x1f%s";
 
@@ -359,13 +361,18 @@ pub fn relative_time(now: i64, timestamp: i64, date: &str) -> String {
     let elapsed = now - timestamp;
     if elapsed < MINUTE {
         // 時計のずれで未来の日時になっていても「たった今」とする。
-        "たった今".to_owned()
+        tr!("たった今", "Just now", "방금 전").to_owned()
     } else if elapsed < HOUR {
-        format!("{} 分前", elapsed / MINUTE)
+        // 列の幅が決まっているので、英語は短い単位で書く。
+        let minutes = elapsed / MINUTE;
+        tr_format!("{minutes} 分前", "{minutes} min ago", "{minutes}분 전")
     } else if elapsed < DAY {
-        format!("{} 時間前", elapsed / HOUR)
+        let hours = elapsed / HOUR;
+        tr_format!("{hours} 時間前", "{hours} hr ago", "{hours}시간 전")
     } else if elapsed < 7 * DAY {
-        format!("{} 日前", elapsed / DAY)
+        let days = elapsed / DAY;
+        let unit = if days == 1 { "day" } else { "days" };
+        tr_format!("{days} 日前", "{days} {unit} ago", "{days}일 전")
     } else {
         date.split(' ').next().unwrap_or(date).to_owned()
     }
@@ -378,21 +385,24 @@ pub fn compact_age(now: i64, timestamp: i64) -> String {
     const DAY: i64 = 24 * HOUR;
     let elapsed = now - timestamp;
     let days = elapsed / DAY;
-    let (count, unit) = if elapsed < MINUTE {
+    if elapsed < MINUTE {
         // 時計のずれで未来の日時になっていても「今」とする。
-        return "今".to_owned();
+        tr!("今", "now", "지금").to_owned()
     } else if elapsed < HOUR {
-        (elapsed / MINUTE, "分")
+        let minutes = elapsed / MINUTE;
+        tr_format!("{minutes}分", "{minutes}m", "{minutes}분")
     } else if elapsed < DAY {
-        (elapsed / HOUR, "時間")
+        let hours = elapsed / HOUR;
+        tr_format!("{hours}時間", "{hours}h", "{hours}시간")
     } else if days < 30 {
-        (days, "日")
+        tr_format!("{days}日", "{days}d", "{days}일")
     } else if days < 365 {
-        (days / 30, "か月")
+        let months = days / 30;
+        tr_format!("{months}か月", "{months}mo", "{months}개월")
     } else {
-        (days / 365, "年")
-    };
-    format!("{count}{unit}")
+        let years = days / 365;
+        tr_format!("{years}年", "{years}y", "{years}년")
+    }
 }
 
 #[cfg(test)]

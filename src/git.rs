@@ -25,6 +25,7 @@ use std::process::{Command, Output, Stdio};
 
 use rustix::process::Pid;
 
+use crate::localization::{tr, tr_format};
 use crate::shutdown::Shutdown;
 
 pub use comparison::{Comparison, Revisions};
@@ -356,15 +357,26 @@ impl Repository {
         Ok(match (branch, oid) {
             (Some(name), oid) => Head::Branch { name, oid },
             (None, Some(oid)) => Head::Detached { oid },
-            (None, None) => return Err(GitError::new("HEAD を読めません")),
+            (None, None) => {
+                return Err(GitError::new(tr!(
+                    "HEAD を読めません",
+                    "Couldn’t read HEAD",
+                    "HEAD를 읽을 수 없습니다"
+                )));
+            }
         })
     }
 
     /// コミット `oid` のメッセージと、最初の親から変わったファイル。
     pub fn commit_details(&self, oid: &str) -> Result<CommitDetails> {
         let header = self.run(["show", "-s", "-z", log::DETAILS_FORMAT, DATE_FORMAT, oid])?;
-        let mut details = log::parse_details(&header)
-            .ok_or_else(|| GitError::new(format!("コミット {oid} を読めません")))?;
+        let mut details = log::parse_details(&header).ok_or_else(|| {
+            GitError::new(tr_format!(
+                "コミット {oid} を読めません",
+                "Couldn’t read commit {oid}",
+                "커밋 {oid}을(를) 읽을 수 없습니다"
+            ))
+        })?;
         let changes = match details.parents().first() {
             Some(parent) => self.run([
                 "diff-tree",
@@ -428,7 +440,11 @@ impl Repository {
         // 追跡していないものには、入れ子のリポジトリやディレクトリへのリンクもある。
         // `git diff --no-index` はディレクトリとファイルを比べられない。
         if file.kind() == ChangeKind::Untracked && self.workdir.join(file.path()).is_dir() {
-            return Err(GitError::new("ディレクトリの中身は比較できません"));
+            return Err(GitError::new(tr!(
+                "ディレクトリの中身は比較できません",
+                "The contents of a directory can’t be compared",
+                "디렉터리의 내용은 비교할 수 없습니다"
+            )));
         }
         let mut child = git_command(&self.workdir)
             .args(comparison.args())
@@ -446,12 +462,15 @@ impl Repository {
         if read.is_err() || patch.len() > MAX_PATCH_BYTES {
             child.kill().ok();
             child.wait().ok();
-            return Err(match read {
-                Err(error) => cannot_run(&error),
-                Ok(_) => GitError::new(format!(
-                    "ファイルが大きすぎるため、比較を表示できません（上限 {} MB）",
-                    MAX_PATCH_BYTES / 1024 / 1024
-                )),
+            return Err(if let Err(error) = read {
+                cannot_run(&error)
+            } else {
+                let limit = MAX_PATCH_BYTES / 1024 / 1024;
+                GitError::new(tr_format!(
+                    "ファイルが大きすぎるため、比較を表示できません（上限 {limit} MB）",
+                    "The file is too large to show a diff (limit: {limit} MB)",
+                    "파일이 너무 커서 차이를 표시할 수 없습니다(최대 {limit}MB)"
+                ))
             });
         }
         let output = child
@@ -528,8 +547,13 @@ impl Repository {
         // `git` はディレクトリへのリンクをファイルとして扱うので、`/` を付けると一致しない。
         let is_dir = is_dir && !self.workdir.join(path).is_symlink();
         // 名前の形も、`git` が比べる形に揃える。
-        let pattern = ignore_pattern(&tree_status::compose(path), is_dir)
-            .ok_or_else(|| GitError::new("改行を含む名前は .gitignore に書けません"))?;
+        let pattern = ignore_pattern(&tree_status::compose(path), is_dir).ok_or_else(|| {
+            GitError::new(tr!(
+                "改行を含む名前は .gitignore に書けません",
+                "A name with a line break can’t be written to .gitignore",
+                "줄바꿈이 포함된 이름은 .gitignore에 쓸 수 없습니다"
+            ))
+        })?;
         let file = self.workdir.join(".gitignore");
         let failed = |error: std::io::Error| GitError::new(error.to_string());
         let current = match std::fs::read(&file) {
@@ -608,9 +632,13 @@ fn reload_for_git_file(path: &Path) -> Option<Reload> {
 /// `url` のリポジトリを `dest` にクローンする。`dest` はまだないか、空のディレクトリ。
 /// アプリの終了は、`shutdown` で少し待たせる。
 pub fn clone(url: &str, dest: &Path, shutdown: &Shutdown) -> Result<()> {
-    let parent = dest
-        .parent()
-        .ok_or_else(|| GitError::new("クローン先のディレクトリが正しくありません"))?;
+    let parent = dest.parent().ok_or_else(|| {
+        GitError::new(tr!(
+            "クローン先のディレクトリが正しくありません",
+            "The directory to clone into is not valid",
+            "복제할 디렉터리가 올바르지 않습니다"
+        ))
+    })?;
     // `--` の後に置くので、`-` で始まる URL もオプションとしては読まれない。
     run_change(
         git_command(parent).args(["clone", "--"]).arg(url).arg(dest),
@@ -675,8 +703,12 @@ fn finished(output: &Output) -> Result<String> {
     Err(failure(output))
 }
 
-fn cannot_run(error: &std::io::Error) -> GitError {
-    GitError::new(format!("git を実行できません: {error}"))
+fn cannot_run(error: &impl std::fmt::Display) -> GitError {
+    GitError::new(tr_format!(
+        "git を実行できません: {error}",
+        "Couldn’t run git: {error}",
+        "git을 실행할 수 없습니다: {error}"
+    ))
 }
 
 /// 失敗で終わった `git` が標準エラーに書いた文。
@@ -684,7 +716,12 @@ fn failure(output: &Output) -> GitError {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let message = stderr.trim();
     GitError::new(if message.is_empty() {
-        format!("git が失敗しました（{}）", output.status)
+        let status = output.status;
+        tr_format!(
+            "git が失敗しました（{status}）",
+            "git failed ({status})",
+            "git이 실패했습니다({status})"
+        )
     } else {
         message.to_owned()
     })

@@ -14,6 +14,7 @@ use crate::git::{
     CommitDetails, Comparison, GitError, HistoryTarget, LogScope, Operation, PathHistory, Ref,
     Reload, Repository, Snapshot, TreeStatus, UnmergedBranch, WorkingChanges,
 };
+use crate::localization::tr;
 use crate::notifications::Notice;
 use crate::shutdown;
 
@@ -280,7 +281,7 @@ impl GitState {
                     }
                     Err(Failure::Unmerged(branch)) => cx.emit(branch),
                     Err(Failure::Git(error)) => {
-                        cx.emit(Notice::error(error.to_string()).title(failure_title(&operation)));
+                        cx.emit(Notice::error(error.to_string()).title(operation.failure_label()));
                     }
                 }
                 this.refresh(cx);
@@ -304,9 +305,11 @@ impl GitState {
                 .await;
             this.update(cx, |this, cx| {
                 if let Err(error) = result {
-                    cx.emit(
-                        Notice::error(error.to_string()).title(".gitignore に書き足せませんでした"),
-                    );
+                    cx.emit(Notice::error(error.to_string()).title(tr!(
+                        ".gitignore に書き足せませんでした",
+                        "Couldn’t add to .gitignore",
+                        ".gitignore에 추가할 수 없습니다"
+                    )));
                 }
                 this.reload(Reload::Changes, cx);
             })
@@ -347,15 +350,6 @@ impl GitState {
     }
 }
 
-fn failure_title(operation: &Operation) -> String {
-    let label = operation.progress_label();
-    // 「〜しています…」を「〜できませんでした」にする。
-    label.strip_suffix("しています…").map_or_else(
-        || "Git の操作に失敗しました".to_owned(),
-        |stem| format!("{stem}できませんでした"),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -363,7 +357,7 @@ mod tests {
 
     use gpui_kit::{AppContext as _, Entity, TestAppContext};
 
-    use super::{GitState, failure_title};
+    use super::GitState;
     use crate::file_watcher::FileChanges;
     use crate::git::test_repo::{commit, git, init};
     use crate::git::{Head, LogScope, Operation, RefKind, Repository, Stage, UnmergedBranch};
@@ -481,11 +475,6 @@ mod tests {
         delete(cx, "main", false);
         assert_eq!(asked.borrow().len(), 1);
         assert_eq!(notices.borrow().len(), 2);
-    }
-
-    #[test]
-    fn failure_titles_read_naturally() {
-        assert_eq!(failure_title(&Operation::Pull), "プルできませんでした");
     }
 
     /// `files_changed` を呼び、読み直しを始めたかを返して、終わらせる。

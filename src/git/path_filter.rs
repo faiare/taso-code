@@ -8,6 +8,7 @@ use icu_normalizer::DecomposingNormalizerBorrowed;
 
 use super::compose;
 use crate::exclusions::ExcludedDirs;
+use crate::localization::{tr, tr_format};
 
 /// 対象にするものと、除くもの。対象が空なら、除くもののほかのすべてを対象にする。
 ///
@@ -59,7 +60,12 @@ impl PathFilter {
                 [first, rest @ ..] if first.is('!') => {
                     let rest = trim(rest);
                     if rest.is_empty() {
-                        return Err("! の後に、除くものがありません".to_owned());
+                        return Err(tr!(
+                            "! の後に、除くものがありません",
+                            "There is nothing to exclude after !",
+                            "! 뒤에 제외할 항목이 없습니다"
+                        )
+                        .to_owned());
                     }
                     filter.exclude.push(Pattern::parse(rest)?);
                 }
@@ -144,9 +150,11 @@ impl Pattern {
         let count = |ch| rule.iter().filter(|letter| letter.is(ch)).count();
         // `*.{ts,tsx}` は、カンマで分かれて届く。
         if count('{') != count('}') {
-            return Err(
-                "{ } でまとめる書き方は使えません。*.ts, *.tsx のように分けてください".to_owned(),
-            );
+            return Err(tr_format!(
+                "{{ }} でまとめる書き方は使えません。*.ts, *.tsx のように分けてください",
+                "Grouping with {{ }} is not supported. List each pattern, as in *.ts, *.tsx",
+                "{{ }}로 묶는 표기는 사용할 수 없습니다. *.ts, *.tsx처럼 나누어 입력하세요"
+            ));
         }
         let in_dir = rule.last().is_some_and(|letter| letter.ch == '/');
         let by_name = rule.iter().all(|letter| letter.ch != '/');
@@ -155,9 +163,12 @@ impl Pattern {
             match plain(part).as_str() {
                 "" | "." => {}
                 ".." => {
-                    return Err(
-                        ".. は使えません。プロジェクトからのパスで書いてください".to_owned()
-                    );
+                    return Err(tr!(
+                        ".. は使えません。プロジェクトからのパスで書いてください",
+                        ".. is not supported. Use a path from the project root",
+                        "..은 사용할 수 없습니다. 프로젝트 기준 경로로 입력하세요"
+                    )
+                    .to_owned());
                 }
                 _ => parts.push(part),
             }
@@ -220,9 +231,14 @@ fn letters(text: &str) -> Result<Vec<Letter>, String> {
     while let Some(ch) = chars.next() {
         let escaped = ch == '\\';
         let ch = if escaped {
-            chars
-                .next()
-                .ok_or("末尾の \\ の後に文字がありません".to_owned())?
+            chars.next().ok_or_else(|| {
+                tr!(
+                    "末尾の \\ の後に文字がありません",
+                    "There is no character after the final \\",
+                    "마지막 \\ 뒤에 문자가 없습니다"
+                )
+                .to_owned()
+            })?
         } else {
             ch
         };

@@ -41,8 +41,9 @@ use crate::git::{
 };
 use crate::git_menus;
 use crate::git_state::{GitState, LOG_PAGE, Loaded};
+use crate::localization::{self, plural, tr, tr_format};
 use branch_list::{BranchList, BranchListEvent};
-use change_list::{ChangeList, ChangeListEvent, Section};
+use change_list::{ChangeList, ChangeListEvent, Section, SectionKind};
 use commit_filter::{CommitFilter, Period, top_authors};
 
 actions!(
@@ -160,8 +161,11 @@ impl GitLog {
     ) -> Self {
         let branches = cx.new(|cx| BranchList::new(state.clone(), window, cx));
         let changes = cx.new(|cx| ChangeList::new(state.clone(), window, cx));
-        let text_filter =
-            cx.new(|cx| InputState::new(window, cx).placeholder("件名・作者・ハッシュを検索"));
+        let text_filter = cx.new(|cx| {
+            let mut input = InputState::new(window, cx);
+            localization::set_placeholder(&mut input, filter_label, window, cx);
+            input
+        });
         let subscriptions = vec![
             cx.observe(&state, |this, _, cx| this.sync(false, cx)),
             cx.subscribe(&text_filter, |this, input, event: &InputEvent, cx| {
@@ -370,10 +374,9 @@ impl GitLog {
     /// 右に出しているものの、変更されたファイル。
     fn change_sections(&self) -> Vec<Section> {
         let mut sections = Vec::new();
-        let mut section = |key, title, revisions: &Revisions, files: &[ChangedFile]| {
+        let mut section = |kind, revisions: &Revisions, files: &[ChangedFile]| {
             sections.push(Section {
-                key,
-                title,
+                kind,
                 revisions: revisions.clone(),
                 files: files.to_vec(),
             });
@@ -382,15 +385,9 @@ impl GitLog {
             Details::WorkingChanges => {
                 let loaded = self.loaded();
                 let changes = loaded.snapshot().changes();
+                section(SectionKind::Staged, &Revisions::Staged, changes.staged());
                 section(
-                    "staged",
-                    "ステージ済み",
-                    &Revisions::Staged,
-                    changes.staged(),
-                );
-                section(
-                    "unstaged",
-                    "ステージしていない変更",
+                    SectionKind::Unstaged,
                     &Revisions::Unstaged,
                     changes.unstaged(),
                 );
@@ -404,23 +401,18 @@ impl GitLog {
                 if let Some(history) = &self.history
                     && let Some(commits) = history.commits()
                 {
-                    let title = if history.target.is_dir() {
-                        "このディレクトリの変更"
+                    let kind = if history.target.is_dir() {
+                        SectionKind::HistoryDirectory
                     } else {
-                        "このファイルの変更"
+                        SectionKind::HistoryFile
                     };
                     let files = commits.files(details.oid());
-                    section("history", title, &revisions, files);
+                    section(kind, &revisions, files);
                     // ほかに変わったファイルがなければ、同じ一覧を繰り返さない。
                     others = details.changes().len() > files.len();
                 }
                 if others {
-                    section(
-                        "commit",
-                        "変更されたファイル",
-                        &revisions,
-                        details.changes(),
-                    );
+                    section(SectionKind::Commit, &revisions, details.changes());
                 }
             }
             Details::Nothing | Details::Loading | Details::Failed(_) => {}
@@ -571,7 +563,7 @@ impl GitLog {
                     .ghost()
                     .small()
                     .icon(IconName::RefreshCw)
-                    .tooltip("再読み込み")
+                    .tooltip(tr!("再読み込み", "Refresh", "새로 고침"))
                     .loading(loading)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.state.update(cx, GitState::refresh);
@@ -656,7 +648,7 @@ impl GitLog {
             .ghost()
             .small()
             .icon(IconName::ListFilter)
-            .tooltip("絞り込み")
+            .tooltip(tr!("絞り込み", "Filter", "필터"))
             .selected(active)
             .dropdown_menu(move |menu, window, cx| filter_menu(menu, &this, window, cx))
     }
@@ -669,12 +661,16 @@ impl GitLog {
                 .xsmall()
                 .icon(gpui_kit::component::IconName::Close)
                 .label(label)
-                .tooltip("この絞り込みを解除")
+                .tooltip(tr!(
+                    "この絞り込みを解除",
+                    "Clear this filter",
+                    "이 필터 해제"
+                ))
         };
         let mut chips = Vec::new();
         let scope = match self.scope(cx) {
             LogScope::All => None,
-            LogScope::Head => Some("現在のブランチ".to_owned()),
+            LogScope::Head => Some(current_branch_label().to_owned()),
             LogScope::Ref { name, .. } => Some(name.clone()),
         };
         if let Some(label) = scope {
@@ -717,19 +713,32 @@ impl GitLog {
             .as_ref()
             .map_or(loading, |history| history.loaded.is_none());
         if self.commits().is_empty() && loading {
-            "読み込んでいます…"
+            tr!("読み込んでいます…", "Loading…", "불러오는 중…")
         } else if !self.filter.is_empty() {
-            "一致するコミットはありません"
+            tr!(
+                "一致するコミットはありません",
+                "No matching commits",
+                "일치하는 커밋이 없습니다"
+            )
         } else if self.history.is_some() {
-            "今のブランチに、これを変えたコミットはありません"
+            tr!(
+                "今のブランチに、これを変えたコミットはありません",
+                "No commits on the current branch changed this",
+                "현재 브랜치에 이 항목을 변경한 커밋이 없습니다"
+            )
         } else {
-            "コミットはまだありません"
+            tr!(
+                "コミットはまだありません",
+                "No commits yet",
+                "아직 커밋이 없습니다"
+            )
         }
     }
 
     /// 何の履歴を出しているかと、ログに戻るボタン。
     fn render_history_bar(target: &HistoryTarget, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
+        let path = target.path();
         h_flex()
             .flex_none()
             .h(px(ROW_HEIGHT))
@@ -743,19 +752,21 @@ impl GitLog {
                     .small()
                     .text_color(theme.muted_foreground),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .child(format!("{} の履歴", target.path())),
-            )
+            .child(div().flex_1().min_w_0().truncate().child(tr_format!(
+                "{path} の履歴",
+                "History of {path}",
+                "{path}의 기록"
+            )))
             .child(
                 Button::new("close-history")
                     .ghost()
                     .xsmall()
                     .icon(gpui_kit::component::IconName::Close)
-                    .tooltip("すべてのコミットに戻る")
+                    .tooltip(tr!(
+                        "すべてのコミットに戻る",
+                        "Back to all commits",
+                        "모든 커밋으로 돌아가기"
+                    ))
                     .on_click(cx.listener(|this, _, _, cx| this.close_history(cx))),
             )
             .into_any_element()
@@ -766,9 +777,18 @@ impl GitLog {
         let loaded = self.loaded();
         let changes = loaded.snapshot().changes();
         let selected = matches!(self.details, Details::WorkingChanges);
+        let label = tr!(
+            "コミットしていない変更",
+            "Uncommitted changes",
+            "커밋하지 않은 변경 사항"
+        );
         let summary = match (changes.staged().len(), changes.unstaged().len()) {
-            (0, 0) => "なし".to_owned(),
-            (staged, unstaged) => format!("ステージ済み {staged}、未ステージ {unstaged}"),
+            (0, 0) => tr!("なし", "None", "없음").to_owned(),
+            (staged, unstaged) => tr_format!(
+                "ステージ済み {staged}、未ステージ {unstaged}",
+                "{staged} staged, {unstaged} unstaged",
+                "스테이지됨 {staged}, 스테이지되지 않음 {unstaged}"
+            ),
         };
         ListItem::new("working-changes")
             .flex_none()
@@ -780,12 +800,12 @@ impl GitLog {
             .text_sm()
             .selected(selected)
             .role(Role::ListItem)
-            .accessibility_label("コミットしていない変更")
+            .accessibility_label(label)
             .aria_selected(selected)
             .child(
                 h_flex()
                     .gap_2()
-                    .child(div().flex_none().child("コミットしていない変更"))
+                    .child(div().flex_none().child(label))
                     .child(
                         div()
                             .min_w_0()
@@ -914,14 +934,12 @@ impl GitLog {
                 git_menus::commit_menu(menu, &menu_state, &menu_oid, window, cx)
                     .separator()
                     .item(
-                        PopupMenuItem::new(format!("「{author}」のコミットだけを表示")).on_click(
-                            move |_, _, cx| {
-                                this.update(cx, |this, cx| {
-                                    this.set_author(Some(author.clone()), cx);
-                                })
-                                .ok();
-                            },
-                        ),
+                        PopupMenuItem::new(only_by_label(&author)).on_click(move |_, _, cx| {
+                            this.update(cx, |this, cx| {
+                                this.set_author(Some(author.clone()), cx);
+                            })
+                            .ok();
+                        }),
                     )
             })
             .into_any_element()
@@ -930,15 +948,19 @@ impl GitLog {
     /// 続きを読むボタン。絞り込んでいるときは、どこまで探したかも分かるようにする。
     fn render_load_more(&self, cx: &mut Context<Self>) -> AnyElement {
         let (count, label) = if self.filter.is_empty() {
-            (LOG_PAGE, "さらに読み込む".to_owned())
-        } else {
             (
-                SEARCH_PAGE,
-                format!(
-                    "新しい {} 件から探しました。続きを探す",
-                    self.commits().len()
-                ),
+                LOG_PAGE,
+                tr!("さらに読み込む", "Load more", "더 불러오기").to_owned(),
             )
+        } else {
+            let searched = self.commits().len();
+            let commits = plural(searched, "commit", "commits");
+            let label = tr_format!(
+                "新しい {searched} 件から探しました。続きを探す",
+                "Searched the latest {searched} {commits}. Search more",
+                "최근 커밋 {searched}개를 검색했습니다. 더 검색"
+            );
+            (SEARCH_PAGE, label)
         };
         h_flex()
             .id("load-more")
@@ -968,7 +990,10 @@ impl GitLog {
         let details = match &self.details {
             Details::WorkingChanges => return self.changes.clone().into_any_element(),
             Details::Nothing => return div().into_any_element(),
-            Details::Loading => return message("読み込んでいます…", muted).into_any_element(),
+            Details::Loading => {
+                return message(tr!("読み込んでいます…", "Loading…", "불러오는 중…"), muted)
+                    .into_any_element();
+            }
             Details::Failed(error) => {
                 return message(error.clone(), cx.theme().danger).into_any_element();
             }
@@ -1004,10 +1029,11 @@ impl GitLog {
                     .child(details.oid().to_owned())
                     .child(format!("{}  {}", details.author(), details.author_date()))
                     .when(details.committer() != details.author(), |this| {
-                        this.child(format!(
-                            "コミット: {}  {}",
-                            details.committer(),
-                            details.commit_date()
+                        let (committer, date) = (details.committer(), details.commit_date());
+                        this.child(tr_format!(
+                            "コミット: {committer}  {date}",
+                            "Committed by {committer}  {date}",
+                            "커밋: {committer}  {date}"
                         ))
                     }),
             )
@@ -1118,13 +1144,16 @@ fn filter_menu(
     if this.history.is_none() {
         let scope = this.scope(cx).clone();
         let mut scopes = vec![
-            ("すべてのブランチ".to_owned(), LogScope::All),
-            ("現在のブランチ".to_owned(), LogScope::Head),
+            (
+                tr!("すべてのブランチ", "All branches", "모든 브랜치").to_owned(),
+                LogScope::All,
+            ),
+            (current_branch_label().to_owned(), LogScope::Head),
         ];
         if let LogScope::Ref { name, .. } = &scope {
             scopes.push((name.clone(), scope.clone()));
         }
-        menu = menu.label("範囲");
+        menu = menu.label(tr!("範囲", "Scope", "범위"));
         for (label, choice) in scopes {
             menu = menu.item(filter_item(log, &label, scope == choice, move |log, cx| {
                 log.show_only(choice.clone(), cx);
@@ -1132,9 +1161,9 @@ fn filter_menu(
         }
         menu = menu.separator();
     }
-    menu = menu.label("期間").item(filter_item(
+    menu = menu.label(tr!("期間", "Date", "기간")).item(filter_item(
         log,
-        "すべての期間",
+        tr!("すべての期間", "Any time", "전체 기간"),
         period.is_none(),
         |log, cx| log.set_period(None, cx),
     ));
@@ -1148,11 +1177,14 @@ fn filter_menu(
     }
 
     let log = log.clone();
-    menu.separator()
-        .submenu("作者", window, cx, move |menu, _, _| {
+    menu.separator().submenu(
+        tr!("作者", "Author", "작성자"),
+        window,
+        cx,
+        move |menu, _, _| {
             let all = filter_item(
                 &log,
-                "すべての作者",
+                tr!("すべての作者", "All authors", "모든 작성자"),
                 selected_author.is_none(),
                 |log, cx| {
                     log.set_author(None, cx);
@@ -1167,7 +1199,21 @@ fn filter_menu(
                     move |log, cx| log.set_author(Some(choice.clone()), cx),
                 ))
             })
-        })
+        },
+    )
+}
+
+fn only_by_label(author: &str) -> String {
+    tr_format!(
+        "「{author}」のコミットだけを表示",
+        "Show only commits by “{author}”",
+        "“{author}”의 커밋만 보기"
+    )
+}
+
+/// ログの範囲の [`LogScope::Head`] の名前。
+fn current_branch_label() -> &'static str {
+    tr!("現在のブランチ", "Current branch", "현재 브랜치")
 }
 
 /// 選ぶと `choose` を呼ぶ、絞り込みのメニューの項目。
@@ -1271,6 +1317,14 @@ fn render_ref_chips(
                 .into_any_element()
         })
         .collect()
+}
+
+fn filter_label() -> &'static str {
+    tr!(
+        "件名・作者・ハッシュを検索",
+        "Search subject, author, or hash",
+        "제목, 작성자, 해시 검색"
+    )
 }
 
 /// 今の UNIX 時刻（秒）。
