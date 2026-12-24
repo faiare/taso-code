@@ -342,7 +342,7 @@ fn select(state: &Entity<EditorState>, selections: Selections, cx: &mut App) -> 
     })
 }
 
-fn apply(
+pub(super) fn apply(
     state: &mut EditorState,
     change: TextChange,
     window: &mut Window,
