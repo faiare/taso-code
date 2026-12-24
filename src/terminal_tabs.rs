@@ -35,22 +35,27 @@ actions!(
 const CONTEXT: &str = "TerminalTabs";
 
 pub fn init(cx: &mut App) {
-    let (new, close, next, previous) = if cfg!(target_os = "macos") {
-        ("cmd-t", "cmd-w", "cmd-shift-]", "cmd-shift-[")
+    let new = if cfg!(target_os = "macos") {
+        "cmd-t"
+    } else {
+        "ctrl-shift-t"
+    };
+    cx.bind_keys([KeyBinding::new(new, NewTab, Some(CONTEXT))]);
+    bind_tab_keys(CONTEXT, cx);
+}
+
+/// ターミナルを並べたタブを閉じる・切り替えるキーを、`context` に割り当てる。
+pub fn bind_tab_keys(context: &str, cx: &mut App) {
+    let (close, next, previous) = if cfg!(target_os = "macos") {
+        ("cmd-w", "cmd-shift-]", "cmd-shift-[")
     } else {
         // Ctrl だけの組み合わせはシェルが使う。
-        (
-            "ctrl-shift-t",
-            "ctrl-shift-w",
-            "ctrl-pagedown",
-            "ctrl-pageup",
-        )
+        ("ctrl-shift-w", "ctrl-pagedown", "ctrl-pageup")
     };
     cx.bind_keys([
-        KeyBinding::new(new, NewTab, Some(CONTEXT)),
-        KeyBinding::new(close, CloseTab, Some(CONTEXT)),
-        KeyBinding::new(next, NextTab, Some(CONTEXT)),
-        KeyBinding::new(previous, PreviousTab, Some(CONTEXT)),
+        KeyBinding::new(close, CloseTab, Some(context)),
+        KeyBinding::new(next, NextTab, Some(context)),
+        KeyBinding::new(previous, PreviousTab, Some(context)),
     ]);
 }
 
@@ -300,6 +305,7 @@ mod tests {
             path: "/bin/sh".into(),
             arg0: "sh".into(),
             args: Vec::new(),
+            env: Vec::new(),
         };
         let root = cwd.path().to_path_buf();
         let (handle, tabs) = cx

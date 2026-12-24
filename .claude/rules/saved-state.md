@@ -3,6 +3,7 @@ paths:
   - "src/app_data.rs"
   - "src/project_states.rs"
   - "src/exclusions.rs"
+  - "src/run_configurations.rs"
   - "src/recent_projects.rs"
   - "src/trust.rs"
   - "src/window_state.rs"
@@ -21,7 +22,8 @@ paths:
 
 - アプリのデータの置き場所は `app_data::file` で決める。`app_data::init` を呼ばなければ `None`（保存しない）になるので、既定の場所（`default_dir`）は `main` だけが渡す。
 - 最近開いたプロジェクト（`src/recent_projects.rs`）と信頼したプロジェクト（`src/trust.rs`）はグローバルに持ち、OS のアプリのデータディレクトリ（macOS は `~/Library/Application Support/taso-code/`）に 1 行 1 パスで保存する。読み書きと、バックグラウンドで順番に書く仕組みは `src/app_data.rs` が持つ。
-- プロジェクトごとに覚える状態（ウィンドウ・ペイン・開いているファイル・除外するディレクトリ）は、`src/project_states.rs` の `ProjectStateStore`（グローバル）に `ProjectState` を実装した型で載せる。記録すると、少し待ってからアプリのデータディレクトリに保存する（1 行 1 プロジェクト）。
+- プロジェクトごとに覚える状態（ウィンドウ・ペイン・開いているファイル・除外するディレクトリ・実行の構成）は、`src/project_states.rs` の `ProjectStateStore`（グローバル）に `ProjectState` を実装した型で載せる。記録すると、少し待ってからアプリのデータディレクトリに保存する（1 行 1 プロジェクト）。
+- 保存するファイルは、利用者だけが読み書きできる権限（0600）で書く（`app_data::write_atomically`）。実行の構成の環境変数に秘密が入りうるため。
 
 ## ツールウィンドウとペイン
 

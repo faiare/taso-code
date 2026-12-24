@@ -9,13 +9,13 @@ use std::io::{self, Read as _, Write as _};
 use std::os::fd::OwnedFd;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::Instant;
 
 use futures::SinkExt as _;
-use futures::channel::mpsc as async_mpsc;
+use futures::channel::{mpsc as async_mpsc, oneshot};
 use rustix::fs::{Mode, OFlags};
 use rustix::process::{
     Pid, Signal, WaitId, WaitIdOptions, kill_process_group, test_kill_process_group, waitid,
@@ -50,13 +50,15 @@ impl From<PtySize> for Winsize {
     }
 }
 
-/// 起動するプログラム。
-#[derive(Clone, Debug)]
+/// 起動するプログラム。環境変数に秘密が入りうるので、`Debug` は付けない。
+#[derive(Clone)]
 pub struct Program {
     pub path: PathBuf,
     /// プログラムに見せる自分の名前（`argv[0]`）。`-` で始めるとシェルはログインシェルになる。
     pub arg0: OsString,
     pub args: Vec<OsString>,
+    /// アプリから引き継ぐものに足す（同じ名前なら置き換える）環境変数。
+    pub env: Vec<(String, String)>,
 }
 
 impl Program {
@@ -75,7 +77,22 @@ impl Program {
             path,
             arg0,
             args: Vec::new(),
+            env: Vec::new(),
         }
+    }
+
+    /// このシェルで `command` の 1 行を動かして終わるプログラム。
+    ///
+    /// `PATH` などを `.zshrc` のような対話的なシェルの設定で変えていても、ターミナルで打ったときと
+    /// 同じになるよう、対話的なシェルとして動かす。`command` は 1 つの引数としてそのまま渡し、
+    /// 解釈はシェルに任せる。
+    pub fn running(&self, command: &str, env: Vec<(String, String)>) -> Self {
+        let mut program = self.clone();
+        program
+            .args
+            .extend(["-i", "-c", command].map(OsString::from));
+        program.env.extend(env);
+        program
     }
 }
 
@@ -97,6 +114,8 @@ pub struct Pty {
     shutdown: Shutdown,
     /// 書き込みのスレッドへ渡す。落とすとスレッドが終わる。
     input: mpsc::Sender<Vec<u8>>,
+    /// プログラムが終わると、終了コードが届く。
+    exit: Option<oneshot::Receiver<ExitStatus>>,
 }
 
 impl Pty {
@@ -132,6 +151,7 @@ impl Pty {
             .stdout(Stdio::from(slave.try_clone()?))
             .stderr(Stdio::from(slave));
         set_environment(&mut command);
+        command.envs(program.env.iter().map(|(name, value)| (name, value)));
         // 子を新しいセッションのリーダーにし、PTY をその制御端末にする。これがないと、シェルの
         // ジョブ制御（Ctrl+C・Ctrl+Z）が効かない。
         // シグナルの扱いも既定に戻す。アプリがシグナルを無視する状態で起動されると（`nohup` や、
@@ -172,6 +192,7 @@ impl Pty {
 
         let master = File::from(master);
         let (output_tx, output_rx) = async_mpsc::channel(PENDING_CHUNKS);
+        let (exit_tx, exit_rx) = oneshot::channel();
         let reader = master.try_clone()?;
         thread::Builder::new().name("pty-reader".into()).spawn({
             let child = child.clone();
@@ -181,7 +202,9 @@ impl Pty {
                 // ロックを持たずに終わるのを待ってから回収する。
                 let exited = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
                 rustix::io::retry_on_intr(|| waitid(WaitId::Pid(pid), exited)).ok();
-                lock(&child).wait().ok();
+                if let Ok(status) = lock(&child).wait() {
+                    exit_tx.send(status).ok();
+                }
             }
         })?;
 
@@ -204,6 +227,7 @@ impl Pty {
                 pid,
                 shutdown,
                 input: input_tx,
+                exit: Some(exit_rx),
             },
             output_rx,
         ))
@@ -222,12 +246,19 @@ impl Pty {
         rustix::termios::tcsetwinsize(&self.master, size.into())?;
         Ok(())
     }
-}
 
-impl Drop for Pty {
-    fn drop(&mut self) {
+    /// プログラムが終わるのを待って、終了コードを返す。分からなければ `None`。待てるのは 1 度だけ。
+    pub fn wait(&mut self) -> impl Future<Output = Option<ExitStatus>> + use<> {
+        let exit = self.exit.take();
+        async move { exit?.await.ok() }
+    }
+
+    /// プログラムに SIGHUP を送り、終わらなければ止める。待たずに返り、止め終わると、返した受け手が
+    /// 終わる。出力は最後まで読める。
+    pub fn stop(&self) -> oneshot::Receiver<()> {
+        let (stopped_tx, stopped_rx) = oneshot::channel();
         if has_exited(&self.child) {
-            return;
+            return stopped_rx;
         }
         // シェルは終わるときに、自分のジョブにも SIGHUP を送る。フォアグラウンドのジョブには、
         // シェルが送れない場合に備えて、こちらからも送る。バックグラウンドのジョブはシェルに任せ、
@@ -249,8 +280,16 @@ impl Drop for Pty {
             .spawn(move || {
                 let _hold = hold;
                 kill_after_grace(&child, groups);
+                stopped_tx.send(()).ok();
             })
             .ok();
+        stopped_rx
+    }
+}
+
+impl Drop for Pty {
+    fn drop(&mut self) {
+        drop(self.stop());
     }
 }
 
@@ -355,6 +394,7 @@ mod tests {
             path: "/bin/sh".into(),
             arg0: "sh".into(),
             args: vec!["-c".into(), script.into()],
+            env: Vec::new(),
         }
     }
 
@@ -393,6 +433,62 @@ mod tests {
     fn input_reaches_the_program() {
         let output = output_of(&sh("read line; echo \"got:$line\""), b"hello\n");
         assert!(output.contains("got:hello"), "{output:?}");
+    }
+
+    #[test]
+    fn a_command_reaches_the_shell_untouched_and_its_environment_stays_out_of_it() {
+        let shell = Program {
+            args: Vec::new(),
+            ..sh("")
+        };
+        let program = shell.running(
+            r#"printf '<%s>' "a  b" '$HOME' "$SECRET"; echo; exit 3"#,
+            vec![("SECRET".into(), "it's \"x\" $(id) ;".into())],
+        );
+        assert!(!format!("{:?}", program.args).contains("id"));
+
+        let output = output_of(&program, b"");
+
+        assert!(
+            output.contains(r#"<a  b><$HOME><it's "x" $(id) ;>"#),
+            "{output:?}"
+        );
+    }
+
+    #[test]
+    fn the_exit_status_arrives_after_the_output() {
+        let cwd = tempfile::tempdir().unwrap();
+        let program = sh("echo bye; exit 7");
+        let (mut pty, mut output) =
+            Pty::spawn(&program, cwd.path(), SIZE, Shutdown::default()).unwrap();
+        let status = futures::executor::block_on(async {
+            while output.next().await.is_some() {}
+            pty.wait().await
+        });
+        assert_eq!(status.and_then(|status| status.code()), Some(7));
+    }
+
+    #[test]
+    fn stopping_ends_after_every_process_is_gone() {
+        let cwd = tempfile::tempdir().unwrap();
+        // シェルが先に終わっても、SIGHUP を受けてから後始末をするジョブが終わるのを待つ。
+        let (mut pty, mut output, pids) = type_in_shell(
+            cwd.path(),
+            r#"sh -c 'trap "sleep 0.2; exit" HUP; echo "$PPID $$" > tmp; mv tmp pids; while :; do sleep 0.05; done'"#,
+        );
+        wait_for("フォアグラウンドになるの", || {
+            (rustix::termios::tcgetpgrp(&pty.master) == Ok(pids[1])).then_some(())
+        });
+
+        let stopped = pty.stop();
+        let reader = std::thread::spawn(move || {
+            futures::executor::block_on(async { while output.next().await.is_some() {} });
+        });
+        futures::executor::block_on(stopped).unwrap();
+
+        assert!(pids.iter().all(|&pid| !is_running(pid)));
+        assert!(futures::executor::block_on(pty.wait()).is_some());
+        reader.join().unwrap();
     }
 
     #[test]
@@ -501,6 +597,7 @@ mod tests {
             path: "/bin/sh".into(),
             arg0: "sh".into(),
             args: vec!["-i".into()],
+            env: Vec::new(),
         };
         let (pty, output) = Pty::spawn(&shell, cwd, SIZE, Shutdown::default()).unwrap();
         // 利用者のホームに履歴を書かない。

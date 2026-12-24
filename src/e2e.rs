@@ -16,6 +16,7 @@ mod indexes;
 mod markdown;
 mod projects;
 mod refactoring;
+mod running;
 mod searching;
 mod sessions;
 mod shortcuts;
@@ -62,6 +63,7 @@ fn start(cx: &mut TestAppContext, data_dir: &Path) {
         path: "/bin/sh".into(),
         arg0: "sh".into(),
         args: Vec::new(),
+        env: Vec::new(),
     };
     cx.update(|cx| {
         app::init(Some(data_dir), shell, cx);

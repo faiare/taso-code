@@ -6,13 +6,14 @@ use gpui_kit::App;
 
 use crate::exclusions::ExclusionStore;
 use crate::recent_projects::RecentProjectsStore;
+use crate::run_configurations::RunConfigurationStore;
 use crate::terminal::{self, Program};
 use crate::trust::TrustStore;
 use crate::window_state::{FileWindowStateStore, WindowStateStore};
 use crate::workbench::{PaneStateStore, SessionStore};
 use crate::{
-    app_data, editor_tabs, file_tree, file_watcher, git_log, languages, shutdown, terminal_tabs,
-    windows,
+    app_data, editor_tabs, file_tree, file_watcher, git_log, languages, run_tabs, shutdown,
+    terminal_tabs, windows,
 };
 
 /// ウィンドウを開く前に、部品・キーの割り当て・保存した状態を用意する。
@@ -30,6 +31,7 @@ pub fn init(data_dir: Option<PathBuf>, shell: Program, cx: &mut App) {
     editor_tabs::init(cx);
     terminal::init(cx);
     terminal_tabs::init(cx);
+    run_tabs::init(cx);
     git_log::init(cx);
     RecentProjectsStore::init(cx);
     TrustStore::init(cx);
@@ -38,5 +40,6 @@ pub fn init(data_dir: Option<PathBuf>, shell: Program, cx: &mut App) {
     PaneStateStore::init(cx);
     SessionStore::init(cx);
     ExclusionStore::init(cx);
+    RunConfigurationStore::init(cx);
     windows::init(shell, cx);
 }

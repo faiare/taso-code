@@ -3,6 +3,7 @@ paths:
   - "src/terminal_tabs.rs"
   - "src/terminal.rs"
   - "src/terminal/**"
+  - "src/run_tabs.rs"
 ---
 
 # ターミナル
