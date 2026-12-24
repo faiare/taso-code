@@ -52,6 +52,7 @@ use crate::git_dialogs;
 use crate::git_log::{GitLog, GitLogEvent, LogPaneSizes};
 use crate::git_menus;
 use crate::git_state::GitState;
+use crate::localization::tr;
 use crate::lost_focus;
 use crate::lsp::{self, LanguageServers, LanguageServersEvent};
 use crate::notifications::{Notice, Notifications};
@@ -470,7 +471,7 @@ impl Workbench {
                     .ghost()
                     .xsmall()
                     .icon(IconName::Trash)
-                    .tooltip("すべて消去")
+                    .tooltip(tr!("すべて消去", "Clear all", "모두 지우기"))
                     .disabled(self.notifications.read(cx).is_empty())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.notifications.update(cx, Notifications::clear);
@@ -490,7 +491,11 @@ impl Workbench {
                         .ghost()
                         .xsmall()
                         .icon(IconName::LocateFixed)
-                        .tooltip("開いているファイルをツリーで表示")
+                        .tooltip(tr!(
+                            "開いているファイルをツリーで表示",
+                            "Select open file in tree",
+                            "열린 파일을 트리에서 표시"
+                        ))
                         .disabled(no_file)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.select_open_file(&SelectOpenFile, window, cx);
@@ -501,7 +506,7 @@ impl Workbench {
                         .ghost()
                         .xsmall()
                         .icon(IconName::ChevronsDownUp)
-                        .tooltip("すべて折りたたむ")
+                        .tooltip(tr!("すべて折りたたむ", "Collapse all", "모두 접기"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.file_tree.update(cx, FileTree::collapse_all);
                         })),
@@ -549,16 +554,32 @@ impl Workbench {
         window.open_alert_dialog(cx, move |alert, _, _| {
             let this = this.clone();
             alert
-                .title("このプロジェクトを信頼しますか？")
-                .description(
+                .title(tr!(
+                    "このプロジェクトを信頼しますか？",
+                    "Trust this project?",
+                    "이 프로젝트를 신뢰하시겠습니까?"
+                ))
+                .description(tr!(
                     "信頼すると、Git・言語サーバー・実行の構成がこのプロジェクトの設定やコードに従って\
                      プログラムを実行することがあります（Git のフックや設定、ビルドスクリプトなど）。\
                      作成者を信頼できなければ、制限モードで開いてください。\
                      制限モードでは、ファイルの閲覧と編集だけができます。",
-                )
+                    "If you trust it, Git, language servers, and run configurations may run \
+                     programs based on the project's settings and code (such as Git hooks, Git config, \
+                     and build scripts). If you don't trust the author, open it in restricted mode, \
+                     where you can only view and edit files.",
+                    "신뢰하면 Git, 언어 서버, 실행 구성이 이 프로젝트의 설정과 코드에 따라 \
+                     프로그램을 실행할 수 있습니다(Git 훅과 설정, 빌드 스크립트 등). \
+                     작성자를 신뢰할 수 없다면 제한 모드로 여세요. \
+                     제한 모드에서는 파일 보기와 편집만 할 수 있습니다."
+                ))
                 .confirm()
-                .ok_text("信頼する")
-                .cancel_text("制限モードで開く")
+                .ok_text(tr!("信頼する", "Trust", "신뢰"))
+                .cancel_text(tr!(
+                    "制限モードで開く",
+                    "Open in restricted mode",
+                    "제한 모드로 열기"
+                ))
                 .on_ok(move |_, window, cx| {
                     this.update(cx, |this, cx| this.trust(window, cx)).ok();
                     true
@@ -764,17 +785,17 @@ impl Workbench {
                         .small()
                         .text_color(cx.theme().warning),
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .child("制限モード：信頼するまで、Git・言語サーバー・実行は使えません"),
-                )
+                .child(div().flex_1().min_w_0().truncate().child(tr!(
+                    "制限モード：信頼するまで、Git・言語サーバー・実行は使えません",
+                    "Restricted mode: Git, language servers, and running are off \
+                             until you trust this project",
+                    "제한 모드: 신뢰하기 전에는 Git, 언어 서버, 실행을 사용할 수 \
+                             없습니다"
+                )))
                 .child(
                     Button::new("trust")
                         .small()
-                        .label("信頼する")
+                        .label(tr!("信頼する", "Trust", "신뢰"))
                         .on_click(cx.listener(|this, _, window, cx| this.trust(window, cx))),
                 ),
         )
@@ -894,7 +915,7 @@ impl Workbench {
                     .ghost()
                     .small()
                     .icon(IconName::ArrowLeft)
-                    .tooltip("戻る")
+                    .tooltip(tr!("戻る", "Back", "뒤로"))
                     .disabled(!editor.can_go_back())
                     .on_click(cx.listener(|this, _, window, cx| this.go_back(window, cx))),
             )
@@ -903,7 +924,7 @@ impl Workbench {
                     .ghost()
                     .small()
                     .icon(IconName::ArrowRight)
-                    .tooltip("進む")
+                    .tooltip(tr!("進む", "Forward", "앞으로"))
                     .disabled(!editor.can_go_forward())
                     .on_click(cx.listener(|this, _, window, cx| this.go_forward(window, cx))),
             )
@@ -933,7 +954,7 @@ impl Workbench {
                     .icon(IconName::GitBranch)
                     .label(label)
                     .dropdown_caret(true)
-                    .tooltip("ブランチ")
+                    .tooltip(tr!("ブランチ", "Branches", "브랜치"))
                     .dropdown_menu(move |menu, window, cx| {
                         git_menus::branch_popup(menu, &state, window, cx)
                     }),
@@ -1105,7 +1126,11 @@ impl Workbench {
                     .justify_center()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
-                    .child("制限モードでは Git を使えません")
+                    .child(tr!(
+                        "制限モードでは Git を使えません",
+                        "Git is unavailable in restricted mode",
+                        "제한 모드에서는 Git을 사용할 수 없습니다"
+                    ))
                     .into_any_element(),
                 GitIntegration::Repository { log, .. } => unless_changed(log),
                 GitIntegration::Discovering => div().into_any_element(),
@@ -1115,24 +1140,40 @@ impl Workbench {
                     .justify_center()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
-                    .child("このプロジェクトは Git のリポジトリではありません")
+                    .child(tr!(
+                        "このプロジェクトは Git のリポジトリではありません",
+                        "This project is not a Git repository",
+                        "이 프로젝트는 Git 저장소가 아닙니다"
+                    ))
                     .into_any_element(),
             },
             ToolWindow::Terminal => self.terminal.clone().into_any_element(),
             ToolWindow::Run => self.run.clone().into_any_element(),
             ToolWindow::Notifications => self.notifications.clone().into_any_element(),
             ToolWindow::Problems if !self.trusted => problems::message(
-                "制限モードでは言語サーバーが動かないので、問題を調べられません",
+                tr!(
+                    "制限モードでは言語サーバーが動かないので、問題を調べられません",
+                    "Problems are unavailable because language servers don't run in restricted mode",
+                    "제한 모드에서는 언어 서버가 실행되지 않으므로 문제를 확인할 수 없습니다"
+                ),
                 cx,
             ),
             ToolWindow::Problems => unless_changed(&self.problems),
             ToolWindow::Usages if !self.trusted => usages::message(
-                "制限モードでは言語サーバーが動かないので、使用箇所を調べられません",
+                tr!(
+                    "制限モードでは言語サーバーが動かないので、使用箇所を調べられません",
+                    "Usages are unavailable because language servers don't run in restricted mode",
+                    "제한 모드에서는 언어 서버가 실행되지 않으므로 사용 위치를 찾을 수 없습니다"
+                ),
                 cx,
             ),
             ToolWindow::Usages => unless_changed(&self.usages),
             ToolWindow::Search if !self.trusted => text_search::message(
-                "制限モードでは Git を使えないので、ファイルの中身を検索できません",
+                tr!(
+                    "制限モードでは Git を使えないので、ファイルの中身を検索できません",
+                    "Search is unavailable because Git can't be used in restricted mode",
+                    "제한 모드에서는 Git을 사용할 수 없으므로 파일 내용을 검색할 수 없습니다"
+                ),
                 cx,
             ),
             ToolWindow::Search => unless_changed(&self.text_search),

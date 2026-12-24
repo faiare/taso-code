@@ -17,6 +17,7 @@ use crate::editor_tabs::RenameSymbol;
 use crate::file_ops::{Done, FileOperation, display_name};
 use crate::file_tree::FileTree;
 use crate::keymap;
+use crate::localization::{plural, tr, tr_format};
 use crate::lsp::{LanguageServers, Move, ProjectEdit, Symbol};
 use crate::name_dialog::{self, NamePrompt};
 use crate::notifications::Notice;
@@ -28,11 +29,19 @@ const PATIENCE: Duration = Duration::from_secs(2);
 const MAX_WARNINGS: usize = 5;
 
 pub(super) fn undo_hint(cx: &App) -> String {
-    let how = keymap::label("treeUndo", cx).map_or_else(
-        || "右クリックのメニューから取り消す".to_owned(),
-        |key| format!("{key} を押す"),
-    );
-    format!("プロジェクトのツリーで{how}と、まとめて取り消せます。")
+    match keymap::label("treeUndo", cx) {
+        Some(key) => tr_format!(
+            "プロジェクトのツリーで{key} を押すと、まとめて取り消せます。",
+            "Press {key} in the project tree to undo everything at once.",
+            "프로젝트 트리에서 {key} 키를 누르면 한 번에 실행 취소할 수 있습니다."
+        ),
+        None => tr!(
+            "プロジェクトのツリーで右クリックのメニューから取り消すと、まとめて取り消せます。",
+            "Right-click the project tree and choose undo to undo everything at once.",
+            "프로젝트 트리의 오른쪽 클릭 메뉴에서 한 번에 실행 취소할 수 있습니다."
+        )
+        .to_owned(),
+    }
 }
 
 impl Workbench {
@@ -54,7 +63,11 @@ impl Workbench {
         };
         let Some(language) = &self.language_servers else {
             self.notify_user(
-                Notice::info("名前の変更には言語サーバーを使うため、制限モードでは使えません。"),
+                Notice::info(tr!(
+                    "名前の変更には言語サーバーを使うため、制限モードでは使えません。",
+                    "Rename needs a language server, so it is unavailable in restricted mode.",
+                    "이름 바꾸기에는 언어 서버가 필요하므로 제한 모드에서는 사용할 수 없습니다."
+                )),
                 window,
                 cx,
             );
@@ -62,10 +75,14 @@ impl Workbench {
         };
         let Some(symbol) = language.servers.read(cx).symbol_at_cursor(&editor, cx) else {
             self.notify_user(
-                Notice::info(
+                Notice::info(tr!(
                     "カーソルの位置に、名前を変えられるものがありません\
                      （Rust・TypeScript・JavaScript・PHP・HTML・CSS で使えます）。",
-                ),
+                    "There is nothing to rename at the caret \
+                     (rename works in Rust, TypeScript, JavaScript, PHP, HTML, and CSS).",
+                    "커서 위치에 이름을 바꿀 수 있는 항목이 없습니다\
+                     (Rust, TypeScript, JavaScript, PHP, HTML, CSS에서 사용할 수 있습니다)."
+                )),
                 window,
                 cx,
             );
@@ -75,10 +92,15 @@ impl Workbench {
         let this = cx.entity().downgrade();
         name_dialog::open(
             NamePrompt {
-                title: format!("「{name}」の名前を変える").into(),
+                title: tr_format!(
+                    "「{name}」の名前を変える",
+                    "Rename “{name}”",
+                    "‘{name}’ 이름 바꾸기"
+                )
+                .into(),
                 selected: Some(0..name.len()),
                 initial: name.clone(),
-                ok_label: "名前を変更",
+                ok_label: tr!("名前を変更", "Rename", "이름 바꾸기"),
                 checkbox: None,
             },
             move |new_name, _, window, cx| {
@@ -106,13 +128,25 @@ impl Workbench {
             return;
         };
         let old_name = symbol.name.clone();
-        let label = format!("「{old_name}」から「{new_name}」への名前の変更");
+        let label = tr_format!(
+            "「{old_name}」から「{new_name}」への名前の変更",
+            "Rename “{old_name}” to “{new_name}”",
+            "‘{old_name}’에서 ‘{new_name}’(으)로 이름 바꾸기"
+        );
         let saved = self
             .editor
             .update(cx, |editor, cx| editor.flush(window, cx));
         let tree = self.file_tree.clone();
         tree.update(cx, |tree, _| tree.begin_step());
-        let waiting = Self::tell_when_slow("名前を使っている所を調べています…", window, cx);
+        let waiting = Self::tell_when_slow(
+            tr!(
+                "名前を使っている所を調べています…",
+                "Finding usages of the name…",
+                "이름이 사용된 위치를 찾는 중…"
+            ),
+            window,
+            cx,
+        );
         cx.spawn_in(window, async move |this, cx| {
             saved.await;
             let operations = async {
@@ -123,7 +157,11 @@ impl Workbench {
                     .await?;
                 let operations = Self::operations(&this, edit, cx).await?;
                 if operations.is_empty() {
-                    bail!("変えられるものが見つかりませんでした");
+                    bail!(tr!(
+                        "変えられるものが見つかりませんでした",
+                        "Nothing to rename was found",
+                        "변경할 항목을 찾지 못했습니다"
+                    ));
                 }
                 anyhow::Ok(operations)
             }
@@ -141,17 +179,22 @@ impl Workbench {
                 let count = rewritten(&done);
                 if let Some(error) = error {
                     this.notify_user(
-                        Notice::error(first_line(&error))
-                            .title(format!("「{old_name}」の名前を変えられません")),
+                        Notice::error(first_line(&error)).title(tr_format!(
+                            "「{old_name}」の名前を変えられません",
+                            "Couldn't rename “{old_name}”",
+                            "‘{old_name}’의 이름을 바꿀 수 없습니다"
+                        )),
                         window,
                         cx,
                     );
                 } else if count > 1 {
                     // 開いていないファイルも変わったことが分かるようにする。
+                    let (hint, files) = (undo_hint(cx), plural(count, "file", "files"));
                     this.notify_user(
-                        Notice::success(format!(
-                            "{count} 個のファイルを書き換えました。{}",
-                            undo_hint(cx)
+                        Notice::success(tr_format!(
+                            "{count} 個のファイルを書き換えました。{hint}",
+                            "Updated {count} {files}. {hint}",
+                            "파일 {count}개를 변경했습니다. {hint}"
                         )),
                         window,
                         cx,
@@ -189,7 +232,11 @@ impl Workbench {
         let tree = self.file_tree.clone();
         tree.update(cx, |tree, _| tree.begin_step());
         let waiting = Self::tell_when_slow(
-            "移すファイルへの参照を調べています。終わってから移します。",
+            tr!(
+                "移すファイルへの参照を調べています。終わってから移します。",
+                "Finding references to the files. They will be moved when this is done.",
+                "이동할 파일의 참조를 찾고 있습니다. 완료되면 이동합니다."
+            ),
             window,
             cx,
         );
@@ -229,10 +276,12 @@ impl Workbench {
     ) {
         let count = rewritten(done);
         if count > 0 {
+            let (hint, files) = (undo_hint(cx), plural(count, "file", "files"));
             self.notify_user(
-                Notice::success(format!(
-                    "{count} 個のファイルの参照を書き換えました。{}",
-                    undo_hint(cx)
+                Notice::success(tr_format!(
+                    "{count} 個のファイルの参照を書き換えました。{hint}",
+                    "Updated references in {count} {files}. {hint}",
+                    "파일 {count}개의 참조를 업데이트했습니다. {hint}"
                 )),
                 window,
                 cx,
@@ -241,10 +290,19 @@ impl Workbench {
         if !warnings.is_empty() && !done.is_empty() {
             let mut lines: Vec<String> = warnings.iter().take(MAX_WARNINGS).cloned().collect();
             if warnings.len() > MAX_WARNINGS {
-                lines.push(format!("ほか {} 件", warnings.len() - MAX_WARNINGS));
+                let rest = warnings.len() - MAX_WARNINGS;
+                lines.push(tr_format!(
+                    "ほか {rest} 件",
+                    "and {rest} more",
+                    "외 {rest}건"
+                ));
             }
             self.notify_user(
-                Notice::warning(lines.join("\n")).title("書き換えていない参照があります"),
+                Notice::warning(lines.join("\n")).title(tr!(
+                    "書き換えていない参照があります",
+                    "Some references were not updated",
+                    "업데이트하지 않은 참조가 있습니다"
+                )),
                 window,
                 cx,
             );
@@ -286,10 +344,12 @@ impl Workbench {
                 .map(Path::to_path_buf)
         })?;
         if let Some(path) = unsaved {
-            bail!(
-                "{} に保存できていない変更があるため、書き換えられません",
-                display_name(&path)
-            );
+            let name = display_name(&path);
+            bail!(tr_format!(
+                "{name} に保存できていない変更があるため、書き換えられません",
+                "{name} has unsaved changes, so it can't be modified",
+                "{name}에 저장하지 못한 변경 사항이 있어 변경할 수 없습니다"
+            ));
         }
         cx.background_spawn(async move { edit.into_operations() })
             .await

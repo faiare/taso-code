@@ -22,6 +22,7 @@ use sha2::{Sha256, Sha512};
 
 use super::servers::find_executable;
 use crate::child_process::ProcessGroup;
+use crate::localization::{tr, tr_format};
 
 /// ダウンロードして使うサーバー。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -40,19 +41,60 @@ pub enum Package {
     LaravelLsp,
 }
 
+/// 画面の文。言語が変わっても残らないよう、出すたびに作る。
+pub type Text = fn() -> &'static str;
+
+/// ダウンロードするものの取得元。
+#[derive(Clone, Copy)]
+pub enum Source {
+    /// GitHub のリリースのファイル。
+    GitHub {
+        repository: &'static str,
+        file: &'static str,
+    },
+    Npm {
+        package: &'static str,
+        with_dependencies: bool,
+    },
+}
+
+impl Source {
+    pub fn label(self) -> String {
+        match self {
+            Self::GitHub { repository, file } => tr_format!(
+                "GitHub の {repository}（{file}）",
+                "{repository} on GitHub ({file})",
+                "GitHub의 {repository}({file})"
+            ),
+            Self::Npm {
+                package,
+                with_dependencies: true,
+            } => tr_format!(
+                "npm の {package} と依存パッケージ",
+                "{package} and its dependencies on npm",
+                "npm의 {package} 및 종속 패키지"
+            ),
+            Self::Npm {
+                package,
+                with_dependencies: false,
+            } => tr_format!("npm の {package}", "{package} on npm", "npm의 {package}"),
+        }
+    }
+}
+
 /// ダウンロードするもの。
 pub struct Artifact {
     /// 確認のダイアログに出す名前。
-    pub name: &'static str,
+    pub name: Text,
     /// インストール先のディレクトリの名前。
     slug: &'static str,
     pub version: &'static str,
     /// 確認のダイアログに出す取得元。
-    pub source: &'static str,
+    pub source: Source,
     /// インストールした後のおおよその大きさ（MB）。確認のダイアログに出す。
     pub megabytes: u32,
     /// 何に使うか。確認のダイアログに出す。
-    pub purpose: &'static str,
+    pub purpose: Text,
     fetch: Fetch,
     /// インストール先のディレクトリから見た、インストールが済んだ印になるファイル。
     /// 1 つのファイルを取るもの（`Fetch::File`）では、そのファイルの置き場所でもある。
@@ -95,12 +137,21 @@ const TYPESCRIPT_VERSION: &str = "7.1.2";
 /// `package` の、この OS・CPU 向けのもの。配っていなければ `None`。
 pub fn artifact(package: Package) -> Option<&'static Artifact> {
     static VTSLS: Artifact = Artifact {
-        name: "vtsls",
+        name: || "vtsls",
         slug: "vtsls",
         version: "0.3.0",
-        source: "npm の @vtsls/language-server と依存パッケージ",
+        source: Source::Npm {
+            package: "@vtsls/language-server",
+            with_dependencies: true,
+        },
         megabytes: 29,
-        purpose: "補完・診断・定義へ移動",
+        purpose: || {
+            tr!(
+                "補完・診断・定義へ移動",
+                "Completion, diagnostics, go to definition",
+                "자동 완성, 진단, 정의로 이동"
+            )
+        },
         fetch: Fetch::Npm {
             manifest: include_str!("packages/vtsls/package.json"),
             lockfile: include_str!("packages/vtsls/package-lock.json"),
@@ -108,12 +159,21 @@ pub fn artifact(package: Package) -> Option<&'static Artifact> {
         marker: "node_modules/@vtsls/language-server/bin/vtsls.js",
     };
     static WEB_SERVERS: Artifact = Artifact {
-        name: "HTML・CSS・JSON の言語サーバー",
+        name: || {
+            tr!(
+                "HTML・CSS・JSON の言語サーバー",
+                "HTML/CSS/JSON language server",
+                "HTML/CSS/JSON 언어 서버"
+            )
+        },
         slug: "vscode-langservers-extracted",
         version: "4.10.0",
-        source: "npm の vscode-langservers-extracted と依存パッケージ",
+        source: Source::Npm {
+            package: "vscode-langservers-extracted",
+            with_dependencies: true,
+        },
         megabytes: 94,
-        purpose: "補完・診断",
+        purpose: || tr!("補完・診断", "Completion, diagnostics", "자동 완성, 진단"),
         fetch: Fetch::Npm {
             manifest: include_str!("packages/web/package.json"),
             lockfile: include_str!("packages/web/package-lock.json"),
@@ -133,7 +193,7 @@ pub fn artifact(package: Package) -> Option<&'static Artifact> {
 macro_rules! rust_analyzer_artifact {
     ($target:literal, $megabytes:literal, $sha256:literal) => {
         Artifact {
-            name: "rust-analyzer",
+            name: || "rust-analyzer",
             slug: "rust-analyzer",
             version: RUST_ANALYZER_VERSION,
             fetch: Fetch::File {
@@ -145,9 +205,18 @@ macro_rules! rust_analyzer_artifact {
                 digest: Digest::Sha256($sha256),
                 format: Format::Gzip,
             },
-            source: concat!("GitHub の rust-lang/rust-analyzer（rust-analyzer-", $target, ".gz）"),
+            source: Source::GitHub {
+                repository: "rust-lang/rust-analyzer",
+                file: concat!("rust-analyzer-", $target, ".gz"),
+            },
             megabytes: $megabytes,
-            purpose: "補完・診断・定義へ移動",
+            purpose: || {
+                tr!(
+                    "補完・診断・定義へ移動",
+                    "Completion, diagnostics, go to definition",
+                    "자동 완성, 진단, 정의로 이동"
+                )
+            },
             marker: "rust-analyzer",
         }
     };
@@ -156,7 +225,7 @@ macro_rules! rust_analyzer_artifact {
 macro_rules! typescript_artifact {
     ($platform:literal, $megabytes:literal, $sha512:literal) => {
         Artifact {
-            name: "TypeScript 7",
+            name: || "TypeScript 7",
             slug: "typescript",
             version: TYPESCRIPT_VERSION,
             fetch: Fetch::File {
@@ -170,9 +239,18 @@ macro_rules! typescript_artifact {
                 digest: Digest::Sha512($sha512),
                 format: Format::TarGz,
             },
-            source: concat!("npm の @typescript/typescript-", $platform),
+            source: Source::Npm {
+                package: concat!("@typescript/typescript-", $platform),
+                with_dependencies: false,
+            },
             megabytes: $megabytes,
-            purpose: "補完・診断・定義へ移動",
+            purpose: || {
+                tr!(
+                    "補完・診断・定義へ移動",
+                    "Completion, diagnostics, go to definition",
+                    "자동 완성, 진단, 정의로 이동"
+                )
+            },
             marker: "package/lib/tsc",
         }
     };
@@ -181,7 +259,7 @@ macro_rules! typescript_artifact {
 macro_rules! php_taso_lsp_artifact {
     ($target:literal, $megabytes:literal, $sha256:literal) => {
         Artifact {
-            name: "php-taso-lsp",
+            name: || "php-taso-lsp",
             slug: "php-taso-lsp",
             version: "0.3.2",
             fetch: Fetch::File {
@@ -193,13 +271,18 @@ macro_rules! php_taso_lsp_artifact {
                 digest: Digest::Sha256($sha256),
                 format: Format::WrappedTarGz,
             },
-            source: concat!(
-                "GitHub の faiare/php-taso-lsp（php-taso-lsp-0.3.2-",
-                $target,
-                ".tar.gz）"
-            ),
+            source: Source::GitHub {
+                repository: "faiare/php-taso-lsp",
+                file: concat!("php-taso-lsp-0.3.2-", $target, ".tar.gz"),
+            },
             megabytes: $megabytes,
-            purpose: "PHP の補完・診断・ホバー・定義へ移動・名前の変更",
+            purpose: || {
+                tr!(
+                    "PHP の補完・診断・ホバー・定義へ移動・名前の変更",
+                    "PHP completion, diagnostics, hover, go to definition, rename",
+                    "PHP 자동 완성, 진단, 호버, 정의로 이동, 이름 바꾸기"
+                )
+            },
             marker: "php-taso-lsp",
         }
     };
@@ -208,7 +291,7 @@ macro_rules! php_taso_lsp_artifact {
 macro_rules! laravel_lsp_artifact {
     ($target:literal, $megabytes:literal, $sha256:literal) => {
         Artifact {
-            name: "Laravel LSP",
+            name: || "Laravel LSP",
             slug: "laravel-lsp",
             version: "0.0.32",
             fetch: Fetch::File {
@@ -219,9 +302,18 @@ macro_rules! laravel_lsp_artifact {
                 digest: Digest::Sha256($sha256),
                 format: Format::Plain,
             },
-            source: concat!("GitHub の laravel/lsp（server-v0.0.32-", $target, "）"),
+            source: Source::GitHub {
+                repository: "laravel/lsp",
+                file: concat!("server-v0.0.32-", $target),
+            },
             megabytes: $megabytes,
-            purpose: "ルート・設定・ビューなどの補完と診断",
+            purpose: || {
+                tr!(
+                    "ルート・設定・ビューなどの補完と診断",
+                    "Completion and diagnostics for routes, config, views, and more",
+                    "라우트, 설정, 뷰 등의 자동 완성 및 진단"
+                )
+            },
             marker: "laravel-lsp",
         }
     };
@@ -414,7 +506,14 @@ pub fn install(
         return Ok(dir);
     }
     let parent = base.join(artifact.slug);
-    fs::create_dir_all(&parent).with_context(|| format!("{} を作れません", parent.display()))?;
+    fs::create_dir_all(&parent).with_context(|| {
+        let parent = parent.display();
+        tr_format!(
+            "{parent} を作れません",
+            "Couldn't create {parent}",
+            "{parent}을(를) 만들 수 없습니다"
+        )
+    })?;
     remove_abandoned(&parent);
     // 途中で失敗しても、インストール先に壊れたものが残らないよう、隣で作ってから置き換える。
     let staging = parent.join(format!(
@@ -492,7 +591,12 @@ fn populate(
             }
             let marker = staging.join(artifact.marker);
             if !marker.is_file() {
-                bail!("展開したファイルに {} がありません", artifact.marker);
+                let marker = artifact.marker;
+                bail!(tr_format!(
+                    "展開したファイルに {marker} がありません",
+                    "{marker} is missing from the extracted files",
+                    "압축을 푼 파일에 {marker}이(가) 없습니다"
+                ));
             }
             make_executable(&marker)
         }
@@ -501,10 +605,12 @@ fn populate(
             fs::write(staging.join("package-lock.json"), lockfile)?;
             npm_ci(staging, search_path)?;
             if !staging.join(artifact.marker).is_file() {
-                bail!(
-                    "インストールしたパッケージに {} がありません",
-                    artifact.marker
-                );
+                let marker = artifact.marker;
+                bail!(tr_format!(
+                    "インストールしたパッケージに {marker} がありません",
+                    "{marker} is missing from the installed package",
+                    "설치한 패키지에 {marker}이(가) 없습니다"
+                ));
             }
             Ok(())
         }
@@ -513,11 +619,18 @@ fn populate(
 
 /// `dir` の `package-lock.json` のとおりに入れる。ハッシュは npm が確かめる。
 fn npm_ci(dir: &Path, search_path: &[PathBuf]) -> Result<()> {
-    let npm = find_executable("npm", search_path)
-        .context("npm が見つかりません（Node.js を入れてください）")?;
+    let npm = find_executable("npm", search_path).context(tr!(
+        "npm が見つかりません（Node.js を入れてください）",
+        "npm was not found (install Node.js)",
+        "npm을 찾을 수 없습니다(Node.js를 설치하세요)"
+    ))?;
     // npm は `#!/usr/bin/env node` で動くので、GUI から起動して PATH に Node がなくても
     // 見つかるよう、探した場所を PATH にする。
-    let path = std::env::join_paths(search_path).context("PATH を作れません")?;
+    let path = std::env::join_paths(search_path).context(tr!(
+        "PATH を作れません",
+        "Couldn't build PATH",
+        "PATH를 만들 수 없습니다"
+    ))?;
     let output = ProcessGroup::output(
         Command::new(npm)
             .args([
@@ -531,12 +644,19 @@ fn npm_ci(dir: &Path, search_path: &[PathBuf]) -> Result<()> {
             .current_dir(dir)
             .env("PATH", path),
     )
-    .context("npm を実行できません")?;
+    .context(tr!(
+        "npm を実行できません",
+        "Couldn't run npm",
+        "npm을 실행할 수 없습니다"
+    ))?;
     if !output.status.success() {
-        bail!(
-            "npm でインストールできません: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let reason = stderr.trim();
+        bail!(tr_format!(
+            "npm でインストールできません: {reason}",
+            "npm couldn't install the package: {reason}",
+            "npm으로 설치할 수 없습니다: {reason}"
+        ));
     }
     Ok(())
 }
@@ -557,12 +677,25 @@ fn fetch(url: &str, to: &Path, report: impl FnMut(u8)) -> Result<()> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    let curl = group.spawn(&mut command).context("curl を実行できません")?;
-    let stderr = curl.stderr.take().expect("標準エラー出力はパイプにした");
+    let curl = group.spawn(&mut command).context(tr!(
+        "curl を実行できません",
+        "Couldn't run curl",
+        "curl을 실행할 수 없습니다"
+    ))?;
+    let stderr = curl.stderr.take().expect("stderr is piped");
     let error = read_curl_output(stderr, report);
-    let status = curl.wait().context("curl を実行できません")?;
+    let status = curl.wait().context(tr!(
+        "curl を実行できません",
+        "Couldn't run curl",
+        "curl을 실행할 수 없습니다"
+    ))?;
     if !status.success() {
-        bail!("ダウンロードできません: {}", error?);
+        let error = error?;
+        bail!(tr_format!(
+            "ダウンロードできません: {error}",
+            "Couldn't download the file: {error}",
+            "파일을 다운로드할 수 없습니다: {error}"
+        ));
     }
     Ok(())
 }
@@ -622,7 +755,11 @@ fn verify(file: &Path, digest: &Digest) -> Result<()> {
         Digest::Sha512(expected) => (hash_file::<Sha512>(file)?, *expected),
     };
     if !actual.eq_ignore_ascii_case(expected) {
-        bail!("ダウンロードしたファイルのハッシュが一致しません（改ざんか破損のおそれがあります）");
+        bail!(tr!(
+            "ダウンロードしたファイルのハッシュが一致しません（改ざんか破損のおそれがあります）",
+            "The downloaded file's hash doesn't match (it may have been tampered with or corrupted)",
+            "다운로드한 파일의 해시가 일치하지 않습니다(변조되었거나 손상되었을 수 있습니다)"
+        ));
     }
     Ok(())
 }
@@ -640,7 +777,7 @@ fn hash_file<D: sha2::Digest>(file: &Path) -> io::Result<String> {
     }
     let mut hex = String::with_capacity(128);
     for byte in hasher.finalize() {
-        write!(hex, "{byte:02x}").expect("String への書き込みは失敗しない");
+        write!(hex, "{byte:02x}").expect("writing to a String does not fail");
     }
     Ok(hex)
 }
@@ -660,9 +797,17 @@ fn unpack(download: &Path, format: &Format, file: &str, staging: &Path) -> Resul
                         .stdout(output),
                 )
                 .and_then(|gunzip| Ok(gunzip.wait()?))
-                .context("gunzip を実行できません")?;
+                .context(tr!(
+                    "gunzip を実行できません",
+                    "Couldn't run gunzip",
+                    "gunzip을 실행할 수 없습니다"
+                ))?;
             if !status.success() {
-                bail!("展開できません（gunzip）");
+                bail!(tr!(
+                    "展開できません（gunzip）",
+                    "Couldn't extract the file (gunzip)",
+                    "압축을 풀 수 없습니다(gunzip)"
+                ));
             }
         }
         Format::TarGz | Format::WrappedTarGz => {
@@ -675,12 +820,19 @@ fn unpack(download: &Path, format: &Format, file: &str, staging: &Path) -> Resul
                     .arg(staging)
                     .args(wrapped.then_some("--strip-components=1")),
             )
-            .context("tar を実行できません")?;
+            .context(tr!(
+                "tar を実行できません",
+                "Couldn't run tar",
+                "tar를 실행할 수 없습니다"
+            ))?;
             if !output.status.success() {
-                bail!(
-                    "展開できません（tar）: {}",
-                    String::from_utf8_lossy(&output.stderr).trim()
-                );
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let reason = stderr.trim();
+                bail!(tr_format!(
+                    "展開できません（tar）: {reason}",
+                    "Couldn't extract the file (tar): {reason}",
+                    "압축을 풀 수 없습니다(tar): {reason}"
+                ));
             }
         }
     }
@@ -742,7 +894,8 @@ mod tests {
         );
         assert!(file.contains(std::env::consts::ARCH), "{url}");
         assert!(file.ends_with(".tar.gz"), "{url}");
-        assert!(artifact.source.contains(file), "{}", artifact.source);
+        let source = artifact.source.label();
+        assert!(source.contains(file), "{source}");
         assert!(matches!(digest, Digest::Sha256(_)));
         assert!(matches!(format, Format::WrappedTarGz));
         assert_eq!(artifact.slug, "php-taso-lsp");

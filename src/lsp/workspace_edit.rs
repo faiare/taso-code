@@ -15,9 +15,16 @@ use super::position::{self, Encoding};
 use super::uri;
 use crate::document;
 use crate::file_ops::{FileOperation, display_name, rebase};
+use crate::localization::{tr, tr_format};
 use crate::rewrite::Rewrite;
 
-const UNSUPPORTED: &str = "言語サーバーが、対応していない操作（ファイルの作成か削除）を求めました";
+fn unsupported() -> &'static str {
+    tr!(
+        "言語サーバーが、対応していない操作（ファイルの作成か削除）を求めました",
+        "The language server requested an unsupported operation (creating or deleting a file)",
+        "언어 서버가 지원하지 않는 작업(파일 생성 또는 삭제)을 요청했습니다"
+    )
+}
 
 /// ファイルかディレクトリの、名前の変更か移動。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -108,7 +115,7 @@ impl ProjectEdit {
                 }
                 // 引き受けると宣言していない。
                 DocumentChangeOperation::Op(ResourceOp::Create(_) | ResourceOp::Delete(_)) => {
-                    bail!(UNSUPPORTED)
+                    bail!(unsupported())
                 }
             }
         }
@@ -158,10 +165,12 @@ impl ProjectEdit {
                 .components()
                 .any(|part| matches!(part, Component::ParentDir));
         if !inside {
-            bail!(
-                "プロジェクトの外の {} も変えることになるため、行いませんでした",
-                path.display()
-            );
+            let path = path.display();
+            bail!(tr_format!(
+                "プロジェクトの外の {path} も変えることになるため、行いませんでした",
+                "Nothing was changed, because {path}, which is outside the project, would also be modified",
+                "프로젝트 외부의 {path}도 변경해야 하므로 실행하지 않았습니다"
+            ));
         }
         Ok(())
     }
@@ -169,14 +178,20 @@ impl ProjectEdit {
     /// いまのディスクの中身に対する操作にする。ディスクを読むので、バックグラウンドで呼ぶ。
     pub fn into_operations(self) -> Result<Vec<FileOperation>> {
         if !self.existing.iter().all(|path| path.is_file()) {
-            bail!(UNSUPPORTED);
+            bail!(unsupported());
         }
         let mut rewrites = Vec::new();
         for (path, edits) in self.files {
             let name = display_name(&path);
             let text = document::load(&path)
                 .map_err(|error| anyhow::anyhow!("{error}"))
-                .with_context(|| format!("{name} を読めません"))?;
+                .with_context(|| {
+                    tr_format!(
+                        "{name} を読めません",
+                        "Couldn't read {name}",
+                        "{name}을(를) 읽을 수 없습니다"
+                    )
+                })?;
             let rope = Rope::from(text.as_str());
             let replacements = edits
                 .into_iter()
@@ -205,7 +220,11 @@ pub fn text_edits(edit: WorkspaceEdit) -> Result<Vec<(PathBuf, Vec<TextEdit>)>> 
                 Ok((to_path(&edit.text_document.uri)?, plain(edit.edits)))
             }
             DocumentChangeOperation::Op(_) => {
-                bail!("言語サーバーが、対応していない操作を求めました")
+                bail!(tr!(
+                    "言語サーバーが、対応していない操作を求めました",
+                    "The language server requested an unsupported operation",
+                    "언어 서버가 지원하지 않는 작업을 요청했습니다"
+                ))
             }
         })
         .collect()
@@ -258,7 +277,14 @@ pub fn apply_edits(text: &Rope, edits: Vec<TextEdit>, encoding: Encoding) -> Res
 }
 
 fn to_path(uri: &Uri) -> Result<PathBuf> {
-    uri::to_path(uri).with_context(|| format!("ファイルではない場所です: {}", uri.as_str()))
+    uri::to_path(uri).with_context(|| {
+        let uri = uri.as_str();
+        tr_format!(
+            "ファイルではない場所です: {uri}",
+            "Not a file location: {uri}",
+            "파일 위치가 아닙니다: {uri}"
+        )
+    })
 }
 
 fn byte_range(text: &Rope, range: Range, encoding: Encoding) -> ByteRange<usize> {

@@ -2,6 +2,7 @@ use gpui_kit::SharedString;
 use gpui_kit::assets::IconName;
 
 use super::layout::DockSide;
+use crate::localization::tr;
 
 /// 辺に置いてアイコンで開閉するツールウィンドウ。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,14 +32,14 @@ impl ToolWindow {
 
     pub fn title(self) -> SharedString {
         match self {
-            Self::Project => "プロジェクト",
-            Self::Notifications => "通知",
+            Self::Project => tr!("プロジェクト", "Project", "프로젝트"),
+            Self::Notifications => tr!("通知", "Notifications", "알림"),
             Self::Git => "Git",
-            Self::Terminal => "ターミナル",
-            Self::Run => "実行",
-            Self::Problems => "問題",
-            Self::Usages => "使用箇所",
-            Self::Search => "検索",
+            Self::Terminal => tr!("ターミナル", "Terminal", "터미널"),
+            Self::Run => tr!("実行", "Run", "실행"),
+            Self::Problems => tr!("問題", "Problems", "문제"),
+            Self::Usages => tr!("使用箇所", "Usages", "사용 위치"),
+            Self::Search => tr!("検索", "Search", "검색"),
         }
         .into()
     }

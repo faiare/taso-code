@@ -23,6 +23,7 @@ use crate::document;
 use crate::editor_tabs::EditorTabs;
 use crate::grouped_rows::{self, ROW_HEIGHT, file_row};
 use crate::keymap;
+use crate::localization::{plural, tr, tr_format};
 use crate::lsp::{Encoding, LanguageServers, Reference, to_editor_position};
 
 /// 行の文を出す長さの上限（文字）。1 行に詰めたファイルでも、一覧を軽く保つ。
@@ -32,11 +33,22 @@ const MAX_EXCERPT: usize = 200;
 const MAX_LEAD: usize = 100;
 
 fn hint(cx: &App) -> SharedString {
-    let how = keymap::label("findUsages", cx).map_or_else(
-        || "「使用箇所を検索」を選ぶ".to_owned(),
-        |key| format!("{key} を押す"),
-    );
-    format!("エディタで名前にカーソルを置いて{how}と、使っている所を一覧にします").into()
+    match keymap::label("findUsages", cx) {
+        Some(key) => tr_format!(
+            "エディタで名前にカーソルを置いて{key} を押すと、使っている所を一覧にします",
+            "Place the caret on a name in the editor and press {key} to list its usages",
+            "편집기에서 이름에 커서를 두고 {key} 키를 누르면 사용 위치가 표시됩니다"
+        )
+        .into(),
+        None => tr!(
+            "エディタで名前にカーソルを置いて「使用箇所を検索」を選ぶと、\
+             使っている所を一覧にします",
+            "Place the caret on a name in the editor and choose “Find usages” to list its \
+             usages",
+            "편집기에서 이름에 커서를 두고 ‘사용 위치 찾기’를 선택하면 사용 위치가 표시됩니다"
+        )
+        .into(),
+    }
 }
 
 /// 選んだ使用箇所へ移動する。
@@ -72,14 +84,81 @@ struct Answered {
 }
 
 enum State {
-    /// 使い方。
-    Hint,
     /// 一覧の代わりに文を出す。
-    Message(SharedString),
+    Message(Message),
     Found {
-        summary: SharedString,
+        name: String,
+        usages: usize,
+        declarations: usize,
         rows: Vec<Row>,
     },
+}
+
+/// 一覧の代わりに出すこと。文は、言語が変わっても残らないよう、描くときに作る。
+enum Message {
+    /// 使い方。
+    Hint,
+    /// カーソルの位置に名前がない。
+    NoName,
+    /// 尋ねるサーバーがない理由。
+    NoServer(String),
+    Searching(String),
+    Failed {
+        name: String,
+        reason: String,
+    },
+    NotFound(String),
+}
+
+impl Message {
+    fn text(&self, cx: &App) -> SharedString {
+        match self {
+            Self::Hint => return hint(cx),
+            Self::NoName => tr!(
+                "カーソルの位置に、使用箇所を調べられる名前がありません",
+                "There is no name at the caret to find usages of",
+                "커서 위치에 사용 위치를 찾을 수 있는 이름이 없습니다"
+            )
+            .to_owned(),
+            Self::NoServer(reason) => reason.clone(),
+            Self::Searching(name) => tr_format!(
+                "「{name}」の使用箇所を調べています…",
+                "Finding usages of “{name}”…",
+                "‘{name}’의 사용 위치를 찾는 중…"
+            ),
+            Self::Failed { name, reason } => tr_format!(
+                "「{name}」の使用箇所を調べられません：{reason}",
+                "Couldn't find usages of “{name}”: {reason}",
+                "‘{name}’의 사용 위치를 찾을 수 없습니다: {reason}"
+            ),
+            Self::NotFound(name) => tr_format!(
+                "「{name}」の使用箇所は見つかりませんでした",
+                "No usages of “{name}” found",
+                "‘{name}’의 사용 위치가 없습니다"
+            ),
+        }
+        .into()
+    }
+}
+
+/// 一覧の上に出す、見つけた数。
+fn summary(name: &str, usages: usize, declarations: usize) -> SharedString {
+    let usages_noun = plural(usages, "usage", "usages");
+    let declarations_noun = plural(declarations, "declaration", "declarations");
+    if declarations > 0 {
+        tr_format!(
+            "「{name}」の使用箇所 {usages} 件、宣言 {declarations} 件",
+            "{usages} {usages_noun} and {declarations} {declarations_noun} of “{name}”",
+            "‘{name}’의 사용 위치 {usages}개, 선언 {declarations}개"
+        )
+    } else {
+        tr_format!(
+            "「{name}」の使用箇所 {usages} 件",
+            "{usages} {usages_noun} of “{name}”",
+            "‘{name}’의 사용 위치 {usages}개"
+        )
+    }
+    .into()
 }
 
 pub struct Usages {
@@ -96,7 +175,7 @@ impl Usages {
         Self {
             root,
             tabs,
-            state: State::Hint,
+            state: State::Message(Message::Hint),
             search: None,
             scroll_handle: UniformListScrollHandle::default(),
         }
@@ -113,24 +192,24 @@ impl Usages {
         let symbol = match servers.read(cx).symbol_to_find(editor, cx) {
             Ok(Some(symbol)) => symbol,
             Ok(None) => {
-                self.show_message("カーソルの位置に、使用箇所を調べられる名前がありません", cx);
+                self.show_message(Message::NoName, cx);
                 return;
             }
             Err(error) => {
-                self.show_message(format!("{error:#}"), cx);
+                self.show_message(Message::NoServer(format!("{error:#}")), cx);
                 return;
             }
         };
         let name = symbol.name.clone();
-        self.show_message(format!("「{name}」の使用箇所を調べています…"), cx);
+        self.show_message(Message::Searching(name.clone()), cx);
         let answer = servers.update(cx, |_, cx| LanguageServers::find_references(symbol, cx));
         self.search = Some(cx.spawn(async move |this, cx| {
             let references = match answer.await {
                 Ok(references) => references,
                 Err(error) => {
                     this.update(cx, |this, cx| {
-                        let text = format!("「{name}」の使用箇所を調べられません：{error:#}");
-                        this.show_message(text, cx);
+                        let reason = format!("{error:#}");
+                        this.show_message(Message::Failed { name, reason }, cx);
                     })
                     .ok();
                     return;
@@ -148,18 +227,17 @@ impl Usages {
     /// 一覧を捨て、尋ねている最中なら取りやめる。
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.search = None;
-        self.state = State::Hint;
-        cx.notify();
+        self.show_message(Message::Hint, cx);
     }
 
-    fn show_message(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.state = State::Message(text.into());
+    fn show_message(&mut self, message: Message, cx: &mut Context<Self>) {
+        self.state = State::Message(message);
         cx.notify();
     }
 
     fn show_rows(&mut self, name: &str, rows: Vec<Row>, cx: &mut Context<Self>) {
         if rows.is_empty() {
-            self.show_message(format!("「{name}」の使用箇所は見つかりませんでした"), cx);
+            self.show_message(Message::NotFound(name.to_owned()), cx);
             return;
         }
         let count = |declaration: bool| {
@@ -170,14 +248,11 @@ impl Usages {
                 .count()
         };
         let (usages, declarations) = (count(false), count(true));
-        let summary = if declarations > 0 {
-            format!("「{name}」の使用箇所 {usages} 件、宣言 {declarations} 件")
-        } else {
-            format!("「{name}」の使用箇所 {usages} 件")
-        };
         self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
         self.state = State::Found {
-            summary: summary.into(),
+            name: name.to_owned(),
+            usages,
+            declarations,
             rows,
         };
         cx.notify();
@@ -224,17 +299,17 @@ impl Usages {
 
     fn render_usage(ix: usize, path: &Arc<Path>, usage: &Usage, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let line = format!("{} 行", usage.position.line + 1);
+        let number = usage.position.line + 1;
+        let line = tr_format!("{number} 行", "line {number}", "줄 {number}");
+        let declaration = usage
+            .is_declaration
+            .then(|| tr!("宣言", "declaration", "선언"));
         let text = usage.line.clone().unwrap_or_default();
-        let mut label = if usage.is_declaration {
-            format!("宣言、{line}")
-        } else {
-            line.clone()
-        };
-        if !text.is_empty() {
-            label.push('、');
-            label.push_str(&text);
-        }
+        let label = [declaration.unwrap_or_default(), &line, &text]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(tr!("、", ", ", ", "));
         let (path, position, encoding) = (path.clone(), usage.position, usage.encoding);
         ListItem::new(row_id(ix))
             .h(px(ROW_HEIGHT))
@@ -258,12 +333,12 @@ impl Usages {
                             .text_color(theme.muted_foreground)
                             .child(line),
                     )
-                    .children(usage.is_declaration.then(|| {
+                    .children(declaration.map(|declaration| {
                         div()
                             .flex_none()
                             .text_xs()
                             .text_color(theme.info)
-                            .child("宣言")
+                            .child(declaration)
                     }))
                     .child(
                         div()
@@ -365,9 +440,13 @@ fn excerpt(text: &Rope, position: Position) -> String {
 impl Render for Usages {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (summary, count) = match &self.state {
-            State::Hint => return message(hint(cx), cx),
-            State::Message(text) => return message(text.clone(), cx),
-            State::Found { summary, rows } => (summary.clone(), rows.len()),
+            State::Message(shown) => return message(shown.text(cx), cx),
+            State::Found {
+                name,
+                usages,
+                declarations,
+                rows,
+            } => (summary(name, *usages, *declarations), rows.len()),
         };
         v_flex()
             .size_full()
@@ -389,7 +468,7 @@ impl Render for Usages {
                 div()
                     .id("usages-list")
                     .role(Role::List)
-                    .aria_label("使用箇所")
+                    .aria_label(tr!("使用箇所", "Usages", "사용 위치"))
                     .flex_1()
                     .min_h_0()
                     .child(
