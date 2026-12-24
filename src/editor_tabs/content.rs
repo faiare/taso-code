@@ -4,7 +4,6 @@ use std::path::Path;
 
 use crate::document::{self, LoadError};
 use crate::image_file::{self, ImageError, LoadedImage};
-use crate::unopenable::Unopenable;
 
 pub enum Content {
     Text(String),
@@ -14,8 +13,8 @@ pub enum Content {
 pub enum OpenError {
     /// ファイルがないなどで、読めない。
     Unreadable(std::io::Error),
-    /// 読めるが、アプリでは見せられない。
-    Unopenable(Unopenable),
+    /// 読めるが、アプリでは見せられない。中身は理由。
+    Unopenable(String),
 }
 
 /// `path` を読む。テキストとして読めるもの（SVG を含む）はテキストにし、残りだけを画像として
@@ -31,5 +30,5 @@ pub fn load(path: &Path) -> Result<Content, OpenError> {
             Err(error) => error.to_string(),
         },
     };
-    Err(OpenError::Unopenable(Unopenable::new(path, reason)))
+    Err(OpenError::Unopenable(reason))
 }

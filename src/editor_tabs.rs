@@ -144,8 +144,6 @@ pub struct EditorTabs {
     next_unloaded: u64,
     history: History,
     recent: RecentFiles,
-    /// 開けないファイルを、既定のアプリで開く操作を出すか。信頼したプロジェクトでだけ出す。
-    offers_default_app: bool,
     focus_handle: FocusHandle,
 }
 
@@ -245,13 +243,8 @@ impl EditorTabs {
             next_unloaded: 0,
             history: History::default(),
             recent: RecentFiles::default(),
-            offers_default_app: false,
             focus_handle: cx.focus_handle(),
         }
-    }
-
-    pub fn set_offers_default_app(&mut self, offers: bool) {
-        self.offers_default_app = offers;
     }
 
     /// `path` を開いて前面に出す。開いていればそのタブを前面に出す。
@@ -305,7 +298,7 @@ impl EditorTabs {
                         let ix = this.insert(path, content, window, cx);
                         this.place_cursor(ix, placement, window, cx);
                     }
-                    Err(error) => this.report_failure(&path, error, window, cx),
+                    Err(error) => Self::report_failure(&path, error, window, cx),
                 }
             })
             .ok();
@@ -314,20 +307,14 @@ impl EditorTabs {
     }
 
     /// `path` を開けなかったことを知らせる。読めても見せられないファイルには、ほかの開き方を出す。
-    fn report_failure(
-        &self,
-        path: &Path,
-        error: OpenError,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn report_failure(path: &Path, error: OpenError, window: &mut Window, cx: &mut Context<Self>) {
         match error {
             OpenError::Unreadable(error) => cx.emit(
                 Notice::error(error.to_string())
                     .title(format!("{} を開けません", display_name(path))),
             ),
-            OpenError::Unopenable(file) => {
-                unopenable::show(file, self.offers_default_app, window, cx);
+            OpenError::Unopenable(reason) => {
+                unopenable::show(path.to_path_buf(), reason, window, cx);
             }
         }
     }
@@ -660,7 +647,7 @@ impl EditorTabs {
             Err(error) => {
                 self.remove(ix, cx);
                 self.show_active(focused, window, cx);
-                self.report_failure(&path, error, window, cx);
+                Self::report_failure(&path, error, window, cx);
             }
         }
     }
@@ -1665,37 +1652,6 @@ mod tests {
         assert_eq!(tab_count(cx, &tabs), 0);
         assert_eq!(active(cx, &tabs), None);
         assert!(has(cx, handle, "reveal"));
-        assert!(!has(cx, handle, "open-with-default-app"));
-    }
-
-    #[gpui_kit::test]
-    async fn the_default_app_is_offered_only_for_passive_files_in_trusted_projects(
-        cx: &mut TestAppContext,
-    ) {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let (document, program) = (root.join("a.pdf"), root.join("a.command"));
-        for path in [&document, &program] {
-            fs::write(path, b"%PDF\0").unwrap();
-        }
-        let (handle, tabs) = setup(cx).await;
-
-        // 信頼していないプロジェクト。
-        open_file(cx, handle, &tabs, &document);
-        assert!(has(cx, handle, "reveal"));
-        assert!(!has(cx, handle, "open-with-default-app"));
-        click(cx, handle, "cancel");
-
-        cx.update(|cx| tabs.update(cx, |tabs, _| tabs.set_offers_default_app(true)));
-        open_file(cx, handle, &tabs, &program);
-        assert!(has(cx, handle, "reveal"));
-        assert!(!has(cx, handle, "open-with-default-app"));
-        click(cx, handle, "cancel");
-
-        open_file(cx, handle, &tabs, &document);
-        assert_eq!(cx.opened_path(), None);
-        click(cx, handle, "open-with-default-app");
-        assert_eq!(cx.opened_path(), Some(document));
     }
 
     fn label(cx: &mut TestAppContext, handle: AnyWindowHandle, id: &'static str) -> Option<String> {

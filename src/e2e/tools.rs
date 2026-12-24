@@ -412,7 +412,7 @@ fn a_file_that_cannot_be_opened_stays_in_the_notifications_until_cleared(cx: &mu
 
 #[gpui_kit::test]
 fn an_image_follows_the_disk_and_other_binaries_offer_another_way(cx: &mut TestAppContext) {
-    let project = Dir::with_files(&[("data.sqlite", "SQLite\0"), ("tool", "\0\u{1}")]);
+    let project = Dir::with_files(&[("tool", "\0\u{1}")]);
     write_image(&project.join("a.png"), 30, 20, ImageFormat::Png);
     let data = Dir::empty();
     start(cx, &data.path);
@@ -437,17 +437,13 @@ fn an_image_follows_the_disk_and_other_binaries_offer_another_way(cx: &mut TestA
 
     window.click(cx, &project.row("tool"));
     window.wait(cx, "reveal");
-    assert!(!window.has(cx, "open-with-default-app"));
-    window.click(cx, "cancel");
-    window.wait_dialog_closed(cx, "cancel");
-    window.click(cx, &project.row("data.sqlite"));
     window.click(cx, "open-with-default-app");
-    assert_eq!(cx.opened_path(), Some(project.join("data.sqlite")));
+    assert_eq!(cx.opened_path(), Some(project.join("tool")));
 }
 
 #[gpui_kit::test]
-fn a_restricted_project_never_offers_the_default_app(cx: &mut TestAppContext) {
-    let project = Dir::with_files(&[("data.sqlite", "SQLite\0")]);
+fn a_restricted_project_also_opens_a_program_with_the_default_app(cx: &mut TestAppContext) {
+    let project = Dir::with_files(&[("run.command", "#!/bin/sh\n\0")]);
     let data = Dir::empty();
     start(cx, &data.path);
     cx.update(|cx| windows::open_project(&project.path, cx))
@@ -455,10 +451,11 @@ fn a_restricted_project_never_offers_the_default_app(cx: &mut TestAppContext) {
     let window = wait_for_project_window(cx, &[]);
     keep_restricted(cx, window);
 
-    window.click(cx, &project.row("data.sqlite"));
+    window.click(cx, &project.row("run.command"));
+    window.click(cx, "open-with-default-app");
 
-    window.wait(cx, "reveal");
-    assert!(!window.has(cx, "open-with-default-app"));
+    // 利用者が自分で選ぶ操作なので、制限しない。
+    assert_eq!(cx.opened_path(), Some(project.join("run.command")));
 }
 
 /// ラベルが `label` の要素が出るのを待って、`button` で押す。
