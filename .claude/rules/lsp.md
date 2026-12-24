@@ -18,6 +18,7 @@ paths:
 
 - 診断は `LanguageServers` だけが持つ。見せているファイルのものは `ServerView`、見せていないファイルにサーバーが送ってきたものは `lsp/problems.rs` の `Unopened` に置き、開くと前者へ移す（rust-analyzer は、変わらない診断を開いたときに送り直さない）。閉じたら捨てる（閉じても残る分は、rust-analyzer が送り直してくる）。
   - 開いていないファイルに送ってくるのは、rust-analyzer（`cargo check` の結果）と TypeScript 7（`tsconfig.json` だけ）。ほかのサーバーは、開いているファイルだけ。こちらから全ファイルを尋ねて回らない。
+  - 送られてきた診断と、尋ねた答えの診断は、`ServerView` で分けて持ち、互いに上書きしない（rust-analyzer は `cargo check` の結果を送り、独自の解析は答えで返す）。
   - 診断が変わったら `DiagnosticsChanged` を発行する（`notify` は、準備とダウンロードの状態だけに使う）。消えたファイルと止まったサーバーの診断を捨てるときも発行する。
 - 問題のツールウィンドウ（`src/problems.rs`）は、行を描くときに作り、診断が変わったら捨てるだけにする（閉じている間は作らない）。
 

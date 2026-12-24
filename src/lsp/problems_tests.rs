@@ -286,3 +286,40 @@ async fn an_answer_that_arrives_after_closing_the_file_is_not_kept(cx: &mut Test
 
     assert_eq!(problems(cx, &session), []);
 }
+
+#[gpui_kit::test]
+async fn answers_to_a_pull_do_not_replace_what_the_server_sent(cx: &mut TestAppContext) {
+    const PULL: &str = "textDocument/diagnostic";
+    let rust = Rust::new();
+    // rust-analyzer は、`cargo check` の結果を送ってきて、独自の解析は尋ねると答える。
+    let config = json!({
+        "capabilities": {
+            "positionEncoding": "utf-16",
+            "textDocumentSync": 2,
+            "diagnosticProvider": {"interFileDependencies": true, "workspaceDiagnostics": false}
+        },
+        "send": {DID_OPEN: [
+            [publish(&rust.other, &[diagnostic(0, "check")])],
+            []
+        ]},
+        "results": {PULL: {"kind": "full", "items": [diagnostic(1, "native")]}}
+    });
+    script(&rust.fixture.bin.join("rust-analyzer"), &rust.log, &config);
+    let window = open_window(cx).await;
+    let session = rust.fixture.start(cx);
+    session.open(cx, window, &rust.main, "fn main() {}\n");
+    let row = |file: &str, line, text: &str| (file.to_owned(), line, text.to_owned());
+    wait_until(cx, |cx| {
+        problems(cx, &session) == [row("main.rs", 1, "native"), row("other.rs", 0, "check")]
+    });
+
+    let editor = session.open(cx, window, &rust.other, "// 𠮷x\n");
+    // 尋ねた答えが届いた。
+    let native = row("other.rs", 1, "native");
+    wait_until(cx, |cx| problems(cx, &session).contains(&native));
+
+    assert_eq!(
+        diagnostics(cx, &editor),
+        [(0, "check".to_owned()), (1, "native".to_owned())]
+    );
+}

@@ -221,8 +221,18 @@ struct ServerView {
     synced: Rope,
     /// サーバーへの問い合わせ。`didOpen` を送るまで（サーバーの起動を待っている間）は `None`。
     provider: Option<Rc<DocumentProvider>>,
-    /// このサーバーの診断。位置はエディタの単位。
-    diagnostics: Vec<Rc<Diagnostic>>,
+    /// サーバーが送ってきた診断。位置はエディタの単位。
+    published: Vec<Rc<Diagnostic>>,
+    /// 尋ねた答えの診断。位置はエディタの単位。rust-analyzer は、`cargo check` の結果を送ってきて、
+    /// 独自の解析は答えで返すので、分けて持つ。
+    pulled: Vec<Rc<Diagnostic>>,
+}
+
+/// 診断がどう届いたか。
+#[derive(Clone, Copy)]
+enum Origin {
+    Published,
+    Pulled,
 }
 
 impl Server {
@@ -249,11 +259,12 @@ impl Document {
             .map(|view| view.kind)
     }
 
-    /// サーバーごとの診断。
+    /// サーバーごと、届き方ごとの診断。
     fn diagnostics(&self) -> impl Iterator<Item = (Encoding, &[Rc<Diagnostic>])> {
         self.views
             .iter()
-            .map(|view| (EDITOR_ENCODING, view.diagnostics.as_slice()))
+            .flat_map(|view| [&view.pulled, &view.published])
+            .map(|diagnostics| (EDITOR_ENCODING, diagnostics.as_slice()))
     }
 
     /// すべてのサーバーの診断を、まとめてエディタに出す。
@@ -411,7 +422,8 @@ impl LanguageServers {
                     version: 0,
                     synced: synced.clone(),
                     provider: None,
-                    diagnostics: Vec::new(),
+                    published: Vec::new(),
+                    pulled: Vec::new(),
                 })
                 .collect(),
             _edits: edits,
@@ -466,11 +478,7 @@ impl LanguageServers {
         };
         let document = self.documents.remove(ix);
         // rust-analyzer は、閉じた後も成り立つもの（`cargo check` の診断）を送り直してくる。
-        if document
-            .views
-            .iter()
-            .any(|view| !view.diagnostics.is_empty())
-        {
+        if document.diagnostics().any(|(_, list)| !list.is_empty()) {
             cx.emit(DiagnosticsChanged(document.path.clone()));
         }
         for kind in document.opened() {
@@ -937,7 +945,9 @@ impl LanguageServers {
             let Some(view) = self.documents[ix].view_mut(kind) else {
                 continue;
             };
-            let had_diagnostics = !std::mem::take(&mut view.diagnostics).is_empty();
+            let had_diagnostics = !(view.published.is_empty() && view.pulled.is_empty());
+            view.published.clear();
+            view.pulled.clear();
             if view.provider.take().is_some() {
                 self.documents[ix].show_diagnostics(cx);
             }
@@ -993,7 +1003,7 @@ impl LanguageServers {
         if let Some((encoding, diagnostics)) = self.unopened.take(&document.path, kind)
             && let Some(view) = document.view_mut(kind)
         {
-            view.diagnostics = in_editor(
+            view.published = in_editor(
                 &text,
                 diagnostics.iter().map(|diagnostic| (**diagnostic).clone()),
                 encoding,
@@ -1316,7 +1326,7 @@ impl LanguageServers {
         let Some(path) = uri::to_path(&params.uri) else {
             return;
         };
-        if !self.set_diagnostics(kind, &path, &params.diagnostics, cx)
+        if !self.set_diagnostics(kind, Origin::Published, &path, &params.diagnostics, cx)
             && let Some(Server::Running(running)) = self.servers.get(&kind)
         {
             let encoding = running.encoding;
@@ -1329,6 +1339,7 @@ impl LanguageServers {
     fn set_diagnostics(
         &mut self,
         kind: ServerKind,
+        origin: Origin,
         path: &Path,
         diagnostics: &[Diagnostic],
         cx: &mut Context<Self>,
@@ -1348,8 +1359,12 @@ impl LanguageServers {
             };
             shown = true;
             let diagnostics = in_editor(&text, diagnostics.iter().cloned(), running.encoding);
-            let changed = view.diagnostics != diagnostics;
-            view.diagnostics = diagnostics;
+            let shown_before = match origin {
+                Origin::Published => &mut view.published,
+                Origin::Pulled => &mut view.pulled,
+            };
+            let changed = *shown_before != diagnostics;
+            *shown_before = diagnostics;
             document.show_diagnostics(cx);
             if changed {
                 cx.emit(DiagnosticsChanged(document.path.clone()));
@@ -1398,7 +1413,7 @@ impl LanguageServers {
                     let items = report.full_document_diagnostic_report.items;
                     this.update(cx, |this, cx| {
                         if let Some(path) = uri::to_path(&uri) {
-                            this.set_diagnostics(kind, &path, &items, cx);
+                            this.set_diagnostics(kind, Origin::Pulled, &path, &items, cx);
                         }
                     })
                     .ok();
