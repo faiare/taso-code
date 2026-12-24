@@ -4,6 +4,7 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 
 use crate::git::Commit;
+use crate::localization::tr;
 
 const DAY: i64 = 24 * 60 * 60;
 
@@ -21,10 +22,10 @@ impl Period {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Day => "過去 24 時間",
-            Self::Week => "過去 7 日",
-            Self::Month => "過去 30 日",
-            Self::Year => "過去 1 年",
+            Self::Day => tr!("過去 24 時間", "Past 24 hours", "지난 24시간"),
+            Self::Week => tr!("過去 7 日", "Past 7 days", "지난 7일"),
+            Self::Month => tr!("過去 30 日", "Past 30 days", "지난 30일"),
+            Self::Year => tr!("過去 1 年", "Past year", "지난 1년"),
         }
     }
 

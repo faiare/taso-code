@@ -25,6 +25,7 @@ use super::{Activate, FocusSearch, ROW_HEIGHT, SelectNext, SelectPrevious, messa
 use crate::git::{ChangeKind, ChangedFile, Comparison, HistoryTarget, Revisions};
 use crate::git_menus;
 use crate::git_state::GitState;
+use crate::localization::{self, tr, tr_format};
 
 actions!(git_changes, [ToggleStaged]);
 
@@ -40,11 +41,56 @@ pub enum ChangeListEvent {
 
 impl EventEmitter<ChangeListEvent> for ChangeList {}
 
+/// 見出しの種類。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SectionKind {
+    Staged,
+    Unstaged,
+    /// コミットの変更のうち、履歴を出しているファイルのもの。
+    HistoryFile,
+    /// コミットの変更のうち、履歴を出しているディレクトリの中のもの。
+    HistoryDirectory,
+    /// コミットのすべての変更。
+    Commit,
+}
+
+impl SectionKind {
+    /// 行の `ElementId` に使う名前。同じファイルが複数の見出しの下に並ぶことがある。
+    fn key(self) -> &'static str {
+        match self {
+            Self::Staged => "staged",
+            Self::Unstaged => "unstaged",
+            Self::HistoryFile | Self::HistoryDirectory => "history",
+            Self::Commit => "commit",
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Staged => tr!("ステージ済み", "Staged changes", "스테이지된 변경 사항"),
+            Self::Unstaged => tr!(
+                "ステージしていない変更",
+                "Unstaged changes",
+                "스테이지되지 않은 변경 사항"
+            ),
+            Self::HistoryFile => tr!(
+                "このファイルの変更",
+                "Changes to this file",
+                "이 파일의 변경 사항"
+            ),
+            Self::HistoryDirectory => tr!(
+                "このディレクトリの変更",
+                "Changes in this directory",
+                "이 디렉터리의 변경 사항"
+            ),
+            Self::Commit => tr!("変更されたファイル", "Changed files", "변경된 파일"),
+        }
+    }
+}
+
 /// 見出しと、その下に並べるファイル。
 pub struct Section {
-    /// 行の `ElementId` に使う名前。同じファイルが複数の見出しの下に並ぶことがある。
-    pub key: &'static str,
-    pub title: &'static str,
+    pub kind: SectionKind,
     pub revisions: Revisions,
     pub files: Vec<ChangedFile>,
 }
@@ -52,14 +98,14 @@ pub struct Section {
 /// 一覧の 1 行。
 enum ChangeRow {
     Heading {
-        title: SharedString,
+        kind: SectionKind,
         /// 出しているファイルをまとめてステージする、またはステージを取り消す対象。
         comparisons: Vec<Comparison>,
     },
     File {
         id: SharedString,
-        /// 上にある見出しの [`Section::key`]。
-        section: &'static str,
+        /// 上にある見出し。
+        section: SectionKind,
         comparison: Comparison,
     },
 }
@@ -77,7 +123,11 @@ pub struct ChangeList {
 
 impl ChangeList {
     pub fn new(state: Entity<GitState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("ファイルを検索"));
+        let filter = cx.new(|cx| {
+            let mut input = InputState::new(window, cx);
+            localization::set_placeholder(&mut input, filter_label, window, cx);
+            input
+        });
         let filter_changed = cx.subscribe(&filter, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 this.rebuild(cx);
@@ -128,12 +178,12 @@ impl ChangeList {
                 continue;
             }
             rows.push(ChangeRow::Heading {
-                title: format!("{}（{}）", section.title, comparisons.len()).into(),
+                kind: section.kind,
                 comparisons: comparisons.clone(),
             });
             rows.extend(comparisons.into_iter().map(|comparison| ChangeRow::File {
-                id: format!("change:{}:{}", section.key, comparison.file().path()).into(),
-                section: section.key,
+                id: format!("change:{}:{}", section.kind.key(), comparison.file().path()).into(),
+                section: section.kind,
                 comparison,
             }));
         }
@@ -171,7 +221,7 @@ impl ChangeList {
     }
 
     /// 見出し `section` の下のファイルの行の id。
-    fn files_in(&self, section: &str) -> Vec<&SharedString> {
+    fn files_in(&self, section: SectionKind) -> Vec<&SharedString> {
         self.rows
             .iter()
             .filter_map(|row| match row {
@@ -184,12 +234,12 @@ impl ChangeList {
     }
 
     /// 選んでいるファイルの見出しと、その下での位置。
-    fn selected_place(&self) -> Option<(&'static str, usize)> {
+    fn selected_place(&self) -> Option<(SectionKind, usize)> {
         let ChangeRow::File { id, section, .. } = self.rows.get(self.selected_row()?)? else {
             return None;
         };
-        let ix = self.files_in(section).iter().position(|of| *of == id)?;
-        Some((section, ix))
+        let ix = self.files_in(*section).iter().position(|of| *of == id)?;
+        Some((*section, ix))
     }
 
     fn selected_comparison(&self) -> Option<&Comparison> {
@@ -246,8 +296,8 @@ impl ChangeList {
         self.rows[range]
             .iter()
             .map(|row| match row {
-                ChangeRow::Heading { title, comparisons } => {
-                    self.render_heading(title, comparisons, cx)
+                ChangeRow::Heading { kind, comparisons } => {
+                    self.render_heading(*kind, comparisons, cx)
                 }
                 ChangeRow::File { id, comparison, .. } => self.render_file(id, comparison, cx),
             })
@@ -257,10 +307,11 @@ impl ChangeList {
     /// 見出し。コミットしていない変更なら、下のファイルをまとめてステージする・取り消すボタンを付ける。
     fn render_heading(
         &self,
-        title: &SharedString,
+        kind: SectionKind,
         comparisons: &[Comparison],
         cx: &App,
     ) -> AnyElement {
+        let (title, count) = (kind.title(), comparisons.len());
         h_flex()
             .h(px(ROW_HEIGHT))
             .w_full()
@@ -268,14 +319,26 @@ impl ChangeList {
             .justify_between()
             .text_xs()
             .text_color(cx.theme().muted_foreground)
-            .child(title.clone())
+            .child(div().min_w_0().truncate().child(tr_format!(
+                "{title}（{count}）",
+                "{title} ({count})",
+                "{title}({count})"
+            )))
             .children(stage_button(
                 &self.state,
                 "all",
                 comparisons,
                 [
-                    "表示中のファイルをすべてステージ",
-                    "表示中のファイルをすべてアンステージ",
+                    tr!(
+                        "表示中のファイルをすべてステージ",
+                        "Stage all shown files",
+                        "표시된 파일 모두 스테이지"
+                    ),
+                    tr!(
+                        "表示中のファイルをすべてアンステージ",
+                        "Unstage all shown files",
+                        "표시된 파일 모두 스테이지 해제"
+                    ),
                 ],
                 cx,
             ))
@@ -339,7 +402,7 @@ impl ChangeList {
                             &self.state,
                             id,
                             std::slice::from_ref(comparison),
-                            ["ステージ（Space）", "アンステージ（Space）"],
+                            [tr!("ステージ（Space）", "Stage (Space)", "스테이지(Space)"), tr!("アンステージ（Space）", "Unstage (Space)", "스테이지 해제(Space)")],
                             cx,
                         )
                         .map(|button| {
@@ -367,6 +430,10 @@ impl ChangeList {
             .context_menu(move |menu, _, cx| file_menu(menu, &this, &state, &from_menu, cx))
             .into_any_element()
     }
+}
+
+fn filter_label() -> &'static str {
+    tr!("ファイルを検索", "Search files", "파일 검색")
 }
 
 /// `comparisons` をまとめてステージする、またはステージを取り消すボタン。コミットの変更なら `None`。
@@ -417,19 +484,27 @@ fn file_menu(
         })
     };
     let menu = menu
-        .item(emit("変更前と比較", |comparison| {
-            ChangeListEvent::Compare(comparison.clone())
-        }))
+        .item(emit(
+            tr!("変更前と比較", "Show diff", "차이 보기"),
+            |comparison| ChangeListEvent::Compare(comparison.clone()),
+        ))
         .item(
-            emit("ファイルを開く", |comparison| {
-                ChangeListEvent::Open(comparison.file().path().to_owned())
-            })
+            emit(
+                tr!("ファイルを開く", "Open file", "파일 열기"),
+                |comparison| ChangeListEvent::Open(comparison.file().path().to_owned()),
+            )
             .disabled(file.kind() == ChangeKind::Deleted),
         )
         .item(
-            emit("履歴を表示", |comparison| {
-                ChangeListEvent::ShowHistory(HistoryTarget::new(comparison.file().path(), false))
-            })
+            emit(
+                tr!("履歴を表示", "Show history", "기록 보기"),
+                |comparison| {
+                    ChangeListEvent::ShowHistory(HistoryTarget::new(
+                        comparison.file().path(),
+                        false,
+                    ))
+                },
+            )
             .disabled(file.kind() == ChangeKind::Untracked),
         );
     git_menus::change_items(menu, state, comparison, cx)
@@ -461,9 +536,17 @@ impl Render for ChangeList {
                 .iter()
                 .any(|section| !section.files.is_empty())
             {
-                "一致するファイルはありません"
+                tr!(
+                    "一致するファイルはありません",
+                    "No matching files",
+                    "일치하는 파일이 없습니다"
+                )
             } else {
-                "変更されたファイルはありません"
+                tr!(
+                    "変更されたファイルはありません",
+                    "No changed files",
+                    "변경된 파일이 없습니다"
+                )
             };
             message(text, muted).into_any_element()
         } else {

@@ -19,6 +19,7 @@ use gpui_kit::{
 use crate::git::{ChangeKind, Comparison, Revisions, short_rev};
 use crate::git_state::{GitState, Loaded};
 use crate::languages;
+use crate::localization::{tr, tr_format};
 
 pub struct DiffView {
     comparison: Comparison,
@@ -37,15 +38,52 @@ pub struct DiffView {
 enum Content {
     Loading,
     Diff(Entity<DiffState>),
-    /// 並べて見せる行がないときのお知らせ。
-    Message(SharedString),
+    Nothing(Nothing),
     Failed(SharedString),
 }
 
 /// パッチを読んだ結果。
 enum Parsed {
     File(DiffFile),
-    Message(&'static str),
+    Nothing(Nothing),
+}
+
+/// 並べて見せる行がない理由。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Nothing {
+    /// コミットしていない変更が、読み直したらなくなっていた。
+    Vanished,
+    /// 比べる版がない。
+    NotComparable,
+    Binary,
+    SameContent,
+}
+
+impl Nothing {
+    fn text(self) -> &'static str {
+        match self {
+            Self::Vanished => tr!(
+                "このファイルの変更はなくなりました",
+                "This file no longer has any changes",
+                "이 파일에는 더 이상 변경 사항이 없습니다"
+            ),
+            Self::NotComparable => tr!(
+                "比べられる変更はありません",
+                "There are no changes to compare",
+                "비교할 변경 사항이 없습니다"
+            ),
+            Self::Binary => tr!(
+                "バイナリファイルの中身は比較できません",
+                "The contents of a binary file can’t be compared",
+                "바이너리 파일의 내용은 비교할 수 없습니다"
+            ),
+            Self::SameContent => tr!(
+                "ファイルの中身に変更はありません",
+                "The contents of the file have not changed",
+                "파일 내용에 변경 사항이 없습니다"
+            ),
+        }
+    }
 }
 
 impl DiffView {
@@ -85,10 +123,15 @@ impl DiffView {
         let (_, name) = self.comparison.file().dir_and_name();
         let revisions = match self.comparison.revisions() {
             Revisions::Commit { oid, .. } => short_rev(oid),
-            Revisions::Staged => "ステージ済み",
-            Revisions::Unstaged => "未ステージ",
+            Revisions::Staged => tr!("ステージ済み", "Staged", "스테이지됨"),
+            Revisions::Unstaged => tr!("未ステージ", "Unstaged", "스테이지되지 않음"),
         };
-        format!("{name}（{revisions}）").into()
+        tr_format!(
+            "{name}（{revisions}）",
+            "{name} ({revisions})",
+            "{name}({revisions})"
+        )
+        .into()
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
@@ -110,11 +153,7 @@ impl DiffView {
         } else {
             self.load = None;
             self.patch_hash = None;
-            self.set_content(
-                Content::Message("このファイルの変更はなくなりました".into()),
-                window,
-                cx,
-            );
+            self.set_content(Content::Nothing(Nothing::Vanished), window, cx);
         }
     }
 
@@ -168,8 +207,8 @@ impl DiffView {
                 let diff = cx.new(|cx| DiffState::new([file], cx).with_mode(DiffMode::Split));
                 self.set_content(Content::Diff(diff), window, cx);
             }
-            (Parsed::Message(message), _) => {
-                self.set_content(Content::Message(message.into()), window, cx);
+            (Parsed::Nothing(nothing), _) => {
+                self.set_content(Content::Nothing(nothing), window, cx);
             }
         }
     }
@@ -186,6 +225,7 @@ impl DiffView {
 
     /// 左右それぞれの版の名前。左は、比べる版がなければ `None`。
     fn revision_names(&self) -> (Option<SharedString>, SharedString) {
+        let staged = SharedString::from(tr!("ステージ済み", "Staged", "스테이지됨"));
         match self.comparison.revisions() {
             Revisions::Commit { oid, parent } => (
                 parent
@@ -193,14 +233,14 @@ impl DiffView {
                     .map(|parent| short_rev(parent).to_owned().into()),
                 short_rev(oid).to_owned().into(),
             ),
-            Revisions::Staged => (Some("HEAD".into()), "ステージ済み".into()),
+            Revisions::Staged => (Some("HEAD".into()), staged),
             Revisions::Unstaged => (
                 match self.comparison.file().kind() {
                     ChangeKind::Untracked => None,
-                    ChangeKind::Unmerged => Some("自分の側".into()),
-                    _ => Some("ステージ済み".into()),
+                    ChangeKind::Unmerged => Some(tr!("自分の側", "Ours", "현재 브랜치 쪽").into()),
+                    _ => Some(staged),
                 },
-                "作業ツリー".into(),
+                tr!("作業ツリー", "Working tree", "작업 트리").into(),
             ),
         }
     }
@@ -234,14 +274,14 @@ impl DiffView {
                     .child(change_button(
                         "previous-change",
                         IconName::ArrowUp,
-                        "前の変更",
+                        tr!("前の変更", "Previous change", "이전 변경 사항"),
                         diff,
                         DiffState::previous_change,
                     ))
                     .child(change_button(
                         "next-change",
                         IconName::ArrowDown,
-                        "次の変更",
+                        tr!("次の変更", "Next change", "다음 변경 사항"),
                         diff,
                         DiffState::next_change,
                     )),
@@ -257,7 +297,7 @@ impl DiffView {
             .text_sm()
             .child(match old_name {
                 Some(name) => side(name, file.old_path().unwrap_or(file.path())),
-                None => side("なし".into(), ""),
+                None => side(tr!("なし", "None", "없음").into(), ""),
             })
             .child(side(new_name, file.path()).children(buttons))
     }
@@ -272,8 +312,11 @@ impl DiffView {
                     .size_full()
                     .into_any_element();
             }
-            Content::Loading => ("読み込んでいます…".into(), cx.theme().muted_foreground),
-            Content::Message(message) => (message.clone(), cx.theme().muted_foreground),
+            Content::Loading => (
+                tr!("読み込んでいます…", "Loading…", "불러오는 중…").into(),
+                cx.theme().muted_foreground,
+            ),
+            Content::Nothing(nothing) => (nothing.text().into(), cx.theme().muted_foreground),
             Content::Failed(error) => (error.clone(), cx.theme().danger),
         };
         v_flex()
@@ -309,17 +352,23 @@ fn parse(patch: &str, name: &str, language: &'static str) -> Result<Parsed, Stri
     // 競合しているファイルでは、比べる版がないと `diff --git` の前の知らせだけが出る。
     let has_diff = patch.lines().any(|line| line.starts_with("diff --git "));
     let files = if has_diff {
-        DiffFile::parse(patch).map_err(|error| format!("比較を読み取れません: {error}"))?
+        DiffFile::parse(patch).map_err(|error| {
+            tr_format!(
+                "比較を読み取れません: {error}",
+                "Couldn’t read the diff: {error}",
+                "차이를 읽을 수 없습니다: {error}"
+            )
+        })?
     } else {
         Vec::new()
     };
     let Some(file) = files.into_iter().find(|file| file.path().as_ref() == name) else {
-        return Ok(Parsed::Message("比べられる変更はありません"));
+        return Ok(Parsed::Nothing(Nothing::NotComparable));
     };
     Ok(if file.is_binary() {
-        Parsed::Message("バイナリファイルの中身は比較できません")
+        Parsed::Nothing(Nothing::Binary)
     } else if file.additions() + file.deletions() == 0 {
-        Parsed::Message("ファイルの中身に変更はありません")
+        Parsed::Nothing(Nothing::SameContent)
     } else {
         Parsed::File(file.with_language(language))
     })
@@ -357,6 +406,8 @@ mod tests {
     use crate::git::test_repo::{commit, git, init};
     use crate::git::{Comparison, Operation, Repository, Revisions};
     use crate::git_state::GitState;
+    use crate::localization::{self, Language};
+    use crate::settings::Settings;
 
     /// コミットしていない変更のうち、`path` の比較。
     fn working(repo: &Repository, revisions: Revisions, path: &str) -> Comparison {
@@ -379,7 +430,7 @@ mod tests {
         let repo = Repository::discover(dir).unwrap();
         let output = repo.patch(&working(&repo, side, path)).unwrap();
         match parse(&output, path, "text").unwrap() {
-            Parsed::Message(message) => Some(message),
+            Parsed::Nothing(nothing) => Some(nothing.text()),
             Parsed::File(file) => {
                 assert_eq!(file.path().as_ref(), path);
                 None
@@ -395,11 +446,11 @@ mod tests {
     fn an_empty_patch_has_nothing_to_compare() {
         assert!(matches!(
             parse("", "a.txt", "text"),
-            Ok(Parsed::Message(NOTHING))
+            Ok(Parsed::Nothing(nothing)) if nothing.text() == NOTHING
         ));
         assert!(matches!(
             parse("* Unmerged path a.txt\n", "a.txt", "text"),
-            Ok(Parsed::Message(NOTHING))
+            Ok(Parsed::Nothing(nothing)) if nothing.text() == NOTHING
         ));
     }
 
@@ -545,13 +596,14 @@ mod tests {
         cx.read(|cx| match &view.read(cx).content {
             Content::Diff(diff) => diff.clone(),
             Content::Loading => panic!("still loading"),
-            Content::Message(message) | Content::Failed(message) => panic!("{message}"),
+            Content::Nothing(nothing) => panic!("{nothing:?}"),
+            Content::Failed(message) => panic!("{message}"),
         })
     }
 
     fn message_of(cx: &TestAppContext, view: &Entity<DiffView>) -> String {
         cx.read(|cx| match &view.read(cx).content {
-            Content::Message(message) => message.to_string(),
+            Content::Nothing(nothing) => nothing.text().to_owned(),
             _ => panic!("not a message"),
         })
     }
@@ -607,6 +659,14 @@ mod tests {
         git_checkout(dir.path());
         refresh(cx, handle, &git);
         assert_eq!(message_of(cx, &view), "このファイルの変更はなくなりました");
+
+        // 言語を変えたら、出したままのお知らせも変わる。
+        cx.update(|cx| {
+            Settings::init_with_file(None, cx);
+            localization::follow_settings(cx);
+        });
+        cx.update(|cx| Settings::set_language(Some(Language::English), cx));
+        assert_eq!(message_of(cx, &view), "This file no longer has any changes");
 
         // 前と同じ内容に戻っても、もう一度出る。
         write(dir.path(), "README.md", "first\n");
