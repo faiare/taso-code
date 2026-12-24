@@ -23,6 +23,6 @@ jobs:
     if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'macos')
     uses: ./.github/workflows/check.yml
     with:
-      # macOS 27（xcode-27）のランナーは割り当てられないまま打ち切られることがあるので、
-      # 台数の多い macOS 26 を使う。
-      runner: macos-26
+      # arm64 の macOS のランナーは割り当てられないまま打ち切られることがあるので、Intel を使う。
+      # arm64 は ci.yml（Linux）が確かめる。macOS の arm64 だけで起きる問題は、CI では見つからない。
+      runner: macos-26-intel
