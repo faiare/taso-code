@@ -3,7 +3,7 @@
 //! 読み書きは子プロセスを待って止まりうるので、それぞれ専用のスレッドで行う。読んだ出力は
 //! 有限のチャネルで渡し、受け手が追いつかなければ読むのを待つ（`yes` などでメモリを食わない）。
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read as _, Write as _};
 use std::os::fd::OwnedFd;
@@ -86,11 +86,24 @@ impl Program {
     /// `PATH` などを `.zshrc` のような対話的なシェルの設定で変えていても、ターミナルで打ったときと
     /// 同じになるよう、対話的なシェルとして動かす。`command` は 1 つの引数としてそのまま渡し、
     /// 解釈はシェルに任せる。
+    ///
+    /// `&` で裏に回したものも [`Pty::stop`] でまとめて止まるよう、ジョブ制御を切って同じプロセス
+    /// グループに置く。書き方の違うシェル（fish など）では切らない。
     pub fn running(&self, command: &str, env: Vec<(String, String)>) -> Self {
+        let is_posix = self
+            .path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|name| matches!(name, "zsh" | "bash" | "sh" | "dash" | "ksh"));
+        let command = if is_posix {
+            format!("set +m; {command}")
+        } else {
+            command.to_owned()
+        };
         let mut program = self.clone();
         program
             .args
-            .extend(["-i", "-c", command].map(OsString::from));
+            .extend(["-i", "-c", &command].map(OsString::from));
         program.env.extend(env);
         program
     }
@@ -466,6 +479,39 @@ mod tests {
             pty.wait().await
         });
         assert_eq!(status.and_then(|status| status.code()), Some(7));
+    }
+
+    #[test]
+    fn stopping_a_command_ends_what_it_left_in_the_background() {
+        for path in ["/bin/sh", "/bin/zsh"].map(Path::new) {
+            if !path.exists() {
+                continue;
+            }
+            let cwd = tempfile::tempdir().unwrap();
+            let shell = Program {
+                path: path.into(),
+                args: Vec::new(),
+                ..sh("")
+            };
+            // 最後のコマンドは、シェル自身と入れ替わることがある。
+            let program = shell.running(
+                r#"sh -c 'echo "$PPID $$" > tmp; mv tmp pids; sleep 60; true' & sleep 60"#,
+                // 利用者のシェルの設定を読まない。
+                vec![("ZDOTDIR".into(), cwd.path().display().to_string())],
+            );
+            let (pty, mut output) =
+                Pty::spawn(&program, cwd.path(), SIZE, Shutdown::default()).unwrap();
+            let pids = wait_for_pids(&cwd.path().join("pids"));
+
+            let stopped = pty.stop();
+            let reader = std::thread::spawn(move || {
+                futures::executor::block_on(async { while output.next().await.is_some() {} });
+            });
+            futures::executor::block_on(stopped).unwrap();
+
+            wait_until_gone(&pids);
+            reader.join().unwrap();
+        }
     }
 
     #[test]
