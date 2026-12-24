@@ -1381,7 +1381,7 @@ mod tests {
         "ctrl-w"
     };
 
-    async fn setup(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<EditorTabs>) {
+    pub(super) async fn setup(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<EditorTabs>) {
         cx.update(gpui_kit::init);
         cx.update(super::init);
         // windows::init と同じ、コンテキストなしのウィンドウを閉じるキー。
@@ -1411,13 +1411,13 @@ mod tests {
         (handle, tabs)
     }
 
-    fn render(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+    pub(super) fn render(cx: &mut TestAppContext, handle: AnyWindowHandle) {
         cx.update_window(handle, |_, window, cx| window.render_frame(cx))
             .unwrap();
     }
 
     /// 読み込みはバックグラウンドで行うので、終わるまで待つ（開けなくても終わる）。
-    fn open_file(
+    pub(super) fn open_file(
         cx: &mut TestAppContext,
         handle: AnyWindowHandle,
         tabs: &Entity<EditorTabs>,

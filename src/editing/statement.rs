@@ -1,8 +1,10 @@
 //! ステートメント補完。カーソルの行に足りないもの（閉じる引用符と括弧・`;`・ブロック）を補い、
 //! 続きを書く位置にカーソルを移す。
 
+use std::ops::Range;
+
 use super::scanner::{Family, Scanner, State, closer};
-use super::{TextChange, indent_of, line_end, line_start};
+use super::{Edit, Piece, TextChange, cursor_lines, indent_of, line_end, line_start};
 
 /// 宣言の前に付く語。読み飛ばして、その後の語で種類を決める。
 const MODIFIERS: [&str; 15] = [
@@ -23,9 +25,32 @@ const MODIFIERS: [&str; 15] = [
     "const",
 ];
 
-/// `cursor` の行を補完する。補うものがなければ、次の行を作るだけにする。
-/// `unit` は 1 段の字下げ。
-pub fn complete(text: &str, cursor: usize, language: &str, unit: &str) -> TextChange {
+/// `cursors` のある行をそれぞれ補完する。補うものがなければ、次の行を作るだけにする。
+/// `language_at` は位置の言語、`unit` は 1 段の字下げ。
+pub fn complete(
+    text: &str,
+    cursors: &[usize],
+    language_at: impl Fn(usize) -> &'static str,
+    unit: &str,
+) -> Option<TextChange> {
+    let pieces = cursor_lines(text, cursors)
+        .into_iter()
+        .map(|line| {
+            let cursor = cursors[line.members[0]];
+            let (edit, cursor) = complete_line(text, cursor, language_at(cursor), unit);
+            let selections = line.members.into_iter().map(|ix| (ix, cursor..cursor));
+            Piece {
+                edit,
+                selections: selections.collect(),
+            }
+        })
+        .collect();
+    let cursors: Vec<Range<usize>> = cursors.iter().map(|cursor| *cursor..*cursor).collect();
+    TextChange::from_pieces(&cursors, pieces)
+}
+
+/// `cursor` の行の補完と、その後のカーソルの位置。
+fn complete_line(text: &str, cursor: usize, language: &str, unit: &str) -> (Edit, usize) {
     let mut line = Line::read(text, cursor);
     let completion = if let Some(family) = Family::of(language) {
         complete_code(&mut line, family)
@@ -74,7 +99,7 @@ impl<'a> Line<'a> {
         self.text[self.start..self.code_end].trim_start()
     }
 
-    fn apply(&self, completion: &Completion, unit: &str) -> TextChange {
+    fn apply(&self, completion: &Completion, unit: &str) -> (Edit, usize) {
         let indent = indent_of(&self.text[self.start..self.end]);
         let (range, mut new) = match completion.next_line_after {
             Some(after) => (after..after, String::new()),
@@ -98,11 +123,7 @@ impl<'a> Line<'a> {
             new.push_str(indent);
             new.push_str(block_end);
         }
-        TextChange {
-            range,
-            text: new,
-            selection: cursor..cursor,
-        }
+        (Edit { range, text: new }, cursor)
     }
 }
 
