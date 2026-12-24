@@ -46,6 +46,8 @@ pub enum Located {
     Ready(Launch),
     /// ダウンロードすれば使える。
     Download(Package),
+    /// ダウンロードしてあるが、版が違う。いまの版をダウンロードすれば使える。
+    Update(Package),
     /// 動かすのに要るもの（Node.js・PHP）が見つからない。
     NeedsRuntime(&'static str),
     /// この OS・CPU では使えない。
@@ -150,8 +152,12 @@ pub fn locate(
     let Some(artifact) = download::artifact(package) else {
         return Located::Unavailable;
     };
-    match servers_dir.and_then(|dir| artifact.installed(dir)) {
+    let Some(servers_dir) = servers_dir else {
+        return Located::Download(package);
+    };
+    match artifact.installed(servers_dir) {
         Some(dir) => Located::Ready(installed_launch(kind, package, &dir, runtime.as_deref())),
+        None if artifact.has_other_version(servers_dir) => Located::Update(package),
         None => Located::Download(package),
     }
 }
@@ -550,6 +556,28 @@ mod tests {
                 "{file}"
             );
         }
+    }
+
+    #[test]
+    fn a_server_installed_in_another_version_is_updated() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let servers = root.join("servers");
+        let locate = || {
+            locate(
+                ServerKind::Php,
+                &root.join("index.php"),
+                &root,
+                &[],
+                Some(&servers),
+            )
+        };
+        // 途中で終わったインストールの残りは、版に数えない。
+        make_executable(&servers.join("php-taso-lsp/.0.0.1-1-0/php-taso-lsp"));
+        assert_eq!(locate(), Located::Download(Package::PhpTasoLsp));
+
+        make_executable(&servers.join("php-taso-lsp/0.0.1/php-taso-lsp"));
+        assert_eq!(locate(), Located::Update(Package::PhpTasoLsp));
     }
 
     #[test]

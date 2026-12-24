@@ -5,7 +5,8 @@
 //! （HTTP や展開のクレートを足さない）。npm のパッケージは、依存までハッシュを固定した
 //! `package-lock.json` を組み込み、利用者の `npm ci --ignore-scripts` で入れる（npm が
 //! すべてのパッケージのハッシュを確かめ、インストール時のスクリプトは実行しない）。
-//! インストール先はアプリのデータディレクトリの `servers/<名前>/<バージョン>/`。
+//! インストール先はアプリのデータディレクトリの `servers/<名前>/<バージョン>/`。インストールが
+//! 済んだら、同じ名前のほかのバージョンは消す。
 
 use std::fmt::Write as _;
 use std::fs;
@@ -370,9 +371,32 @@ impl Artifact {
         let dir = self.install_dir(base);
         dir.join(self.marker).is_file().then_some(dir)
     }
+
+    /// ほかのバージョンをインストールしてあるか。
+    pub fn has_other_version(&self, base: &Path) -> bool {
+        !self.other_versions(base).is_empty()
+    }
+
+    /// インストールしてある、ほかのバージョンのディレクトリ。
+    fn other_versions(&self, base: &Path) -> Vec<PathBuf> {
+        let Ok(entries) = fs::read_dir(base.join(self.slug)) else {
+            return Vec::new();
+        };
+        entries
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .filter(|entry| {
+                let name = entry.file_name();
+                // `.` で始まるのは、インストールの途中のもの。
+                name != self.version && !name.as_encoded_bytes().starts_with(b".")
+            })
+            .map(|entry| entry.path())
+            .collect()
+    }
 }
 
 /// `artifact` をダウンロードして `base` の下にインストールし、そのディレクトリを返す。
+/// 済んだら、ほかのバージョンを消す（失敗したときは残す）。
 /// npm は `search_path` から探す。進み具合が変わるたびに `report` を呼ぶ。
 /// 時間がかかるので、バックグラウンドで呼ぶ。
 pub fn install(
@@ -411,6 +435,12 @@ pub fn install(
     });
     if staging.exists() {
         fs::remove_dir_all(&staging).ok();
+    }
+    if finished.is_ok() {
+        for old in artifact.other_versions(base) {
+            // 消せなくても、新しいものは使える。次に入れ替えるときに、また消す。
+            fs::remove_dir_all(old).ok();
+        }
     }
     finished
 }
@@ -865,6 +895,66 @@ mod tests {
             "license"
         );
         assert!(!staging.join("server-1.0-target").exists());
+    }
+
+    /// 中身が `script` の `npm` を置いた、実行ファイルを探すディレクトリ。
+    #[cfg(unix)]
+    fn fake_npm(dir: &std::path::Path, script: &str) -> Vec<std::path::PathBuf> {
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("npm"), format!("#!/bin/sh\n{script}\n")).unwrap();
+        super::make_executable(&bin.join("npm")).unwrap();
+        vec![bin]
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installing_a_version_removes_the_others_of_the_same_server_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("servers");
+        let artifact = artifact(Package::Vtsls).unwrap();
+        for old in [
+            "vtsls/0.0.1/node_modules",
+            "vtsls/0.0.2",
+            "typescript/0.0.1",
+        ] {
+            fs::create_dir_all(base.join(old)).unwrap();
+        }
+        // ほかのウィンドウが、インストールしている途中のもの。
+        fs::create_dir_all(base.join("vtsls/.0.0.2-1-0")).unwrap();
+        let marker = std::path::Path::new(artifact.marker);
+        let npm = fake_npm(
+            dir.path(),
+            &format!(
+                "/bin/mkdir -p {}\necho > {}",
+                marker.parent().unwrap().display(),
+                marker.display()
+            ),
+        );
+
+        let installed = install(artifact, &base, &npm, &|_| {}).unwrap();
+
+        assert_eq!(artifact.installed(&base), Some(installed));
+        assert!(!artifact.has_other_version(&base));
+        assert!(!base.join("vtsls/0.0.1").exists());
+        assert!(!base.join("vtsls/0.0.2").exists());
+        assert!(base.join("vtsls/.0.0.2-1-0").exists());
+        assert!(base.join("typescript/0.0.1").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_installation_keeps_the_other_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("servers");
+        let artifact = artifact(Package::Vtsls).unwrap();
+        fs::create_dir_all(base.join("vtsls/0.0.1")).unwrap();
+        let npm = fake_npm(dir.path(), "exit 1");
+
+        assert!(install(artifact, &base, &npm, &|_| {}).is_err());
+
+        assert_eq!(artifact.installed(&base), None);
+        assert!(base.join("vtsls/0.0.1").exists());
     }
 
     /// ネットワークから実際にダウンロードする（npm のパッケージには Node.js が要る）。
