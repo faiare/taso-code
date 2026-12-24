@@ -2,7 +2,7 @@
 
 use gpui_kit::TestAppContext;
 
-use super::{Dir, Win, open_file, open_trusted, secondary, start};
+use super::{Dir, Win, open_file, open_trusted, start};
 use crate::settings::{KeymapScheme, Settings};
 
 fn project(cx: &mut TestAppContext, text: &str) -> (Dir, Dir, Win) {
@@ -110,12 +110,14 @@ fn searching_moves_the_cursor_and_completes_an_operator(cx: &mut TestAppContext)
 
 #[gpui_kit::test]
 fn other_shortcuts_work_in_every_mode(cx: &mut TestAppContext) {
-    let (_project, _data, window) = project(cx, "one\n");
-    window.press(cx, &secondary("d"));
-    window.wait_editor(cx, "one\none\n");
+    // 行を下へ移す。どの OS でも、vim のキーと重ならない。
+    const MOVE_LINE_DOWN: &str = "alt-shift-down";
+    let (_project, _data, window) = project(cx, "one\ntwo\nthree\n");
+    window.press(cx, MOVE_LINE_DOWN);
+    window.wait_editor(cx, "two\none\nthree\n");
     window.input(cx, "i");
-    window.press(cx, &secondary("d"));
-    window.wait_editor(cx, "one\none\none\n");
+    window.press(cx, MOVE_LINE_DOWN);
+    window.wait_editor(cx, "two\nthree\none\n");
 }
 
 #[gpui_kit::test]
