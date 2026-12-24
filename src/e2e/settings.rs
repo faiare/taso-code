@@ -1,7 +1,8 @@
 //! 設定の画面を開き、変えた項目が開いているウィンドウに効く流れ。
 
 use gpui_kit::component::{ActiveTheme as _, ThemeMode};
-use gpui_kit::{MouseButton, TestAppContext, px};
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{MouseButton, ScrollDelta, TestAppContext, point, px};
 use serde_json::{Value, json};
 
 use super::shortcuts::{fake_program, open_search, reformat, wait_first_result, wait_notice};
@@ -35,6 +36,15 @@ fn open_settings(cx: &mut TestAppContext, from: Win) -> Win {
 fn choose(cx: &mut TestAppContext, window: Win, button: &str, label: &str) {
     window.click(cx, button);
     press_label(cx, window, label, MouseButton::Left);
+}
+
+/// 設定の画面を、いちばん下（コードの整形）まで動かす。
+fn scroll_to_formatting(cx: &mut TestAppContext, settings: Win) {
+    settings.frame(cx, |window, cx| {
+        let down = ScrollDelta::Pixels(point(px(0.), px(-5000.)));
+        window.scroll("add-tool-directory", down, cx);
+    });
+    cx.run_until_parked();
 }
 
 fn saved(data: &Dir) -> Value {
@@ -194,4 +204,65 @@ fn language_servers_restart_from_the_settings(cx: &mut TestAppContext) {
     settings.click(cx, "restart-language-servers");
     wait_for(cx, "言語サーバーの起動し直し", opened(2));
     assert_eq!(logged(&project.log, "exit").len(), 1);
+}
+
+#[gpui_kit::test]
+fn the_chosen_formatter_and_order_are_used_from_the_next_reformat(cx: &mut TestAppContext) {
+    let project = Dir::with_files(&[("a.graphql", "type A"), ("biome.json", "{}")]);
+    fake_program(&project, "node_modules/.bin/biome", "echo 'by biome'");
+    fake_program(&project, "node_modules/.bin/prettier", "echo 'by prettier'");
+    let data = Dir::empty();
+    start(cx, &data.path);
+    let window = open_trusted(cx, &project.path);
+    let settings = open_settings(cx, window);
+    scroll_to_formatting(cx, settings);
+    choose(cx, settings, "formatting-language", "GraphQL");
+    choose(cx, settings, "formatting-tool", "Prettier");
+    wait_for(cx, "設定の保存", |_| {
+        saved(&data) == json!({"languageFormatting": {"graphql": {"formatter": "prettier"}}})
+    });
+
+    open_file(cx, window, &project, "a.graphql");
+    reformat(cx, window);
+    window.wait_editor(cx, "by prettier\n");
+
+    // 既定に戻せば、プロジェクトの設定にある Biome になる。
+    settings.click(cx, "reset-formatting");
+    assert!(!settings.has(cx, "reset-formatting"));
+    reformat(cx, window);
+    window.wait_editor(cx, "by biome\n");
+
+    settings.click(cx, "raise-formatting-languageServer");
+    wait_for(cx, "設定の保存", |_| {
+        saved(&data)
+            == json!({"languageFormatting": {"graphql": {
+                "order": ["languageServer", "formatter", "whitespace"]
+            }}})
+    });
+}
+
+#[gpui_kit::test]
+fn turning_off_every_method_is_told_instead_of_formatting(cx: &mut TestAppContext) {
+    let project = Dir::with_files(&[("a.yaml", "a: 1  ")]);
+    fake_program(&project, "node_modules/.bin/prettier", "echo 'by prettier'");
+    let data = Dir::empty();
+    start(cx, &data.path);
+    let window = open_trusted(cx, &project.path);
+    let settings = open_settings(cx, window);
+    scroll_to_formatting(cx, settings);
+    // フォーマッタを外すと、言語サーバーのない YAML では、空白だけが整う。
+    settings.click(cx, "formatting-formatter");
+    open_file(cx, window, &project, "a.yaml");
+    reformat(cx, window);
+    window.wait_editor(cx, "a: 1\n");
+
+    settings.click(cx, "formatting-whitespace");
+    wait_for(cx, "設定の保存", |_| {
+        saved(&data) == json!({"formattingOrder": ["languageServer"]})
+    });
+    reformat(cx, window);
+    wait_notice(cx, window, "いま使えるものがありません");
+    settings.click(cx, "formatting-languageServer");
+    reformat(cx, window);
+    wait_notice(cx, window, "すべて外されています");
 }

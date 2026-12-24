@@ -1,5 +1,7 @@
 //! 設定の画面。変えた項目は、その場で効かせて保存する。
 
+mod formatting;
+
 use std::path::{Path, PathBuf};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -33,6 +35,8 @@ pub struct SettingsView {
     /// 選べるフォント。調べ終わるまでは `None`。
     families: Option<Vec<SharedString>>,
     home: Option<PathBuf>,
+    /// 整形の設定を直している言語。`None` なら、すべての言語の既定。
+    formatting_language: Option<&'static str>,
     _loading_families: Task<()>,
     _subscriptions: [Subscription; 2],
 }
@@ -72,6 +76,7 @@ impl SettingsView {
             font_size,
             families: None,
             home: home_dir(),
+            formatting_language: None,
             _loading_families: loading_families,
             _subscriptions: [typed, changed],
         }
@@ -421,7 +426,8 @@ impl Render for SettingsView {
                                 "エディタとターミナルのフォント",
                                 self.render_font(cx),
                             ))
-                            .child(section("ツールの場所", self.render_tools(cx))),
+                            .child(section("ツールの場所", self.render_tools(cx)))
+                            .child(section("コードの整形", self.render_formatting(cx))),
                     ),
             )
     }

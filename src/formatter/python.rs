@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::{Formatter, Input, PartOption, on_search_path};
+use super::{Formatter, Input, PartOption, Tool, on_search_path};
 
 /// `path` に使うフォーマッタ。`dirs` は、`path` のあるディレクトリからプロジェクトのルートまで。
 ///
@@ -14,24 +14,38 @@ use super::{Formatter, Input, PartOption, on_search_path};
 ///    こともある（lint は Ruff、整形は Black という組み合わせは多い）。
 ///
 /// 整形に使うと分かる設定がどこにもなければ、Ruff の設定があるだけでも Ruff を使う。
-pub(super) fn find(path: &Path, dirs: &[&Path], search_path: &[PathBuf]) -> Option<Formatter> {
+///
+/// `chosen` があれば、設定がなくてもそれを使う。
+pub(super) fn find(
+    path: &Path,
+    dirs: &[&Path],
+    search_path: &[PathBuf],
+    chosen: Option<Tool>,
+) -> Option<Formatter> {
     let configs = || dirs.iter().map(|dir| (*dir, Config::read(dir)));
-    let (dir, black) = configs()
-        .find_map(|(dir, config)| match config {
-            Config {
-                ruff: Some(Ruff { formats: true }),
-                ..
-            } => Some((dir, false)),
-            Config { black: true, .. } => Some((dir, true)),
-            Config { .. } => None,
-        })
-        .or_else(|| {
-            configs().find_map(|(dir, config)| config.ruff.is_some().then_some((dir, false)))
-        })?;
-    let (name, command) = if black {
-        ("Black", "black")
+    let nearest =
+        |has: fn(&Config) -> bool| configs().find_map(|(dir, config)| has(&config).then_some(dir));
+    let has_ruff: fn(&Config) -> bool = |config| config.ruff.is_some();
+    // 設定がなければ、プロジェクトのルートで動かす。
+    let root = dirs.last().copied();
+    let (dir, black) = match chosen {
+        Some(Tool::Black) => (nearest(|config| config.black).or(root)?, true),
+        Some(Tool::Ruff) => (nearest(has_ruff).or(root)?, false),
+        _ => configs()
+            .find_map(|(dir, config)| match config {
+                Config {
+                    ruff: Some(Ruff { formats: true }),
+                    ..
+                } => Some((dir, false)),
+                Config { black: true, .. } => Some((dir, true)),
+                Config { .. } => None,
+            })
+            .or_else(|| nearest(has_ruff).map(|dir| (dir, false)))?,
+    };
+    let (tool, command) = if black {
+        (Tool::Black, "black")
     } else {
-        ("Ruff", "ruff")
+        (Tool::Ruff, "ruff")
     };
     // `--quiet` でも誤りは出る。付けないと、警告などが失敗の理由より先に出る。
     let mut args = if black {
@@ -43,7 +57,7 @@ pub(super) fn find(path: &Path, dirs: &[&Path], search_path: &[PathBuf]) -> Opti
     };
     args.extend(["--stdin-filename".into(), path.into(), "-".into()]);
     Some(Formatter {
-        name,
+        name: tool.name(),
         program: in_virtual_environment(command, dirs)
             .or_else(|| on_search_path(command, search_path))?,
         args,
