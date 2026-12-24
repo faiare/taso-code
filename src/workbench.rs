@@ -15,6 +15,7 @@ mod formatting;
 mod indexes;
 mod layout;
 mod refactoring;
+mod running;
 mod saved_panes;
 mod search;
 mod session;
@@ -55,6 +56,7 @@ use crate::lsp::{self, LanguageServers, LanguageServersEvent};
 use crate::notifications::{Notice, Notifications};
 use crate::problems::{self, OpenProblem, Problems};
 use crate::quick_search::Scope;
+use crate::run_tabs::RunTabs;
 use crate::status_bar::StatusBar;
 use crate::terminal::Program;
 use crate::terminal_tabs::{TerminalTabs, TerminalTabsEvent};
@@ -96,6 +98,8 @@ pub struct Workbench {
     editor: Entity<EditorTabs>,
     exclusions: Entity<Exclusions>,
     terminal: Entity<TerminalTabs>,
+    run: Entity<RunTabs>,
+    _run_events: [Subscription; 3],
     status_bar: Entity<StatusBar>,
     notifications: Entity<Notifications>,
     problems: Entity<Problems>,
@@ -175,8 +179,9 @@ impl Workbench {
         let watcher = cx.new(|cx| FileWatcher::new(root.clone(), cx));
         let file_changes = cx.subscribe_in(&watcher, window, Self::files_changed);
         // ターミナルは、制限モードでも使える（利用者自身のシェルを動かすだけなので）。
-        let terminal = cx.new(|cx| TerminalTabs::new(shell, root.clone(), cx));
+        let terminal = cx.new(|cx| TerminalTabs::new(shell.clone(), root.clone(), cx));
         let terminal_events = cx.subscribe_in(&terminal, window, Self::terminal_event);
+        let (run, run_events) = Self::new_run_tabs(shell, root.clone(), trusted, window, cx);
         let status_bar = cx.new(|cx| StatusBar::new(&editor, window, cx));
         let notifications = cx.new(|_| Notifications::default());
         // 見出しの「すべて消去」を描き直す。
@@ -212,6 +217,8 @@ impl Workbench {
             editor,
             exclusions,
             terminal,
+            run,
+            _run_events: run_events,
             status_bar,
             notifications,
             problems,
@@ -536,7 +543,7 @@ impl Workbench {
             alert
                 .title("このプロジェクトを信頼しますか？")
                 .description(
-                    "信頼すると、Git と言語サーバーがこのプロジェクトの設定やコードに従って\
+                    "信頼すると、Git・言語サーバー・実行の構成がこのプロジェクトの設定やコードに従って\
                      プログラムを実行することがあります（Git のフックや設定、ビルドスクリプトなど）。\
                      作成者を信頼できなければ、制限モードで開いてください。\
                      制限モードでは、ファイルの閲覧と編集だけができます。",
@@ -562,6 +569,8 @@ impl Workbench {
         self.start_language_servers(window, cx);
         self.text_search
             .update(cx, |search, cx| search.set_trusted(true, cx));
+        self.run
+            .update(cx, |run, cx| run.set_trusted(true, window, cx));
         cx.notify();
     }
 
@@ -710,6 +719,8 @@ impl Workbench {
         }
         self.text_search
             .update(cx, |search, cx| search.set_trusted(false, cx));
+        self.run
+            .update(cx, |run, cx| run.set_trusted(false, window, cx));
         // 落とすと、言語サーバーのプロセスを止める。
         if let Some(language) = self.language_servers.take() {
             language.servers.update(cx, LanguageServers::detach_editors);
@@ -750,7 +761,7 @@ impl Workbench {
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .child("制限モード：信頼するまで、Git と言語サーバーは使えません"),
+                        .child("制限モード：信頼するまで、Git・言語サーバー・実行は使えません"),
                 )
                 .child(
                     Button::new("trust")
@@ -890,8 +901,8 @@ impl Workbench {
             )
     }
 
-    /// タイトルバー。戻る・進むのボタンとプロジェクトの名前と、Git のリポジトリならブランチの
-    /// メニューを出す。
+    /// タイトルバー。左に、戻る・進むのボタンとプロジェクトの名前と、Git のリポジトリならブランチの
+    /// メニューを、右に、実行の構成のボタンを出す。
     fn render_title_bar(&self, cx: &Context<Self>) -> impl IntoElement {
         let mut content = h_flex()
             .gap_1()
@@ -931,7 +942,9 @@ impl Workbench {
                 );
             }
         }
-        TitleBar::new().child(content)
+        TitleBar::new()
+            .child(content)
+            .child(self.render_run_controls(cx))
     }
 
     fn render_strip(
@@ -1098,6 +1111,7 @@ impl Workbench {
                     .into_any_element(),
             },
             ToolWindow::Terminal => self.terminal.clone().into_any_element(),
+            ToolWindow::Run => self.run.clone().into_any_element(),
             ToolWindow::Notifications => self.notifications.clone().into_any_element(),
             ToolWindow::Problems if !self.trusted => problems::message(
                 "制限モードでは言語サーバーが動かないので、問題を調べられません",
@@ -1118,10 +1132,11 @@ impl Workbench {
     }
 
     /// ツールウィンドウを開閉する。ターミナルか検索を開いたらフォーカスを移し、フォーカスのあった
-    /// ターミナル・Git・検索が閉じたらフォーカスをウィンドウに戻す（戻さないと、ウィンドウのキーが
+    /// ターミナル・実行・Git・検索が閉じたらフォーカスをウィンドウに戻す（戻さないと、ウィンドウのキーが
     /// 届かない）。
     fn toggle_tool(&mut self, tool: ToolWindow, window: &mut Window, cx: &mut Context<Self>) {
         let terminal_had_focus = self.terminal.read(cx).contains_focus(window, cx);
+        let run_had_focus = self.run.read(cx).contains_focus(window, cx);
         let git_had_focus = self.git_contains_focus(window, cx);
         let search_had_focus = self.text_search_contains_focus(window, cx);
         self.layout.toggle(tool);
@@ -1132,6 +1147,7 @@ impl Workbench {
             self.text_search
                 .update(cx, |search, cx| search.open(None, window, cx));
         } else if (terminal_had_focus && !self.layout.is_open(ToolWindow::Terminal))
+            || (run_had_focus && !self.layout.is_open(ToolWindow::Run))
             || (git_had_focus && !self.layout.is_open(ToolWindow::Git))
             || (search_had_focus && !self.layout.is_open(ToolWindow::Search))
         {
@@ -1338,7 +1354,7 @@ impl Render for Workbench {
                     .child(self.render_strip("right-strip", &[DockSide::Right], cx)),
             );
 
-        v_flex()
+        Self::on_run_actions(v_flex(), cx)
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::close_focused))
@@ -1442,6 +1458,7 @@ pub(crate) mod tests {
         DockSide, PaneStateStore, Program, SessionStore, ToolWindow, TrustStore, Workbench,
     };
     use crate::exclusions::ExclusionStore;
+    use crate::run_configurations::RunConfigurationStore;
 
     async fn open(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<Workbench>) {
         open_at(cx, PathBuf::from(env!("CARGO_MANIFEST_DIR"))).await
@@ -1466,6 +1483,7 @@ pub(crate) mod tests {
         cx.update(|cx| PaneStateStore::init_with_file(None, cx));
         cx.update(|cx| SessionStore::init_with_file(None, cx));
         cx.update(|cx| ExclusionStore::init_with_file(None, cx));
+        cx.update(|cx| RunConfigurationStore::init_with_file(None, cx));
         if trusted {
             cx.update(|cx| TrustStore::trust(root.clone(), cx));
         }
@@ -1482,6 +1500,7 @@ pub(crate) mod tests {
             path: "/bin/sh".into(),
             arg0: "sh".into(),
             args: Vec::new(),
+            env: Vec::new(),
         };
         let (handle, workbench) = cx
             .update(|cx| {
@@ -1569,6 +1588,7 @@ pub(crate) mod tests {
                 [
                     ToolWindow::Git,
                     ToolWindow::Terminal,
+                    ToolWindow::Run,
                     ToolWindow::Usages,
                     ToolWindow::Search
                 ]
@@ -2173,6 +2193,7 @@ pub(crate) mod tests {
         cx.update(|cx| PaneStateStore::init_with_file(None, cx));
         cx.update(|cx| SessionStore::init_with_file(None, cx));
         cx.update(|cx| ExclusionStore::init_with_file(None, cx));
+        cx.update(|cx| RunConfigurationStore::init_with_file(None, cx));
         cx.update(|cx| crate::windows::init(Program::login_shell(), cx));
         // 信頼の確認ダイアログが開いていると、キーはダイアログが受ける。
         cx.update(|cx| TrustStore::trust(root.clone(), cx));

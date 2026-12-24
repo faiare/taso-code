@@ -89,7 +89,15 @@ actions!(
         /// プロジェクトのファイルの中身を探す。
         FindInFiles,
         /// 最近のファイルを選んで開く。プロジェクトのウィンドウが受ける。
-        RecentFiles
+        RecentFiles,
+        /// 選んでいる実行の構成を動かす。実行のツールウィンドウにフォーカスがあれば、その前面の
+        /// タブを動かし直す。
+        RunConfigured,
+        /// 選んでいる実行の構成を止める。実行のツールウィンドウにフォーカスがあれば、その前面の
+        /// タブを止める。
+        StopRunning,
+        /// 実行の構成を編集するダイアログを開く。プロジェクトのウィンドウが受ける。
+        EditRunConfigurations
     ]
 );
 
@@ -194,7 +202,7 @@ pub fn init(shell: Program, cx: &mut App) {
 }
 
 /// メニューバーの中身。
-fn menus() -> [Menu; 7] {
+fn menus() -> [Menu; 8] {
     [
         Menu::new(APP_NAME).items([
             MenuItem::action("設定…", OpenSettings),
@@ -253,6 +261,12 @@ fn menus() -> [Menu; 7] {
             MenuItem::action("選択範囲を縮小", ShrinkSelection),
         ]),
         Menu::new("リファクタリング").items([MenuItem::action("名前を変更…", RenameSymbol)]),
+        Menu::new("実行").items([
+            MenuItem::action("実行", RunConfigured),
+            MenuItem::action("停止", StopRunning),
+            MenuItem::separator(),
+            MenuItem::action("実行の構成を編集…", EditRunConfigurations),
+        ]),
         Menu::new("ツール").items([MenuItem::action(
             "コマンドラインツールを入れる…",
             InstallCommandLineTool,
@@ -296,7 +310,7 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-f12", ToggleTerminal, Some(workbench::CONTEXT)),
         KeyBinding::new(quit, Quit, None),
     ]);
-    // ターミナルのシェルに渡すキー（Ctrl の組み合わせ）と重ならないものだけを割り当てる。
+    // ターミナルの中では、シェルに渡すキー（Ctrl の組み合わせ）と重ならないものだけを割り当てる。
     if cfg!(target_os = "macos") {
         let context = Some(workbench::CONTEXT);
         cx.bind_keys([
@@ -309,6 +323,10 @@ fn bind_keys(cx: &mut App) {
             // JetBrains ではファイルと操作で画面が分かれるが、ここでは 1 つの検索で探せる。
             KeyBinding::new("cmd-shift-a", SearchEverywhere, context),
             KeyBinding::new("cmd-shift-o", SearchEverywhere, context),
+            // シェルは Ctrl+R を履歴の検索に使うので、動いているターミナルの中では割り当てない。
+            KeyBinding::new("ctrl-r", RunConfigured, Some("Workbench && !Terminal")),
+            KeyBinding::new("ctrl-r", RunConfigured, Some("Terminal && exited")),
+            KeyBinding::new("cmd-f2", StopRunning, context),
         ]);
     }
 }
@@ -832,6 +850,9 @@ mod tests {
         cx.update(|cx| crate::workbench::PaneStateStore::init_with_file(None, cx));
         cx.update(|cx| crate::workbench::SessionStore::init_with_file(None, cx));
         cx.update(|cx| crate::exclusions::ExclusionStore::init_with_file(None, cx));
+        cx.update(|cx| {
+            crate::run_configurations::RunConfigurationStore::init_with_file(None, cx);
+        });
         cx.update(|cx| super::init(Program::login_shell(), cx));
     }
 
