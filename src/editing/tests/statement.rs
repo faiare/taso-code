@@ -4,9 +4,9 @@ use super::{apply, parse};
 use crate::editing::statement::complete;
 
 #[track_caller]
-fn check(language: &str, before: &str, after: &str) {
+fn check(language: &'static str, before: &str, after: &str) {
     let (text, selection) = parse(before);
-    let change = complete(&text, selection.start, language, "    ");
+    let change = complete(&text, &[selection[0].start], |_| language, "    ").unwrap();
     assert_eq!(apply(&text, &change), after, "入力: {before:?}");
 }
 

@@ -14,7 +14,7 @@ use super::EditorTabs;
 use crate::editing::lines::{self, Direction};
 use crate::editing::{TextChange, comments, statement};
 use crate::languages;
-use crate::languages::comments::{comment_syntax, language_at};
+use crate::languages::comments::{CommentSyntax, comment_syntax, language_at};
 
 actions!(
     editor_tabs,
@@ -102,11 +102,23 @@ pub(super) fn bind_keys(cx: &mut App) {
 /// 編集操作に渡す、前面のファイルの状態。
 struct Editing<'a> {
     text: &'a str,
-    selection: Range<usize>,
-    cursor: usize,
+    /// すべてのカーソルの選択範囲。最後に置いたものが先頭。
+    selections: Vec<Range<usize>>,
+    /// `selections` と同じ順の、カーソルの位置。
+    cursors: Vec<usize>,
     language: &'static str,
     /// 1 段の字下げ。
     unit: &'a str,
+}
+
+impl Editing<'_> {
+    fn language_at(&self, offset: usize) -> &'static str {
+        language_at(self.language, self.text, offset)
+    }
+
+    fn comment_syntax_at(&self, offset: usize) -> CommentSyntax {
+        comment_syntax(self.language_at(offset))
+    }
 }
 
 impl EditorTabs {
@@ -118,79 +130,66 @@ impl EditorTabs {
             }))
             .on_action(cx.listener(|this, _: &CompleteStatement, window, cx| {
                 this.change_text(window, cx, |editing| {
-                    let language = language_at(editing.language, editing.text, editing.cursor);
-                    Some(statement::complete(
+                    statement::complete(
                         editing.text,
-                        editing.cursor,
-                        language,
+                        &editing.cursors,
+                        |offset| editing.language_at(offset),
                         editing.unit,
-                    ))
+                    )
                 });
             }))
             .on_action(cx.listener(|this, _: &ToggleLineComment, window, cx| {
                 this.change_text(window, cx, |editing| {
-                    let language =
-                        language_at(editing.language, editing.text, editing.selection.start);
-                    comments::toggle_lines(
-                        editing.text,
-                        &editing.selection,
-                        comment_syntax(language),
-                    )
+                    comments::toggle_lines(editing.text, &editing.selections, |offset| {
+                        editing.comment_syntax_at(offset)
+                    })
                 });
             }))
             .on_action(cx.listener(|this, _: &ToggleBlockComment, window, cx| {
                 this.change_text(window, cx, |editing| {
-                    let language =
-                        language_at(editing.language, editing.text, editing.selection.start);
-                    comments::toggle_block(
-                        editing.text,
-                        &editing.selection,
-                        comment_syntax(language),
-                    )
+                    comments::toggle_block(editing.text, &editing.selections, |offset| {
+                        editing.comment_syntax_at(offset)
+                    })
                 });
             }))
             .on_action(cx.listener(|this, _: &DuplicateLine, window, cx| {
                 this.change_text(window, cx, |editing| {
-                    Some(lines::duplicate(editing.text, &editing.selection))
+                    lines::duplicate(editing.text, &editing.selections)
                 });
             }))
             .on_action(cx.listener(|this, _: &DeleteLine, window, cx| {
                 this.change_text(window, cx, |editing| {
-                    Some(lines::delete(editing.text, &editing.selection))
+                    lines::delete(editing.text, &editing.selections)
                 });
             }))
             .on_action(cx.listener(|this, _: &MoveLineUp, window, cx| {
                 this.change_text(window, cx, |editing| {
-                    lines::shift(editing.text, &editing.selection, Direction::Up)
+                    lines::shift(editing.text, &editing.selections, Direction::Up)
                 });
             }))
             .on_action(cx.listener(|this, _: &MoveLineDown, window, cx| {
                 this.change_text(window, cx, |editing| {
-                    lines::shift(editing.text, &editing.selection, Direction::Down)
+                    lines::shift(editing.text, &editing.selections, Direction::Down)
                 });
             }))
             .on_action(cx.listener(|this, _: &JoinLines, window, cx| {
                 this.change_text(window, cx, |editing| {
-                    lines::join(editing.text, &editing.selection)
+                    lines::join(editing.text, &editing.selections)
                 });
             }))
             .on_action(cx.listener(|this, _: &StartNewLine, window, cx| {
                 this.change_text(window, cx, |editing| {
-                    Some(lines::open_below(
-                        editing.text,
-                        editing.cursor,
-                        editing.unit,
-                    ))
+                    lines::open_below(editing.text, &editing.cursors, editing.unit)
                 });
             }))
             .on_action(cx.listener(|this, _: &StartNewLineBefore, window, cx| {
                 this.change_text(window, cx, |editing| {
-                    Some(lines::open_above(editing.text, editing.cursor))
+                    lines::open_above(editing.text, &editing.cursors)
                 });
             }))
             .on_action(cx.listener(|this, _: &ToggleCase, window, cx| {
                 this.change_text(window, cx, |editing| {
-                    lines::toggle_case(editing.text, &editing.selection)
+                    lines::toggle_case(editing.text, &editing.selections)
                 });
             }))
     }
@@ -215,8 +214,7 @@ impl EditorTabs {
         }
     }
 
-    /// 前面のエディタに `change` の変更を行う。1 度に取り消せる。カーソルが複数あれば、
-    /// 最後に置いたものだけを使う。
+    /// 前面のエディタに `change` の変更を行う。1 度に取り消せる。
     fn change_text(
         &mut self,
         window: &mut Window,
@@ -237,10 +235,16 @@ impl EditorTabs {
         let unit = indent_unit(file.tab_size);
         state.update(cx, |state, cx| {
             let text = state.text().to_string();
+            let selections = state.selections();
+            let cursors = selections.iter().map(
+                |(range, reversed)| {
+                    if *reversed { range.start } else { range.end }
+                },
+            );
             let change = change(&Editing {
                 text: &text,
-                selection: state.selected_range(),
-                cursor: state.cursor(),
+                cursors: cursors.collect(),
+                selections: selections.into_iter().map(|(range, _)| range).collect(),
                 language,
                 unit: &unit,
             });
@@ -280,9 +284,14 @@ fn apply(
     cx: &mut Context<EditorState>,
 ) {
     state.begin_undo_group();
-    state.set_selected_range(change.range, cx);
-    state.replace(change.text, window, cx);
-    state.set_selected_range(change.selection, cx);
+    // 後ろから置き換えれば、残りの位置はずれない。
+    for edit in change.edits.into_iter().rev() {
+        state.set_selected_range(edit.range, cx);
+        state.replace(edit.text, window, cx);
+    }
+    let selections = change.selections.into_iter();
+    // 重なった選択は、部品が 1 つにまとめる。
+    state.set_selections(selections.map(|range| (range, false)).collect(), cx);
     state.end_undo_group();
     cx.notify();
 }
@@ -302,5 +311,96 @@ pub fn parse_position(text: &str) -> Option<Position> {
         Some((line, "")) => Some(Position::new(number(line)?, 0)),
         Some((line, column)) => Some(Position::new(number(line)?, number(column)?)),
         None => Some(Position::new(number(text)?, 0)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use gpui_kit::component::input::{EditorState, Undo};
+    use gpui_kit::{Action, AppContext as _, Entity, Focusable as _, TestAppContext};
+
+    use super::{
+        CompleteStatement, DeleteLine, DuplicateLine, JoinLines, MoveLineDown, MoveLineUp,
+        StartNewLine, StartNewLineBefore, ToggleBlockComment, ToggleCase, ToggleLineComment,
+    };
+    use crate::editor_tabs::tests::{open_file, render, setup};
+
+    const TEXT: &str = "aa\nbb\ncc\ndd\nee\n";
+
+    fn state(cx: &TestAppContext, editor: &Entity<EditorState>) -> (String, Vec<usize>) {
+        cx.read(|cx| {
+            let editor = editor.read(cx);
+            let mut cursors: Vec<usize> = editor
+                .selections()
+                .into_iter()
+                .map(|(range, _)| {
+                    assert!(range.is_empty(), "選択が残っている: {range:?}");
+                    range.start
+                })
+                .collect();
+            cursors.sort_unstable();
+            (editor.value().to_string(), cursors)
+        })
+    }
+
+    #[gpui_kit::test]
+    async fn every_cursor_is_edited_and_restored_by_one_undo(cx: &mut TestAppContext) {
+        // 2 行目と 4 行目の、1 文字目の後ろ。
+        const CURSORS: [usize; 2] = [4, 10];
+        let cases: [(&dyn Action, &str, &[usize]); 11] = [
+            (&DuplicateLine, "aa\nbb\nbb\ncc\ndd\ndd\nee\n", &[7, 16]),
+            (&DeleteLine, "aa\ncc\nee\n", &[4, 7]),
+            (&MoveLineUp, "bb\naa\ndd\ncc\nee\n", &[1, 7]),
+            (&MoveLineDown, "aa\ncc\nbb\nee\ndd\n", &[7, 13]),
+            (&JoinLines, "aa\nbb cc\ndd ee\n", &[5, 11]),
+            (&StartNewLine, "aa\nbb\n\ncc\ndd\n\nee\n", &[6, 13]),
+            (&StartNewLineBefore, "aa\n\nbb\ncc\n\ndd\nee\n", &[3, 10]),
+            (&ToggleCase, "aa\nBB\ncc\nDD\nee\n", &[4, 10]),
+            (&ToggleLineComment, "aa\n// bb\ncc\n// dd\nee\n", &[10, 19]),
+            (
+                &ToggleBlockComment,
+                "aa\n/* bb */\ncc\n/* dd */\nee\n",
+                &[7, 19],
+            ),
+            (&CompleteStatement, "aa\nbb;\n\ncc\ndd;\n\nee\n", &[7, 15]),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("main.rs");
+        fs::write(&path, TEXT).unwrap();
+        let (handle, tabs) = setup(cx).await;
+        open_file(cx, handle, &tabs, &path);
+        let editor = cx.read(|cx| tabs.read(cx).active_file().unwrap().state.clone());
+
+        for (action, text, cursors) in cases {
+            cx.update_window(handle, |_, window, cx| {
+                editor.update(cx, |editor, cx| {
+                    editor.focus(window, cx);
+                    // 最後に置いたカーソルが、後ろにあるとき。
+                    let selections = CURSORS.iter().rev().map(|at| (*at..*at, false));
+                    editor.set_selections(selections.collect(), cx);
+                });
+            })
+            .unwrap();
+            render(cx, handle);
+
+            let dispatch = |cx: &mut TestAppContext, action: &dyn Action| {
+                cx.update_window(handle, |_, window, cx| {
+                    let focus = editor.focus_handle(cx);
+                    focus.dispatch_action(action, window, cx);
+                })
+                .unwrap();
+                cx.run_until_parked();
+                render(cx, handle);
+            };
+            dispatch(cx, action);
+            let expected = (text.to_owned(), cursors.to_vec());
+            assert_eq!(state(cx, &editor), expected, "{}", action.name());
+
+            dispatch(cx, &Undo);
+            let expected = (TEXT.to_owned(), CURSORS.to_vec());
+            assert_eq!(state(cx, &editor), expected, "{} の取り消し", action.name());
+        }
     }
 }

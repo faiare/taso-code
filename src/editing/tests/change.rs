@@ -4,7 +4,7 @@ use super::{TextChange, apply, parse};
 
 fn between(old: &str, new: &str) -> String {
     let (old, cursor) = parse(old);
-    let change = TextChange::between(&old, new, cursor.start).expect("変わるはず");
+    let change = TextChange::between(&old, new, cursor[0].start).expect("変わるはず");
     apply(&old, &change)
 }
 
@@ -17,8 +17,8 @@ fn identical_texts_produce_no_change() {
 #[test]
 fn only_the_differing_part_is_replaced() {
     let change = TextChange::between("abc", "abXc", 0).unwrap();
-    assert_eq!(change.range, 2..2);
-    assert_eq!(change.text, "X");
+    assert_eq!(change.edits[0].range, 2..2);
+    assert_eq!(change.edits[0].text, "X");
 }
 
 #[test]
