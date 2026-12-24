@@ -62,10 +62,14 @@ impl Workbench {
                     insert_spaces: !style.hard_tabs.unwrap_or(tab_size.hard_tabs),
                     ..FormattingOptions::default()
                 };
-                let answer = match &servers {
+                let asked = match &servers {
                     Some(servers) => {
                         servers.update(cx, |servers, cx| servers.format(&editor, options, cx))
                     }
+                    None => None,
+                };
+                let answer = match asked {
+                    Some(asked) => asked.await?,
                     None => None,
                 };
                 Ok(match answer {
@@ -75,7 +79,7 @@ impl Workbench {
                             hard_tabs: None,
                             ..style
                         };
-                        editorconfig::tidy(&answer.await?, &style, language)
+                        editorconfig::tidy(&answer, &style, language)
                     }
                     None => editorconfig::tidy(&before, &style, language),
                 })
