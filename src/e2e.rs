@@ -6,11 +6,15 @@
 //! バックグラウンドの処理はテストの実行器が進めるが、ファイルの見張り・シェル・言語サーバーは
 //! 別のスレッドやプロセスから届くので、固定の時間は待たず、[`wait_for`] で条件を待つ。
 
+mod code_actions;
 mod completion;
 mod editing;
+mod excluding;
 mod idle;
+mod markdown;
 mod projects;
 mod refactoring;
+mod searching;
 mod sessions;
 mod shortcuts;
 mod tools;

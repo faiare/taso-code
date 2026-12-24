@@ -19,14 +19,15 @@ use gpui_kit::{
 };
 
 use gpui_kit::component::TitleBar;
-use gpui_kit::component::input::{GoToDefinition, ShowCompletions, ShowHover};
+use gpui_kit::component::input::{GoToDefinition, ShowCompletions, ShowHover, ToggleCodeActions};
 
 use crate::app_data::home_dir;
 use crate::appearance;
 use crate::editor_tabs::{
-    CloseTab, CompleteStatement, DeleteLine, DuplicateLine, ExpandSelection, GoBack, GoForward,
-    GoToLine, JoinLines, MoveLineDown, MoveLineUp, ReformatCode, RenameSymbol, ShrinkSelection,
-    StartNewLine, StartNewLineBefore, ToggleBlockComment, ToggleCase, ToggleLineComment,
+    CloseTab, CompleteStatement, DeleteLine, DuplicateLine, ExpandSelection, FindUsages, GoBack,
+    GoForward, GoToLine, JoinLines, MoveLineDown, MoveLineUp, ReformatCode, RenameSymbol,
+    ShrinkSelection, StartNewLine, StartNewLineBefore, ToggleBlockComment, ToggleCase,
+    ToggleLineComment, TogglePreview,
 };
 use crate::recent_projects::RecentProjectsStore;
 use crate::terminal::Program;
@@ -63,6 +64,8 @@ actions!(
         ToggleGit,
         /// ファイル・シンボル・操作を探す。プロジェクトのウィンドウが受ける。
         SearchEverywhere,
+        /// プロジェクトのファイルの中身を探す。
+        FindInFiles,
         /// 最近のファイルを選んで開く。プロジェクトのウィンドウが受ける。
         RecentFiles
     ]
@@ -104,7 +107,103 @@ pub fn init(shell: Program, cx: &mut App) {
         welcome: None,
         shell,
     });
+    bind_keys(cx);
+    cx.on_action(|_: &OpenProject, cx| prompt_for_project(cx));
+    // アクションはウィンドウの更新の中で届き、その間はそのウィンドウを読み書きできない。
+    // 確認を出すのも保存するのも、更新が終わってから行う。
+    cx.on_action(|_: &Quit, cx| cx.defer(save_and_quit));
+    cx.set_menus(menus());
 
+    dock_menu::init(cx);
+
+    // Dock やログアウトからの終了は、`Quit` を通らずにここへ届く。閉じていくウィンドウに反応せず、
+    // 待っている自動保存も済ませる。`Quit` を通っていれば、確かめた後に残る変更は書かない。
+    cx.on_app_quit(|cx| {
+        if !registry(cx).is_quitting() {
+            for workbench in cx.global::<Windows>().workbenches.values() {
+                if let Some(workbench) = workbench.upgrade() {
+                    workbench.read(cx).flush_now(cx);
+                }
+            }
+        }
+        registry(cx).start_quitting();
+        async {}
+    })
+    .detach();
+    cx.on_window_closed(|cx, window| {
+        cx.global_mut::<Windows>().workbenches.remove(&window);
+        after_close(window, cx);
+    })
+    .detach();
+}
+
+/// メニューバーの中身。
+fn menus() -> [Menu; 6] {
+    [
+        Menu::new(APP_NAME).items([MenuItem::action(format!("{APP_NAME} を終了"), Quit)]),
+        Menu::new("ファイル").items([
+            MenuItem::action("開く…", OpenProject),
+            MenuItem::separator(),
+            MenuItem::action("プロジェクトを閉じる", CloseProject),
+            MenuItem::action("ウィンドウを閉じる", CloseWindow),
+            MenuItem::separator(),
+            MenuItem::action("このプロジェクトの信頼を取り消す", RevokeTrust),
+        ]),
+        view_menu(),
+        Menu::new("移動").items([
+            MenuItem::action("どこでも検索", SearchEverywhere),
+            MenuItem::action("ファイルの中身を検索", FindInFiles),
+            MenuItem::action("最近のファイル", RecentFiles),
+            MenuItem::separator(),
+            MenuItem::action("戻る", GoBack),
+            MenuItem::action("進む", GoForward),
+            MenuItem::separator(),
+            MenuItem::action("宣言へ移動", GoToDefinition),
+            MenuItem::action("使用箇所を検索", FindUsages),
+            MenuItem::action("行へ移動…", GoToLine),
+        ]),
+        Menu::new("コード").items([
+            MenuItem::action("ステートメントを補完", CompleteStatement),
+            MenuItem::action("候補を表示", ShowCompletions),
+            MenuItem::action("説明を表示", ShowHover),
+            MenuItem::action("修正や変換の候補を表示", ToggleCodeActions),
+            MenuItem::separator(),
+            MenuItem::action("コードを整形", ReformatCode),
+            MenuItem::separator(),
+            MenuItem::action("行コメントの切り替え", ToggleLineComment),
+            MenuItem::action("ブロックコメントの切り替え", ToggleBlockComment),
+            MenuItem::separator(),
+            MenuItem::action("行を複製", DuplicateLine),
+            MenuItem::action("行を削除", DeleteLine),
+            MenuItem::action("行を上へ移動", MoveLineUp),
+            MenuItem::action("行を下へ移動", MoveLineDown),
+            MenuItem::action("行を連結", JoinLines),
+            MenuItem::action("下に新しい行", StartNewLine),
+            MenuItem::action("上に新しい行", StartNewLineBefore),
+            MenuItem::action("大文字・小文字の切り替え", ToggleCase),
+            MenuItem::separator(),
+            MenuItem::action("選択範囲を拡張", ExpandSelection),
+            MenuItem::action("選択範囲を縮小", ShrinkSelection),
+        ]),
+        Menu::new("リファクタリング").items([MenuItem::action("名前を変更…", RenameSymbol)]),
+    ]
+}
+
+fn view_menu() -> Menu {
+    Menu::new("表示").items([
+        MenuItem::action("開いているファイルをツリーで表示", SelectOpenFile),
+        MenuItem::action(
+            "マークダウンのエディタとプレビューの切り替え",
+            TogglePreview,
+        ),
+        MenuItem::separator(),
+        MenuItem::action("プロジェクト", ToggleProject),
+        MenuItem::action("Git", ToggleGit),
+        MenuItem::action("ターミナル", ToggleTerminal),
+    ])
+}
+
+fn bind_keys(cx: &mut App) {
     // macOS は Command、ほかは Control を修飾キーにする。
     let (open, close, quit) = if cfg!(target_os = "macos") {
         ("cmd-o", "cmd-w", "cmd-q")
@@ -130,87 +229,14 @@ pub fn init(shell: Program, cx: &mut App) {
             KeyBinding::new("cmd-1", ToggleProject, context),
             KeyBinding::new("cmd-9", ToggleGit, context),
             KeyBinding::new("cmd-e", RecentFiles, context),
+            KeyBinding::new("cmd-shift-f", FindInFiles, context),
+            // 入力欄の部品も同じキーを（置換に）割り当てているので、その文脈でも優先する。
+            KeyBinding::new("cmd-shift-f", FindInFiles, Some("Workbench > Input")),
             // JetBrains ではファイルと操作で画面が分かれるが、ここでは 1 つの検索で探せる。
             KeyBinding::new("cmd-shift-a", SearchEverywhere, context),
             KeyBinding::new("cmd-shift-o", SearchEverywhere, context),
         ]);
     }
-    cx.on_action(|_: &OpenProject, cx| prompt_for_project(cx));
-    // アクションはウィンドウの更新の中で届き、その間はそのウィンドウを読み書きできない。
-    // 確認を出すのも保存するのも、更新が終わってから行う。
-    cx.on_action(|_: &Quit, cx| cx.defer(save_and_quit));
-    cx.set_menus([
-        Menu::new(APP_NAME).items([MenuItem::action(format!("{APP_NAME} を終了"), Quit)]),
-        Menu::new("ファイル").items([
-            MenuItem::action("開く…", OpenProject),
-            MenuItem::separator(),
-            MenuItem::action("プロジェクトを閉じる", CloseProject),
-            MenuItem::action("ウィンドウを閉じる", CloseWindow),
-            MenuItem::separator(),
-            MenuItem::action("このプロジェクトの信頼を取り消す", RevokeTrust),
-        ]),
-        Menu::new("表示").items([
-            MenuItem::action("開いているファイルをツリーで表示", SelectOpenFile),
-            MenuItem::action("プロジェクト", ToggleProject),
-            MenuItem::action("Git", ToggleGit),
-            MenuItem::action("ターミナル", ToggleTerminal),
-        ]),
-        Menu::new("移動").items([
-            MenuItem::action("どこでも検索", SearchEverywhere),
-            MenuItem::action("最近のファイル", RecentFiles),
-            MenuItem::separator(),
-            MenuItem::action("戻る", GoBack),
-            MenuItem::action("進む", GoForward),
-            MenuItem::separator(),
-            MenuItem::action("宣言へ移動", GoToDefinition),
-            MenuItem::action("行へ移動…", GoToLine),
-        ]),
-        Menu::new("コード").items([
-            MenuItem::action("ステートメントを補完", CompleteStatement),
-            MenuItem::action("候補を表示", ShowCompletions),
-            MenuItem::action("説明を表示", ShowHover),
-            MenuItem::separator(),
-            MenuItem::action("コードを整形", ReformatCode),
-            MenuItem::separator(),
-            MenuItem::action("行コメントの切り替え", ToggleLineComment),
-            MenuItem::action("ブロックコメントの切り替え", ToggleBlockComment),
-            MenuItem::separator(),
-            MenuItem::action("行を複製", DuplicateLine),
-            MenuItem::action("行を削除", DeleteLine),
-            MenuItem::action("行を上へ移動", MoveLineUp),
-            MenuItem::action("行を下へ移動", MoveLineDown),
-            MenuItem::action("行を連結", JoinLines),
-            MenuItem::action("下に新しい行", StartNewLine),
-            MenuItem::action("上に新しい行", StartNewLineBefore),
-            MenuItem::action("大文字・小文字の切り替え", ToggleCase),
-            MenuItem::separator(),
-            MenuItem::action("選択範囲を拡張", ExpandSelection),
-            MenuItem::action("選択範囲を縮小", ShrinkSelection),
-        ]),
-        Menu::new("リファクタリング").items([MenuItem::action("名前を変更…", RenameSymbol)]),
-    ]);
-
-    dock_menu::init(cx);
-
-    // Dock やログアウトからの終了は、`Quit` を通らずにここへ届く。閉じていくウィンドウに反応せず、
-    // 待っている自動保存も済ませる。`Quit` を通っていれば、確かめた後に残る変更は書かない。
-    cx.on_app_quit(|cx| {
-        if !registry(cx).is_quitting() {
-            for workbench in cx.global::<Windows>().workbenches.values() {
-                if let Some(workbench) = workbench.upgrade() {
-                    workbench.read(cx).flush_now(cx);
-                }
-            }
-        }
-        registry(cx).start_quitting();
-        async {}
-    })
-    .detach();
-    cx.on_window_closed(|cx, window| {
-        cx.global_mut::<Windows>().workbenches.remove(&window);
-        after_close(window, cx);
-    })
-    .detach();
 }
 
 fn after_close(window: WindowId, cx: &mut App) {
@@ -607,6 +633,7 @@ mod tests {
         cx.update(|cx| WindowStateStore::init_with_file(None, cx));
         cx.update(|cx| crate::workbench::PaneStateStore::init_with_file(None, cx));
         cx.update(|cx| crate::workbench::SessionStore::init_with_file(None, cx));
+        cx.update(|cx| crate::exclusions::ExclusionStore::init_with_file(None, cx));
         cx.update(|cx| super::init(Program::login_shell(), cx));
     }
 

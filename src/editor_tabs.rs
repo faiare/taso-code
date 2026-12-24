@@ -1,4 +1,5 @@
 //! 中央のペイン。開いたファイルをタブに並べ、前面のタブをエディタで編集する。
+//! マークダウンは、プレビュー（`MarkdownPreview`）に切り替えられる。
 //! 画像（`ImageView`）と、ファイルの新旧の比較（`DiffView`）も、同じ並びのタブに出す。
 
 mod commands;
@@ -20,7 +21,9 @@ use gpui_kit::component::input::{
     TabSize, default_context_menu,
 };
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, IconName, Selectable as _, Sizable as _, h_flex, v_flex,
+};
 use gpui_kit::{
     App, AppContext as _, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, KeyBinding, MouseButton, MouseDownEvent,
@@ -37,11 +40,12 @@ use crate::file_watcher::FileChanges;
 use crate::git::Comparison;
 use crate::git_state::GitState;
 use crate::image_view::ImageView;
+use crate::markdown_preview::{MarkdownPreview, MarkdownPreviewEvent};
 use crate::notifications::Notice;
 use crate::tabs::Tabs;
-use crate::{document, languages, shutdown, unopenable, unsaved_dialog};
+use crate::{document, languages, markdown_preview, shutdown, unopenable, unsaved_dialog};
 pub use commands::{
-    CompleteStatement, DeleteLine, DuplicateLine, ExpandSelection, GoToLine, JoinLines,
+    CompleteStatement, DeleteLine, DuplicateLine, ExpandSelection, FindUsages, GoToLine, JoinLines,
     MoveLineDown, MoveLineUp, ReformatCode, ShrinkSelection, StartNewLine, StartNewLineBefore,
     ToggleBlockComment, ToggleCase, ToggleLineComment, parse_position,
 };
@@ -62,6 +66,8 @@ actions!(
         NextTab,
         /// 左のタブを前面に出す。
         PreviousTab,
+        /// マークダウンのエディタとプレビューを切り替える。
+        TogglePreview,
         /// 定義へ移動する前の場所に戻る。プロジェクトのウィンドウが受ける。
         GoBack,
         /// 戻る前の場所に進む。プロジェクトのウィンドウが受ける。
@@ -74,7 +80,7 @@ actions!(
 const CONTEXT: &str = "EditorTabs";
 
 /// 編集が止まってから、自動で保存するまでの時間。
-const AUTO_SAVE_DELAY: Duration = Duration::from_secs(1);
+pub(crate) const AUTO_SAVE_DELAY: Duration = Duration::from_secs(1);
 
 pub fn init(cx: &mut App) {
     let (save, close, next, previous) = if cfg!(target_os = "macos") {
@@ -88,6 +94,12 @@ pub fn init(cx: &mut App) {
     } else {
         ("ctrl-alt-left", "ctrl-alt-right")
     };
+    // JetBrains には決まったキーがないので、VS Code と同じキーにする。
+    let preview = if cfg!(target_os = "macos") {
+        "cmd-shift-v"
+    } else {
+        "ctrl-shift-v"
+    };
     // エディタにフォーカスがある間は、ウィンドウではなくタブを閉じる。プロジェクトの
     // ウィンドウのほかの場所でも同じにする（`windows::init` が `Workbench` に割り当てる）。
     cx.bind_keys([
@@ -96,6 +108,7 @@ pub fn init(cx: &mut App) {
         // ターミナルのタブと同じキー。フォーカスのある側のタブに効く。
         KeyBinding::new(next, NextTab, Some(CONTEXT)),
         KeyBinding::new(previous, PreviousTab, Some(CONTEXT)),
+        KeyBinding::new(preview, TogglePreview, Some(CONTEXT)),
         KeyBinding::new(back, GoBack, Some(CONTEXT)),
         KeyBinding::new(forward, GoForward, Some(CONTEXT)),
         // ファイルツリーの名前の変更と同じキー。
@@ -137,6 +150,8 @@ impl EventEmitter<Notice> for EditorTabs {}
 pub type Placement = Box<dyn FnOnce(&Rope) -> Position>;
 
 pub struct EditorTabs {
+    /// プロジェクトのディレクトリ。プレビューのリンクと画像は、この中のファイルだけを扱う。
+    root: Option<PathBuf>,
     tabs: Tabs<OpenTab>,
     /// 読み込み中のファイル。続けてクリックされても 2 つ開かない。
     loading: Vec<PathBuf>,
@@ -221,6 +236,8 @@ struct OpenFile {
     auto_save: Option<Task<()>>,
     /// カーソルの行を中央に寄せるために、最初に描かれるのを待っている購読。
     centering: Option<Subscription>,
+    /// エディタの代わりに出しているプレビュー。
+    preview: Option<Entity<MarkdownPreview>>,
     /// 選択範囲を広げた履歴。本文か選択がほかで変わったら捨てる。
     expansions: Expansions,
     _changes: Subscription,
@@ -235,9 +252,18 @@ enum SaveMode {
     Auto,
 }
 
+/// `path` か、それを含むディレクトリが変わったか。
+fn is_touched(changes: &FileChanges, path: &Path) -> bool {
+    changes.needs_rescan()
+        || path
+            .ancestors()
+            .any(|ancestor| changes.paths().contains(ancestor))
+}
+
 impl EditorTabs {
     pub fn new(cx: &mut Context<Self>) -> Self {
         Self {
+            root: None,
             tabs: Tabs::new(),
             loading: Vec::new(),
             next_unloaded: 0,
@@ -245,6 +271,11 @@ impl EditorTabs {
             recent: RecentFiles::default(),
             focus_handle: cx.focus_handle(),
         }
+    }
+
+    pub fn with_root(mut self, root: PathBuf) -> Self {
+        self.root = Some(root);
+        self
     }
 
     /// `path` を開いて前面に出す。開いていればそのタブを前面に出す。
@@ -266,6 +297,12 @@ impl EditorTabs {
                 file.placement = placement.or(file.placement.take());
                 self.activate(ix, window, cx);
             } else {
+                // カーソルの場所は、エディタでしか見せられない。
+                if placement.is_some()
+                    && let Some(file) = self.tabs.get_mut(ix).and_then(OpenTab::file_mut)
+                {
+                    file.preview = None;
+                }
                 self.activate(ix, window, cx);
                 self.place_cursor(ix, placement, window, cx);
             }
@@ -574,6 +611,7 @@ impl EditorTabs {
             auto_save_paused: false,
             auto_save: None,
             centering: None,
+            preview: None,
             expansions: Expansions::default(),
             _changes: changes,
             _selections: selections,
@@ -660,9 +698,10 @@ impl EditorTabs {
     /// 前面のタブを見せる。まだ読んでいなければ読む。`focus` なら、フォーカスも移す。
     fn show_active(&mut self, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
         match self.tabs.active_item() {
-            Some(OpenTab::File(file)) if focus => {
-                file.state.update(cx, |state, cx| state.focus(window, cx));
-            }
+            Some(OpenTab::File(file)) if focus => match &file.preview {
+                Some(preview) => preview.focus_handle(cx).focus(window, cx),
+                None => file.state.update(cx, |state, cx| state.focus(window, cx)),
+            },
             Some(OpenTab::Diff(view)) if focus => {
                 view.update(cx, |view, cx| view.focus(window, cx));
             }
@@ -922,9 +961,92 @@ impl EditorTabs {
         Some(self.active_file()?.tab_size)
     }
 
-    /// 前面のタブのエディタ。まだ読んでいないファイルと、画像・比較のタブなら `None`。
+    /// 前面に見えているエディタ。まだ読んでいないファイルと、画像・比較のタブなら `None`。
+    /// プレビューの間も、見えない本文を操作しないように `None`。
     pub fn active_editor(&self) -> Option<&Entity<EditorState>> {
-        Some(&self.tabs.active_item()?.file()?.state)
+        let file = self.active_file()?;
+        file.preview.is_none().then_some(&file.state)
+    }
+
+    /// 前面のファイルのエディタかプレビューの、フォーカスを受けるところ。
+    pub fn active_focus(&self, cx: &App) -> Option<FocusHandle> {
+        let file = self.active_file()?;
+        Some(match &file.preview {
+            Some(preview) => preview.focus_handle(cx),
+            None => file.state.focus_handle(cx),
+        })
+    }
+
+    /// 前面のファイルを、プレビューかエディタで見せる。マークダウンでなければ `false`。
+    fn set_preview(&mut self, shown: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // 語に重ねたカードなどを、戻ったときに残さない。
+        self.close_hover(cx);
+        let root = self.root.clone();
+        let Some(file) = self
+            .tabs
+            .active()
+            .and_then(|ix| self.tabs.get_mut(ix)?.file_mut())
+            .filter(|file| markdown_preview::is_supported(&file.path))
+        else {
+            return false;
+        };
+        if !shown {
+            // 見えない間に解析もメモリも使わないよう、残しておかない。
+            file.preview = None;
+        } else if file.preview.is_none() {
+            let (path, state) = (file.path.clone(), file.state.clone());
+            let view = cx.new(|cx| MarkdownPreview::new(path, root, state, cx));
+            // 購読は、プレビューを捨てると一緒に消える。
+            cx.subscribe_in(&view, window, |this, _, event, window, cx| {
+                let MarkdownPreviewEvent::OpenFile(path) = event;
+                this.open(path.clone(), window, cx);
+            })
+            .detach();
+            cx.subscribe(&view, |_, _, notice: &Notice, cx| cx.emit(notice.clone()))
+                .detach();
+            file.preview = Some(view);
+        }
+        self.show_active(true, window, cx);
+        true
+    }
+
+    fn toggle_preview(&mut self, _: &TogglePreview, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = self
+            .active_file()
+            .is_some_and(|file| file.preview.is_some());
+        if !self.set_preview(!shown, window, cx) {
+            cx.propagate();
+        }
+    }
+
+    /// エディタとプレビューを切り替えるボタンの列。
+    fn render_preview_switch(previewing: bool, cx: &Context<Self>) -> impl IntoElement {
+        let button = |id: &'static str, label: &'static str, shown: bool| {
+            Button::new(id)
+                .ghost()
+                .xsmall()
+                .label(label)
+                .selected(previewing == shown)
+                .toggled(previewing == shown)
+                .tooltip_with_action(
+                    "エディタとプレビューの切り替え",
+                    &TogglePreview,
+                    Some(CONTEXT),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.set_preview(shown, window, cx);
+                }))
+        };
+        h_flex()
+            .flex_none()
+            .justify_end()
+            .gap_1()
+            .px_2()
+            .py_0p5()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(button("show-editor", "エディタ", false))
+            .child(button("show-preview", "プレビュー", true))
     }
 
     /// 前面のエディタの、語に重ねて出た説明のカードを閉じ、出そうとしているものも取りやめる。
@@ -962,6 +1084,12 @@ impl EditorTabs {
             };
             file.path = path;
             file.name = display_name(&file.path).into();
+            if !markdown_preview::is_supported(&file.path) {
+                file.preview = None;
+            } else if let Some(preview) = &file.preview {
+                let path = file.path.clone();
+                preview.update(cx, |view, cx| view.set_path(path, cx));
+            }
             let language = languages::language_for(&file.path);
             file.state
                 .update(cx, |state, cx| state.set_highlighter(language, cx));
@@ -998,49 +1126,64 @@ impl EditorTabs {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let is_touched = |path: &Path| {
-            changes.needs_rescan()
-                || path
-                    .ancestors()
-                    .any(|ancestor| changes.paths().contains(ancestor))
-        };
         for tab in self.tabs.iter() {
-            if let OpenTab::Image(file) = tab
-                && is_touched(&file.path)
-            {
-                file.view
-                    .update(cx, |view, cx| view.reload(file.path.clone(), cx));
+            match tab {
+                OpenTab::Image(file) if is_touched(changes, &file.path) => {
+                    file.view
+                        .update(cx, |view, cx| view.reload(file.path.clone(), cx));
+                }
+                OpenTab::File(OpenFile {
+                    preview: Some(preview),
+                    ..
+                }) => preview.update(cx, |view, cx| {
+                    view.files_changed(|path| is_touched(changes, path), cx);
+                }),
+                _ => {}
             }
         }
+        for reload in self.reload(changes, window, cx) {
+            reload.detach();
+        }
+    }
+
+    /// `changes` の、エディタで開いているファイルを読み直す。それぞれ、反映し終えると終わる。
+    pub fn reload(
+        &self,
+        changes: &FileChanges,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<Task<()>> {
         let touched: Vec<_> = self
             .tabs
             .iter()
             .filter_map(OpenTab::file)
-            .filter(|file| is_touched(&file.path))
+            .filter(|file| is_touched(changes, &file.path))
             .map(|file| (file.state.clone(), file.disk.clone()))
             .collect();
-        for (state, disk) in touched {
-            cx.spawn_in(window, async move |this, cx| {
-                let _turn = disk.lock().await;
-                let Ok(Some(path)) = this.update(cx, |this, _| {
-                    this.file_of(&state).map(|file| file.path.clone())
-                }) else {
-                    return;
-                };
-                // 消えたり、開けない中身になったりしていたら、開いている内容を残す。
-                let Ok(text) = cx
-                    .background_spawn(async move { document::load(&path) })
-                    .await
-                else {
-                    return;
-                };
-                this.update_in(cx, |this, window, cx| {
-                    this.sync_with_disk(&state, text, window, cx);
+        touched
+            .into_iter()
+            .map(|(state, disk)| {
+                cx.spawn_in(window, async move |this, cx| {
+                    let _turn = disk.lock().await;
+                    let Ok(Some(path)) = this.update(cx, |this, _| {
+                        this.file_of(&state).map(|file| file.path.clone())
+                    }) else {
+                        return;
+                    };
+                    // 消えたり、開けない中身になったりしていたら、開いている内容を残す。
+                    let Ok(text) = cx
+                        .background_spawn(async move { document::load(&path) })
+                        .await
+                    else {
+                        return;
+                    };
+                    this.update_in(cx, |this, window, cx| {
+                        this.sync_with_disk(&state, text, window, cx);
+                    })
+                    .ok();
                 })
-                .ok();
             })
-            .detach();
-        }
+            .collect()
     }
 
     /// ディスク上の中身が `text` だと分かったので、エディタを合わせる。読み始めてから
@@ -1369,6 +1512,7 @@ impl Render for EditorTabs {
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::save))
             .on_action(cx.listener(Self::close_tab))
+            .on_action(cx.listener(Self::toggle_preview))
             .on_action(cx.listener(|this, _: &NextTab, window, cx| this.cycle(1, window, cx)))
             .on_action(cx.listener(|this, _: &PreviousTab, window, cx| {
                 this.cycle(-1, window, cx);
@@ -1382,7 +1526,15 @@ impl Render for EditorTabs {
                 .text_color(cx.theme().muted_foreground)
                 .child("開いているファイルはありません");
         };
+        let switch = active
+            .file()
+            .filter(|file| markdown_preview::is_supported(&file.path))
+            .map(|file| Self::render_preview_switch(file.preview.is_some(), cx));
         let body = match active {
+            OpenTab::File(OpenFile {
+                preview: Some(preview),
+                ..
+            }) => preview.clone().into_any_element(),
             OpenTab::File(file) => div()
                 .size_full()
                 .capture_any_mouse_down({
@@ -1395,8 +1547,10 @@ impl Render for EditorTabs {
                         .context_menu({
                             let state = file.state.clone();
                             move |menu, _, cx| {
-                                let menu =
-                                    menu.menu("名前を変更…", Box::new(RenameSymbol)).separator();
+                                let menu = menu
+                                    .menu("使用箇所を検索", Box::new(FindUsages))
+                                    .menu("名前を変更…", Box::new(RenameSymbol))
+                                    .separator();
                                 default_context_menu(
                                     menu,
                                     state.read(cx).context_menu_capabilities(),
@@ -1435,12 +1589,13 @@ impl Render for EditorTabs {
                             .map(|(ix, tab)| Self::render_tab(ix, tab, cx)),
                     ),
             )
+            .children(switch)
             .child(div().flex_1().min_h_0().child(body))
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::HashSet;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -1478,7 +1633,7 @@ mod tests {
         "ctrl-w"
     };
 
-    pub(super) async fn setup(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<EditorTabs>) {
+    pub(crate) async fn setup(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<EditorTabs>) {
         cx.update(gpui_kit::init);
         cx.update(super::init);
         // windows::init と同じ、コンテキストなしのウィンドウを閉じるキー。
@@ -1508,13 +1663,13 @@ mod tests {
         (handle, tabs)
     }
 
-    pub(super) fn render(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+    pub(crate) fn render(cx: &mut TestAppContext, handle: AnyWindowHandle) {
         cx.update_window(handle, |_, window, cx| window.render_frame(cx))
             .unwrap();
     }
 
     /// 読み込みはバックグラウンドで行うので、終わるまで待つ（開けなくても終わる）。
-    pub(super) fn open_file(
+    pub(crate) fn open_file(
         cx: &mut TestAppContext,
         handle: AnyWindowHandle,
         tabs: &Entity<EditorTabs>,
@@ -1557,26 +1712,30 @@ mod tests {
         ElementId::Name(format!("close:{}", path.display()).into())
     }
 
-    pub(super) fn press(cx: &mut TestAppContext, handle: AnyWindowHandle, key: &str) {
+    pub(crate) fn press(cx: &mut TestAppContext, handle: AnyWindowHandle, key: &str) {
         cx.update_window(handle, |_, window, cx| window.press(key, cx))
             .unwrap();
         cx.run_until_parked();
         render(cx, handle);
     }
 
-    pub(super) fn type_text(cx: &mut TestAppContext, handle: AnyWindowHandle, text: &str) {
+    pub(crate) fn type_text(cx: &mut TestAppContext, handle: AnyWindowHandle, text: &str) {
         cx.update_window(handle, |_, window, cx| window.input(text, cx))
             .unwrap();
         cx.run_until_parked();
         render(cx, handle);
     }
 
-    fn has(cx: &mut TestAppContext, handle: AnyWindowHandle, id: &'static str) -> bool {
+    pub(crate) fn has(cx: &mut TestAppContext, handle: AnyWindowHandle, id: &'static str) -> bool {
         cx.update_window(handle, |_, window, _| window.try_find(id).is_some())
             .unwrap()
     }
 
-    fn click(cx: &mut TestAppContext, handle: AnyWindowHandle, id: impl Into<ElementId>) {
+    pub(crate) fn click(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        id: impl Into<ElementId>,
+    ) {
         let id = id.into();
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
@@ -1585,6 +1744,22 @@ mod tests {
         .unwrap();
         cx.run_until_parked();
         render(cx, handle);
+    }
+
+    /// プレビューのリンクと画像が扱う、プロジェクトのディレクトリを決める。
+    pub(crate) fn set_root(cx: &mut TestAppContext, tabs: &Entity<EditorTabs>, root: &Path) {
+        cx.update(|cx| tabs.update(cx, |tabs, _| tabs.root = Some(root.to_path_buf())));
+    }
+
+    /// 前面のファイルのプレビュー。エディタを出していれば `None`。
+    pub(crate) fn preview(
+        cx: &TestAppContext,
+        tabs: &Entity<EditorTabs>,
+    ) -> Option<Entity<crate::markdown_preview::MarkdownPreview>> {
+        cx.read(|cx| {
+            let file = tabs.read(cx).active_file()?;
+            file.preview.clone()
+        })
     }
 
     /// 1 つのファイルを開き、1 文字打って未保存にした状態を作る。
@@ -1672,7 +1847,11 @@ mod tests {
         })
     }
 
-    fn in_atlas(cx: &mut TestAppContext, handle: AnyWindowHandle, image: &RenderImage) -> bool {
+    pub(crate) fn in_atlas(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        image: &RenderImage,
+    ) -> bool {
         cx.update_window(handle, |_, window, _| window.has_image_atlas_entry(image))
             .unwrap()
     }
@@ -2219,7 +2398,7 @@ mod tests {
     // ---- 外で起きた変更の反映 ----
 
     /// `path` が外で変わったと知らせ、読み直しが終わるまで進める。
-    fn files_changed(
+    pub(crate) fn files_changed(
         cx: &mut TestAppContext,
         handle: AnyWindowHandle,
         tabs: &Entity<EditorTabs>,
@@ -2235,7 +2414,10 @@ mod tests {
     }
 
     /// 前面のファイルのエディタ。
-    fn active_editor(cx: &TestAppContext, tabs: &Entity<EditorTabs>) -> Entity<EditorState> {
+    pub(crate) fn active_editor(
+        cx: &TestAppContext,
+        tabs: &Entity<EditorTabs>,
+    ) -> Entity<EditorState> {
         cx.read(|cx| {
             tabs.read(cx)
                 .tabs

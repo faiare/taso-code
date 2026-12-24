@@ -24,7 +24,7 @@ const PATIENCE: Duration = Duration::from_secs(2);
 /// 参照を書き換えられなかった理由を並べる数。
 const MAX_WARNINGS: usize = 5;
 
-const UNDO_HINT: &str = if cfg!(target_os = "macos") {
+pub(super) const UNDO_HINT: &str = if cfg!(target_os = "macos") {
     "プロジェクトのツリーで ⌘Z を押すと、まとめて取り消せます。"
 } else {
     "プロジェクトのツリーで Ctrl+Z を押すと、まとめて取り消せます。"
@@ -267,7 +267,7 @@ impl Workbench {
 
     /// `edit` を、ディスクへの操作にする。自動では保存できなかった変更のあるファイルは
     /// 書き換えられないので、断る。
-    async fn operations(
+    pub(super) async fn operations(
         this: &WeakEntity<Self>,
         edit: ProjectEdit,
         cx: &mut AsyncWindowContext,
@@ -289,7 +289,7 @@ impl Workbench {
     }
 }
 
-fn rewritten(done: &Done) -> usize {
+pub(super) fn rewritten(done: &Done) -> usize {
     let paths: std::collections::BTreeSet<&PathBuf> = done
         .iter()
         .filter_map(|(operation, path)| match operation {

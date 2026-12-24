@@ -17,6 +17,8 @@ use crate::document;
 use crate::file_ops::{FileOperation, display_name, rebase};
 use crate::rewrite::Rewrite;
 
+const UNSUPPORTED: &str = "言語サーバーが、対応していない操作（ファイルの作成か削除）を求めました";
+
 /// ファイルかディレクトリの、名前の変更か移動。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Move {
@@ -37,6 +39,8 @@ pub struct ProjectEdit {
     /// 編集するファイル。`renames` の前のパスで持つ。
     files: BTreeMap<PathBuf, Vec<Edit>>,
     renames: Vec<Move>,
+    /// すでにあるはずのファイル。
+    existing: Vec<PathBuf>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -53,6 +57,7 @@ impl ProjectEdit {
             root,
             files: BTreeMap::new(),
             renames,
+            existing: Vec::new(),
         }
     }
 
@@ -91,9 +96,19 @@ impl ProjectEdit {
                     self.check(&step.to)?;
                     renamed.push(step);
                 }
+                // vtsls は、すでにあるファイルを編集するときにも付けてくる。あれば何もしなくてよい。
+                DocumentChangeOperation::Op(ResourceOp::Create(create))
+                    if create.options.as_ref().is_some_and(|options| {
+                        options.ignore_if_exists == Some(true) && options.overwrite != Some(true)
+                    }) =>
+                {
+                    let path = to_path(&create.uri)?;
+                    self.check(&path)?;
+                    self.existing.push(path);
+                }
                 // 引き受けると宣言していない。
                 DocumentChangeOperation::Op(ResourceOp::Create(_) | ResourceOp::Delete(_)) => {
-                    bail!("言語サーバーが、対応していない操作（ファイルの作成か削除）を求めました")
+                    bail!(UNSUPPORTED)
                 }
             }
         }
@@ -130,6 +145,7 @@ impl ProjectEdit {
 
     /// `other` の中身の編集を取り込む。
     pub fn absorb(&mut self, other: Self) {
+        self.existing.extend(other.existing);
         for (path, edits) in other.files {
             self.files.entry(path).or_default().extend(edits);
         }
@@ -152,6 +168,9 @@ impl ProjectEdit {
 
     /// いまのディスクの中身に対する操作にする。ディスクを読むので、バックグラウンドで呼ぶ。
     pub fn into_operations(self) -> Result<Vec<FileOperation>> {
+        if !self.existing.iter().all(|path| path.is_file()) {
+            bail!(UNSUPPORTED);
+        }
         let mut rewrites = Vec::new();
         for (path, edits) in self.files {
             let name = display_name(&path);
@@ -501,6 +520,38 @@ mod tests {
 
             assert!(edit.add(operation, Encoding::Utf16).is_err(), "{kind}");
         }
+    }
+
+    #[test]
+    fn creating_a_file_that_exists_is_ignored_only_when_the_server_allows_it() {
+        let project = Project::new(&[("a.ts", "old\n")]);
+        let create = |name: &str, options: Value| {
+            answer(json!({"documentChanges": [
+                {"kind": "create", "uri": project.uri(name), "options": options},
+                project.document("a.ts", &[replace(0, 0, 3, "new")]),
+            ]}))
+        };
+        let allowed = json!({"ignoreIfExists": true});
+
+        // 実際に作ることになるもの。
+        let mut edit = project.edit();
+        edit.add(create("b.ts", allowed.clone()), Encoding::Utf16)
+            .unwrap();
+        assert!(edit.into_operations().is_err());
+        let overwrite = json!({"ignoreIfExists": true, "overwrite": true});
+        for options in [json!({}), overwrite] {
+            assert!(
+                project
+                    .edit()
+                    .add(create("a.ts", options), Encoding::Utf16)
+                    .is_err()
+            );
+        }
+
+        let mut edit = project.edit();
+        edit.add(create("a.ts", allowed), Encoding::Utf16).unwrap();
+        apply(edit);
+        assert_eq!(project.read("a.ts"), "new\n");
     }
 
     #[test]

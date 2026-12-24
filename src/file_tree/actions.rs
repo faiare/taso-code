@@ -8,13 +8,13 @@ use std::path::{Path, PathBuf};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::{
-    AppContext as _, ClipboardEntry, ClipboardItem, ClipboardString, Context, ExternalPaths,
+    App, AppContext as _, ClipboardEntry, ClipboardItem, ClipboardString, Context, ExternalPaths,
     SharedString, Task, Window, actions,
 };
 
 use super::rows::{Row, RowKind};
 use super::undo::{Origin, Step};
-use super::{FileTree, FileTreeEvent};
+use super::{Exclusion, FileTree, FileTreeEvent};
 use crate::file_ops::{
     self, Done, Failed, FileOperation, describe_paths, display_name, rebase, run_all,
 };
@@ -45,7 +45,11 @@ actions!(
         OpenWithSystem,
         OpenInTerminal,
         Reload,
-        CollapseAll
+        CollapseAll,
+        /// 選んでいるディレクトリを、検索などの対象から外す。
+        Exclude,
+        /// 選んでいるディレクトリの除外を解除する。
+        Include
     ]
 );
 
@@ -673,6 +677,49 @@ impl FileTree {
         cx: &mut Context<Self>,
     ) {
         self.collapse_all(cx);
+    }
+}
+
+impl FileTree {
+    /// 選んでいるディレクトリのうち、除外できるものと、除外を解除できるもの。プロジェクトの
+    /// ルートと、除外しているディレクトリの中にあるものは、どちらにも入らない。
+    pub(super) fn exclusion_targets(&self, cx: &App) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let dirs = self
+            .rows
+            .selected_rows()
+            .filter(|row| row.depth() > 0 && row.dir_state().is_some())
+            .filter_map(Row::path);
+        let (mut exclude, mut include) = (Vec::new(), Vec::new());
+        if self.exclusions.is_none() {
+            return (exclude, include);
+        }
+        for dir in dirs {
+            match self.exclusion(dir, cx) {
+                None => exclude.push(dir.to_path_buf()),
+                Some(Exclusion::Directory) => include.push(dir.to_path_buf()),
+                Some(Exclusion::Inside) => {}
+            }
+        }
+        (exclude, include)
+    }
+
+    pub(super) fn exclude(&mut self, _: &Exclude, _: &mut Window, cx: &mut Context<Self>) {
+        // 中のものは、外側と一緒に外れる。
+        let dirs = outermost(self.exclusion_targets(cx).0.iter().map(PathBuf::as_path));
+        self.set_excluded(&dirs, true, cx);
+    }
+
+    pub(super) fn include(&mut self, _: &Include, _: &mut Window, cx: &mut Context<Self>) {
+        let dirs = self.exclusion_targets(cx).1;
+        self.set_excluded(&dirs, false, cx);
+    }
+
+    fn set_excluded(&self, dirs: &[PathBuf], excluded: bool, cx: &mut Context<Self>) {
+        if let Some(link) = self.exclusions.as_ref().filter(|_| !dirs.is_empty()) {
+            link.exclusions.update(cx, |exclusions, cx| {
+                exclusions.set_excluded(dirs, excluded, cx);
+            });
+        }
     }
 }
 

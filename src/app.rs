@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use gpui_kit::App;
 
+use crate::exclusions::ExclusionStore;
 use crate::recent_projects::RecentProjectsStore;
 use crate::terminal::{self, Program};
 use crate::trust::TrustStore;
@@ -35,5 +36,6 @@ pub fn init(data_dir: Option<PathBuf>, shell: Program, cx: &mut App) {
     WindowStateStore::init(cx);
     PaneStateStore::init(cx);
     SessionStore::init(cx);
+    ExclusionStore::init(cx);
     windows::init(shell, cx);
 }

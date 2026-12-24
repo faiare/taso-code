@@ -114,7 +114,7 @@ mod tests {
         assert_eq!(
             text,
             "project:left:open,notifications:right,problems:right,git:bottom,\
-             terminal:bottom:open\t300.5\t200\t400\t150\t350.5"
+             terminal:bottom:open,usages:bottom,search:bottom\t300.5\t200\t400\t150\t350.5"
         );
         assert_eq!(parse(&text), Some(saved));
     }

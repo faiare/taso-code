@@ -1,8 +1,6 @@
 //! どこでも検索と最近のファイルを、画面に重ねて出す。
 
-use gpui_kit::{
-    Action, AppContext as _, Context, Entity, FocusHandle, Focusable as _, Subscription, Window,
-};
+use gpui_kit::{Action, AppContext as _, Context, Entity, FocusHandle, Subscription, Window};
 
 use super::{GitIntegration, Workbench};
 use crate::lsp;
@@ -28,9 +26,13 @@ impl Workbench {
             Some(open) => open.previous,
             None => window.focused(cx),
         };
+        let excluded = self
+            .exclusions
+            .update(cx, |exclusions, cx| exclusions.settled(cx));
         let tabs = self.editor.read(cx);
         let sources = Sources {
             root: self.root.clone(),
+            excluded,
             recent: tabs.recent_files(),
             repository: match &self.git {
                 GitIntegration::Repository { state, .. } => {
@@ -39,7 +41,7 @@ impl Workbench {
                 _ => None,
             },
             servers: self.servers(),
-            editor: tabs.active_editor().map(|editor| editor.focus_handle(cx)),
+            editor: tabs.active_focus(cx),
         };
         let view = cx.new(|cx| QuickSearch::new(scope, sources, window, cx));
         let events = cx.subscribe_in(&view, window, Self::search_event);
@@ -98,12 +100,13 @@ impl Workbench {
         }
     }
 
-    /// 前面のエディタ（なければこのウィンドウ）に、`action` を送る。
+    /// 前面のエディタかプレビュー（なければこのウィンドウ）に、`action` を送る。
     fn run_command(&mut self, action: &dyn Action, window: &mut Window, cx: &mut Context<Self>) {
-        let target = self.editor.read(cx).active_editor().map_or_else(
-            || self.focus_handle.clone(),
-            |editor| editor.focus_handle(cx),
-        );
+        let target = self
+            .editor
+            .read(cx)
+            .active_focus(cx)
+            .unwrap_or_else(|| self.focus_handle.clone());
         target.focus(window, cx);
         let action = action.boxed_clone();
         // アクションはこのビューにも届くので、更新が終わってから送る。

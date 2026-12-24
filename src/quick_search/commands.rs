@@ -1,16 +1,16 @@
 //! 名前で探して実行できる操作。
 
 use gpui_kit::Action;
-use gpui_kit::component::input::{GoToDefinition, ShowCompletions, ShowHover};
+use gpui_kit::component::input::{GoToDefinition, ShowCompletions, ShowHover, ToggleCodeActions};
 
 use crate::editor_tabs::{
-    CloseTab, CompleteStatement, DeleteLine, DuplicateLine, ExpandSelection, GoBack, GoForward,
-    GoToLine, JoinLines, MoveLineDown, MoveLineUp, ReformatCode, RenameSymbol, Save,
+    CloseTab, CompleteStatement, DeleteLine, DuplicateLine, ExpandSelection, FindUsages, GoBack,
+    GoForward, GoToLine, JoinLines, MoveLineDown, MoveLineUp, ReformatCode, RenameSymbol, Save,
     ShrinkSelection, StartNewLine, StartNewLineBefore, ToggleBlockComment, ToggleCase,
-    ToggleLineComment,
+    ToggleLineComment, TogglePreview,
 };
 use crate::windows::{
-    CloseProject, OpenProject, RecentFiles, SelectOpenFile, ToggleGit, ToggleProject,
+    CloseProject, FindInFiles, OpenProject, RecentFiles, SelectOpenFile, ToggleGit, ToggleProject,
     ToggleTerminal,
 };
 
@@ -23,8 +23,10 @@ pub fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
         ("ブロックコメントの切り替え", Box::new(ToggleBlockComment)),
         ("候補を表示", Box::new(ShowCompletions)),
         ("説明を表示", Box::new(ShowHover)),
+        ("修正や変換の候補を表示", Box::new(ToggleCodeActions)),
         ("名前を変更…", Box::new(RenameSymbol)),
         ("宣言へ移動", Box::new(GoToDefinition)),
+        ("使用箇所を検索", Box::new(FindUsages)),
         ("行へ移動…", Box::new(GoToLine)),
         ("戻る", Box::new(GoBack)),
         ("進む", Box::new(GoForward)),
@@ -41,7 +43,12 @@ pub fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
         ("選択範囲を縮小", Box::new(ShrinkSelection)),
         ("保存", Box::new(Save)),
         ("タブを閉じる", Box::new(CloseTab)),
+        (
+            "マークダウンのエディタとプレビューの切り替え",
+            Box::new(TogglePreview),
+        ),
         ("プロジェクトのツリー", Box::new(ToggleProject)),
+        ("ファイルの中身を検索", Box::new(FindInFiles)),
         ("Git", Box::new(ToggleGit)),
         ("ターミナル", Box::new(ToggleTerminal)),
         ("開いているファイルをツリーで表示", Box::new(SelectOpenFile)),

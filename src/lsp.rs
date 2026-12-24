@@ -4,6 +4,9 @@
 //! 初めて開いたときに起動し、プロジェクトのウィンドウを閉じると止める。
 
 mod client;
+mod code_actions;
+#[cfg(test)]
+mod code_actions_tests;
 mod combined;
 mod completion_items;
 mod definitions;
@@ -22,6 +25,9 @@ mod providers;
 mod refactoring;
 #[cfg(test)]
 mod refactoring_tests;
+mod references;
+#[cfg(test)]
+mod references_tests;
 mod rust_files;
 mod servers;
 mod snippet;
@@ -51,16 +57,16 @@ use lsp_types::{
     Diagnostic, DidChangeTextDocumentParams, DidChangeWatchedFilesClientCapabilities,
     DidChangeWatchedFilesParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
     DidSaveTextDocumentParams, DocumentDiagnosticParams, DocumentDiagnosticReport,
-    DocumentDiagnosticReportResult, FileChangeType, FileEvent, GeneralClientCapabilities,
-    GotoCapability, HoverClientCapabilities, InitializeParams, InitializeResult, MarkupKind,
-    MessageType, OneOf, PartialResultParams, Position, PositionEncodingKind, ProgressParams,
-    ProgressParamsValue, ProgressToken, PublishDiagnosticsClientCapabilities,
-    PublishDiagnosticsParams, ResourceOperationKind, ShowMessageParams,
-    TextDocumentClientCapabilities, TextDocumentContentChangeEvent, TextDocumentIdentifier,
-    TextDocumentItem, TextDocumentSyncCapability, TextDocumentSyncClientCapabilities,
-    TextDocumentSyncKind, Uri, VersionedTextDocumentIdentifier, WindowClientCapabilities,
-    WorkDoneProgress, WorkDoneProgressParams, WorkspaceEditClientCapabilities,
-    WorkspaceFileOperationsClientCapabilities, WorkspaceFolder,
+    DocumentDiagnosticReportResult, DynamicRegistrationClientCapabilities, FileChangeType,
+    FileEvent, GeneralClientCapabilities, GotoCapability, HoverClientCapabilities,
+    InitializeParams, InitializeResult, MarkupKind, MessageType, OneOf, PartialResultParams,
+    Position, PositionEncodingKind, ProgressParams, ProgressParamsValue, ProgressToken,
+    PublishDiagnosticsClientCapabilities, PublishDiagnosticsParams, ResourceOperationKind,
+    ShowMessageParams, TextDocumentClientCapabilities, TextDocumentContentChangeEvent,
+    TextDocumentIdentifier, TextDocumentItem, TextDocumentSyncCapability,
+    TextDocumentSyncClientCapabilities, TextDocumentSyncKind, Uri, VersionedTextDocumentIdentifier,
+    WindowClientCapabilities, WorkDoneProgress, WorkDoneProgressParams,
+    WorkspaceEditClientCapabilities, WorkspaceFileOperationsClientCapabilities, WorkspaceFolder,
 };
 
 use serde_json::{Value, json};
@@ -71,6 +77,8 @@ use crate::languages;
 use crate::notifications::Notice;
 use crate::shutdown;
 use client::{LanguageServer, ServerMessage, StopOnDrop};
+pub use code_actions::OfferedAction;
+use code_actions::{ActionSource, ActionSupport, Offers};
 use combined::CombinedProvider;
 use definitions::DefinitionSource;
 pub use download::{Package, Progress as DownloadProgress};
@@ -79,6 +87,7 @@ pub use problems::{DiagnosticsChanged, Problem};
 use problems::{EDITOR_ENCODING, Unopened};
 use providers::DocumentProvider;
 pub use refactoring::Symbol;
+pub use references::Reference;
 use rust_files::RustFiles;
 use servers::Located;
 pub use servers::ServerKind;
@@ -101,6 +110,8 @@ pub enum LanguageServersEvent {
     /// サーバーが見つからないので、ダウンロードしてよいかを利用者に尋ねる。
     /// よければ [`LanguageServers::download`] を呼ぶ。
     OfferDownload(DownloadOffer),
+    /// メニューで選ばれたコードアクションを適用する。
+    ApplyAction(Rc<OfferedAction>),
 }
 
 /// ダウンロードを尋ねるときに見せること。一緒に使うものは、1 度にまとめて尋ねる。
@@ -151,6 +162,7 @@ pub struct LanguageServers {
     pulls: HashMap<ServerKind, Task<()>>,
     /// 準備が進むのを待っている、定義の問い合わせ。捨てると知らせになる。
     waiting: Vec<oneshot::Sender<()>>,
+    offers: Offers,
 }
 
 /// 編集が止まってから、診断を問い合わせるまでの時間。
@@ -199,6 +211,9 @@ struct Running {
     formats: bool,
     /// シンボルを名前で探せる（`workspace/symbol`）。
     finds_symbols: bool,
+    /// 使用箇所を探せる（`textDocument/references`）。
+    finds_references: bool,
+    actions: ActionSupport,
     /// ファイルの変更の渡し先（`report_rust_files`）。rust-analyzer だけ。
     rust_changes: Option<async_mpsc::UnboundedSender<FileChanges>>,
     _messages: Task<()>,
@@ -243,6 +258,13 @@ impl Server {
             Self::Running(running) => running.loading || running.indexing.is_some(),
             Self::Offered(_) | Self::Unavailable => false,
         }
+    }
+}
+
+impl Running {
+    /// 揃った答えを返せる。
+    fn is_ready(&self) -> bool {
+        !self.loading && !self.unreported && self.indexing.is_none()
     }
 }
 
@@ -342,6 +364,7 @@ impl LanguageServers {
             unopened: Unopened::default(),
             pulls: HashMap::new(),
             waiting: Vec::new(),
+            offers: Offers::default(),
         }
     }
 
@@ -1037,6 +1060,9 @@ impl LanguageServers {
         }
         let answers = !providers.is_empty();
         let provider = Rc::new(CombinedProvider::new(providers));
+        let actions = ActionSource {
+            servers: cx.weak_entity(),
+        };
         let definitions = DefinitionSource {
             servers: cx.weak_entity(),
             editor: document.editor.downgrade(),
@@ -1094,10 +1120,12 @@ impl LanguageServers {
         document.editor.update(cx, |editor, cx| {
             let lsp = editor.lsp_mut();
             lsp.set_completion_highlighter(Rc::new(completion_items::highlight));
-            // 準備ができるまで待つのは定義だけなので、ほかの受け口は、答えるサーバーがあれば付ける。
+            // 補完とホバーの受け口は、答えるサーバーがあれば付ける。定義は準備ができるまで待ち、
+            // コードアクションは準備していることを知らせるので、先に付ける。
             lsp.completion_provider = answers.then(|| provider.clone() as _);
             lsp.hover_provider = answers.then_some(provider as _);
             lsp.definition_provider = Some(Rc::new(definitions));
+            lsp.code_action_providers = vec![Rc::new(actions)];
             lsp.show_document = Some(open_location);
             cx.notify();
         });
@@ -1483,6 +1511,11 @@ fn running(
             .workspace_symbol_provider
             .as_ref()
             .is_some_and(|provider| !matches!(provider, OneOf::Left(false))),
+        finds_references: capabilities
+            .references_provider
+            .as_ref()
+            .is_some_and(|provider| !matches!(provider, OneOf::Left(false))),
+        actions: ActionSupport::declared(capabilities),
         rust_changes: None,
         _messages: receive,
     }
@@ -1516,6 +1549,7 @@ fn clear_language_features(editor: &mut EditorState) {
     lsp.completion_provider = None;
     lsp.hover_provider = None;
     lsp.definition_provider = None;
+    lsp.code_action_providers.clear();
     lsp.show_document = None;
     if let Some(set) = editor.diagnostics_mut() {
         set.clear();
@@ -1572,6 +1606,8 @@ fn typed_initialize_params(
             // 設定を尋ねられたら答える（vtsls は、これがないと設定を尋ねない）。
             workspace: Some(lsp_types::WorkspaceClientCapabilities {
                 configuration: Some(true),
+                apply_edit: Some(true),
+                execute_command: Some(DynamicRegistrationClientCapabilities::default()),
                 workspace_edit: Some(WorkspaceEditClientCapabilities {
                     document_changes: Some(true),
                     resource_operations: Some(vec![ResourceOperationKind::Rename]),
@@ -1617,7 +1653,12 @@ fn typed_initialize_params(
                     link_support: Some(true),
                     ..Default::default()
                 }),
-                publish_diagnostics: Some(PublishDiagnosticsClientCapabilities::default()),
+                publish_diagnostics: Some(PublishDiagnosticsClientCapabilities {
+                    // コードアクションを尋ねるときに、そのまま返す。
+                    data_support: Some(true),
+                    ..Default::default()
+                }),
+                code_action: Some(code_actions::client_capabilities()),
                 ..Default::default()
             }),
             experimental: Some(json!({"serverStatusNotification": true})),
@@ -1650,7 +1691,7 @@ pub(crate) mod tests {
     const CONFIG_ENV: &str = "TASO_FAKE_LSP_CONFIG";
 
     /// 偽のサーバーがログに残すメソッド。
-    const RECORDED: [&str; 17] = [
+    const RECORDED: [&str; 20] = [
         "initialize",
         "textDocument/didOpen",
         "textDocument/didChange",
@@ -1660,8 +1701,11 @@ pub(crate) mod tests {
         "textDocument/hover",
         "textDocument/definition",
         "textDocument/diagnostic",
+        "textDocument/references",
         "textDocument/rename",
         "textDocument/formatting",
+        "textDocument/codeAction",
+        "codeAction/resolve",
         "workspace/willRenameFiles",
         "workspace/executeCommand",
         "workspace/didChangeWatchedFiles",

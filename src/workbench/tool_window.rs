@@ -11,16 +11,20 @@ pub enum ToolWindow {
     Git,
     Terminal,
     Problems,
+    Usages,
+    Search,
 }
 
 impl ToolWindow {
     /// 起動時のアイコンの並びと置き場所。
-    pub const DEFAULT_PLACEMENT: [(Self, DockSide); 5] = [
+    pub const DEFAULT_PLACEMENT: [(Self, DockSide); 7] = [
         (Self::Project, DockSide::Left),
         (Self::Notifications, DockSide::Right),
         (Self::Git, DockSide::Bottom),
         (Self::Terminal, DockSide::Bottom),
         (Self::Problems, DockSide::Bottom),
+        (Self::Usages, DockSide::Bottom),
+        (Self::Search, DockSide::Bottom),
     ];
 
     pub fn title(self) -> SharedString {
@@ -30,6 +34,8 @@ impl ToolWindow {
             Self::Git => "Git",
             Self::Terminal => "ターミナル",
             Self::Problems => "問題",
+            Self::Usages => "使用箇所",
+            Self::Search => "検索",
         }
         .into()
     }
@@ -41,6 +47,8 @@ impl ToolWindow {
             Self::Git => IconName::GitGraph,
             Self::Terminal => IconName::SquareTerminal,
             Self::Problems => IconName::CircleAlert,
+            Self::Usages => IconName::TextSearch,
+            Self::Search => IconName::Search,
         }
     }
 
@@ -52,6 +60,8 @@ impl ToolWindow {
             Self::Git => "git",
             Self::Terminal => "terminal",
             Self::Problems => "problems",
+            Self::Usages => "usages",
+            Self::Search => "search",
         }
     }
 

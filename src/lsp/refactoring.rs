@@ -20,7 +20,7 @@ use futures::FutureExt as _;
 use futures::channel::oneshot;
 use futures::future::{Either, select};
 use gpui_kit::component::input::{EditorState, Rope, RopeExt as _};
-use gpui_kit::{AppContext as _, AsyncApp, Context, Entity, Task, WeakEntity};
+use gpui_kit::{App, AppContext as _, AsyncApp, Context, Entity, Task, WeakEntity};
 use lsp_types::notification::{DidCloseTextDocument, DidOpenTextDocument};
 use lsp_types::request::{ExecuteCommand, Rename, Request, WillRenameFiles};
 use lsp_types::{
@@ -41,7 +41,7 @@ use crate::file_ops::display_name;
 use crate::languages;
 
 /// サーバーの準備や答えを待つ上限。
-const TIMEOUT: Duration = Duration::from_mins(1);
+pub(super) const TIMEOUT: Duration = Duration::from_mins(1);
 
 /// 内容が変わったと断られたときに、尋ね直す回数。
 const RETRIES: usize = 3;
@@ -52,14 +52,40 @@ const SURVEY_LIMIT: usize = 20_000;
 /// 移すディレクトリの中で、調べないディレクトリ。
 const SKIPPED: [&str; 4] = [".git", "node_modules", "target", "vendor"];
 
-/// エディタで名前を変えるもの。
+/// エディタで名前を変えるか、使用箇所を探すもの。
 #[derive(Clone)]
 pub struct Symbol {
     kind: ServerKind,
-    editor: Entity<EditorState>,
+    pub(super) editor: Entity<EditorState>,
     /// 名前の始まり（バイト）。
     start: usize,
     pub name: String,
+}
+
+impl Symbol {
+    /// `editor` のカーソルの位置の、`kind` の言語での名前。
+    pub(super) fn at_cursor(
+        kind: ServerKind,
+        editor: &Entity<EditorState>,
+        cx: &App,
+    ) -> Option<Self> {
+        let state = editor.read(cx);
+        let range = name_range(state.text(), state.cursor(), kind)?;
+        Some(Self {
+            kind,
+            editor: editor.clone(),
+            start: range.start,
+            name: state.text().slice(range).to_string(),
+        })
+    }
+
+    /// 名前の始まりの位置。編集されて、そこに名前がなくなっていれば `None`。
+    pub(super) fn position(&self, encoding: Encoding, cx: &App) -> Option<Position> {
+        let text = self.editor.read(cx).text();
+        let end = self.start + self.name.len();
+        let unchanged = text.to_string().get(self.start..end) == Some(self.name.as_str());
+        unchanged.then(|| position::to_lsp(text, self.start, encoding))
+    }
 }
 
 /// ファイルを移すときに行うこと。
@@ -71,10 +97,11 @@ pub struct MovePlan {
 }
 
 /// 使える状態のサーバー。
-struct Connection {
-    server: Rc<LanguageServer>,
-    encoding: Encoding,
+pub(super) struct Connection {
+    pub(super) server: Rc<LanguageServer>,
+    pub(super) encoding: Encoding,
     will_rename: bool,
+    pub(super) finds_references: bool,
 }
 
 enum Readiness {
@@ -94,11 +121,7 @@ struct Survey {
 
 impl LanguageServers {
     /// `editor` のカーソルの位置の名前。名前を変えられる言語でないか、名前がなければ `None`。
-    pub fn symbol_at_cursor(
-        &self,
-        editor: &Entity<EditorState>,
-        cx: &gpui_kit::App,
-    ) -> Option<Symbol> {
+    pub fn symbol_at_cursor(&self, editor: &Entity<EditorState>, cx: &App) -> Option<Symbol> {
         let document = self
             .documents
             .iter()
@@ -108,14 +131,7 @@ impl LanguageServers {
             .iter()
             .map(|view| view.kind)
             .find(|kind| renames_symbols(*kind))?;
-        let state = editor.read(cx);
-        let range = name_range(state.text(), state.cursor(), kind)?;
-        Some(Symbol {
-            kind,
-            editor: editor.clone(),
-            start: range.start,
-            name: state.text().slice(range).to_string(),
-        })
+        Symbol::at_cursor(kind, editor, cx)
     }
 
     /// `symbol` の名前を `new_name` に変える編集を尋ねる。
@@ -137,17 +153,8 @@ impl LanguageServers {
             let connection = Self::connect(&this, kind, &path, cx).await?;
             let (versions, position, root) = this
                 .update(cx, |this, cx| {
-                    let text = symbol.editor.read(cx).text();
-                    let end = symbol.start + symbol.name.len();
-                    let unchanged =
-                        text.to_string().get(symbol.start..end) == Some(symbol.name.as_str());
-                    unchanged.then(|| {
-                        (
-                            this.versions(kind),
-                            position::to_lsp(text, symbol.start, connection.encoding),
-                            this.root.clone(),
-                        )
-                    })
+                    let position = symbol.position(connection.encoding, cx)?;
+                    Some((this.versions(kind), position, this.root.clone()))
                 })?
                 .context("待っている間にファイルが編集されました。もう一度行ってください")?;
             let uri = uri::from_path(&path).context("パスを URI にできません")?;
@@ -370,7 +377,7 @@ impl LanguageServers {
 
     /// `kind` のサーバーを使えるようになるまで待つ。起動していなければ、`file` を見せるときと
     /// 同じように起動する。
-    async fn connect(
+    pub(super) async fn connect(
         this: &WeakEntity<Self>,
         kind: ServerKind,
         file: &Path,
@@ -401,13 +408,12 @@ impl LanguageServers {
                 }
                 self.start(kinds, file.to_path_buf(), cx);
             }
-            Some(Server::Running(running))
-                if !running.loading && !running.unreported && running.indexing.is_none() =>
-            {
+            Some(Server::Running(running)) if running.is_ready() => {
                 return Readiness::Ready(Connection {
                     server: running.server.clone(),
                     encoding: running.encoding,
                     will_rename: running.will_rename,
+                    finds_references: running.finds_references,
                 });
             }
             Some(Server::Running(_) | Server::Starting | Server::Downloading) => {}
@@ -417,7 +423,7 @@ impl LanguageServers {
     }
 
     /// `kind` のサーバーに見せているファイルの、送った内容の版。
-    fn versions(&self, kind: ServerKind) -> HashMap<PathBuf, i32> {
+    pub(super) fn versions(&self, kind: ServerKind) -> HashMap<PathBuf, i32> {
         self.documents
             .iter()
             .filter_map(|document| {
@@ -428,7 +434,7 @@ impl LanguageServers {
     }
 
     /// 尋ねたとき（`before`）から、`edit` の変えるファイルが編集されていないことを確かめる。
-    fn check_unedited(
+    pub(super) fn check_unedited(
         &self,
         kind: ServerKind,
         before: &HashMap<PathBuf, i32>,

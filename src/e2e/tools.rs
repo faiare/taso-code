@@ -187,6 +187,85 @@ fn the_problems_panel_tells_that_restricted_mode_has_no_language_servers(cx: &mu
 }
 
 #[gpui_kit::test]
+fn usages_are_listed_by_key_and_clicking_one_can_be_undone_by_going_back(cx: &mut TestAppContext) {
+    let project = typescript_project("7.1.2");
+    let other = project.root.join("src/other.ts");
+    let other_text = "// other\n  a();\n";
+    fs::write(&other, other_text).unwrap();
+    let place = |path: &std::path::Path, line: u32, column: u32| {
+        json!({
+            "uri": format!("file://{}", path.display()),
+            "range": {
+                "start": {"line": line, "character": column},
+                "end": {"line": line, "character": column + 1}
+            }
+        })
+    };
+    project.configure(&json!({
+        "capabilities": {
+            "positionEncoding": "utf-16",
+            "textDocumentSync": 2,
+            "referencesProvider": true
+        },
+        "results": {
+            "textDocument/references": [place(&other, 1, 2), place(&project.file, 0, 4)],
+            "textDocument/definition": place(&project.file, 0, 4)
+        }
+    }));
+    let data = Dir::empty();
+    start(cx, &data.path);
+    let window = open_trusted(cx, &project.root);
+    window.click(cx, &project.root.join("src").display().to_string());
+    window.click(cx, &project.file.display().to_string());
+    window.wait_editor(cx, "let a = 1;\n");
+    for _ in 0..4 {
+        window.press(cx, "right");
+    }
+    window.wait_label(cx, "cursor-position", "1 行、5 列");
+
+    window.press(cx, "alt-f7");
+    assert!(window.tool_open(cx, "usages"));
+    window.wait_label(cx, "usages-summary", "「a」の使用箇所 1 件、宣言 1 件");
+    window.wait_label(cx, "usage:0", "src/main.ts、1 件");
+    window.wait_label(cx, "usage:1", "宣言、1 行、let a = 1;");
+    window.wait_label(cx, "usage:3", "2 行、a();");
+    // 続けて書けるよう、フォーカスはエディタに残す。
+    window.wait_editor(cx, "let a = 1;\n");
+
+    window.click(cx, "usage:3");
+    window.wait_editor(cx, other_text);
+    window.wait_label(cx, "cursor-position", "2 行、3 列");
+
+    window.click(cx, "go-back");
+    window.wait_editor(cx, "let a = 1;\n");
+    window.wait_label(cx, "cursor-position", "1 行、5 列");
+    // もう一度押しても、閉じずに調べ直す。
+    window.press(cx, "alt-f7");
+    assert!(window.tool_open(cx, "usages"));
+}
+
+#[gpui_kit::test]
+fn finding_usages_in_restricted_mode_tells_why_it_is_not_possible(cx: &mut TestAppContext) {
+    let project = Dir::with_files(&[("a.ts", "let a = 1;\n")]);
+    let data = Dir::empty();
+    start(cx, &data.path);
+    cx.update(|cx| crate::windows::open_project(&project.path, cx))
+        .unwrap();
+    let window = wait_for_project_window(cx, &[]);
+    keep_restricted(cx, window);
+    window.click(cx, &project.row("a.ts"));
+    window.wait_editor(cx, "let a = 1;\n");
+
+    window.press(cx, "alt-f7");
+
+    window.wait_label(
+        cx,
+        "usages-message",
+        "制限モードでは言語サーバーが動かないので、使用箇所を調べられません",
+    );
+}
+
+#[gpui_kit::test]
 fn going_to_a_definition_while_the_server_starts_jumps_when_it_is_ready(cx: &mut TestAppContext) {
     let project = typescript_project("7.1.2");
     std::fs::write(hold(&project.log), "").unwrap();
@@ -460,7 +539,7 @@ fn a_restricted_project_also_opens_a_program_with_the_default_app(cx: &mut TestA
 
 /// ラベルが `label` の要素が出るのを待って、`button` で押す。
 #[track_caller]
-fn press_label(cx: &mut TestAppContext, window: Win, label: &str, button: MouseButton) {
+pub(super) fn press_label(cx: &mut TestAppContext, window: Win, label: &str, button: MouseButton) {
     window.wait_for_label(cx, label);
     window.frame(cx, |window, cx| {
         let position = window.find_by_label(label).bounds().center();
