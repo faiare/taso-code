@@ -1,4 +1,4 @@
-//! ファイルごとにまとめた一覧（問題・使用箇所）の、共通の見た目。
+//! ファイルごとにまとめた一覧（問題・使用箇所・検索）の、共通の見た目。
 
 use std::path::Path;
 
@@ -16,10 +16,10 @@ pub fn file_row(id: ElementId, root: &Path, path: &Path, count: usize, cx: &App)
     let shown = path.strip_prefix(root).unwrap_or(path);
     let name = shown
         .file_name()
-        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+        .map_or_else(String::new, |name| one_line(&name.to_string_lossy()));
     let dir = shown
         .parent()
-        .map_or_else(String::new, |dir| dir.display().to_string());
+        .map_or_else(String::new, |dir| one_line(&dir.display().to_string()));
     let muted = cx.theme().muted_foreground;
     h_flex()
         .id(id)
@@ -48,6 +48,11 @@ pub fn file_row(id: ElementId, root: &Path, path: &Path, count: usize, cx: &App)
                 .child(format!("{count} 件")),
         )
         .into_any_element()
+}
+
+/// 改行などを含む名前も、1 行に出す。
+fn one_line(name: &str) -> String {
+    name.replace(char::is_control, " ")
 }
 
 /// 一覧の代わりに出す文。

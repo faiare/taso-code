@@ -4,9 +4,9 @@ use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::{Action, App, Context, Entity, Window};
 
 use super::actions::{
-    CollapseAll, Copy, CopyPath, CopyRelativePath, Cut, Duplicate, MoveToTrash, NewDirectory,
-    NewFile, OpenInTerminal, OpenWithSystem, Paste, Reload, Rename, RevealInFileManager, Undo,
-    can_paste,
+    CollapseAll, Copy, CopyPath, CopyRelativePath, Cut, Duplicate, Exclude, Include, MoveToTrash,
+    NewDirectory, NewFile, OpenInTerminal, OpenWithSystem, Paste, Reload, Rename,
+    RevealInFileManager, Undo, can_paste,
 };
 use super::{FileTree, FileTreeEvent, ToggleSelected};
 use crate::git::{ChangedFile, HistoryTarget, PathStatus, Stage};
@@ -72,10 +72,23 @@ pub fn build(
     }
     menu = menu.item(item("ターミナルで開く", OpenInTerminal));
     if is_dir {
-        menu = menu
-            .separator()
-            .item(item("すべて折りたたむ", CollapseAll))
-            .item(item("ディスクから読み直す", Reload));
+        menu = exclusion_items(menu, tree, cx).submenu("ツリー", window, cx, |menu, _, _| {
+            menu.item(item("すべて折りたたむ", CollapseAll))
+                .item(item("ディスクから読み直す", Reload))
+        });
+    }
+    menu
+}
+
+/// 選んでいるディレクトリを、検索などの対象から外すか、戻す項目。
+fn exclusion_items(menu: PopupMenu, tree: &Entity<FileTree>, cx: &App) -> PopupMenu {
+    let (exclude, include) = tree.read(cx).exclusion_targets(cx);
+    let mut menu = menu;
+    if !exclude.is_empty() {
+        menu = menu.item(item("除外する", Exclude));
+    }
+    if !include.is_empty() {
+        menu = menu.item(item("除外を解除", Include));
     }
     menu
 }
@@ -106,6 +119,7 @@ fn many_menu(
         .separator()
         .item(item("パスをコピー", CopyPath))
         .item(item("相対パスをコピー", CopyRelativePath));
+    menu = exclusion_items(menu, tree, cx);
     git_submenu(menu, tree, window, cx)
 }
 

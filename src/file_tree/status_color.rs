@@ -26,12 +26,17 @@ pub fn status_color(stage: Stage, dark: bool) -> Hsla {
     rgb(if dark { on_dark } else { on_light }).into()
 }
 
+/// 検索などの対象から外したディレクトリと、その中身の色（茶）。
+pub fn excluded_color(dark: bool) -> Hsla {
+    rgb(if dark { 0x00c8_b88a } else { 0x006b_5520 }).into()
+}
+
 #[cfg(test)]
 mod tests {
     use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode};
     use gpui_kit::{Hsla, Rgba, TestAppContext};
 
-    use super::status_color;
+    use super::{excluded_color, status_color};
     use crate::git::Stage;
 
     const STAGES: [Stage; 6] = [
@@ -88,11 +93,14 @@ mod tests {
                     ("hover", blend(base, theme.list_hover)),
                     ("selected", blend(base, theme.list_active)),
                 ] {
-                    for stage in STAGES {
-                        let ratio =
-                            contrast(blend(background, status_color(stage, dark)), background);
+                    let colors = STAGES
+                        .map(|stage| (format!("{stage:?}"), status_color(stage, dark)))
+                        .into_iter()
+                        .chain([("Excluded".to_owned(), excluded_color(dark))]);
+                    for (name, color) in colors {
+                        let ratio = contrast(blend(background, color), background);
                         if ratio < 4.5 {
-                            failures.push(format!("{mode:?} {row} {stage:?}: {ratio:.2}"));
+                            failures.push(format!("{mode:?} {row} {name}: {ratio:.2}"));
                         }
                     }
                 }
@@ -105,6 +113,11 @@ mod tests {
     fn statuses_are_told_apart_by_color_and_by_mark() {
         for dark in [false, true] {
             for (ix, a) in STAGES.iter().enumerate() {
+                assert_ne!(
+                    status_color(*a, dark),
+                    excluded_color(dark),
+                    "{a:?} dark={dark}"
+                );
                 for b in &STAGES[ix + 1..] {
                     assert_ne!(
                         status_color(*a, dark),

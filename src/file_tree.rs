@@ -31,6 +31,7 @@ use gpui_kit::{
     Window, actions, div, prelude::FluentBuilder as _, px, uniform_list,
 };
 
+use crate::exclusions::Exclusions;
 use crate::file_ops::{FileOperation, describe_paths};
 use crate::file_watcher::FileChanges;
 use crate::git::{Comparison, HistoryTarget, PathStatus};
@@ -44,7 +45,7 @@ use file_icon::{directory_icon, file_icon};
 use listing::read_listing;
 pub use menu::REVEAL_LABEL;
 use rows::{DirState, Row, RowKind, VisibleRows};
-use status_color::status_color;
+use status_color::{excluded_color, status_color};
 use undo::UndoHistory;
 
 actions!(
@@ -157,6 +158,8 @@ pub struct FileTree {
     typed: (String, Instant),
     /// 信頼した Git のリポジトリでだけ持つ。行に状態を出す。
     git: Option<GitLink>,
+    /// 検索などの対象から外したディレクトリ。色を変える。
+    exclusions: Option<ExclusionLink>,
     undo: UndoHistory,
     /// 名前の変更と移動を、自分で行わずに `FileTreeEvent::Move` で頼む。
     updates_references: bool,
@@ -166,6 +169,11 @@ pub struct FileTree {
     right_clicked_row: bool,
     focus_handle: FocusHandle,
     scroll_handle: UniformListScrollHandle,
+}
+
+struct ExclusionLink {
+    exclusions: Entity<Exclusions>,
+    _redraw: Subscription,
 }
 
 struct GitLink {
@@ -226,6 +234,7 @@ impl FileTree {
             revealing: None,
             typed: (String::new(), Instant::now()),
             git: None,
+            exclusions: None,
             undo: UndoHistory::default(),
             updates_references: false,
             operating: 0,
@@ -244,6 +253,24 @@ impl FileTree {
             state,
         });
         cx.notify();
+    }
+
+    /// 除外するディレクトリを、`exclusions` に合わせて出し、`exclusions` に決める。
+    pub fn set_exclusions(&mut self, exclusions: Entity<Exclusions>, cx: &mut Context<Self>) {
+        self.exclusions = Some(ExclusionLink {
+            _redraw: cx.observe(&exclusions, |_, _, cx| cx.notify()),
+            exclusions,
+        });
+        cx.notify();
+    }
+
+    fn exclusion(&self, path: &Path, cx: &App) -> Option<Exclusion> {
+        let excluded = self.exclusions.as_ref()?.exclusions.read(cx).excluded();
+        if excluded.is_excluded_dir(path) {
+            Some(Exclusion::Directory)
+        } else {
+            excluded.contains(path).then_some(Exclusion::Inside)
+        }
     }
 
     /// 移したファイルへの参照を書き換えられるか。言語サーバーを使える間だけ立てる。
@@ -555,11 +582,15 @@ impl FileTree {
             .path()
             .filter(|_| row.depth() > 0)
             .and_then(|path| self.git_status(path, cx));
-        let color = status.map(|status| status_color(status.stage(), cx.theme().is_dark()));
-        let accessible_label = status.map_or_else(
-            || label.clone(),
-            |status| format!("{label}、{}", status.description()).into(),
-        );
+        let exclusion = row.path().and_then(|path| self.exclusion(path, cx));
+        let dark = cx.theme().is_dark();
+        // 除外は中身も含めて見分けられるよう、Git の状態の色より優先する（状態は記号でも出る）。
+        let color = if exclusion.is_some() {
+            Some(excluded_color(dark))
+        } else {
+            status.map(|status| status_color(status.stage(), dark))
+        };
+        let accessible_label = accessible_label(&label, exclusion, status);
         let badge = status
             .filter(|status| !status.badge().is_empty())
             .map(|status| {
@@ -622,6 +653,9 @@ impl FileTree {
                             .truncate()
                             .child(label.clone()),
                     )
+                    .children((exclusion == Some(Exclusion::Directory)).then(|| {
+                        div().flex_none().text_xs().child("除外")
+                    }))
                     .children(badge),
             )
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
@@ -640,6 +674,32 @@ impl FileTree {
             None => item,
         }
     }
+}
+
+/// 行が、検索などの対象から外れている理由。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Exclusion {
+    /// 除外しているディレクトリそのもの。
+    Directory,
+    /// 除外しているディレクトリの中にある。
+    Inside,
+}
+
+/// 読み上げる行の名前と、除外・Git の状態。
+fn accessible_label(
+    label: &SharedString,
+    exclusion: Option<Exclusion>,
+    status: Option<PathStatus>,
+) -> SharedString {
+    let mut text = label.to_string();
+    if exclusion.is_some() {
+        text.push_str("、除外");
+    }
+    if let Some(status) = status {
+        text.push('、');
+        text.push_str(&status.description());
+    }
+    text.into()
 }
 
 /// 行の ID・開閉の状態（ディレクトリだけが持つ）・アイコン・表示する文。
@@ -739,6 +799,8 @@ impl Render for FileTree {
             .on_action(cx.listener(Self::open_in_terminal))
             .on_action(cx.listener(Self::reload_action))
             .on_action(cx.listener(Self::collapse_all_action))
+            .on_action(cx.listener(Self::exclude))
+            .on_action(cx.listener(Self::include))
             .on_key_down(cx.listener(Self::key_down))
             // 行のない所を右クリックしたら、ルートのメニューを出す。
             .on_mouse_down(
@@ -1894,5 +1956,57 @@ mod tests {
         press(cx, handle, "f2");
 
         assert!(!has_dialog(cx, handle));
+    }
+
+    #[gpui_kit::test]
+    async fn the_menu_excludes_what_is_not_excluded_yet_and_never_the_root(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::exclusions::{ExclusionStore, Exclusions};
+        cx.update(|cx| ExclusionStore::init_with_file(None, cx));
+        let dir = tempfile::tempdir().unwrap();
+        for path in ["__pycache__/inner", "alpha", "beta"] {
+            fs::create_dir_all(dir.path().join(path)).unwrap();
+        }
+        fs::write(dir.path().join("file.txt"), "").unwrap();
+        let (handle, tree) = open_loaded(cx, dir.path()).await;
+        let exclusions = cx.new(|cx| Exclusions::new(dir.path().to_path_buf(), cx));
+        cx.update(|cx| {
+            tree.update(cx, |tree, cx| tree.set_exclusions(exclusions.clone(), cx));
+        });
+        cx.run_until_parked();
+        let cache = dir.path().join("__pycache__");
+        click(cx, handle, row_id(&cache));
+
+        let offered = |cx: &mut TestAppContext, path: &Path| {
+            right_click(cx, handle, path);
+            let offered =
+                ["除外する", "除外を解除"].map(|label| menu_item(cx, handle, label).is_some());
+            press(cx, handle, "escape");
+            offered
+        };
+        assert_eq!(offered(cx, &cache), [false, true]);
+        assert_eq!(offered(cx, &cache.join("inner")), [false, false]);
+        assert_eq!(offered(cx, &dir.path().join("alpha")), [true, false]);
+        assert_eq!(offered(cx, &dir.path().join("file.txt")), [false, false]);
+        assert_eq!(offered(cx, dir.path()), [false, false]);
+
+        // 複数を選んでいれば、まとめて効く。
+        click(cx, handle, row_id(&dir.path().join("alpha")));
+        toggle_click(cx, handle, &dir.path().join("beta"));
+        cx.update_window(handle, |_, window, cx| {
+            window.dispatch_action(Box::new(super::actions::Exclude), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let excluded = |name: &str| {
+            cx.read(|cx| {
+                exclusions
+                    .read(cx)
+                    .excluded()
+                    .is_excluded_dir(&dir.path().join(name))
+            })
+        };
+        assert!(excluded("alpha") && excluded("beta"));
     }
 }

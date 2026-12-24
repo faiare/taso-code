@@ -10,6 +10,7 @@
 mod code_actions;
 mod dock_sizes;
 mod double_shift;
+mod find_in_files;
 mod formatting;
 mod layout;
 mod navigation;
@@ -40,6 +41,7 @@ use std::path::{Path, PathBuf};
 
 use crate::download_dialog;
 use crate::editor_tabs::{CloseTab, EditorTabs, EditorTabsEvent, FindUsages, GoBack, GoForward};
+use crate::exclusions::Exclusions;
 use crate::file_tree::{FileTree, FileTreeEvent};
 use crate::file_watcher::{FileChanges, FileWatcher};
 use crate::git::{Head, Repository, UnmergedBranch};
@@ -54,6 +56,7 @@ use crate::quick_search::Scope;
 use crate::status_bar::StatusBar;
 use crate::terminal::Program;
 use crate::terminal_tabs::{TerminalTabs, TerminalTabsEvent};
+use crate::text_search::{self, TextSearch};
 use crate::trust::TrustStore;
 use crate::unsaved_dialog;
 use crate::usages::{self, OpenUsage, Usages};
@@ -89,11 +92,13 @@ pub struct Workbench {
     session: CurrentSession,
     file_tree: Entity<FileTree>,
     editor: Entity<EditorTabs>,
+    exclusions: Entity<Exclusions>,
     terminal: Entity<TerminalTabs>,
     status_bar: Entity<StatusBar>,
     notifications: Entity<Notifications>,
     problems: Entity<Problems>,
     usages: Entity<Usages>,
+    text_search: Entity<TextSearch>,
     git: GitIntegration,
     /// 信頼したプロジェクトでだけ持つ。
     language_servers: Option<LanguageIntegration>,
@@ -102,7 +107,7 @@ pub struct Workbench {
     double_shift: DoubleShift,
     /// プロジェクトのディレクトリの見張り。
     _watcher: Entity<FileWatcher>,
-    _subscriptions: [Subscription; 13],
+    _subscriptions: [Subscription; 14],
 }
 
 struct LanguageIntegration {
@@ -150,25 +155,15 @@ impl Workbench {
         }
         // 開閉・移動・リサイズはどれも描き直しを頼むので、ここでまとめて覚える。
         let remember_panes = cx.observe_self(Self::remember_panes);
-        if trusted {
-            Self::discover_git(root.clone(), window, cx);
-            cx.defer_in(window, Self::start_language_servers);
-        } else {
-            // ダイアログは、ウィンドウのルート（gpui-component）ができてから開く。
-            cx.defer_in(window, |this, window, cx| {
-                this.switch_session(None, window, cx);
-                Self::ask_trust(window, cx);
-            });
-        }
-        // ほかのアプリ（ターミナルなど）で Git を操作して戻ってきたら、読み直す。
-        let activation = cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active()
-                && let GitIntegration::Repository { state, .. } = &this.git
-            {
-                state.update(cx, GitState::refresh);
-            }
+        Self::start_by_trust(&root, trusted, window, cx);
+        let activation = Self::refresh_git_on_activation(window, cx);
+        // ファイルの名前を見るだけなので、制限モードでも使う。
+        let exclusions = cx.new(|cx| Exclusions::new(root.clone(), cx));
+        let file_tree = cx.new(|cx| {
+            let mut tree = FileTree::new(root.clone(), cx);
+            tree.set_exclusions(exclusions.clone(), cx);
+            tree
         });
-        let file_tree = cx.new(|cx| FileTree::new(root.clone(), cx));
         let editor = cx.new(|cx| EditorTabs::new(cx).with_root(root.clone()));
         let open_file = cx.subscribe_in(&file_tree, window, Self::file_tree_event);
         let editor_events = cx.subscribe(&editor, Self::editor_event);
@@ -186,6 +181,11 @@ impl Workbench {
         let open_problem = cx.subscribe_in(&problems, window, Self::open_problem);
         let usages = cx.new(|_| Usages::new(root.clone(), editor.clone()));
         let open_usage = cx.subscribe_in(&usages, window, Self::open_usage);
+        let text_search = cx.new(|cx| {
+            let (editor, exclusions) = (editor.clone(), exclusions.clone());
+            TextSearch::new(root.clone(), trusted, editor, exclusions, window, cx)
+        });
+        let open_match = cx.subscribe_in(&text_search, window, Self::open_match);
         let notices = (
             Self::show_notices(&file_tree, window, cx),
             Self::show_notices(&editor, window, cx),
@@ -206,11 +206,13 @@ impl Workbench {
             session,
             file_tree,
             editor,
+            exclusions,
             terminal,
             status_bar,
             notifications,
             problems,
             usages,
+            text_search,
             git: if trusted {
                 GitIntegration::Discovering
             } else {
@@ -234,8 +236,34 @@ impl Workbench {
                 keystrokes,
                 open_problem,
                 open_usage,
+                open_match,
             ],
         }
+    }
+
+    /// 信頼したプロジェクトなら Git と言語サーバーを使い始め、そうでなければ信頼するかを確かめる。
+    fn start_by_trust(root: &Path, trusted: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if trusted {
+            Self::discover_git(root.to_path_buf(), window, cx);
+            cx.defer_in(window, Self::start_language_servers);
+        } else {
+            // ダイアログは、ウィンドウのルート（gpui-component）ができてから開く。
+            cx.defer_in(window, |this, window, cx| {
+                this.switch_session(None, window, cx);
+                Self::ask_trust(window, cx);
+            });
+        }
+    }
+
+    /// ほかのアプリ（ターミナルなど）で Git を操作して戻ってきたら、読み直す。
+    fn refresh_git_on_activation(window: &mut Window, cx: &mut Context<Self>) -> Subscription {
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active()
+                && let GitIntegration::Repository { state, .. } = &this.git
+            {
+                state.update(cx, GitState::refresh);
+            }
+        })
     }
 
     /// 割り当てのあるキーも含めて、Shift の間に押したキーを知る。GPUI は、Shift だけを押して
@@ -358,9 +386,12 @@ impl Workbench {
             FileTreeEvent::Open(path) => self
                 .editor
                 .update(cx, |editor, cx| editor.open(path.clone(), window, cx)),
-            FileTreeEvent::Renamed { from, to } => self
-                .editor
-                .update(cx, |editor, cx| editor.path_renamed(from, to, cx)),
+            FileTreeEvent::Renamed { from, to } => {
+                self.editor
+                    .update(cx, |editor, cx| editor.path_renamed(from, to, cx));
+                self.exclusions
+                    .update(cx, |exclusions, cx| exclusions.renamed(from, to, cx));
+            }
             FileTreeEvent::Removed(path) => self
                 .editor
                 .update(cx, |editor, cx| editor.path_removed(path, window, cx)),
@@ -486,6 +517,8 @@ impl Workbench {
     ) {
         self.file_tree
             .update(cx, |tree, cx| tree.files_changed(changes, cx));
+        self.exclusions
+            .update(cx, |exclusions, cx| exclusions.files_changed(changes, cx));
         self.editor
             .update(cx, |editor, cx| editor.files_changed(changes, window, cx));
         if let GitIntegration::Repository { state, .. } = &self.git {
@@ -530,6 +563,8 @@ impl Workbench {
         self.git = GitIntegration::Discovering;
         Self::discover_git(self.root.clone(), window, cx);
         self.start_language_servers(window, cx);
+        self.text_search
+            .update(cx, |search, cx| search.set_trusted(true, cx));
         cx.notify();
     }
 
@@ -672,6 +707,12 @@ impl Workbench {
             .update(cx, |editor, cx| editor.close_diffs(window, cx));
         self.file_tree
             .update(cx, |tree, _| tree.set_updates_references(false));
+        // 検索欄は画面から消えるので、フォーカスを残さない。
+        if self.text_search_contains_focus(window, cx) {
+            self.focus_handle.focus(window, cx);
+        }
+        self.text_search
+            .update(cx, |search, cx| search.set_trusted(false, cx));
         // 落とすと、言語サーバーのプロセスを止める。
         if let Some(language) = self.language_servers.take() {
             language.servers.update(cx, LanguageServers::detach_editors);
@@ -1133,21 +1174,31 @@ impl Workbench {
                 cx,
             ),
             ToolWindow::Usages => unless_changed(&self.usages),
+            ToolWindow::Search if !self.trusted => text_search::message(
+                "制限モードでは Git を使えないので、ファイルの中身を検索できません",
+                cx,
+            ),
+            ToolWindow::Search => unless_changed(&self.text_search),
         }
     }
 
-    /// ツールウィンドウを開閉する。ターミナルを開いたらフォーカスを移し、フォーカスのあった
-    /// ターミナルや Git が閉じたらフォーカスをウィンドウに戻す（戻さないと、ウィンドウのキーが
+    /// ツールウィンドウを開閉する。ターミナルか検索を開いたらフォーカスを移し、フォーカスのあった
+    /// ターミナル・Git・検索が閉じたらフォーカスをウィンドウに戻す（戻さないと、ウィンドウのキーが
     /// 届かない）。
     fn toggle_tool(&mut self, tool: ToolWindow, window: &mut Window, cx: &mut Context<Self>) {
         let terminal_had_focus = self.terminal.read(cx).contains_focus(window, cx);
         let git_had_focus = self.git_contains_focus(window, cx);
+        let search_had_focus = self.text_search_contains_focus(window, cx);
         self.layout.toggle(tool);
         if tool == ToolWindow::Terminal && self.layout.is_open(tool) {
             self.terminal
                 .update(cx, |terminal, cx| terminal.focus_terminal(window, cx));
+        } else if tool == ToolWindow::Search && self.layout.is_open(tool) && self.trusted {
+            self.text_search
+                .update(cx, |search, cx| search.open(None, window, cx));
         } else if (terminal_had_focus && !self.layout.is_open(ToolWindow::Terminal))
             || (git_had_focus && !self.layout.is_open(ToolWindow::Git))
+            || (search_had_focus && !self.layout.is_open(ToolWindow::Search))
         {
             self.focus_handle.focus(window, cx);
         }
@@ -1164,7 +1215,7 @@ impl Workbench {
         }
     }
 
-    /// ⌘W。Git のツールウィンドウにフォーカスがあれば、それを閉じる。ほかでは前面のタブを閉じ、
+    /// ⌘W。Git か検索のツールウィンドウにフォーカスがあれば、それを閉じる。ほかでは前面のタブを閉じ、
     /// タブがなければウィンドウを閉じる（ターミナルは、自分のタブを閉じるので届かない）。
     fn close_focused(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
         if self.close_search(window, cx) {
@@ -1172,6 +1223,10 @@ impl Workbench {
         }
         if self.layout.is_open(ToolWindow::Git) && self.git_contains_focus(window, cx) {
             self.toggle_tool(ToolWindow::Git, window, cx);
+            return;
+        }
+        if self.layout.is_open(ToolWindow::Search) && self.text_search_contains_focus(window, cx) {
+            self.toggle_tool(ToolWindow::Search, window, cx);
             return;
         }
         let closed = self
@@ -1374,6 +1429,7 @@ impl Render for Workbench {
             .on_action(cx.listener(Self::select_open_file))
             .on_action(cx.listener(Self::toggle_project))
             .on_action(cx.listener(Self::toggle_git))
+            .on_action(cx.listener(Self::find_in_files))
             .on_action(cx.listener(|this, _: &SearchEverywhere, window, cx| {
                 this.open_search(Scope::Everywhere, window, cx);
             }))
@@ -1446,6 +1502,7 @@ pub(crate) mod tests {
     use super::{
         DockSide, PaneStateStore, Program, SessionStore, ToolWindow, TrustStore, Workbench,
     };
+    use crate::exclusions::ExclusionStore;
 
     async fn open(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<Workbench>) {
         open_at(cx, PathBuf::from(env!("CARGO_MANIFEST_DIR"))).await
@@ -1469,6 +1526,7 @@ pub(crate) mod tests {
         cx.update(|cx| TrustStore::init_with_file(None, cx));
         cx.update(|cx| PaneStateStore::init_with_file(None, cx));
         cx.update(|cx| SessionStore::init_with_file(None, cx));
+        cx.update(|cx| ExclusionStore::init_with_file(None, cx));
         if trusted {
             cx.update(|cx| TrustStore::trust(root.clone(), cx));
         }
@@ -1569,7 +1627,12 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 layout.tools(DockSide::Bottom).collect::<Vec<_>>(),
-                [ToolWindow::Git, ToolWindow::Terminal, ToolWindow::Usages]
+                [
+                    ToolWindow::Git,
+                    ToolWindow::Terminal,
+                    ToolWindow::Usages,
+                    ToolWindow::Search
+                ]
             );
         });
     }
@@ -2170,6 +2233,7 @@ pub(crate) mod tests {
         cx.update(|cx| crate::window_state::WindowStateStore::init_with_file(None, cx));
         cx.update(|cx| PaneStateStore::init_with_file(None, cx));
         cx.update(|cx| SessionStore::init_with_file(None, cx));
+        cx.update(|cx| ExclusionStore::init_with_file(None, cx));
         cx.update(|cx| crate::windows::init(Program::login_shell(), cx));
         // 信頼の確認ダイアログが開いていると、キーはダイアログが受ける。
         cx.update(|cx| TrustStore::trust(root.clone(), cx));

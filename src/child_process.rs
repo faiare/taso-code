@@ -1,7 +1,7 @@
 //! アプリがどう終わっても残さない子プロセス。
 //!
-//! 言語サーバー・フォーマッタ・ダウンロードのコマンドを起動する。シェルは `terminal::pty`、
-//! `git` は `git` モジュールが起動する。
+//! 言語サーバー・フォーマッタ・ダウンロードのコマンドと、`git grep` を起動する。シェルは
+//! `terminal::pty`、ほかの `git` は `git` モジュールが起動する。
 
 use std::os::unix::process::CommandExt as _;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
@@ -66,6 +66,15 @@ impl ProcessGroup {
             .as_mut()
             .ok_or_else(|| anyhow!("プログラムを起動していません"))?;
         Ok(program.try_wait()?)
+    }
+
+    /// 起動したプログラムが終わるのを待つ。
+    pub fn wait(&mut self) -> Result<ExitStatus> {
+        let program = self
+            .program
+            .as_mut()
+            .ok_or_else(|| anyhow!("プログラムを起動していません"))?;
+        Ok(program.wait()?)
     }
 
     /// グループごと、すぐに止める。

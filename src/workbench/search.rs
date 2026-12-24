@@ -26,9 +26,13 @@ impl Workbench {
             Some(open) => open.previous,
             None => window.focused(cx),
         };
+        let excluded = self
+            .exclusions
+            .update(cx, |exclusions, cx| exclusions.settled(cx));
         let tabs = self.editor.read(cx);
         let sources = Sources {
             root: self.root.clone(),
+            excluded,
             recent: tabs.recent_files(),
             repository: match &self.git {
                 GitIntegration::Repository { state, .. } => {

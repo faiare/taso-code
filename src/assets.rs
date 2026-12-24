@@ -34,6 +34,8 @@ gpui_kit::assets::icon_assets!(
         // プロジェクトのツールウィンドウ。
         ChevronsDownUp,
         LocateFixed,
+        // 使用箇所のツールウィンドウ。
+        TextSearch,
         // 通知のツールウィンドウ。
         Trash,
     ]

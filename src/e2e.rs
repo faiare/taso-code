@@ -9,10 +9,12 @@
 mod code_actions;
 mod completion;
 mod editing;
+mod excluding;
 mod idle;
 mod markdown;
 mod projects;
 mod refactoring;
+mod searching;
 mod sessions;
 mod shortcuts;
 mod tools;

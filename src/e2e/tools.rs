@@ -539,7 +539,7 @@ fn a_restricted_project_also_opens_a_program_with_the_default_app(cx: &mut TestA
 
 /// ラベルが `label` の要素が出るのを待って、`button` で押す。
 #[track_caller]
-fn press_label(cx: &mut TestAppContext, window: Win, label: &str, button: MouseButton) {
+pub(super) fn press_label(cx: &mut TestAppContext, window: Win, label: &str, button: MouseButton) {
     window.wait_for_label(cx, label);
     window.frame(cx, |window, cx| {
         let position = window.find_by_label(label).bounds().center();

@@ -1,6 +1,7 @@
 //! プロジェクトのディレクトリごとに覚える状態と、その保存。
 //!
-//! ウィンドウの状態（`window_state`）とペインの状態（`workbench::saved_panes`）が使う。
+//! ウィンドウの状態（`window_state`）・ペインの状態（`workbench::saved_panes`）・開いていたファイル
+//! （`workbench::session`）・除外するディレクトリ（`exclusions`）が使う。
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;

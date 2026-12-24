@@ -11,6 +11,7 @@ mod e2e;
 mod editing;
 mod editor_scroll;
 mod editor_tabs;
+mod exclusions;
 mod file_ops;
 mod file_tree;
 mod file_watcher;
@@ -41,6 +42,7 @@ mod terminal;
 mod terminal_tabs;
 #[cfg(test)]
 mod test_wait;
+mod text_search;
 mod trust;
 mod unopenable;
 mod unsaved_dialog;

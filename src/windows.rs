@@ -64,6 +64,8 @@ actions!(
         ToggleGit,
         /// ファイル・シンボル・操作を探す。プロジェクトのウィンドウが受ける。
         SearchEverywhere,
+        /// プロジェクトのファイルの中身を探す。
+        FindInFiles,
         /// 最近のファイルを選んで開く。プロジェクトのウィンドウが受ける。
         RecentFiles
     ]
@@ -105,37 +107,7 @@ pub fn init(shell: Program, cx: &mut App) {
         welcome: None,
         shell,
     });
-
-    // macOS は Command、ほかは Control を修飾キーにする。
-    let (open, close, quit) = if cfg!(target_os = "macos") {
-        ("cmd-o", "cmd-w", "cmd-q")
-    } else {
-        ("ctrl-o", "ctrl-w", "ctrl-q")
-    };
-    cx.bind_keys([
-        KeyBinding::new(open, OpenProject, None),
-        // 文脈のない割り当ては、どの文脈の割り当てよりも優先される（GPUI は、文脈のない
-        // 割り当てを最も深い文脈と同じ深さとして扱う）。⌘W はウィンドウごとに分ける。
-        KeyBinding::new(close, CloseWindow, Some(welcome::CONTEXT)),
-        // プロジェクトのウィンドウでは、前面のタブを閉じる。タブがなければウィンドウを閉じる。
-        KeyBinding::new(close, CloseTab, Some(workbench::CONTEXT)),
-        // JetBrains 系 IDE と同じキー。
-        KeyBinding::new("alt-f1", SelectOpenFile, Some(workbench::CONTEXT)),
-        KeyBinding::new("alt-f12", ToggleTerminal, Some(workbench::CONTEXT)),
-        KeyBinding::new(quit, Quit, None),
-    ]);
-    // ターミナルのシェルに渡すキー（Ctrl の組み合わせ）と重ならないものだけを割り当てる。
-    if cfg!(target_os = "macos") {
-        let context = Some(workbench::CONTEXT);
-        cx.bind_keys([
-            KeyBinding::new("cmd-1", ToggleProject, context),
-            KeyBinding::new("cmd-9", ToggleGit, context),
-            KeyBinding::new("cmd-e", RecentFiles, context),
-            // JetBrains ではファイルと操作で画面が分かれるが、ここでは 1 つの検索で探せる。
-            KeyBinding::new("cmd-shift-a", SearchEverywhere, context),
-            KeyBinding::new("cmd-shift-o", SearchEverywhere, context),
-        ]);
-    }
+    bind_keys(cx);
     cx.on_action(|_: &OpenProject, cx| prompt_for_project(cx));
     // アクションはウィンドウの更新の中で届き、その間はそのウィンドウを読み書きできない。
     // 確認を出すのも保存するのも、更新が終わってから行う。
@@ -180,6 +152,7 @@ fn menus() -> [Menu; 6] {
         view_menu(),
         Menu::new("移動").items([
             MenuItem::action("どこでも検索", SearchEverywhere),
+            MenuItem::action("ファイルの中身を検索", FindInFiles),
             MenuItem::action("最近のファイル", RecentFiles),
             MenuItem::separator(),
             MenuItem::action("戻る", GoBack),
@@ -228,6 +201,42 @@ fn view_menu() -> Menu {
         MenuItem::action("Git", ToggleGit),
         MenuItem::action("ターミナル", ToggleTerminal),
     ])
+}
+
+fn bind_keys(cx: &mut App) {
+    // macOS は Command、ほかは Control を修飾キーにする。
+    let (open, close, quit) = if cfg!(target_os = "macos") {
+        ("cmd-o", "cmd-w", "cmd-q")
+    } else {
+        ("ctrl-o", "ctrl-w", "ctrl-q")
+    };
+    cx.bind_keys([
+        KeyBinding::new(open, OpenProject, None),
+        // 文脈のない割り当ては、どの文脈の割り当てよりも優先される（GPUI は、文脈のない
+        // 割り当てを最も深い文脈と同じ深さとして扱う）。⌘W はウィンドウごとに分ける。
+        KeyBinding::new(close, CloseWindow, Some(welcome::CONTEXT)),
+        // プロジェクトのウィンドウでは、前面のタブを閉じる。タブがなければウィンドウを閉じる。
+        KeyBinding::new(close, CloseTab, Some(workbench::CONTEXT)),
+        // JetBrains 系 IDE と同じキー。
+        KeyBinding::new("alt-f1", SelectOpenFile, Some(workbench::CONTEXT)),
+        KeyBinding::new("alt-f12", ToggleTerminal, Some(workbench::CONTEXT)),
+        KeyBinding::new(quit, Quit, None),
+    ]);
+    // ターミナルのシェルに渡すキー（Ctrl の組み合わせ）と重ならないものだけを割り当てる。
+    if cfg!(target_os = "macos") {
+        let context = Some(workbench::CONTEXT);
+        cx.bind_keys([
+            KeyBinding::new("cmd-1", ToggleProject, context),
+            KeyBinding::new("cmd-9", ToggleGit, context),
+            KeyBinding::new("cmd-e", RecentFiles, context),
+            KeyBinding::new("cmd-shift-f", FindInFiles, context),
+            // 入力欄の部品も同じキーを（置換に）割り当てているので、その文脈でも優先する。
+            KeyBinding::new("cmd-shift-f", FindInFiles, Some("Workbench > Input")),
+            // JetBrains ではファイルと操作で画面が分かれるが、ここでは 1 つの検索で探せる。
+            KeyBinding::new("cmd-shift-a", SearchEverywhere, context),
+            KeyBinding::new("cmd-shift-o", SearchEverywhere, context),
+        ]);
+    }
 }
 
 fn after_close(window: WindowId, cx: &mut App) {
@@ -624,6 +633,7 @@ mod tests {
         cx.update(|cx| WindowStateStore::init_with_file(None, cx));
         cx.update(|cx| crate::workbench::PaneStateStore::init_with_file(None, cx));
         cx.update(|cx| crate::workbench::SessionStore::init_with_file(None, cx));
+        cx.update(|cx| crate::exclusions::ExclusionStore::init_with_file(None, cx));
         cx.update(|cx| super::init(Program::login_shell(), cx));
     }
 
