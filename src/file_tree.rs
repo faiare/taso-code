@@ -138,6 +138,8 @@ pub enum FileTreeEvent {
     Rewritten(Vec<PathBuf>),
     /// ディレクトリをターミナルで開く。
     OpenTerminal(PathBuf),
+    /// ディレクトリの中のファイルの中身を検索する。
+    FindIn(PathBuf),
     /// ファイルの新旧の比較を開く。
     Compare(Comparison),
     /// ファイルかディレクトリの、コミットの履歴を出す。
@@ -797,6 +799,7 @@ impl Render for FileTree {
             .on_action(cx.listener(Self::reveal_in_file_manager))
             .on_action(cx.listener(Self::open_with_system))
             .on_action(cx.listener(Self::open_in_terminal))
+            .on_action(cx.listener(Self::find_in_directory))
             .on_action(cx.listener(Self::reload_action))
             .on_action(cx.listener(Self::collapse_all_action))
             .on_action(cx.listener(Self::exclude))
@@ -1358,6 +1361,7 @@ mod tests {
                     }
                     FileTreeEvent::Removed(path) => ("removed", path.clone()),
                     FileTreeEvent::OpenTerminal(path) => ("terminal", path.clone()),
+                    FileTreeEvent::FindIn(path) => ("find", path.clone()),
                     FileTreeEvent::Compare(_) => ("compare", PathBuf::new()),
                     FileTreeEvent::ShowHistory(target) => ("history", target.path().into()),
                     FileTreeEvent::Move(_) => ("move", PathBuf::new()),
@@ -2008,5 +2012,46 @@ mod tests {
             })
         };
         assert!(excluded("alpha") && excluded("beta"));
+    }
+
+    #[gpui_kit::test]
+    async fn the_longest_menu_fits_without_scrolling(cx: &mut TestAppContext) {
+        use crate::exclusions::{ExclusionStore, Exclusions};
+        use crate::file_ops::FileOperation;
+        use crate::git::Repository;
+        use crate::git::test_repo::{commit, init};
+        use crate::git_state::GitState;
+        cx.update(|cx| ExclusionStore::init_with_file(None, cx));
+        let dir = init();
+        let nested = dir.path().join("nested");
+        fs::create_dir(&nested).unwrap();
+        commit(dir.path(), "nested/a.txt", "Add a");
+        let (handle, tree) = open_loaded(cx, dir.path()).await;
+        let exclusions = cx.new(|cx| Exclusions::new(dir.path().to_path_buf(), cx));
+        let repository = Repository::discover(dir.path()).unwrap();
+        let state = cx.new(|cx| GitState::new(repository, cx));
+        cx.update_window(handle, |_, window, cx| {
+            tree.update(cx, |tree, cx| {
+                tree.set_exclusions(exclusions, cx);
+                tree.set_git(Some(state), cx);
+                let create = FileOperation::CreateDirectory(dir.path().join("new"));
+                tree.perform(vec![create], window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let events = record_events(cx, &tree);
+
+        right_click(cx, handle, &nested);
+
+        for label in ["Git", "除外する"] {
+            assert!(menu_item(cx, handle, label).is_some(), "{label}");
+        }
+        // 部品は、区切りも含めて 20 を超えるとスクロールの表示にする。
+        let last = menu_item(cx, handle, "ツリー").unwrap();
+        assert_eq!(last, ElementId::from(19_usize));
+        let find = menu_item(cx, handle, "この中を検索").unwrap();
+        click(cx, handle, find);
+        assert_eq!(*events.borrow(), [("find", nested)]);
     }
 }

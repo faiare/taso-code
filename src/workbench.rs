@@ -409,6 +409,7 @@ impl Workbench {
                     .update(cx, |terminal, cx| terminal.new_tab(dir, window, cx));
                 cx.notify();
             }
+            FileTreeEvent::FindIn(dir) => self.find_in_directory(dir, window, cx),
             FileTreeEvent::ShowHistory(target) => {
                 if let GitIntegration::Repository { log, .. } = &self.git {
                     log.update(cx, |log, cx| log.show_history(target.clone(), cx));
