@@ -23,6 +23,7 @@ mod languages;
 mod lsp;
 mod name_dialog;
 mod notifications;
+mod problems;
 mod project_states;
 mod quick_search;
 mod recent_projects;

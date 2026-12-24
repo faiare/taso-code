@@ -15,6 +15,9 @@ mod moved_imports;
 mod multi_server_tests;
 mod php_files;
 mod position;
+mod problems;
+#[cfg(test)]
+mod problems_tests;
 mod providers;
 mod refactoring;
 #[cfg(test)]
@@ -71,6 +74,8 @@ use combined::CombinedProvider;
 use definitions::DefinitionSource;
 pub use download::{Package, Progress as DownloadProgress};
 pub use position::{Encoding, to_editor as to_editor_position};
+pub use problems::{DiagnosticsChanged, Problem};
+use problems::{EDITOR_ENCODING, Unopened};
 use providers::DocumentProvider;
 pub use refactoring::Symbol;
 use rust_files::RustFiles;
@@ -138,6 +143,7 @@ pub struct LanguageServers {
     /// ダウンロードしている最中のもの。始めた順に並べる。
     downloads: Vec<Download>,
     documents: Vec<Document>,
+    unopened: Unopened,
     /// 診断の問い合わせ。次の問い合わせを決めたら、前のものは捨てる。
     pulls: HashMap<ServerKind, Task<()>>,
     /// 準備が進むのを待っている、定義の問い合わせ。捨てると知らせになる。
@@ -213,7 +219,7 @@ struct ServerView {
     /// サーバーへの問い合わせ。`didOpen` を送るまで（サーバーの起動を待っている間）は `None`。
     provider: Option<Rc<DocumentProvider>>,
     /// このサーバーの診断。位置はエディタの単位。
-    diagnostics: Vec<Diagnostic>,
+    diagnostics: Vec<Rc<Diagnostic>>,
 }
 
 impl Server {
@@ -240,17 +246,19 @@ impl Document {
             .map(|view| view.kind)
     }
 
-    /// すべてのサーバーの診断を、まとめてエディタに出す。前のサーバーと同じ範囲を指すものは、
-    /// 後のものを除く（ビューがないことは、php-taso-lsp と Laravel LSP の両方が知らせる）。
+    /// サーバーごとの診断。
+    fn diagnostics(&self) -> impl Iterator<Item = (Encoding, &[Rc<Diagnostic>])> {
+        self.views
+            .iter()
+            .map(|view| (EDITOR_ENCODING, view.diagnostics.as_slice()))
+    }
+
+    /// すべてのサーバーの診断を、まとめてエディタに出す。
     fn show_diagnostics(&self, cx: &mut App) {
-        let mut diagnostics: Vec<Diagnostic> = Vec::new();
-        for view in &self.views {
-            let told: Vec<_> = diagnostics.iter().map(|told| told.range).collect();
-            let more = view.diagnostics.iter();
-            diagnostics.extend(more.filter(|more| !told.contains(&more.range)).cloned());
-        }
         // エディタは、位置の順に並んでいるものとして探す。
-        diagnostics.sort_by_key(|diagnostic| diagnostic.range.start);
+        let diagnostics = problems::merged(self.diagnostics())
+            .into_iter()
+            .map(|problem| (*problem.diagnostic).clone());
         self.editor.update(cx, |editor, cx| {
             let text = editor.text().clone();
             if let Some(set) = editor.diagnostics_mut() {
@@ -316,6 +324,7 @@ impl LanguageServers {
             servers: HashMap::new(),
             downloads: Vec::new(),
             documents: Vec::new(),
+            unopened: Unopened::default(),
             pulls: HashMap::new(),
             waiting: Vec::new(),
         }
@@ -443,7 +452,7 @@ impl LanguageServers {
     }
 
     /// エディタで閉じたファイルを、サーバーから外す。
-    pub fn close_document(&mut self, editor: &Entity<EditorState>) {
+    pub fn close_document(&mut self, editor: &Entity<EditorState>, cx: &mut Context<Self>) {
         let Some(ix) = self
             .documents
             .iter()
@@ -452,6 +461,14 @@ impl LanguageServers {
             return;
         };
         let document = self.documents.remove(ix);
+        // rust-analyzer は、閉じた後も成り立つもの（`cargo check` の診断）を送り直してくる。
+        if document
+            .views
+            .iter()
+            .any(|view| !view.diagnostics.is_empty())
+        {
+            cx.emit(DiagnosticsChanged(document.path.clone()));
+        }
         for kind in document.opened() {
             let Some(Server::Running(running)) = self.servers.get(&kind) else {
                 continue;
@@ -473,7 +490,7 @@ impl LanguageServers {
         editor: &Entity<EditorState>,
         cx: &mut Context<Self>,
     ) {
-        self.close_document(editor);
+        self.close_document(editor, cx);
         editor.update(cx, |editor, cx| {
             clear_language_features(editor);
             cx.notify();
@@ -489,6 +506,7 @@ impl LanguageServers {
                 cx.notify();
             });
         }
+        self.unopened.clear();
         self.servers.clear();
         self.readiness_changed(cx);
     }
@@ -820,6 +838,9 @@ impl LanguageServers {
     /// プロジェクトのファイルが変わった。自分で見張らないサーバー（rust-analyzer・php-taso-lsp・
     /// Laravel LSP）に知らせる。ほかのサーバーは、自分で見張るか、開いているファイルだけで足りる。
     pub fn files_changed(&mut self, changes: &FileChanges, cx: &mut Context<Self>) {
+        for path in self.unopened.forget_missing(changes) {
+            cx.emit(DiagnosticsChanged(path));
+        }
         if let Some(Server::Running(running)) = self.servers.get(&ServerKind::RustAnalyzer)
             && let Some(sender) = &running.rust_changes
         {
@@ -891,6 +912,7 @@ impl LanguageServers {
         else {
             // 見せているファイルがなければ、次に開いたときに起動する。
             self.servers.remove(&kind);
+            self.disconnect(kind, cx);
             self.readiness_changed(cx);
             return;
         };
@@ -900,13 +922,19 @@ impl LanguageServers {
 
     /// `kind` のサーバーの診断と補完などを、エディタから外す。ほかのサーバーの機能は残す。
     fn disconnect(&mut self, kind: ServerKind, cx: &mut Context<Self>) {
+        for path in self.unopened.forget_server(kind) {
+            cx.emit(DiagnosticsChanged(path));
+        }
         for ix in 0..self.documents.len() {
             let Some(view) = self.documents[ix].view_mut(kind) else {
                 continue;
             };
-            view.diagnostics.clear();
+            let had_diagnostics = !std::mem::take(&mut view.diagnostics).is_empty();
             if view.provider.take().is_some() {
                 self.documents[ix].show_diagnostics(cx);
+            }
+            if had_diagnostics {
+                cx.emit(DiagnosticsChanged(self.documents[ix].path.clone()));
             }
             self.connect_editor(ix, cx);
         }
@@ -952,6 +980,18 @@ impl LanguageServers {
             running.encoding,
             running.trigger_characters.clone(),
         )));
+        // 開く前に届いていた診断。変わらない限り、サーバーは送り直してこない。
+        if let Some((encoding, diagnostics)) = self.unopened.take(&document.path, kind)
+            && let Some(view) = document.view_mut(kind)
+        {
+            view.diagnostics = in_editor(
+                &text,
+                diagnostics.iter().map(|diagnostic| (**diagnostic).clone()),
+                encoding,
+            );
+            document.show_diagnostics(cx);
+            cx.emit(DiagnosticsChanged(document.path.clone()));
+        }
         self.connect_editor(ix, cx);
         self.pull_diagnostics(kind, cx);
     }
@@ -1094,7 +1134,7 @@ impl LanguageServers {
             ServerMessage::Notification { method, params } => match method.as_str() {
                 PublishDiagnostics::METHOD => {
                     if let Ok(params) = serde_json::from_value::<PublishDiagnosticsParams>(params) {
-                        self.set_diagnostics(kind, &params.uri, &params.diagnostics, cx);
+                        self.receive_diagnostics(kind, params, cx);
                     }
                 }
                 Progress::METHOD => {
@@ -1257,39 +1297,56 @@ impl LanguageServers {
         ))
     }
 
-    /// `kind` のサーバーが答えた、`uri` のファイルの診断（位置はサーバーの単位）を出す。
+    /// `kind` のサーバーが送ってきた診断を出す。開いていないファイルのものは覚えておく。
+    fn receive_diagnostics(
+        &mut self,
+        kind: ServerKind,
+        params: PublishDiagnosticsParams,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = uri::to_path(&params.uri) else {
+            return;
+        };
+        if !self.set_diagnostics(kind, &path, &params.diagnostics, cx)
+            && let Some(Server::Running(running)) = self.servers.get(&kind)
+        {
+            let encoding = running.encoding;
+            self.set_unopened(kind, path, encoding, params.diagnostics, cx);
+        }
+    }
+
+    /// `kind` のサーバーに見せている `path` の診断（位置はサーバーの単位）を出す。
+    /// 見せていないファイルなら `false`。
     fn set_diagnostics(
         &mut self,
         kind: ServerKind,
-        uri: &Uri,
+        path: &Path,
         diagnostics: &[Diagnostic],
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let Some(Server::Running(running)) = self.servers.get(&kind) else {
-            return;
+            return false;
         };
+        let mut shown = false;
         for document in self
             .documents
             .iter_mut()
-            .filter(|document| document.uri == *uri)
+            .filter(|document| document.path == path)
         {
             let text = document.editor.read(cx).text().clone();
             let Some(view) = document.view_mut(kind) else {
                 continue;
             };
-            view.diagnostics = diagnostics
-                .iter()
-                .cloned()
-                .map(|mut diagnostic| {
-                    diagnostic.range = lsp_types::Range::new(
-                        position::to_editor(&text, diagnostic.range.start, running.encoding),
-                        position::to_editor(&text, diagnostic.range.end, running.encoding),
-                    );
-                    diagnostic
-                })
-                .collect();
+            shown = true;
+            let diagnostics = in_editor(&text, diagnostics.iter().cloned(), running.encoding);
+            let changed = view.diagnostics != diagnostics;
+            view.diagnostics = diagnostics;
             document.show_diagnostics(cx);
+            if changed {
+                cx.emit(DiagnosticsChanged(document.path.clone()));
+            }
         }
+        shown
     }
 
     /// 診断を問い合わせるサーバー（pull）に、開いているファイルの診断を尋ねる。
@@ -1330,13 +1387,34 @@ impl LanguageServers {
                 ))) = report
                 {
                     let items = report.full_document_diagnostic_report.items;
-                    this.update(cx, |this, cx| this.set_diagnostics(kind, &uri, &items, cx))
-                        .ok();
+                    this.update(cx, |this, cx| {
+                        if let Some(path) = uri::to_path(&uri) {
+                            this.set_diagnostics(kind, &path, &items, cx);
+                        }
+                    })
+                    .ok();
                 }
             }
         });
         self.pulls.insert(kind, task);
     }
+}
+
+/// `encoding` で数えた診断の位置を、`text` を開いているエディタの単位に直す。
+fn in_editor(
+    text: &Rope,
+    diagnostics: impl Iterator<Item = Diagnostic>,
+    encoding: Encoding,
+) -> Vec<Rc<Diagnostic>> {
+    diagnostics
+        .map(|mut diagnostic| {
+            diagnostic.range = lsp_types::Range::new(
+                position::to_editor(text, diagnostic.range.start, encoding),
+                position::to_editor(text, diagnostic.range.end, encoding),
+            );
+            Rc::new(diagnostic)
+        })
+        .collect()
 }
 
 fn running(
@@ -1632,7 +1710,7 @@ pub(crate) mod tests {
     /// - `results`: 要求のメソッドごとの答え
     /// - `publish`: `didOpen` を受けたら送る診断
     /// - `send`: メソッドごとの、送るメッセージの一覧の並び。そのメソッドを n 回目に受けたら
-    ///   n 番目の一覧を順に送る。`publishDiagnostics` の `uri` には、受けたメッセージの
+    ///   n 番目の一覧を順に送る。`publishDiagnostics` に `uri` がなければ、受けたメッセージの
     ///   ファイルを入れる
     /// - `answers`: メソッドごとの答えの並び。n 回目には n 番目を答え、尽きたら `results` などに従う。
     ///   `{"error": …}` なら、エラーとして答える
@@ -1700,7 +1778,9 @@ pub(crate) mod tests {
                 {
                     let mut notification = send.clone();
                     notification["jsonrpc"] = "2.0".into();
-                    if notification["method"] == "textDocument/publishDiagnostics" {
+                    if notification["method"] == "textDocument/publishDiagnostics"
+                        && notification["params"]["uri"].is_null()
+                    {
                         notification["params"]["uri"] =
                             message["params"]["textDocument"]["uri"].clone();
                     }
@@ -2085,7 +2165,7 @@ pub(crate) mod tests {
             !logged(&project.log, "textDocument/didOpen").is_empty()
         });
 
-        cx.update(|cx| servers.update(cx, |servers, _| servers.close_document(&editor)));
+        cx.update(|cx| servers.update(cx, |servers, cx| servers.close_document(&editor, cx)));
         wait_until(cx, |_| {
             !logged(&project.log, "textDocument/didClose").is_empty()
         });

@@ -1245,7 +1245,7 @@ async fn a_restart_with_no_open_file_waits_until_one_is_opened(cx: &mut TestAppC
     cx.update(|cx| {
         session
             .servers
-            .update(cx, |servers, _| servers.close_document(&editor));
+            .update(cx, |servers, cx| servers.close_document(&editor, cx));
     });
 
     session.files_changed(cx, &too_many_changes(&fixture.root));

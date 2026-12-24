@@ -1,12 +1,9 @@
+use gpui_kit::SharedString;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{ActiveTheme as _, v_flex};
-use gpui_kit::{App, IntoElement, ParentElement as _, SharedString, Styled as _};
 
 use super::layout::DockSide;
 
 /// 辺に置いてアイコンで開閉するツールウィンドウ。
-///
-/// 「問題」の中身はまだサンプルで、機能を実装するときに置き換える。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolWindow {
     Project,
@@ -63,16 +60,5 @@ impl ToolWindow {
             .into_iter()
             .map(|(tool, _)| tool)
             .find(|tool| tool.key() == key)
-    }
-
-    /// まだ実装していないツールウィンドウの、仮の中身。
-    pub fn render_sample(self, cx: &App) -> impl IntoElement {
-        v_flex()
-            .size_full()
-            .px_3()
-            .py_2()
-            .text_sm()
-            .text_color(cx.theme().muted_foreground)
-            .child(format!("{}を表示する予定のサンプルです", self.title()))
     }
 }

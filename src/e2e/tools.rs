@@ -13,7 +13,10 @@ use gpui_kit::{
 use lsp_types::{Hover, HoverContents, MarkedString};
 use serde_json::json;
 
-use super::{Dir, Win, open_trusted, start, wait_for, wait_for_watcher};
+use super::{
+    Dir, Win, keep_restricted, open_trusted, start, wait_for, wait_for_project_window,
+    wait_for_watcher,
+};
 use crate::git::test_repo::{commit, git};
 use crate::lsp::tests::{hold, logged, project as typescript_project};
 
@@ -69,6 +72,68 @@ fn opening_a_typescript_file_in_a_project_shows_the_server_diagnostics(cx: &mut 
     assert_eq!(
         opened[0]["params"]["textDocument"]["languageId"],
         "typescript"
+    );
+}
+
+#[gpui_kit::test]
+fn the_problems_panel_lists_diagnostics_and_moves_to_the_one_clicked(cx: &mut TestAppContext) {
+    let project = typescript_project("7.1.2");
+    project.configure(&json!({"results": {"textDocument/diagnostic": {
+        "kind": "full",
+        "items": [{
+            "range": {
+                "start": {"line": 0, "character": 4},
+                "end": {"line": 0, "character": 5}
+            },
+            "severity": 2,
+            "message": "unused"
+        }]
+    }}}));
+    let data = Dir::empty();
+    start(cx, &data.path);
+    let window = open_trusted(cx, &project.root);
+    window.toggle_tool(cx, "problems");
+    window.wait_label(cx, "problems-message", "開いているファイルはありません");
+
+    window.click(cx, &project.root.join("src").display().to_string());
+    window.click(cx, &project.file.display().to_string());
+    window.wait_editor(cx, "let a = 1;\n");
+    window.wait_label(cx, "problem:0", "src/main.ts、1 件");
+    window.wait_label(cx, "problem:1", "警告、1 行、unused");
+
+    window.click(cx, "problem:1");
+    window.wait_label(cx, "cursor-position", "1 行、5 列");
+    // そのまま書き続けられるよう、フォーカスはエディタに移る。
+    assert_eq!(window.editor_text(cx).as_deref(), Some("let a = 1;\n"));
+
+    window.frame(cx, |window, cx| {
+        window.within("problem-scopes").click(1_usize, cx);
+    });
+    window.wait_label(cx, "problem:1", "警告、1 行、unused");
+    window.click(cx, &format!("close:{}", project.file.display()));
+    window.wait_label(
+        cx,
+        "problems-message",
+        "言語サーバーが知らせた問題はありません",
+    );
+}
+
+#[gpui_kit::test]
+fn the_problems_panel_tells_that_restricted_mode_has_no_language_servers(cx: &mut TestAppContext) {
+    let project = Dir::with_files(&[("a.ts", "")]);
+    let data = Dir::empty();
+    start(cx, &data.path);
+    cx.update(|cx| crate::windows::open_project(&project.path, cx))
+        .unwrap();
+    let window = wait_for_project_window(cx, &[]);
+    keep_restricted(cx, window);
+
+    window.toggle_tool(cx, "problems");
+
+    window.wait_label(
+        cx,
+        "problems-message",
+        "制限モードでは言語サーバーが動かないので、問題を調べられません",
     );
 }
 
