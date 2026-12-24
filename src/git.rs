@@ -11,6 +11,7 @@ pub mod graph;
 mod grep;
 mod log;
 mod operation;
+mod path_filter;
 mod refs;
 mod status;
 mod tree_status;
@@ -33,6 +34,7 @@ pub use log::{
     relative_time,
 };
 pub use operation::{Operation, ResetMode, short_rev};
+pub use path_filter::PathFilter;
 pub use refs::{Head, LogScope, Ref, RefKind};
 pub use status::WorkingChanges;
 pub use tree_status::{PathStatus, Stage, TreeStatus, compose};

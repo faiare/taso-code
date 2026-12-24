@@ -17,6 +17,8 @@ app="target/release/$name.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "target/release/$executable" "$app/Contents/MacOS/$executable"
+# ターミナルから開くコマンド。アプリの「コマンドラインツールを入れる…」がリンクする。
+install -m 755 macos/taso "$app/Contents/Resources/taso"
 
 iconset=$(mktemp -d)/AppIcon.iconset
 mkdir -p "$iconset"
@@ -28,6 +30,8 @@ done
 iconutil -c icns "$iconset" -o "$app/Contents/Resources/AppIcon.icns"
 rm -rf "$(dirname "$iconset")"
 
+# 扱える種類を書かないと、Finder の「このアプリケーションで開く」に出ず、Dock のアイコンにも落とせない。
+# 利用者の既定のアプリを奪わないよう、どの種類も Alternate にする。
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -49,6 +53,33 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <string>$version</string>
     <key>CFBundleVersion</key>
     <string>$version</string>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>フォルダ</string>
+            <key>CFBundleTypeRole</key>
+            <string>Editor</string>
+            <key>LSHandlerRank</key>
+            <string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>public.folder</string>
+            </array>
+        </dict>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>ファイル</string>
+            <key>CFBundleTypeRole</key>
+            <string>Editor</string>
+            <key>LSHandlerRank</key>
+            <string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>public.data</string>
+            </array>
+        </dict>
+    </array>
     <key>NSHighResolutionCapable</key>
     <true/>
 </dict>

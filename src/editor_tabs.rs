@@ -4,6 +4,7 @@
 
 mod commands;
 mod content;
+mod go_to_line;
 mod history;
 mod recent;
 mod revision;
@@ -22,17 +23,18 @@ use gpui_kit::component::input::{
 };
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
-    ActiveTheme as _, IconName, Selectable as _, Sizable as _, h_flex, v_flex,
+    ActiveTheme as _, IconName, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
     App, AppContext as _, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, KeyBinding, MouseButton, MouseDownEvent,
-    ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, Window, actions,
-    div, prelude::FluentBuilder as _,
+    ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, TestSupportExt as _,
+    Window, actions, div, prelude::FluentBuilder as _,
 };
 
 use crate::diff_view::DiffView;
 use crate::document::{LoadError, SaveOverError, fingerprint};
+use crate::editing::TextChange;
 use crate::editing::selection::Expansions;
 use crate::editor_scroll::center_cursor;
 use crate::file_ops::{display_name, rebase};
@@ -50,6 +52,7 @@ pub use commands::{
     ToggleBlockComment, ToggleCase, ToggleLineComment, parse_position,
 };
 use content::{Content, OpenError};
+pub use go_to_line::prompt_for_line;
 use history::{History, Place};
 use recent::RecentFiles;
 use revision::Revision;
@@ -78,6 +81,9 @@ actions!(
 );
 
 const CONTEXT: &str = "EditorTabs";
+
+/// ハイライトしない言語の名前。
+const PLAIN_TEXT: &str = "text";
 
 /// 編集が止まってから、自動で保存するまでの時間。
 pub(crate) const AUTO_SAVE_DELAY: Duration = Duration::from_secs(1);
@@ -151,6 +157,7 @@ pub type Placement = Box<dyn FnOnce(&Rope) -> Position>;
 
 pub struct EditorTabs {
     /// プロジェクトのディレクトリ。プレビューのリンクと画像は、この中のファイルだけを扱う。
+    /// プロジェクトのない単体のファイルのウィンドウでは `None`。
     root: Option<PathBuf>,
     tabs: Tabs<OpenTab>,
     /// 読み込み中のファイル。続けてクリックされても 2 つ開かない。
@@ -225,6 +232,10 @@ struct OpenFile {
     name: SharedString,
     state: Entity<EditorState>,
     tab_size: TabSize,
+    /// 大きいので、ハイライトと言語サーバーを使わずに開いているか。
+    light: bool,
+    /// 折り返さないと重い行があるので、折り返しているか。
+    wrapped: bool,
     revision: Revision,
     /// 最後に読むか書いたときの、ディスク上の中身の指紋。外で変えられたかを見分ける。
     on_disk: u64,
@@ -562,11 +573,13 @@ impl EditorTabs {
             hard_tabs: document::uses_hard_tabs(&text),
         };
         let on_disk = fingerprint(&text);
+        let light = text.len() > document::LIGHT_BYTES;
+        let wrapped = document::needs_wrap(&text);
         let state = cx.new(|cx| {
             EditorState::new(window, cx)
-                .language(language)
+                .language(if light { PLAIN_TEXT } else { language })
                 .tab_size(tab_size)
-                .soft_wrap(false)
+                .soft_wrap(wrapped)
                 .default_value(text)
         });
         let changes = cx.subscribe_in(
@@ -605,6 +618,8 @@ impl EditorTabs {
             path,
             state,
             tab_size,
+            light,
+            wrapped,
             revision: Revision::default(),
             on_disk,
             disk: Arc::default(),
@@ -697,6 +712,9 @@ impl EditorTabs {
 
     /// 前面のタブを見せる。まだ読んでいなければ読む。`focus` なら、フォーカスも移す。
     fn show_active(&mut self, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // CLI などから開くと、信頼の確認などのダイアログが出ていることがある。その裏のエディタに、
+        // 打った文字を届けない。
+        let focus = focus && !window.has_active_dialog(cx);
         match self.tabs.active_item() {
             Some(OpenTab::File(file)) if focus => match &file.preview {
                 Some(preview) => preview.focus_handle(cx).focus(window, cx),
@@ -924,7 +942,7 @@ impl EditorTabs {
                     true
                 }
                 Err(SaveOverError::Changed(text)) => {
-                    this.sync_with_disk(&state, text, window, cx);
+                    this.sync_with_disk(&state, &text, window, cx);
                     false
                 }
                 Err(SaveOverError::Failed(error)) => {
@@ -995,6 +1013,8 @@ impl EditorTabs {
             file.preview = None;
         } else if file.preview.is_none() {
             let (path, state) = (file.path.clone(), file.state.clone());
+            // プロジェクトがなければ、文書のあるディレクトリの中だけを扱う。
+            let root = root.or_else(|| path.parent().map(Path::to_path_buf));
             let view = cx.new(|cx| MarkdownPreview::new(path, root, state, cx));
             // 購読は、プレビューを捨てると一緒に消える。
             cx.subscribe_in(&view, window, |this, _, event, window, cx| {
@@ -1049,6 +1069,25 @@ impl EditorTabs {
             .child(button("show-preview", "プレビュー", true))
     }
 
+    /// 大きいファイルで、使えるはずのハイライトと言語サーバーを使っていないことを知らせる帯。
+    fn render_light_banner(cx: &Context<Self>) -> impl IntoElement {
+        div()
+            .id("light-file-banner")
+            .test_support()
+            .flex_none()
+            .px_3()
+            .py_1()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .truncate()
+            .child(format!(
+                "{} MB を超えるファイルなので、ハイライトと言語サーバーを使わずに開いています",
+                document::LIGHT_BYTES / 1024 / 1024
+            ))
+    }
+
     /// 前面のエディタの、語に重ねて出た説明のカードを閉じ、出そうとしているものも取りやめる。
     pub fn close_hover(&mut self, cx: &mut Context<Self>) {
         if let Some(editor) = self.active_editor().cloned() {
@@ -1090,7 +1129,13 @@ impl EditorTabs {
                 let path = file.path.clone();
                 preview.update(cx, |view, cx| view.set_path(path, cx));
             }
-            let language = languages::language_for(&file.path);
+            // 言語サーバーと同じく、今の大きさで決め直す。
+            file.light = file.state.read(cx).text().len() > document::LIGHT_BYTES;
+            let language = if file.light {
+                PLAIN_TEXT
+            } else {
+                languages::language_for(&file.path)
+            };
             file.state
                 .update(cx, |state, cx| state.set_highlighter(language, cx));
             cx.emit(EditorTabsEvent::Renamed {
@@ -1178,7 +1223,7 @@ impl EditorTabs {
                         return;
                     };
                     this.update_in(cx, |this, window, cx| {
-                        this.sync_with_disk(&state, text, window, cx);
+                        this.sync_with_disk(&state, &text, window, cx);
                     })
                     .ok();
                 })
@@ -1191,25 +1236,28 @@ impl EditorTabs {
     fn sync_with_disk(
         &mut self,
         state: &Entity<EditorState>,
-        text: String,
+        text: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(file) = self.file_of(state) else {
             return;
         };
-        let on_disk = fingerprint(&text);
+        let on_disk = fingerprint(text);
         if file.on_disk == on_disk {
             return;
         }
         file.on_disk = on_disk;
-        if state.read(cx).value() == text {
+        let before = state.read(cx).value();
+        // 変わったところだけを置き換える。全体を置き換えると、書き足され続けるログで、読み直すたびに
+        // 前後の全文が取り消しの履歴に残る。
+        let Some(change) = TextChange::between(&before, text, 0) else {
             // 同じ編集が外でも行われた。
             file.revision.saved(file.revision.start_save());
             file.auto_save_paused = false;
             cx.notify();
             return;
-        }
+        };
         if file.revision.is_dirty() {
             file.auto_save_paused = true;
             let name = file.name.clone();
@@ -1221,10 +1269,15 @@ impl EditorTabs {
             );
             return;
         }
+        let wrap = !file.wrapped && document::needs_wrap(text);
+        file.wrapped |= wrap;
         state.update(cx, |state, cx| {
             let cursor = state.cursor_position();
             let scroll = state.scroll_offset();
-            state.replace_all(text, window, cx);
+            if wrap {
+                state.set_soft_wrap(true, window, cx);
+            }
+            commands::apply(state, change, window, cx);
             // フォーカスを奪わないよう、`set_cursor_position` は使わない。
             let offset = state.text().position_to_offset(&cursor);
             state.set_selected_range(offset..offset, cx);
@@ -1530,6 +1583,15 @@ impl Render for EditorTabs {
             .file()
             .filter(|file| markdown_preview::is_supported(&file.path))
             .map(|file| Self::render_preview_switch(file.preview.is_some(), cx));
+        // プレビューの間と、もともとどちらもない CSV やログでは出さない。
+        let light = active
+            .file()
+            .filter(|file| {
+                file.light
+                    && file.preview.is_none()
+                    && languages::language_for(&file.path) != PLAIN_TEXT
+            })
+            .map(|_| Self::render_light_banner(cx));
         let body = match active {
             OpenTab::File(OpenFile {
                 preview: Some(preview),
@@ -1546,11 +1608,16 @@ impl Render for EditorTabs {
                         .bordered(false)
                         .context_menu({
                             let state = file.state.clone();
+                            // プロジェクトのウィンドウだけが受ける操作。
+                            let in_project = self.root.is_some();
                             move |menu, _, cx| {
-                                let menu = menu
-                                    .menu("使用箇所を検索", Box::new(FindUsages))
-                                    .menu("名前を変更…", Box::new(RenameSymbol))
-                                    .separator();
+                                let menu = if in_project {
+                                    menu.menu("使用箇所を検索", Box::new(FindUsages))
+                                        .menu("名前を変更…", Box::new(RenameSymbol))
+                                        .separator()
+                                } else {
+                                    menu
+                                };
                                 default_context_menu(
                                     menu,
                                     state.read(cx).context_menu_capabilities(),
@@ -1590,19 +1657,23 @@ impl Render for EditorTabs {
                     ),
             )
             .children(switch)
+            .children(light)
             .child(div().flex_1().min_h_0().child(body))
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::cell::RefCell;
     use std::collections::HashSet;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
     use std::time::Duration;
 
-    use gpui_kit::component::input::{DefinitionProvider, EditorState, Position, Rope};
+    use gpui_kit::component::input::{
+        DefinitionProvider, EditorState, InputEditsEvent, Position, Rope,
+    };
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
         AnyWindowHandle, App, AppContext as _, Bounds, ElementId, Entity, InputEvent as _,
@@ -1613,6 +1684,7 @@ pub(crate) mod tests {
     use lsp_types::LocationLink;
 
     use super::{AUTO_SAVE_DELAY, EditorTabs, EditorView, SavedTab, SavedTabs};
+    use crate::document::{LIGHT_BYTES, fingerprint};
     use crate::editor_scroll::tests::assert_centered;
     use crate::file_watcher::FileChanges;
     use crate::git::test_repo::{git, init};
@@ -1746,9 +1818,13 @@ pub(crate) mod tests {
         render(cx, handle);
     }
 
-    /// プレビューのリンクと画像が扱う、プロジェクトのディレクトリを決める。
-    pub(crate) fn set_root(cx: &mut TestAppContext, tabs: &Entity<EditorTabs>, root: &Path) {
-        cx.update(|cx| tabs.update(cx, |tabs, _| tabs.root = Some(root.to_path_buf())));
+    /// プロジェクトのディレクトリを決める。`None` なら、単体のファイルのウィンドウと同じ。
+    pub(crate) fn set_root(
+        cx: &mut TestAppContext,
+        tabs: &Entity<EditorTabs>,
+        root: Option<&Path>,
+    ) {
+        cx.update(|cx| tabs.update(cx, |tabs, _| tabs.root = root.map(Path::to_path_buf)));
     }
 
     /// 前面のファイルのプレビュー。エディタを出していれば `None`。
@@ -2513,6 +2589,126 @@ pub(crate) mod tests {
             Some(("note.txt".to_owned(), "hello".to_owned()))
         );
         assert_eq!(unsaved(cx, &tabs), 0);
+    }
+
+    #[gpui_kit::test]
+    async fn reloading_replaces_only_the_changed_part(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
+        fs::write(&path, "one\ntwo\n").unwrap();
+        let (handle, tabs) = setup(cx).await;
+        open_file(cx, handle, &tabs, &path);
+        let editor = active_editor(cx, &tabs);
+        let edits = Rc::new(RefCell::new(Vec::new()));
+        cx.update(|cx| {
+            let edits = edits.clone();
+            cx.subscribe(&editor, move |_, event: &InputEditsEvent, _| {
+                for (edit, _) in event.edits() {
+                    edits
+                        .borrow_mut()
+                        .push((edit.start_byte, edit.new_end_byte));
+                }
+            })
+            .detach();
+        });
+        fs::write(&path, "one\ntwo\nthree\n").unwrap();
+
+        files_changed(cx, handle, &tabs, &path);
+
+        assert_eq!(active(cx, &tabs).unwrap().1, "one\ntwo\nthree\n");
+        assert_eq!(unsaved(cx, &tabs), 0);
+        assert_eq!(*edits.borrow(), [(8, 14)]);
+    }
+
+    // ---- 大きいファイル ----
+
+    const LIGHT_BANNER: &str = "light-file-banner";
+
+    /// `name` に、`line` を繰り返した、軽くして開く大きさのファイルを作る。
+    fn large_file(name: &str, line: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        fs::write(&path, line.repeat(LIGHT_BYTES / line.len() + 1)).unwrap();
+        (dir, path)
+    }
+
+    fn highlighter(cx: &TestAppContext, tabs: &Entity<EditorTabs>) -> String {
+        let editor = active_editor(cx, tabs);
+        cx.read(|cx| editor.read(cx).language_name().to_string())
+    }
+
+    #[gpui_kit::test]
+    async fn a_large_source_file_opens_without_highlighting_and_says_so(cx: &mut TestAppContext) {
+        let (dir, path) = large_file("big.json", "{\"a\": 1}\n");
+        let small = dir.path().join("small.json");
+        fs::write(&small, "{}").unwrap();
+        let (handle, tabs) = setup(cx).await;
+
+        open_file(cx, handle, &tabs, &path);
+        assert_eq!(highlighter(cx, &tabs), "text");
+        assert!(has(cx, handle, LIGHT_BANNER));
+
+        open_file(cx, handle, &tabs, &small);
+        assert_eq!(highlighter(cx, &tabs), "json");
+        assert!(!has(cx, handle, LIGHT_BANNER));
+    }
+
+    #[gpui_kit::test]
+    async fn renaming_a_large_file_does_not_turn_highlighting_on(cx: &mut TestAppContext) {
+        let (dir, path) = large_file("big.csv", "1,2,3\n");
+        let (handle, tabs) = setup(cx).await;
+        open_file(cx, handle, &tabs, &path);
+        // CSV には、もともとハイライトも言語サーバーもない。
+        assert!(!has(cx, handle, LIGHT_BANNER));
+
+        let renamed = dir.path().join("big.json");
+        cx.update(|cx| tabs.update(cx, |tabs, cx| tabs.path_renamed(&path, &renamed, cx)));
+        render(cx, handle);
+
+        assert_eq!(highlighter(cx, &tabs), "text");
+        assert!(has(cx, handle, LIGHT_BANNER));
+    }
+
+    #[gpui_kit::test]
+    async fn a_heavy_long_line_is_wrapped_and_others_are_not(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dump.sql");
+        fs::write(&path, "a".repeat(100_000)).unwrap();
+        let (handle, tabs) = setup(cx).await;
+        open_file(cx, handle, &tabs, &path);
+        let wrapped = |cx: &mut TestAppContext| {
+            let editor = active_editor(cx, &tabs);
+            cx.read(|cx| editor.read(cx).display_map().display_row_count() > 1)
+        };
+        assert!(!wrapped(cx));
+
+        fs::write(&path, "日本語".repeat(10_000)).unwrap();
+        files_changed(cx, handle, &tabs, &path);
+        render(cx, handle);
+        assert!(wrapped(cx));
+
+        let other = dir.path().join("other.sql");
+        fs::copy(&path, &other).unwrap();
+        open_file(cx, handle, &tabs, &other);
+        assert!(wrapped(cx));
+    }
+
+    #[gpui_kit::test]
+    async fn a_large_file_is_saved_in_full(cx: &mut TestAppContext) {
+        let (_dir, path) = large_file("big.csv", "1,2,3\n");
+        let before = fs::read_to_string(&path).unwrap();
+        let (handle, tabs) = setup(cx).await;
+        open_file(cx, handle, &tabs, &path);
+        type_text(cx, handle, "0,");
+        advance(cx, AUTO_SAVE_DELAY);
+        wait_until(cx, |cx| unsaved(cx, &tabs) == 0);
+        // 違っていても、2 MB の中身は出さない。
+        let saved = fs::read_to_string(&path).unwrap();
+        assert_eq!(saved.len(), before.len() + 2);
+        assert_eq!(
+            saved.strip_prefix("0,").map(fingerprint),
+            Some(fingerprint(&before))
+        );
     }
 
     // ---- ファイルツリーでの名前の変更と削除 ----

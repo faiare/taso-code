@@ -5,6 +5,7 @@
 
 pub mod comments;
 pub mod lines;
+pub mod reformat;
 mod scanner;
 pub mod selection;
 pub mod statement;
@@ -159,55 +160,6 @@ impl TextChange {
         Some(Self {
             edits: pieces.into_iter().map(|piece| piece.edit).collect(),
             selections: after,
-        })
-    }
-
-    /// `old` を `new` にする、変わる部分だけの置き換え。同じなら `None`。
-    ///
-    /// カーソルは、変わらない部分にあればその文字に付いていき、変わる部分にあれば、そこまでの
-    /// 空白でない文字の数が同じところに置く（整形で変わるのは、ほとんどが空白なので）。
-    pub fn between(old: &str, new: &str, cursor: usize) -> Option<Self> {
-        if old == new {
-            return None;
-        }
-        let same = |pair: &((usize, char), (usize, char))| pair.0.1 == pair.1.1;
-        let start: usize = old
-            .char_indices()
-            .zip(new.char_indices())
-            .take_while(same)
-            .map(|((_, ch), _)| ch.len_utf8())
-            .sum();
-        let tail: usize = old[start..]
-            .chars()
-            .rev()
-            .zip(new[start..].chars().rev())
-            .take_while(|(old, new)| old == new)
-            .map(|(ch, _)| ch.len_utf8())
-            .sum();
-        let range = start..old.len() - tail;
-        let text = &new[start..new.len() - tail];
-        let cursor = if cursor <= range.start {
-            cursor
-        } else if cursor >= range.end {
-            cursor - range.end + start + text.len()
-        } else {
-            let is_solid = |ch: &char| !ch.is_whitespace();
-            let solid = old[start..cursor].chars().filter(is_solid).count();
-            start
-                + solid.checked_sub(1).map_or(0, |last| {
-                    text.char_indices()
-                        .filter(|(_, ch)| is_solid(ch))
-                        .nth(last)
-                        .map_or(text.len(), |(ix, ch)| ix + ch.len_utf8())
-                })
-        };
-        let selection = cursor..cursor;
-        Some(Self {
-            edits: vec![Edit {
-                range,
-                text: text.to_owned(),
-            }],
-            selections: vec![selection],
         })
     }
 }

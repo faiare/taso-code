@@ -1,15 +1,21 @@
-//! プロジェクトごとのウィンドウの状態（通常・最大化・フルスクリーンと、その大きさと位置）。
+//! プロジェクトごとと、単体のファイルのウィンドウの状態（通常・最大化・フルスクリーンと、その
+//! 大きさと位置）。
 //!
 //! 位置はウィンドウのあるディスプレイを原点にした座標（GPUI の `Window::bounds` と同じ）で持ち、
 //! ディスプレイは再起動をまたいでも変わらない UUID で覚える。開くときにどこへ置くかは
 //! `windows::placement` が決める。
 
-use gpui_kit::{Bounds, Pixels, WindowBounds, point, px, size};
+use std::path::Path;
+
+use gpui_kit::{App, Bounds, Pixels, WindowBounds, point, px, size};
 
 use crate::project_states::{ProjectState, ProjectStateStore};
 
 /// アプリ全体で 1 つの、プロジェクトごとのウィンドウの状態。
 pub type WindowStateStore = ProjectStateStore<SavedWindow>;
+
+/// アプリ全体で 1 つの、単体のファイルのウィンドウの状態。
+pub type FileWindowStateStore = ProjectStateStore<SavedFileWindow>;
 
 /// ウィンドウの表示のしかた。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +106,38 @@ impl ProjectState for SavedWindow {
             ),
             display: (!display.is_empty()).then(|| display.to_owned()),
         })
+    }
+}
+
+/// 単体のファイルのウィンドウの状態。ウィンドウは 1 つなので、状態も 1 つだけ持つ。
+/// 読み書きの仕組みはプロジェクトごとの状態と共有し、プロジェクトと混ざらないよう別のファイルに置く。
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedFileWindow(SavedWindow);
+
+impl SavedFileWindow {
+    /// パスの代わりに使う、決まった名前。
+    const KEY: &'static str = "files";
+
+    pub fn get(cx: &App) -> Option<&SavedWindow> {
+        FileWindowStateStore::get(Path::new(Self::KEY), cx).map(|saved| &saved.0)
+    }
+
+    pub fn record(window: SavedWindow, cx: &mut App) {
+        FileWindowStateStore::record(Self::KEY.into(), Self(window), cx);
+    }
+}
+
+impl ProjectState for SavedFileWindow {
+    const FILE_NAME: &'static str = "file-window-state";
+    const WHAT: &'static str = "ファイルのウィンドウの状態";
+    const FIELDS: usize = SavedWindow::FIELDS;
+
+    fn serialize(&self) -> String {
+        self.0.serialize()
+    }
+
+    fn parse(fields: &[&str]) -> Option<Self> {
+        SavedWindow::parse(fields).map(Self)
     }
 }
 

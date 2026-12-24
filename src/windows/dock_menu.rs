@@ -2,14 +2,12 @@
 
 use std::path::{Path, PathBuf};
 
-use gpui_kit::{Action, AnyWindowHandle, App, Entity, Global, MenuItem, SharedString};
+use gpui_kit::{Action, App, Global, MenuItem};
 
-use super::{Windows, open_recent, open_welcome_on, registry};
+use super::{open_recent, show_error};
 use crate::app_data::home_dir;
-use crate::notifications::Notice;
 use crate::recent_projects::RecentProjectsStore;
 use crate::welcome::display_path;
-use crate::workbench::Workbench;
 
 /// メニューに出すプロジェクトの数。
 const LIMIT: usize = 10;
@@ -102,38 +100,6 @@ fn open(root: &Path, cx: &mut App) {
     if let Err(error) = open_recent(root, cx) {
         show_error(error, cx);
     }
-}
-
-/// 開けなかったことを、ウェルカム画面か前面のプロジェクトで知らせる。
-/// どちらもなければウェルカム画面を開く。
-fn show_error(error: SharedString, cx: &mut App) {
-    let project = if registry(cx).welcome().is_some() {
-        None
-    } else {
-        front_project(cx)
-    };
-    let Some((handle, workbench)) = project else {
-        open_welcome_on(None, Some(error), cx);
-        return;
-    };
-    handle
-        .update(cx, |_, window, cx| {
-            window.activate_window();
-            workbench.update(cx, |workbench, cx| {
-                workbench.show_notice(Notice::error(error), window, cx);
-            });
-        })
-        .ok();
-}
-
-/// 最も手前にあるプロジェクトのウィンドウ。
-fn front_project(cx: &App) -> Option<(AnyWindowHandle, Entity<Workbench>)> {
-    let workbenches = &cx.global::<Windows>().workbenches;
-    // アプリが背面にある間は `active_window` が取れないので、重なりの順で探す。
-    cx.window_stack()
-        .unwrap_or_else(|| cx.windows())
-        .into_iter()
-        .find_map(|handle| Some((handle, workbenches.get(&handle.window_id())?.upgrade()?)))
 }
 
 #[cfg(test)]

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use tempfile::TempDir;
 
 use super::write;
-use crate::formatter::{Formatter, Input};
+use crate::formatter::{Formatter, Input, PartOption};
 
 /// プロジェクト（`project`）と、rustfmt・gofmt・ruff・black のある `bin` を持つ一時ディレクトリ。
 struct Project {
@@ -393,4 +393,33 @@ fn python_does_not_fall_back_to_the_formatter_that_is_not_chosen() {
         Formatter::find(&project.path("a.py"), &project.root(), "python", &[]),
         None
     );
+}
+
+#[test]
+fn only_some_formatters_can_format_a_part() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    for program in ["prettier", "pint"] {
+        let dir = if program == "pint" {
+            "vendor/bin"
+        } else {
+            "node_modules/.bin"
+        };
+        write(root, &format!("{dir}/{program}"), "");
+    }
+    let part = |name: &str, language| {
+        Formatter::find(&root.join(name), root, language, &[])
+            .unwrap()
+            .part
+    };
+    assert_eq!(part("a.ts", "typescript"), PartOption::Prettier);
+    assert_eq!(part("a.json", "json"), PartOption::Prettier);
+    // Prettier は、CSS では範囲を無視し、Vue では全体を整形する。
+    assert_eq!(part("a.css", "css"), PartOption::NotForLanguage);
+    assert_eq!(part("a.vue", "vue"), PartOption::NotForLanguage);
+    assert_eq!(part("a.php", "php"), PartOption::None);
+
+    write(root, "biome.json", "{}");
+    write(root, "node_modules/.bin/biome", "");
+    assert_eq!(part("a.ts", "typescript"), PartOption::None);
 }

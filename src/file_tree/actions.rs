@@ -44,6 +44,8 @@ actions!(
         RevealInFileManager,
         OpenWithSystem,
         OpenInTerminal,
+        /// 選んでいるディレクトリの中のファイルの中身を検索する。
+        FindInDirectory,
         Reload,
         CollapseAll,
         /// 選んでいるディレクトリを、検索などの対象から外す。
@@ -661,6 +663,15 @@ impl FileTree {
         cx: &mut Context<Self>,
     ) {
         cx.emit(FileTreeEvent::OpenTerminal(self.selected_dir()));
+    }
+
+    pub(super) fn find_in_directory(
+        &mut self,
+        _: &FindInDirectory,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.emit(FileTreeEvent::FindIn(self.selected_dir()));
     }
 
     pub(super) fn reload_action(&mut self, _: &Reload, _: &mut Window, cx: &mut Context<Self>) {

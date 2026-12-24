@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::{Formatter, Input, on_search_path};
+use super::{Formatter, Input, PartOption, on_search_path};
 
 /// `path` に使うフォーマッタ。`dirs` は、`path` のあるディレクトリからプロジェクトのルートまで。
 ///
@@ -50,6 +50,11 @@ pub(super) fn find(path: &Path, dirs: &[&Path], search_path: &[PathBuf]) -> Opti
         // 古い Black（23.7 より前）は、設定を作業ディレクトリから探す。
         dir: dir.to_path_buf(),
         input: Input::Stdin,
+        part: if black {
+            PartOption::Black
+        } else {
+            PartOption::Ruff
+        },
     })
 }
 

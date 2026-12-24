@@ -9,6 +9,7 @@ mod change;
 mod comments;
 mod cursors;
 mod lines;
+mod reformat;
 mod selection;
 mod statement;
 

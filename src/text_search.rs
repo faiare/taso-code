@@ -5,13 +5,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use futures::channel::oneshot;
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, h_flex, v_flex,
-};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{ActiveTheme as _, Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, ElementId, Entity, EventEmitter, FocusHandle,
     Focusable, FontWeight, HighlightStyle, InteractiveElement as _, IntoElement,
@@ -22,7 +22,7 @@ use gpui_kit::{
 
 use crate::editor_tabs::EditorTabs;
 use crate::exclusions::Exclusions;
-use crate::git::{self, GrepCancel, GrepError, GrepLine, GrepQuery, GrepResult};
+use crate::git::{self, GrepCancel, GrepError, GrepLine, GrepQuery, GrepResult, PathFilter};
 use crate::grouped_rows::{self, ROW_HEIGHT, file_row};
 
 /// 打つのが止まってから、探し始めるまでの時間。
@@ -30,6 +30,9 @@ const SEARCH_DELAY: Duration = Duration::from_millis(250);
 
 /// 出す行の数の上限。超えたら、探すのをやめる。
 const MAX_LINES: usize = 5_000;
+
+/// 知らせの中に出す、絞り込みの規則の長さの上限（文字）。
+const MAX_SHOWN_FILTER: usize = 40;
 
 /// 選んだ行の、最初に一致した所へ移動する。
 pub struct OpenMatch {
@@ -80,8 +83,20 @@ enum Row {
 
 /// 最後に終わった検索の結果。
 enum Outcome {
-    Found { result: GrepResult, rows: Vec<Row> },
+    Found {
+        result: GrepResult,
+        rows: Vec<Row>,
+        scope: Scope,
+    },
     Failed(SharedString),
+}
+
+/// 結果が、どこを探したものか。
+struct Scope {
+    /// 絞り込みの規則（見せる形）。絞っていなければ `None`。
+    filter: Option<String>,
+    /// 規則が指しているが、除外しているので探さなかったディレクトリ。
+    excluded: Option<String>,
 }
 
 /// 進んでいる検索。落とすと、`git` も止める。
@@ -100,8 +115,11 @@ pub struct TextSearch {
     focus_handle: FocusHandle,
     root: PathBuf,
     input: Entity<InputState>,
-    /// 入力欄の文と、探し方。
+    filter_input: Entity<InputState>,
+    /// 入力欄の文と、探し方。`paths` は、探すときに `filter` から決める。
     query: GrepQuery,
+    /// 絞り込みの欄の文。
+    filter: String,
     editor: Entity<EditorTabs>,
     exclusions: Entity<Exclusions>,
     /// 信頼したプロジェクトか。制限モードでは `git` を呼ばない。
@@ -109,7 +127,7 @@ pub struct TextSearch {
     running: Option<Running>,
     outcome: Option<Outcome>,
     scroll_handle: UniformListScrollHandle,
-    _input_events: Subscription,
+    _input_events: [Subscription; 2],
 }
 
 impl TextSearch {
@@ -122,12 +140,17 @@ impl TextSearch {
         cx: &mut Context<Self>,
     ) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("ファイルの中身を検索"));
-        let input_events = cx.subscribe_in(&input, window, Self::input_event);
+        let filter_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder("対象を絞り込む（*.rs, src/ など）"));
+        let input_events =
+            [&input, &filter_input].map(|input| cx.subscribe_in(input, window, Self::input_event));
         Self {
             focus_handle: cx.focus_handle(),
             root,
             input,
+            filter_input,
             query: GrepQuery::default(),
+            filter: String::new(),
             editor,
             exclusions,
             trusted,
@@ -167,6 +190,16 @@ impl TextSearch {
         self.search_after(Duration::ZERO, window, cx);
     }
 
+    /// `dir` の中だけに絞り込んで、[`Self::open`] と同じようにする。
+    pub fn open_in(&mut self, dir: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let dir = dir.strip_prefix(&self.root).unwrap_or(dir);
+        self.filter = PathFilter::text_for_dir(dir);
+        let filter = self.filter.clone();
+        self.filter_input
+            .update(cx, |input, cx| input.set_value(filter, window, cx));
+        self.open(None, window, cx);
+    }
+
     fn input_event(
         &mut self,
         input: &Entity<InputState>,
@@ -176,7 +209,12 @@ impl TextSearch {
     ) {
         match event {
             InputEvent::Change => {
-                self.query.text = input.read(cx).value().to_string();
+                let text = input.read(cx).value().to_string();
+                if *input == self.filter_input {
+                    self.filter = text;
+                } else {
+                    self.query.text = text;
+                }
                 self.search_after(SEARCH_DELAY, window, cx);
             }
             InputEvent::PressEnter { .. } => self.search_after(Duration::ZERO, window, cx),
@@ -203,30 +241,48 @@ impl TextSearch {
             return;
         }
         let cancel = GrepCancel::default();
-        let (root, query) = (self.root.clone(), self.query.clone());
+        let (root, mut query) = (self.root.clone(), self.query.clone());
         let task = cx.spawn_in(window, {
             let cancel = cancel.clone();
             async move |this, cx| {
                 if !delay.is_zero() {
                     cx.background_executor().timer(delay).await;
                 }
-                let Ok((saved, excluded)) = this.update_in(cx, |this, window, cx| {
+                let Ok(Some((paths, saved, excluded))) = this.update_in(cx, |this, window, cx| {
+                    let paths = match PathFilter::parse(&this.filter) {
+                        Ok(paths) => paths,
+                        Err(reason) => {
+                            let error = format!("絞り込みの書き方が正しくありません: {reason}");
+                            this.finish(Outcome::Failed(error.into()), cx);
+                            return None;
+                        }
+                    };
                     let excluded = this
                         .exclusions
                         .update(cx, |exclusions, cx| exclusions.settled(cx));
-                    (this.save_open_files(window, cx), excluded)
+                    Some((paths, this.save_open_files(window, cx), excluded))
                 }) else {
                     return;
                 };
                 // 保存できなかったものは、ディスクの内容で探す。
                 saved.await.ok();
                 let excluded = excluded.await;
+                query.paths = paths;
+                let excluded_target = query.paths.excluded_target(&root, &excluded);
+                let filtered = !query.paths.is_empty();
                 let result = cx
                     .background_spawn(async move {
                         git::grep(&root, &query, &excluded, MAX_LINES, &cancel)
                     })
                     .await;
-                this.update(cx, |this, cx| this.finish(result, cx)).ok();
+                this.update(cx, |this, cx| {
+                    let scope = Scope {
+                        filter: filtered.then(|| shown_filter(&this.filter)),
+                        excluded: excluded_target,
+                    };
+                    this.finish(outcome(result, scope), cx);
+                })
+                .ok();
             }
         });
         self.running = Some(Running {
@@ -253,21 +309,9 @@ impl TextSearch {
         receiver
     }
 
-    fn finish(&mut self, result: Result<GrepResult, GrepError>, cx: &mut Context<Self>) {
+    fn finish(&mut self, outcome: Outcome, cx: &mut Context<Self>) {
         self.running = None;
-        self.outcome = match result {
-            Ok(result) => Some(Outcome::Found {
-                rows: rows(&result),
-                result,
-            }),
-            Err(GrepError::InvalidPattern(reason)) => Some(Outcome::Failed(
-                format!("正規表現が正しくありません: {}", explain(&reason)).into(),
-            )),
-            Err(GrepError::Failed(error)) => {
-                Some(Outcome::Failed(format!("検索できません: {error}").into()))
-            }
-            Err(GrepError::Cancelled) => None,
-        };
+        self.outcome = Some(outcome);
         self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
         cx.notify();
     }
@@ -277,7 +321,7 @@ impl TextSearch {
         if self.running.is_some() {
             return Some("検索しています…".into());
         }
-        let Some(Outcome::Found { result, .. }) = &self.outcome else {
+        let Some(Outcome::Found { result, scope, .. }) = &self.outcome else {
             return None;
         };
         let files = result.files.len();
@@ -285,22 +329,55 @@ impl TextSearch {
             return None;
         }
         let lines: usize = result.files.iter().map(|file| file.lines.len()).sum();
-        Some(if result.truncated {
-            format!("上限の {lines} 行まで（{files} ファイル）").into()
+        let mut status = if result.truncated {
+            format!("上限の {lines} 行まで（{files} ファイル）")
         } else {
-            format!("{lines} 行（{files} ファイル）").into()
-        })
+            format!("{lines} 行（{files} ファイル）")
+        };
+        if let Some(filter) = &scope.filter {
+            status.push_str("、絞り込み: ");
+            status.push_str(filter);
+        }
+        Some(status.into())
     }
 
     /// 一覧の代わりに出す文。
     fn message(&self) -> Option<SharedString> {
         match &self.outcome {
             Some(Outcome::Failed(error)) => Some(error.clone()),
-            Some(Outcome::Found { rows, .. }) if rows.is_empty() => Some("見つかりません".into()),
+            Some(Outcome::Found { rows, scope, .. }) if rows.is_empty() => {
+                Some(scope.not_found().into())
+            }
             Some(Outcome::Found { .. }) => None,
             None if self.running.is_some() => Some("検索しています…".into()),
             None => Some("プロジェクトのファイルの中から探す文を入れてください".into()),
         }
+    }
+
+    fn render_filter(&self, cx: &Context<Self>) -> impl IntoElement {
+        div()
+            .id("text-search-filter")
+            .test_support()
+            .w(px(260.))
+            .min_w_0()
+            .tooltip(|window, cx| {
+                Tooltip::new(
+                    "カンマで区切り、! で除く。例: *.rs, !*.test.ts, src/, src/**/*.ts\n\
+                     名前の中の * や , などは、前に \\ を付ける",
+                )
+                .build(window, cx)
+            })
+            .child(
+                Input::new(&self.filter_input)
+                    .small()
+                    .aria_label("検索の対象の絞り込み")
+                    .prefix(
+                        Icon::new(IconName::ListFilter)
+                            .small()
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .cleanable(true),
+            )
     }
 
     fn render_toolbar(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -334,6 +411,7 @@ impl TextSearch {
                         cx.listener(move |this, _, window, cx| this.toggle(toggle, window, cx)),
                     )
             }))
+            .child(self.render_filter(cx))
             .children(self.status().map(|status| {
                 div()
                     .id("text-search-status")
@@ -350,7 +428,7 @@ impl TextSearch {
     }
 
     fn render_rows(&self, range: Range<usize>, cx: &Context<Self>) -> Vec<AnyElement> {
-        let Some(Outcome::Found { result, rows }) = &self.outcome else {
+        let Some(Outcome::Found { result, rows, .. }) = &self.outcome else {
             return Vec::new();
         };
         range
@@ -426,6 +504,46 @@ impl TextSearch {
 /// 一覧の代わりに出す文。
 pub fn message(text: impl Into<SharedString>, cx: &App) -> AnyElement {
     grouped_rows::message("text-search-message", text, cx)
+}
+
+impl Scope {
+    /// 何も見つからなかったときの文。
+    fn not_found(&self) -> String {
+        match (&self.excluded, &self.filter) {
+            (Some(dir), _) => format!(
+                "見つかりません。「{dir}」は除外しているディレクトリなので、中を探していません\
+                 （ツリーの右クリックの「除外を解除」で探せます）"
+            ),
+            (None, Some(filter)) => format!("見つかりません（絞り込み: {filter}）"),
+            (None, None) => "見つかりません".to_owned(),
+        }
+    }
+}
+
+fn outcome(result: Result<GrepResult, GrepError>, scope: Scope) -> Outcome {
+    Outcome::Failed(match result {
+        Ok(result) => {
+            return Outcome::Found {
+                rows: rows(&result),
+                result,
+                scope,
+            };
+        }
+        Err(GrepError::InvalidPattern(reason)) => {
+            format!("正規表現が正しくありません: {}", explain(&reason)).into()
+        }
+        Err(GrepError::Failed(error)) => format!("検索できません: {error}").into(),
+        Err(GrepError::Cancelled) => "検索を取りやめました".into(),
+    })
+}
+
+/// 絞り込みの規則を、知らせの中に出す長さにする。
+fn shown_filter(filter: &str) -> String {
+    let filter = filter.trim();
+    match filter.char_indices().nth(MAX_SHOWN_FILTER) {
+        Some((end, _)) => format!("{}…", &filter[..end]),
+        None => filter.to_owned(),
+    }
 }
 
 fn row_id(ix: usize) -> ElementId {

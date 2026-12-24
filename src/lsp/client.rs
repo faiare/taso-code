@@ -178,10 +178,10 @@ impl Drop for LanguageServer {
 impl LanguageServer {
     /// `shutdown` と `exit` で終わるよう頼み、少し待ってからグループごと止める。待つのは専用の
     /// スレッドで行い、アプリが終わるときはそれを待たせる。止めた後に呼んでも、何もしない。
-    fn stop(&self) {
-        let Some(processes) = self.processes.take() else {
-            return;
-        };
+    ///
+    /// 返す受け口は、止まり終えると（何も届かずに）閉じる。
+    pub fn stop(&self) -> Option<oneshot::Receiver<()>> {
+        let processes = self.processes.take()?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (sender, answer) = oneshot::channel();
         self.pending
@@ -197,15 +197,19 @@ impl LanguageServer {
             .ok();
         let outgoing = self.outgoing.clone();
         let hold = self.shutdown.hold();
+        let (stopping, stopped) = oneshot::channel::<()>();
         // スレッドを作れなければ、`processes` がここで落ちて、待たずに止まる。
         thread::Builder::new()
             .name("lsp-stop".into())
             .spawn(move || {
+                // `processes` を落として止め終えてから落ちるよう、先に置く。
+                let _stopping = stopping;
                 let _hold = hold;
                 let mut processes = processes;
                 wait_for_exit(&mut processes, answer, &outgoing);
             })
             .ok();
+        Some(stopped)
     }
 }
 

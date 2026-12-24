@@ -79,7 +79,8 @@ impl ImageView {
     }
 }
 
-fn file_size(bytes: u64) -> String {
+/// 利用者に見せる大きさ。
+pub fn file_size(bytes: u64) -> String {
     const KB: u64 = 1024;
     const MB: u64 = 1024 * KB;
     let (unit, name) = match bytes {
