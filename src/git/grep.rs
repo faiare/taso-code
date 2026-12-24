@@ -29,6 +29,9 @@ const FAR: usize = 120;
 /// 途中から見せるときの、一致した所より前の長さ（バイト）。
 const BEFORE: usize = 40;
 
+/// 置き換えに使う元の行（[`GrepSource`]）を残す、見せる所より前の長さの上限（バイト）。
+const MAX_BEFORE: usize = 4 * 1024;
+
 /// 標準エラーのうち、覚えておく長さ。
 const MAX_STDERR: u64 = 16 * 1024;
 
@@ -78,6 +81,17 @@ pub struct GrepLine {
     /// 見せる文。字下げを除き、長い行は一致した所の近くだけにする。
     pub text: String,
     /// `text` の中の、一致した所。
+    pub matches: Vec<Range<usize>>,
+    /// 元の行。長すぎて切ったか、UTF-8 でなければ `None`。
+    pub source: Option<GrepSource>,
+}
+
+/// ファイルにあるとおりの 1 行。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GrepSource {
+    /// 改行（`\n`）を除いた行。改行が `\r\n` なら、`\r` を含む。
+    pub text: String,
+    /// `text` の中の、一致した所。`GrepLine::matches` と同じ順に並ぶ。
     pub matches: Vec<Range<usize>>,
 }
 
@@ -358,7 +372,15 @@ fn read_line(output: &mut impl BufRead, line: u32, column: u32) -> io::Result<Gr
         near if near <= FAR => 0,
         far => far - BEFORE,
     };
-    let (bytes, cut) = read_window(output, start, MAX_LINE)?;
+    let Window {
+        before,
+        kept: bytes,
+        cut,
+    } = read_window(output, start, MAX_LINE)?;
+    let source = before.filter(|_| !cut).and_then(|mut whole| {
+        whole.extend_from_slice(&bytes);
+        source(&whole)
+    });
     let mut shown: &[u8] = if start == 0 {
         let indent = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
         indent.trim_ascii_start()
@@ -390,16 +412,23 @@ fn read_line(output: &mut impl BufRead, line: u32, column: u32) -> io::Result<Gr
         column,
         text,
         matches,
+        source,
     })
 }
 
-/// 改行までを読み、`skip` バイト目から `max` バイトまでを返す。続きがあれば `true` も返す。
+/// 1 行のうち、読んで残した部分。
+struct Window {
+    /// 飛ばした先頭。`MAX_BEFORE` を超えたら `None`。
+    before: Option<Vec<u8>>,
+    kept: Vec<u8>,
+    /// `kept` の後に続きがあったか。
+    cut: bool,
+}
+
+/// 改行までを読み、`skip` バイト目から `max` バイトまでを残す。
 /// 巨大な 1 行も、丸ごとはメモリに載せない。
-fn read_window(
-    output: &mut impl BufRead,
-    mut skip: usize,
-    max: usize,
-) -> io::Result<(Vec<u8>, bool)> {
+fn read_window(output: &mut impl BufRead, mut skip: usize, max: usize) -> io::Result<Window> {
+    let mut before = (skip <= MAX_BEFORE).then(Vec::new);
     let mut kept = Vec::new();
     let mut cut = false;
     loop {
@@ -409,7 +438,10 @@ fn read_window(
         }
         let end = buffer.iter().position(|byte| *byte == b'\n');
         let chunk = &buffer[..end.unwrap_or(buffer.len())];
-        let rest = &chunk[skip.min(chunk.len())..];
+        let (skipped, rest) = chunk.split_at(skip.min(chunk.len()));
+        if let Some(before) = &mut before {
+            before.extend_from_slice(skipped);
+        }
         skip -= chunk.len() - rest.len();
         let taken = rest.len().min(max - kept.len());
         kept.extend_from_slice(&rest[..taken]);
@@ -420,7 +452,30 @@ fn read_window(
             break;
         }
     }
-    Ok((kept, cut))
+    Ok(Window { before, kept, cut })
+}
+
+/// 印の付いた 1 行を、元の行と一致した所に戻す。
+fn source(mut marked: &[u8]) -> Option<GrepSource> {
+    let mut text = Vec::with_capacity(marked.len());
+    let mut matches = Vec::new();
+    while let Some(start) = find(marked, MATCH_START) {
+        text.extend_from_slice(&marked[..start]);
+        marked = &marked[start + MATCH_START.len()..];
+        let end = find(marked, MATCH_END)?;
+        let from = text.len();
+        text.extend_from_slice(&marked[..end]);
+        if text.len() > from {
+            matches.push(from..text.len());
+        }
+        marked = &marked[end + MATCH_END.len()..];
+    }
+    text.extend_from_slice(marked);
+    let text = String::from_utf8(text).ok()?;
+    matches
+        .iter()
+        .all(|range| text.get(range.clone()).is_some())
+        .then_some(GrepSource { text, matches })
 }
 
 fn is_continuation(byte: u8) -> bool {
@@ -487,8 +542,8 @@ mod tests {
     use std::process::Command;
 
     use super::{
-        ExcludedDirs, GrepCancel, GrepError, GrepLine, GrepQuery, GrepResult, MAX_LINE, PathFilter,
-        exclude_pathspecs, grep, read_result, run,
+        BEFORE, ExcludedDirs, GrepCancel, GrepError, GrepLine, GrepQuery, GrepResult, MAX_BEFORE,
+        MAX_LINE, PathFilter, exclude_pathspecs, grep, read_result, run,
     };
     use crate::child_process::tests::{wait_for_pids, wait_until_gone};
     use crate::git::test_repo::git;
@@ -790,6 +845,36 @@ mod tests {
         let many = &result.files[2].lines[0];
         assert!(!many.text.contains('['), "{}", many.text);
         assert!(marked(many).iter().all(|text| "needle".starts_with(text)));
+    }
+
+    #[test]
+    fn the_line_is_kept_as_it_is_in_the_file_unless_it_is_cut() {
+        let far = format!("\t{}needle\tあ needle", "x".repeat(200));
+        let too_far = format!("{}needle", "x".repeat(MAX_BEFORE + BEFORE + 1));
+        let dir = project(&[
+            ("a.txt", "\u{feff}\tneedle  \r\n".as_bytes()),
+            ("b.txt", far.as_bytes()),
+            ("c.txt", too_far.as_bytes()),
+            (
+                "d.txt",
+                format!("needle{}", "x".repeat(MAX_LINE)).as_bytes(),
+            ),
+            ("e.txt", b"caf\xe9 needle"),
+        ]);
+        let result = search(dir.path(), &query("needle")).unwrap();
+        let sources: Vec<_> = result
+            .files
+            .iter()
+            .map(|file| file.lines[0].source.as_ref())
+            .collect();
+
+        let first = sources[0].unwrap();
+        assert_eq!(first.text, "\u{feff}\tneedle  \r");
+        assert_eq!(first.matches, vec![4..10; 1]);
+        let second = sources[1].unwrap();
+        assert_eq!(second.text, far);
+        assert_eq!(second.matches, [201..207, 212..218]);
+        assert_eq!(sources[2..], [None, None, None]);
     }
 
     #[test]

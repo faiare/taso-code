@@ -208,6 +208,7 @@ mod tests {
                 Terminal,
                 Problems,
                 ToolWindow::Git,
+                ToolWindow::Run,
                 ToolWindow::Usages,
                 ToolWindow::Search
             ]

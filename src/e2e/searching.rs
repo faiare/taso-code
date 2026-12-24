@@ -1,11 +1,15 @@
-//! ファイルの中身を検索し、見つかった行へ移動する流れ。
+//! ファイルの中身を検索し、見つかった行へ移動する流れと、まとめて置き換える流れ。
 
 use gpui_kit::{MouseButton, TestAppContext};
 
+use super::refactoring::wait_notice;
 use super::shortcuts::macos_key;
 use super::tools::press_label;
-use super::{Dir, Win, keep_restricted, open_trusted, secondary, start, wait_for_project_window};
-use crate::windows::{FindInFiles, RevokeTrust};
+use super::{
+    Dir, Win, keep_restricted, open_file, open_trusted, secondary, start, wait_for,
+    wait_for_project_window,
+};
+use crate::windows::{FindInFiles, ReplaceInFiles, RevokeTrust};
 
 const RESTRICTED: &str = "制限モードでは Git を使えないので、ファイルの中身を検索できません";
 
@@ -186,6 +190,136 @@ fn restricted_mode_tells_why_contents_cannot_be_searched(cx: &mut TestAppContext
     keep_restricted(cx, window);
 
     find(cx, window);
-
     window.wait_label(cx, "text-search-message", RESTRICTED);
+
+    replace(cx, window);
+    window.wait_label(cx, "text-search-message", RESTRICTED);
+    assert!(!window.has(cx, "text-search-replacement"));
+}
+
+fn replace(cx: &mut TestAppContext, window: Win) {
+    macos_key(cx, window, "cmd-shift-r", ReplaceInFiles);
+}
+
+/// 検索の欄に `text`、置換の欄に `new` を入れる。
+#[track_caller]
+fn fill(cx: &mut TestAppContext, window: Win, text: &str, new: &str) {
+    replace(cx, window);
+    window.input(cx, text);
+    window.click(cx, "text-search-replacement");
+    window.press(cx, &secondary("a"));
+    window.input(cx, new);
+}
+
+#[gpui_kit::test]
+fn all_matches_are_replaced_after_confirming_and_undone_at_once(cx: &mut TestAppContext) {
+    let project = Dir::with_files(&[
+        ("Cargo.toml", ""),
+        ("a.txt", "one needle\r\nneedle needle"),
+        ("src/b.txt", "needle\n"),
+        ("target/built.txt", "needle\n"),
+    ]);
+    let data = Dir::empty();
+    start(cx, &data.path);
+    let window = open_trusted(cx, &project.path);
+    window.wait_label(cx, &project.row("target"), "target、除外");
+    open_file(cx, window, &project, "a.txt");
+    // まだ保存していない変更にも効く。
+    window.input(cx, "my ");
+
+    fill(cx, window, "needle", "pin");
+    window.wait_label(cx, "text-search-status", "3 行（2 ファイル）");
+    window.wait_label(cx, "match:1", "1 行、my one needle → my one pin");
+    window.wait_label(cx, "match:2", "2 行、needle needle → pin pin");
+
+    window.click(cx, "replace-all");
+    window.wait_for_label(cx, "すべて置換");
+    assert_eq!(project.read("src/b.txt"), "needle\n");
+    window.click(cx, "ok");
+    window.wait_dialog_closed(cx, "ok");
+    window.wait_label(cx, "text-search-message", "見つかりません");
+    assert_eq!(project.read("a.txt"), "my one pin\r\npin pin");
+    assert_eq!(project.read("src/b.txt"), "pin\n");
+    assert_eq!(project.read("target/built.txt"), "needle\n");
+    wait_notice(cx, window, "4 か所（2 ファイル）を置き換えました");
+
+    // 開いているファイルにも反映している。
+    window.click(cx, &project.row("a.txt"));
+    window.wait_editor(cx, "my one pin\r\npin pin");
+
+    window.click(cx, &project.row("src"));
+    window.press(cx, &secondary("z"));
+    wait_for(cx, "置換の取り消し", |_| {
+        project.read("a.txt") == "my one needle\r\nneedle needle"
+            && project.read("src/b.txt") == "needle\n"
+    });
+}
+
+#[gpui_kit::test]
+fn a_line_or_a_file_is_replaced_and_the_field_can_be_hidden(cx: &mut TestAppContext) {
+    let project = Dir::with_files(&[("a.txt", "f(1) f(2)\nf(3)\n"), ("b.txt", "f(4)\nf(5)\n")]);
+    let data = Dir::empty();
+    start(cx, &data.path);
+    let window = open_trusted(cx, &project.path);
+    find(cx, window);
+    window.wait(cx, "text-search-message");
+    assert!(!window.has(cx, "text-search-replacement"));
+    window.click(cx, "search-regex");
+
+    fill(cx, window, r"f\((\d)\)", "$2");
+    window.wait_label(
+        cx,
+        "text-search-replacement-error",
+        "$2 に当たる ( ) がありません（正規表現の ( ) は 1 個です）",
+    );
+    window.press(cx, &secondary("a"));
+    window.input(cx, "g[$1]");
+    window.wait_label(cx, "match:1", "1 行、f(1) f(2) → g[1] g[2]");
+
+    window.click(cx, "replace:1");
+    window.wait_label(cx, "text-search-status", "3 行（2 ファイル）");
+    assert_eq!(project.read("a.txt"), "g[1] g[2]\nf(3)\n");
+    window.wait_label(cx, "match:2", "b.txt、2 件");
+    window.click(cx, "replace:2");
+    window.wait_label(cx, "text-search-status", "1 行（1 ファイル）");
+    assert_eq!(project.read("b.txt"), "g[4]\ng[5]\n");
+
+    find(cx, window);
+    assert!(!window.has(cx, "text-search-replacement"));
+    assert!(!window.has(cx, "replace:1"));
+    window.wait_label(cx, "match:1", "2 行、f(3)");
+}
+
+#[gpui_kit::test]
+fn a_file_changed_after_the_search_is_told_and_the_others_are_replaced(cx: &mut TestAppContext) {
+    let project = Dir::with_files(&[("a.txt", "needle\n"), ("b.txt", "needle\n")]);
+    let data = Dir::empty();
+    start(cx, &data.path);
+    let window = open_trusted(cx, &project.path);
+    fill(cx, window, "needle", "");
+    window.wait_label(cx, "match:1", "1 行、needle → ");
+    project.write("a.txt", "my needle\n");
+
+    window.click(cx, "replace-all");
+    window.click(cx, "ok");
+
+    wait_notice(cx, window, "a.txt: 検索した後に中身が変わっています");
+    assert_eq!(project.read("a.txt"), "my needle\n");
+    assert_eq!(project.read("b.txt"), "\n");
+}
+
+#[gpui_kit::test]
+fn cut_results_are_not_replaced_all_at_once(cx: &mut TestAppContext) {
+    let text = "needle\n".repeat(5_001);
+    let project = Dir::with_files(&[("a.txt", &text)]);
+    let data = Dir::empty();
+    start(cx, &data.path);
+    let window = open_trusted(cx, &project.path);
+    fill(cx, window, "needle", "pin");
+    window.wait_label(cx, "text-search-status", "上限の 5000 行まで（1 ファイル）");
+
+    window.click(cx, "replace-all");
+    wait_notice(cx, window, "対象を絞り込んでから置き換えてください");
+    assert!(!window.has(cx, "ok"));
+    assert_eq!(project.read("a.txt"), text);
 }

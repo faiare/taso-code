@@ -12,14 +12,16 @@ mod pty;
 use std::io;
 use std::ops::Range;
 use std::path::Path;
+use std::process::ExitStatus;
 
 use futures::StreamExt as _;
+use futures::channel::oneshot;
 use gpui_kit::{
     App, AppContext as _, Bounds, ClipboardItem, Context, CursorStyle, Entity, EntityInputHandler,
     EventEmitter, FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyBinding,
-    KeyDownEvent, Modifiers, MouseButton as GpuiMouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement as _, Pixels, Point, Render, ScrollEvent, SharedString,
-    Styled as _, Subscription, Task, UTF16Selection, Window, actions, div,
+    KeyContext, KeyDownEvent, Modifiers, MouseButton as GpuiMouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point, Render, ScrollEvent,
+    SharedString, Styled as _, Subscription, Task, UTF16Selection, Window, actions, div,
 };
 use libghostty_vt::color::Rgb;
 use libghostty_vt::key::Mods;
@@ -47,6 +49,12 @@ const TERM: &str = "xterm-256color";
 /// ターミナルのキーの文脈。
 pub const CONTEXT: &str = "Terminal";
 
+/// 終わったプログラムのターミナルが、`Terminal` に加えて持つキーの文脈。
+const EXITED_CONTEXT: &str = "exited";
+
+/// プログラムが途中で終わっても出力を読み返せるよう、マウスの報告と代替画面をやめ、カーソルを隠す。
+const RESET_MODES: &[u8] = b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1049l\x1b[?25l";
+
 /// 大きさが決まる（最初に描く）までの仮の大きさ。
 const INITIAL_SIZE: (u16, u16) = (80, 24);
 
@@ -65,9 +73,13 @@ pub fn init(cx: &mut App) {
 
 pub enum TerminalEvent {
     TitleChanged,
-    /// シェルが終わった。
+    /// シェルが終わった。終了コードは [`TerminalView::exit`] で分かる。
     Exited,
 }
+
+/// 終わったプログラムの終了コード。分からなければ `None`。
+#[derive(Clone, Copy, Debug)]
+pub struct Exit(pub Option<ExitStatus>);
 
 impl EventEmitter<TerminalEvent> for TerminalView {}
 
@@ -85,6 +97,8 @@ pub struct TerminalView {
     /// シェルの名前。プログラムがタイトルを付けるまでの、タブの名前。
     shell_name: SharedString,
     title: Option<SharedString>,
+    /// プログラムが終わっていれば、その終わり方。
+    exit: Option<Exit>,
     /// IME で変換中の文字。
     marked_text: Option<String>,
     layout: Option<GridLayout>,
@@ -120,12 +134,13 @@ impl TerminalView {
 
     fn new(
         emulator: Emulator,
-        pty: Pty,
+        mut pty: Pty,
         mut output: futures::channel::mpsc::Receiver<Vec<u8>>,
         shell_name: SharedString,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let exit = pty.wait();
         let output_task = cx.spawn(async move |this, cx| {
             while let Some(chunk) = output.next().await {
                 // 溜まっている分はまとめて解釈し、描くのは 1 回にする。
@@ -138,7 +153,15 @@ impl TerminalView {
                     return;
                 }
             }
-            this.update(cx, |_, cx| cx.emit(TerminalEvent::Exited)).ok();
+            let exit = Exit(exit.await);
+            this.update(cx, |this, cx| {
+                this.exit = Some(exit);
+                this.marked_text = None;
+                this.emulator.write(RESET_MODES);
+                cx.emit(TerminalEvent::Exited);
+                cx.notify();
+            })
+            .ok();
         });
 
         let focus_handle = cx.focus_handle();
@@ -156,6 +179,7 @@ impl TerminalView {
             focus_handle,
             shell_name,
             title: None,
+            exit: None,
             marked_text: None,
             layout: None,
             pending_scroll: Pixels::ZERO,
@@ -169,6 +193,16 @@ impl TerminalView {
         self.title
             .clone()
             .unwrap_or_else(|| self.shell_name.clone())
+    }
+
+    /// プログラムが終わっていれば、その終わり方。
+    pub fn exit(&self) -> Option<Exit> {
+        self.exit
+    }
+
+    /// プログラムを止める。止め終わると、返した受け手が終わる。出力は残る。
+    pub fn stop(&self) -> oneshot::Receiver<()> {
+        self.pty.stop()
     }
 
     fn receive(&mut self, chunks: &[Vec<u8>], cx: &mut Context<Self>) {
@@ -185,7 +219,10 @@ impl TerminalView {
     /// ターミナルがプログラムへ返すもの（問い合わせへの答え・入力）を送り、描き直す。
     fn flush(&mut self, cx: &mut Context<Self>) {
         let responses = self.emulator.take_responses();
-        self.pty.write(&responses);
+        // 終わったプログラムの PTY には、読む相手がいない。
+        if self.exit.is_none() {
+            self.pty.write(&responses);
+        }
         cx.notify();
     }
 
@@ -251,7 +288,7 @@ impl TerminalView {
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.marked_text.is_some() {
+        if self.marked_text.is_some() || self.exit.is_some() {
             return;
         }
         let Some(press) = keys::key_press(&event.keystroke) else {
@@ -270,6 +307,9 @@ impl TerminalView {
     }
 
     fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
+        if self.exit.is_some() {
+            return;
+        }
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             return;
         };
@@ -428,9 +468,14 @@ impl Focusable for TerminalView {
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus_handle.is_focused(window);
+        let mut context = KeyContext::default();
+        context.add(CONTEXT);
+        if self.exit.is_some() {
+            context.add(EXITED_CONTEXT);
+        }
         div()
             .id("terminal")
-            .key_context(CONTEXT)
+            .key_context(context)
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::key_down))
             .on_action(cx.listener(Self::copy))
@@ -502,6 +547,9 @@ impl EntityInputHandler for TerminalView {
         cx: &mut Context<Self>,
     ) {
         self.marked_text = None;
+        if self.exit.is_some() {
+            return;
+        }
         if self.emulator.type_text(text).is_ok() {
             self.typed(cx);
         }

@@ -7092,6 +7092,7 @@ name = "taso-code"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "core-text",
  "futures",
  "gpui-kit",
  "icu_normalizer",
@@ -7104,6 +7105,8 @@ dependencies = [
  "notify",
  "objc2-foundation 0.3.2",
  "percent-encoding",
+ "regex",
+ "regex-syntax",
  "rustix",
  "serde",
  "serde_json",

@@ -1,0 +1,564 @@
+//! 実行の構成を編集するダイアログ。
+//!
+//! 左の一覧で選んだ構成を、右の欄で直す。「保存」を押すまでは写しを変えるだけで、「キャンセル」で
+//! すべて捨てる。
+
+use std::rc::Rc;
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, WindowExt as _,
+    h_flex, v_flex,
+};
+use gpui_kit::{
+    AnyElement, App, AppContext as _, Context, ElementId, Entity, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, TestSupportExt as _, Window, div, prelude::FluentBuilder as _, px,
+};
+
+use super::{
+    RunConfiguration, RunConfigurationId, RunConfigurations, format_environment, parse_environment,
+};
+
+type Save = Rc<dyn Fn(RunConfigurations, &mut Window, &mut App)>;
+
+/// 編集中の構成。環境変数は、書きかけでも持てるよう文字列で持つ。
+#[derive(Clone)]
+struct Draft {
+    id: RunConfigurationId,
+    name: String,
+    command: String,
+    directory: String,
+    environment: String,
+}
+
+impl Draft {
+    fn new(configuration: &RunConfiguration) -> Self {
+        Self {
+            id: configuration.id,
+            name: configuration.name.clone(),
+            command: configuration.command.clone(),
+            directory: configuration.directory.clone(),
+            environment: format_environment(&configuration.environment),
+        }
+    }
+
+    fn finish(&self) -> Result<RunConfiguration, String> {
+        let name = self.name.trim();
+        if name.is_empty() {
+            return Err("名前を入れてください".into());
+        }
+        let command = self.command.trim();
+        if command.is_empty() {
+            return Err("コマンドを入れてください".into());
+        }
+        Ok(RunConfiguration {
+            id: self.id,
+            name: name.to_owned(),
+            command: command.to_owned(),
+            directory: self.directory.trim().to_owned(),
+            environment: parse_environment(&self.environment)?,
+        })
+    }
+}
+
+/// 編集中の構成の並び。
+struct Drafts {
+    items: Vec<Draft>,
+    /// 右の欄に出している構成の位置。並びが空のときだけ `None`。
+    selected: Option<usize>,
+    next_id: RunConfigurationId,
+}
+
+impl Drafts {
+    fn new(configurations: &RunConfigurations) -> Self {
+        let selected = configurations.selected().map(|item| item.id);
+        Self {
+            items: configurations.iter().map(Draft::new).collect(),
+            selected: configurations
+                .iter()
+                .position(|item| Some(item.id) == selected),
+            next_id: configurations.next_id,
+        }
+    }
+
+    fn current(&self) -> Option<&Draft> {
+        self.items.get(self.selected?)
+    }
+
+    fn current_mut(&mut self) -> Option<&mut Draft> {
+        self.items.get_mut(self.selected?)
+    }
+
+    /// 選んでいるものの次に `draft` を足して選ぶ。番号は新しく振る。
+    fn insert(&mut self, mut draft: Draft) {
+        draft.id = self.next_id;
+        self.next_id += 1;
+        let ix = self.selected.map_or(0, |ix| ix + 1);
+        self.items.insert(ix, draft);
+        self.selected = Some(ix);
+    }
+
+    fn add(&mut self) {
+        self.insert(Draft {
+            id: 0,
+            name: String::new(),
+            command: String::new(),
+            directory: String::new(),
+            environment: String::new(),
+        });
+    }
+
+    fn duplicate(&mut self) {
+        let Some(mut draft) = self.current().cloned() else {
+            return;
+        };
+        let base = format!("{} のコピー", draft.name.trim());
+        let names: Vec<&str> = self.items.iter().map(|item| item.name.trim()).collect();
+        draft.name = std::iter::once(base.clone())
+            .chain((2..=names.len() + 1).map(|n| format!("{base} {n}")))
+            .find(|name| !names.contains(&&**name))
+            .unwrap_or(base);
+        self.insert(draft);
+    }
+
+    fn remove(&mut self) {
+        let Some(ix) = self.selected else {
+            return;
+        };
+        self.items.remove(ix);
+        self.selected = (!self.items.is_empty()).then(|| ix.min(self.items.len() - 1));
+    }
+
+    fn can_move(&self, step: isize) -> bool {
+        self.moved(step).is_some()
+    }
+
+    fn moved(&self, step: isize) -> Option<(usize, usize)> {
+        let from = self.selected?;
+        let to = from.checked_add_signed(step)?;
+        (to < self.items.len()).then_some((from, to))
+    }
+
+    fn move_by(&mut self, step: isize) {
+        if let Some((from, to)) = self.moved(step) {
+            self.items.swap(from, to);
+            self.selected = Some(to);
+        }
+    }
+
+    /// 保存する構成。使えないものがあれば、それを選んで理由を返す。
+    fn finish(&mut self) -> Result<RunConfigurations, String> {
+        let mut items: Vec<RunConfiguration> = Vec::new();
+        for (ix, draft) in self.items.iter().enumerate() {
+            let checked = draft.finish().and_then(|item| {
+                if items.iter().any(|other| other.name == item.name) {
+                    return Err("同じ名前の構成がほかにあります".into());
+                }
+                Ok(item)
+            });
+            match checked {
+                Ok(item) => items.push(item),
+                Err(error) => {
+                    self.selected = Some(ix);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(RunConfigurations {
+            items,
+            selected: self.current().map(|draft| draft.id),
+            next_id: self.next_id,
+        })
+    }
+}
+
+struct Form {
+    drafts: Drafts,
+    name: Entity<InputState>,
+    command: Entity<InputState>,
+    directory: Entity<InputState>,
+    environment: Entity<TextareaState>,
+    error: Option<SharedString>,
+    save: Save,
+    _changes: [Subscription; 4],
+}
+
+impl Form {
+    fn new(drafts: Drafts, save: Save, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let input = |placeholder: &'static str, window: &mut Window, cx: &mut Context<Self>| {
+            cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
+        };
+        let name = input("開発サーバー", window, cx);
+        let command = input("npm run dev -- --port 3000", window, cx);
+        let directory = input("プロジェクトのルート", window, cx);
+        let environment =
+            cx.new(|cx| TextareaState::new(window, cx).placeholder("APP_ENV=local\nDEBUG=1"));
+        let changes = [
+            Self::follow(&name, |draft| &mut draft.name, cx),
+            Self::follow(&command, |draft| &mut draft.command, cx),
+            Self::follow(&directory, |draft| &mut draft.directory, cx),
+            cx.subscribe(&environment, |this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change)
+                    && let Some(draft) = this.drafts.current_mut()
+                {
+                    draft.environment = input.read(cx).value().to_string();
+                }
+            }),
+        ];
+        let mut this = Self {
+            drafts,
+            name,
+            command,
+            directory,
+            environment,
+            error: None,
+            save,
+            _changes: changes,
+        };
+        this.show_selected(window, cx);
+        this
+    }
+
+    /// `input` に打った文字を、選んでいる構成の `field` に写す。
+    fn follow(
+        input: &Entity<InputState>,
+        field: fn(&mut Draft) -> &mut String,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        cx.subscribe(input, move |this, input, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change)
+                && let Some(draft) = this.drafts.current_mut()
+            {
+                *field(draft) = input.read(cx).value().to_string();
+                // 一覧の名前も変わる。
+                cx.notify();
+            }
+        })
+    }
+
+    /// 選んでいる構成を欄に出す。
+    fn show_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(draft) = self.drafts.current().cloned() {
+            for (input, value) in [
+                (&self.name, draft.name),
+                (&self.command, draft.command),
+                (&self.directory, draft.directory),
+            ] {
+                input.update(cx, |input, cx| input.set_value(value, window, cx));
+            }
+            self.environment.update(cx, |input, cx| {
+                input.set_value(draft.environment, window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    fn focus_name(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.name.update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    /// 構成の並びを `change` で変え、選んだものを欄に出す。
+    fn change(
+        &mut self,
+        change: impl FnOnce(&mut Drafts),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        change(&mut self.drafts);
+        self.error = None;
+        self.show_selected(window, cx);
+    }
+
+    /// 保存する。保存できたら `true`（ダイアログを閉じる）。
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        match self.drafts.finish() {
+            Ok(configurations) => {
+                (self.save.clone())(configurations, window, cx);
+                true
+            }
+            Err(error) => {
+                self.error = Some(error.into());
+                self.show_selected(window, cx);
+                false
+            }
+        }
+    }
+
+    fn render_toolbar(&self, cx: &Context<Self>) -> impl IntoElement {
+        let empty = self.drafts.selected.is_none();
+        let button = |id: &'static str, icon: IconName, tooltip: &'static str| {
+            Button::new(id).ghost().xsmall().icon(icon).tooltip(tooltip)
+        };
+        h_flex()
+            .gap_1()
+            .child(
+                button("add-run-configuration", IconName::Plus, "追加").on_click(cx.listener(
+                    |this, _, window, cx| {
+                        this.change(Drafts::add, window, cx);
+                        this.focus_name(window, cx);
+                    },
+                )),
+            )
+            .child(
+                button("remove-run-configuration", IconName::Minus, "削除")
+                    .disabled(empty)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.change(Drafts::remove, window, cx);
+                    })),
+            )
+            .child(
+                button("duplicate-run-configuration", IconName::Copy, "複製")
+                    .disabled(empty)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.change(Drafts::duplicate, window, cx);
+                        this.focus_name(window, cx);
+                    })),
+            )
+            .child(
+                button("move-run-configuration-up", IconName::ArrowUp, "上へ移動")
+                    .disabled(!self.drafts.can_move(-1))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.change(|drafts| drafts.move_by(-1), window, cx);
+                    })),
+            )
+            .child(
+                button(
+                    "move-run-configuration-down",
+                    IconName::ArrowDown,
+                    "下へ移動",
+                )
+                .disabled(!self.drafts.can_move(1))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.change(|drafts| drafts.move_by(1), window, cx);
+                })),
+            )
+    }
+
+    fn render_list(&self, cx: &Context<Self>) -> impl IntoElement {
+        let rows = self.drafts.items.iter().enumerate().map(|(ix, draft)| {
+            let name = match draft.name.trim() {
+                "" => SharedString::from("（名前なし）"),
+                name => SharedString::from(name.to_owned()),
+            };
+            Button::new(ElementId::NamedInteger(
+                "run-configuration".into(),
+                ix as u64,
+            ))
+            .ghost()
+            .small()
+            .w_full()
+            .selected(self.drafts.selected == Some(ix))
+            .accessibility_label(name.clone())
+            .child(div().w_full().truncate().child(name))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.change(|drafts| drafts.selected = Some(ix), window, cx);
+            }))
+        });
+        v_flex()
+            .flex_none()
+            .w(px(200.))
+            .h_full()
+            .gap_2()
+            .child(self.render_toolbar(cx))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .p_1()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded_md()
+                    .overflow_y_scrollbar()
+                    .children(rows),
+            )
+    }
+
+    fn render_fields(&self, cx: &Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let content = v_flex().flex_1().min_w_0().h_full();
+        if self.drafts.selected.is_none() {
+            return content
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(muted)
+                .child("左上の「追加」で、構成を足せます")
+                .into_any_element();
+        }
+        let field = |label: &'static str, input: AnyElement, hint: Option<&'static str>| {
+            v_flex()
+                .gap_1()
+                .text_sm()
+                .child(label)
+                .child(input)
+                .when_some(hint, |this, hint| {
+                    this.child(div().text_xs().text_color(muted).child(hint))
+                })
+        };
+        content
+            .gap_3()
+            .child(field(
+                "名前",
+                Input::new(&self.name).aria_label("名前").into_any_element(),
+                None,
+            ))
+            .child(field(
+                "コマンド",
+                Input::new(&self.command)
+                    .aria_label("コマンド")
+                    .into_any_element(),
+                Some("引数も続けて書きます。ターミナルと同じシェルで動かします。"),
+            ))
+            .child(field(
+                "作業ディレクトリ",
+                Input::new(&self.directory)
+                    .aria_label("作業ディレクトリ")
+                    .into_any_element(),
+                Some("プロジェクトのルートからのパスか、絶対パス。空ならルート。"),
+            ))
+            .child(field(
+                "環境変数",
+                Textarea::new(&self.environment)
+                    .h(px(96.))
+                    .aria_label("環境変数")
+                    .into_any_element(),
+                Some("1 行に 1 つ、名前=値。値の引用符は取り除きません。"),
+            ))
+            .into_any_element()
+    }
+}
+
+impl Render for Form {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .gap_3()
+            .child(
+                h_flex()
+                    .items_start()
+                    .gap_4()
+                    .h(px(380.))
+                    .child(self.render_list(cx))
+                    .child(self.render_fields(cx)),
+            )
+            .when_some(self.error.clone(), |this, error| {
+                this.child(
+                    div()
+                        .id("run-configuration-error")
+                        .role(Role::Status)
+                        .test_support()
+                        .aria_label(error.clone())
+                        .text_sm()
+                        .text_color(cx.theme().danger)
+                        .child(error),
+                )
+            })
+    }
+}
+
+/// `configurations` を編集するダイアログを開く。1 つもなければ、新しい構成を足した状態で開く。
+/// 保存すると、編集した結果を `save` に渡す。
+pub fn open(
+    configurations: &RunConfigurations,
+    save: impl Fn(RunConfigurations, &mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let mut drafts = Drafts::new(configurations);
+    if drafts.items.is_empty() {
+        drafts.add();
+    }
+    let form = cx.new(|cx| Form::new(drafts, Rc::new(save), window, cx));
+    window.open_dialog(cx, {
+        let form = form.clone();
+        move |dialog, _, _| {
+            let form = form.clone();
+            dialog
+                .title("実行の構成")
+                .w(px(720.))
+                // 書きかけを、外側のクリックで失わせない。
+                .overlay_closable(false)
+                .child(form.clone())
+                .footer(
+                    DialogFooter::new()
+                        .child(DialogClose::new().child(Button::new("cancel").label("キャンセル")))
+                        .child(DialogAction::new().child(Button::new("ok").primary().label("保存"))),
+                )
+                .on_ok(move |_, window, cx| form.update(cx, |form, cx| form.submit(window, cx)))
+        }
+    });
+    // 開く前にフォーカスを移すと、閉じたときに戻る先がこの入力になってしまう。
+    form.update(cx, |form, cx| form.focus_name(window, cx));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::configurations;
+    use super::Drafts;
+
+    fn names(drafts: &Drafts) -> Vec<&str> {
+        drafts.items.iter().map(|item| &*item.name).collect()
+    }
+
+    #[test]
+    fn drafts_can_be_added_duplicated_moved_and_removed() {
+        let mut drafts = Drafts::new(&configurations(&[("a", "1"), ("b", "2")]));
+        drafts.duplicate();
+        assert_eq!(names(&drafts), ["a", "a のコピー", "b"]);
+        assert_eq!(drafts.selected, Some(1));
+        drafts.selected = Some(0);
+        drafts.duplicate();
+        assert_eq!(names(&drafts), ["a", "a のコピー 2", "a のコピー", "b"]);
+
+        drafts.move_by(1);
+        assert_eq!(names(&drafts), ["a", "a のコピー", "a のコピー 2", "b"]);
+        drafts.move_by(1);
+        assert!(!drafts.can_move(1));
+        drafts.move_by(1);
+        assert_eq!(drafts.selected, Some(3));
+
+        drafts.remove();
+        assert_eq!(names(&drafts), ["a", "a のコピー", "b"]);
+        assert_eq!(drafts.selected, Some(2));
+        for _ in 0..3 {
+            drafts.remove();
+        }
+        assert_eq!(drafts.selected, None);
+        assert_eq!(drafts.finish().unwrap().selected(), None);
+    }
+
+    #[test]
+    fn the_number_of_a_removed_configuration_is_not_reused() {
+        let mut drafts = Drafts::new(&configurations(&[("a", "1")]));
+        drafts.remove();
+        drafts.add();
+        assert_eq!(drafts.items[0].id, 1);
+    }
+
+    #[test]
+    fn finishing_selects_the_broken_draft_and_tells_why() {
+        let mut drafts = Drafts::new(&configurations(&[("a", "1"), ("b", " "), ("a ", "3")]));
+        let error = |drafts: &mut Drafts| drafts.finish().unwrap_err();
+        assert_eq!(error(&mut drafts), "コマンドを入れてください");
+        assert_eq!(drafts.selected, Some(1));
+
+        drafts.items[1].command = "2".into();
+        assert_eq!(error(&mut drafts), "同じ名前の構成がほかにあります");
+        assert_eq!(drafts.selected, Some(2));
+
+        drafts.items[2].name = " ".into();
+        assert_eq!(error(&mut drafts), "名前を入れてください");
+
+        drafts.items[2].name = " c ".into();
+        drafts.items[2].environment = "A".into();
+        assert!(error(&mut drafts).contains("1 行目"));
+
+        drafts.items[2].environment = "A=1".into();
+        let saved = drafts.finish().unwrap();
+        // 保存すると、ダイアログで選んでいたものを選ぶ。
+        assert_eq!(saved.selected().unwrap().name, "c");
+    }
+}

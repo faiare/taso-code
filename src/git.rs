@@ -28,7 +28,9 @@ use rustix::process::Pid;
 use crate::shutdown::Shutdown;
 
 pub use comparison::{Comparison, Revisions};
-pub use grep::{GrepCancel, GrepError, GrepLine, GrepQuery, GrepResult, grep};
+pub use grep::{
+    GrepCancel, GrepError, GrepFile, GrepLine, GrepQuery, GrepResult, GrepSource, grep,
+};
 pub use log::{
     ChangeKind, ChangedFile, Commit, CommitDetails, HistoryTarget, PathHistory, compact_age,
     relative_time,

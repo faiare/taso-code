@@ -1,0 +1,197 @@
+//! 設定の画面を開き、変えた項目が開いているウィンドウに効く流れ。
+
+use gpui_kit::component::{ActiveTheme as _, ThemeMode};
+use gpui_kit::{MouseButton, TestAppContext, px};
+use serde_json::{Value, json};
+
+use super::shortcuts::{fake_program, open_search, reformat, wait_first_result, wait_notice};
+use super::tools::press_label;
+use super::{
+    Dir, Win, open_file, open_trusted, open_welcome, secondary, start, wait_for, welcome_window,
+};
+use crate::lsp::tests::{logged, project as typescript_project};
+use crate::windows;
+
+/// 設定のウィンドウ（ツールの場所を足すボタンがある）。
+fn settings_window(cx: &mut TestAppContext) -> Option<Win> {
+    cx.windows()
+        .into_iter()
+        .map(Win)
+        .find(|window| window.has(cx, "add-tool-directory"))
+}
+
+/// `from` のウィンドウから、キーで設定を開く。
+#[track_caller]
+fn open_settings(cx: &mut TestAppContext, from: Win) -> Win {
+    from.press(cx, &secondary(","));
+    wait_for(cx, "設定のウィンドウ", |cx| {
+        settings_window(cx).is_some()
+    });
+    settings_window(cx).expect("settings window")
+}
+
+/// `button` のメニューから `label` を選ぶ。
+#[track_caller]
+fn choose(cx: &mut TestAppContext, window: Win, button: &str, label: &str) {
+    window.click(cx, button);
+    press_label(cx, window, label, MouseButton::Left);
+}
+
+fn saved(data: &Dir) -> Value {
+    serde_json::from_str(&data.read("settings.json")).unwrap_or_default()
+}
+
+#[gpui_kit::test]
+fn settings_open_once_from_any_window_and_are_remembered(cx: &mut TestAppContext) {
+    let project = Dir::with_files(&[("a.txt", "one\n")]);
+    let single = Dir::with_files(&[("single.txt", "two\n")]);
+    let data = Dir::empty();
+    start(cx, &data.path);
+
+    let welcome = open_welcome(cx);
+    let settings = open_settings(cx, welcome);
+    choose(cx, settings, "theme", "ダーク");
+    assert_eq!(cx.read(|cx| cx.theme().mode), ThemeMode::Dark);
+    // メニューを使った後も、⌘W は設定だけを閉じる。
+    settings.press(cx, &secondary("w"));
+    assert!(!settings.is_open(cx));
+    assert!(welcome_window(cx).is_some());
+
+    // 新しく開くウィンドウでも、OS の外観（ライト）に戻らない。
+    let window = open_trusted(cx, &project.path);
+    assert_eq!(cx.read(|cx| cx.theme().mode), ThemeMode::Dark);
+    let settings = open_settings(cx, window);
+    assert_eq!(
+        settings.label(cx, "theme").as_deref(),
+        Some("テーマ: ダーク")
+    );
+    cx.update(|cx| windows::open_paths(vec![single.join("single.txt")], cx));
+    let tab = single.tab("single.txt");
+    wait_for(cx, "単体のファイルのウィンドウ", |cx| {
+        cx.windows().into_iter().any(|w| Win(w).has(cx, &tab))
+    });
+    let files = cx.windows().into_iter().map(Win);
+    let files = files.filter(|w| w.has(cx, &tab)).last().unwrap();
+    assert!(open_settings(cx, files) == settings);
+    assert_eq!(cx.windows().len(), 3);
+
+    settings.click(cx, "reset-theme");
+    assert_eq!(cx.read(|cx| cx.theme().mode), ThemeMode::Light);
+    assert!(!settings.has(cx, "reset-theme"));
+    // 押したボタンが消えても、キーが届く。
+    settings.press(cx, &secondary("w"));
+    assert!(!settings.is_open(cx));
+    wait_for(cx, "設定の保存", |_| saved(&data) == json!({}));
+
+    // どこでも検索からも開ける。
+    open_search(cx, window);
+    window.input(cx, "設定…");
+    wait_first_result(cx, window, "設定…");
+    window.press(cx, "enter");
+    wait_for(cx, "設定のウィンドウ", |cx| {
+        settings_window(cx).is_some()
+    });
+}
+
+#[gpui_kit::test]
+fn the_font_size_follows_what_is_typed(cx: &mut TestAppContext) {
+    let data = Dir::with_files(&[("settings.json", r#"{"fontSize": 15}"#)]);
+    start(cx, &data.path);
+    let size = |cx: &mut TestAppContext| cx.read(|cx| cx.theme().mono_font_size);
+    assert_eq!(size(cx), px(15.));
+    let welcome = open_welcome(cx);
+    let settings = open_settings(cx, welcome);
+
+    press_label(cx, settings, "フォントの大きさ", MouseButton::Left);
+    settings.press(cx, &secondary("a"));
+    // 打っている途中の「1」は、小さすぎるので使わない。
+    settings.input(cx, "1");
+    assert_eq!(size(cx), px(15.));
+    settings.input(cx, "8");
+    assert_eq!(size(cx), px(18.));
+    wait_for(cx, "設定の保存", |_| {
+        saved(&data) == json!({"fontSize": 18})
+    });
+
+    settings.click(cx, "reset-fontSize");
+    assert_eq!(size(cx), px(13.));
+    wait_for(cx, "設定の保存", |_| saved(&data) == json!({}));
+}
+
+#[gpui_kit::test]
+fn a_broken_settings_file_is_told_where_the_app_opens(cx: &mut TestAppContext) {
+    let project = Dir::with_files(&[("a.txt", "one\n")]);
+    let data = Dir::with_files(&[("settings.json", "{")]);
+    start(cx, &data.path);
+    let window = open_trusted(cx, &project.path);
+    wait_notice(cx, window, "設定のファイル");
+
+    let settings = open_settings(cx, window);
+    settings.wait(cx, "settings-problem");
+    choose(cx, settings, "theme", "ライト");
+    wait_for(cx, "設定の保存", |_| {
+        saved(&data) == json!({"theme": "light"})
+    });
+    assert_eq!(data.read("settings.broken.json"), "{");
+    let problem = settings.label(cx, "settings-problem").unwrap();
+    assert!(problem.contains("settings.broken.json"), "{problem}");
+}
+
+#[gpui_kit::test]
+fn a_broken_settings_file_is_told_in_the_welcome_window(cx: &mut TestAppContext) {
+    let data = Dir::with_files(&[("settings.json", "[]")]);
+    start(cx, &data.path);
+    let welcome = open_welcome(cx);
+    welcome.wait(cx, "open-error");
+    let error = welcome.label(cx, "open-error").unwrap();
+    assert!(error.contains("settings.json"), "{error}");
+}
+
+#[gpui_kit::test]
+fn an_added_directory_is_searched_before_the_path(cx: &mut TestAppContext) {
+    let project = Dir::with_files(&[("a.go", "package a\n")]);
+    let tools = Dir::empty();
+    fake_program(&tools, "gofmt", "echo 'package chosen'");
+    let data = Dir::empty();
+    start(cx, &data.path);
+    let window = open_trusted(cx, &project.path);
+    let settings = open_settings(cx, window);
+
+    settings.click(cx, "add-tool-directory");
+    let chosen = vec![tools.path.clone()];
+    cx.simulate_path_prompt_response(move |options| {
+        assert!(options.directories && !options.files);
+        Some(chosen)
+    });
+    wait_for(cx, "設定の保存", |_| {
+        saved(&data) == json!({"toolDirectories": [tools.path]})
+    });
+
+    // プロジェクトを開き直さなくても、次の整形から使う。
+    open_file(cx, window, &project, "a.go");
+    reformat(cx, window);
+    window.wait_editor(cx, "package chosen\n");
+
+    settings.click(cx, "remove-tool-directory-0");
+    wait_for(cx, "設定の保存", |_| saved(&data) == json!({}));
+}
+
+#[gpui_kit::test]
+fn language_servers_restart_from_the_settings(cx: &mut TestAppContext) {
+    let project = typescript_project("7.1.2");
+    let data = Dir::empty();
+    start(cx, &data.path);
+    let window = open_trusted(cx, &project.root);
+    window.click(cx, &project.root.join("src").display().to_string());
+    window.click(cx, &project.file.display().to_string());
+    let opened = |times: usize| {
+        let log = project.log.clone();
+        move |_: &mut TestAppContext| logged(&log, "textDocument/didOpen").len() == times
+    };
+    wait_for(cx, "言語サーバーの起動", opened(1));
+
+    let settings = open_settings(cx, window);
+    settings.click(cx, "restart-language-servers");
+    wait_for(cx, "言語サーバーの起動し直し", opened(2));
+    assert_eq!(logged(&project.log, "exit").len(), 1);
+}

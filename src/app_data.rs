@@ -2,7 +2,9 @@
 //!
 //! 書き込み（`SerialWriter`）は、プロジェクトごとの状態（`project_states`）も使う。
 
-use std::io;
+use std::fs::{OpenOptions, Permissions};
+use std::io::{self, Write as _};
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
 use futures::FutureExt as _;
@@ -88,13 +90,25 @@ pub fn load_paths(file: &Path, what: &str) -> Vec<PathBuf> {
     }
 }
 
+/// 保存するファイルの権限。実行の構成の環境変数に秘密が入りうるので、利用者だけが読み書きできる。
+const MODE: u32 = 0o600;
+
 /// `text` を `file` に書く。書きかけのファイルが残らないよう、隣に書いてから置き換える。
 pub fn write_atomically(file: &Path, text: &str) -> io::Result<()> {
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let temporary = file.with_extension("tmp");
-    std::fs::write(&temporary, text)?;
+    let mut written = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(MODE)
+        .open(&temporary)?;
+    // 前に書きかけで残ったファイルなら、開いただけでは権限が変わらない。
+    written.set_permissions(Permissions::from_mode(MODE))?;
+    written.write_all(text.as_bytes())?;
+    drop(written);
     std::fs::rename(&temporary, file)
 }
 
@@ -134,6 +148,12 @@ impl SerialWriter {
         self.saving = Some(saving.shared());
     }
 
+    /// 頼まれた保存が、まだ終わっていないか。
+    pub fn is_saving(&self) -> bool {
+        self.pending()
+            .is_some_and(|saving| saving.now_or_never().is_none())
+    }
+
     /// 実行中の保存。終了時に待つのに使う。待っている間に頼まれた保存も、これの後に書く。
     pub fn pending(&self) -> Option<Shared<Task<()>>> {
         self.saving.clone()
@@ -142,6 +162,8 @@ impl SerialWriter {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt as _;
     use std::path::PathBuf;
 
     use super::{load_paths, parse_paths, serialize_paths, write_atomically};
@@ -174,6 +196,22 @@ mod tests {
             [PathBuf::from("/a"), PathBuf::from("/b")]
         );
         assert!(!file.with_extension("tmp").exists());
+    }
+
+    #[test]
+    fn written_files_are_readable_only_by_the_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("list");
+        for old in [&file, &file.with_extension("tmp")] {
+            std::fs::write(old, "old").unwrap();
+            std::fs::set_permissions(old, Permissions::from_mode(0o644)).unwrap();
+        }
+
+        write_atomically(&file, "new").unwrap();
+
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
     }
 
     #[test]

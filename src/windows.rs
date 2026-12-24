@@ -10,6 +10,7 @@ mod files;
 mod open_paths;
 mod placement;
 mod registry;
+mod settings_window;
 
 use std::collections::HashMap;
 use std::io;
@@ -37,6 +38,7 @@ use crate::file_window::{self, FileWindow};
 use crate::lsp::LanguageServers;
 use crate::notifications::Notice;
 use crate::recent_projects::RecentProjectsStore;
+use crate::settings::{self, Settings};
 use crate::terminal::Program;
 use crate::unsaved_dialog;
 use crate::welcome::{self, Welcome};
@@ -59,6 +61,8 @@ actions!(
         CloseProject,
         /// ウィンドウを閉じる。それぞれのウィンドウのビューが受ける。
         CloseWindow,
+        /// 設定の画面を開く。
+        OpenSettings,
         /// アプリを終える。
         Quit,
         /// 開いているプロジェクトの信頼を取り消して、制限モードに戻す。プロジェクトのウィンドウが受ける。
@@ -84,8 +88,18 @@ actions!(
         SearchEverywhere,
         /// プロジェクトのファイルの中身を探す。
         FindInFiles,
+        /// プロジェクトのファイルの中身を探して置き換える。
+        ReplaceInFiles,
         /// 最近のファイルを選んで開く。プロジェクトのウィンドウが受ける。
-        RecentFiles
+        RecentFiles,
+        /// 選んでいる実行の構成を動かす。実行のツールウィンドウにフォーカスがあれば、その前面の
+        /// タブを動かし直す。
+        RunConfigured,
+        /// 選んでいる実行の構成を止める。実行のツールウィンドウにフォーカスがあれば、その前面の
+        /// タブを止める。
+        StopRunning,
+        /// 実行の構成を編集するダイアログを開く。プロジェクトのウィンドウが受ける。
+        EditRunConfigurations
     ]
 );
 
@@ -107,6 +121,8 @@ struct Windows {
     views: HashMap<WindowId, EditorWindow>,
     /// 開いているウェルカム画面のビュー。開けなかったプロジェクトを知らせるのに使う。
     welcome: Option<WeakEntity<Welcome>>,
+    /// 設定のウィンドウ。
+    settings: settings_window::State,
     /// プロジェクトのターミナルで動かすシェル。
     shell: Program,
 }
@@ -149,6 +165,7 @@ pub fn init(shell: Program, cx: &mut App) {
         registry: WindowRegistry::default(),
         views: HashMap::new(),
         welcome: None,
+        settings: settings_window::State::Closed,
         shell,
     });
     bind_keys(cx);
@@ -156,6 +173,7 @@ pub fn init(shell: Program, cx: &mut App) {
     cx.on_action(|_: &OpenProject, cx| prompt_for_project(cx));
     cx.on_action(|_: &OpenFiles, cx| prompt_for_files(cx));
     cx.on_action(|_: &InstallCommandLineTool, cx| cx.defer(install_command_line_tool));
+    cx.on_action(|_: &OpenSettings, cx| cx.defer(settings_window::open));
     // アクションはウィンドウの更新の中で届き、その間はそのウィンドウを読み書きできない。
     // 確認を出すのも保存するのも、更新が終わってから行う。
     cx.on_action(|_: &Quit, cx| cx.defer(save_and_quit));
@@ -179,15 +197,20 @@ pub fn init(shell: Program, cx: &mut App) {
     .detach();
     cx.on_window_closed(|cx, window| {
         cx.global_mut::<Windows>().views.remove(&window);
+        settings_window::closed(window, cx);
         after_close(window, cx);
     })
     .detach();
 }
 
 /// メニューバーの中身。
-fn menus() -> [Menu; 7] {
+fn menus() -> [Menu; 8] {
     [
-        Menu::new(APP_NAME).items([MenuItem::action(format!("{APP_NAME} を終了"), Quit)]),
+        Menu::new(APP_NAME).items([
+            MenuItem::action("設定…", OpenSettings),
+            MenuItem::separator(),
+            MenuItem::action(format!("{APP_NAME} を終了"), Quit),
+        ]),
         Menu::new("ファイル").items([
             MenuItem::action("開く…", OpenProject),
             MenuItem::action("ファイルを開く…", OpenFiles),
@@ -207,6 +230,7 @@ fn menus() -> [Menu; 7] {
         Menu::new("移動").items([
             MenuItem::action("どこでも検索", SearchEverywhere),
             MenuItem::action("ファイルの中身を検索", FindInFiles),
+            MenuItem::action("ファイルの中身を置換", ReplaceInFiles),
             MenuItem::action("最近のファイル", RecentFiles),
             MenuItem::separator(),
             MenuItem::action("戻る", GoBack),
@@ -240,6 +264,12 @@ fn menus() -> [Menu; 7] {
             MenuItem::action("選択範囲を縮小", ShrinkSelection),
         ]),
         Menu::new("リファクタリング").items([MenuItem::action("名前を変更…", RenameSymbol)]),
+        Menu::new("実行").items([
+            MenuItem::action("実行", RunConfigured),
+            MenuItem::action("停止", StopRunning),
+            MenuItem::separator(),
+            MenuItem::action("実行の構成を編集…", EditRunConfigurations),
+        ]),
         Menu::new("ツール").items([MenuItem::action(
             "コマンドラインツールを入れる…",
             InstallCommandLineTool,
@@ -263,16 +293,18 @@ fn view_menu() -> Menu {
 
 fn bind_keys(cx: &mut App) {
     // macOS は Command、ほかは Control を修飾キーにする。
-    let (open, close, quit) = if cfg!(target_os = "macos") {
-        ("cmd-o", "cmd-w", "cmd-q")
+    let (open, close, open_settings, quit) = if cfg!(target_os = "macos") {
+        ("cmd-o", "cmd-w", "cmd-,", "cmd-q")
     } else {
-        ("ctrl-o", "ctrl-w", "ctrl-q")
+        ("ctrl-o", "ctrl-w", "ctrl-,", "ctrl-q")
     };
     cx.bind_keys([
         KeyBinding::new(open, OpenProject, None),
+        KeyBinding::new(open_settings, OpenSettings, None),
         // 文脈のない割り当ては、どの文脈の割り当てよりも優先される（GPUI は、文脈のない
         // 割り当てを最も深い文脈と同じ深さとして扱う）。⌘W はウィンドウごとに分ける。
         KeyBinding::new(close, CloseWindow, Some(welcome::CONTEXT)),
+        KeyBinding::new(close, CloseWindow, Some(settings::view::CONTEXT)),
         // エディタのあるウィンドウでは、前面のタブを閉じる。タブがなければウィンドウを閉じる。
         KeyBinding::new(close, CloseTab, Some(workbench::CONTEXT)),
         KeyBinding::new(close, CloseTab, Some(file_window::CONTEXT)),
@@ -281,7 +313,7 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-f12", ToggleTerminal, Some(workbench::CONTEXT)),
         KeyBinding::new(quit, Quit, None),
     ]);
-    // ターミナルのシェルに渡すキー（Ctrl の組み合わせ）と重ならないものだけを割り当てる。
+    // ターミナルの中では、シェルに渡すキー（Ctrl の組み合わせ）と重ならないものだけを割り当てる。
     if cfg!(target_os = "macos") {
         let context = Some(workbench::CONTEXT);
         cx.bind_keys([
@@ -291,9 +323,14 @@ fn bind_keys(cx: &mut App) {
             KeyBinding::new("cmd-shift-f", FindInFiles, context),
             // 入力欄の部品も同じキーを（置換に）割り当てているので、その文脈でも優先する。
             KeyBinding::new("cmd-shift-f", FindInFiles, Some("Workbench > Input")),
+            KeyBinding::new("cmd-shift-r", ReplaceInFiles, context),
             // JetBrains ではファイルと操作で画面が分かれるが、ここでは 1 つの検索で探せる。
             KeyBinding::new("cmd-shift-a", SearchEverywhere, context),
             KeyBinding::new("cmd-shift-o", SearchEverywhere, context),
+            // シェルは Ctrl+R を履歴の検索に使うので、動いているターミナルの中では割り当てない。
+            KeyBinding::new("ctrl-r", RunConfigured, Some("Workbench && !Terminal")),
+            KeyBinding::new("ctrl-r", RunConfigured, Some("Terminal && exited")),
+            KeyBinding::new("cmd-f2", StopRunning, context),
         ]);
     }
 }
@@ -451,7 +488,8 @@ fn open_welcome_on(display: Option<DisplayId>, error: Option<SharedString>, cx: 
     );
     gpui_kit::open_window(options, cx, |window, cx| {
         registry(cx).set_welcome(window.window_handle().window_id());
-        appearance::follow_system_appearance(window, cx);
+        appearance::follow_system(window, cx);
+        tell_settings_problem(cx);
         let welcome = cx.new(|cx| Welcome::new(error, window, cx));
         cx.global_mut::<Windows>().welcome = Some(welcome.downgrade());
         welcome
@@ -543,7 +581,8 @@ fn open_project_window(root: PathBuf, cx: &mut App) -> Task<anyhow::Result<()>> 
     let opening = gpui_kit::open_window(options, cx, move |window, cx| {
         let id = window.window_handle().window_id();
         registry(cx).add_project(id, root.clone());
-        appearance::follow_system_appearance(window, cx);
+        appearance::follow_system(window, cx);
+        tell_settings_problem(cx);
         let workbench = cx.new(|cx| Workbench::new(root.clone(), shell, window, cx));
         cx.global_mut::<Windows>()
             .views
@@ -734,6 +773,14 @@ fn show_error(error: SharedString, cx: &mut App) {
         .ok();
 }
 
+/// 設定ファイルを読めなかったことを、まだ知らせていなければ、開いたウィンドウで知らせる。
+fn tell_settings_problem(cx: &mut App) {
+    if let Some(problem) = Settings::take_untold_problem(cx) {
+        // ウィンドウを開いている最中なので、開いてから出す。
+        cx.defer(move |cx| show_error(problem, cx));
+    }
+}
+
 /// 最も手前にある、プロジェクトか単体のファイルのウィンドウ。
 fn front_editor_window(cx: &App) -> Option<(AnyWindowHandle, EditorWindow)> {
     let views = &cx.global::<Windows>().views;
@@ -807,6 +854,9 @@ mod tests {
         cx.update(|cx| crate::workbench::PaneStateStore::init_with_file(None, cx));
         cx.update(|cx| crate::workbench::SessionStore::init_with_file(None, cx));
         cx.update(|cx| crate::exclusions::ExclusionStore::init_with_file(None, cx));
+        cx.update(|cx| {
+            crate::run_configurations::RunConfigurationStore::init_with_file(None, cx);
+        });
         cx.update(|cx| super::init(Program::login_shell(), cx));
     }
 

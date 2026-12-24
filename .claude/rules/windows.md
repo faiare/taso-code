@@ -20,11 +20,12 @@ paths:
 
 ## 開閉
 
-- ウィンドウは `src/windows.rs` の `open_welcome`・`open_project`・`open_paths` だけで開く（中で `gpui_kit::open_window` を使う。直接呼ぶと `gpui-component` が要るルートビューが入らず、台帳にも載らない）。開閉の規則は次のとおりで、判断は `windows/registry.rs` の純粋なロジックに置いて単体テストする。
+- ウィンドウは `src/windows.rs` の `open_welcome`・`open_project`・`open_paths` と、設定の `windows/settings_window.rs` だけで開く（中で `gpui_kit::open_window` を使う。直接呼ぶと `gpui-component` が要るルートビューが入らず、台帳にも載らない）。開閉の規則は次のとおりで、判断は `windows/registry.rs` の純粋なロジックに置いて単体テストする。
   - プロジェクトかファイルのウィンドウが開いたら、ウェルカム画面を閉じる。同じディレクトリがすでに開いていれば、そのウィンドウを前面に出す。
   - 最後のプロジェクトかファイルのウィンドウが閉じたらウェルカム画面を出す。何も開かずにウェルカム画面が閉じたらアプリを終える。
   - 終了（メニュー・ショートカット・Dock）が決まった後は、ウィンドウが閉じても何もしない。
-- ウィンドウを閉じるアクション（`CloseWindow`・`CloseProject`）は、アプリ全体ではなく各ウィンドウのルートのビュー（`Welcome`・`Workbench`・`FileWindow`）が受ける。そのためビューは開いたときに自分にフォーカスを置く。`cx.active_window()` で閉じる先を探さない（driver で操作するとウィンドウが前面に出ず、取れない）。
+  - 設定のウィンドウは 1 つだけで、台帳に載せない（開いていても、上の判断では数えない）。
+- ウィンドウを閉じるアクション（`CloseWindow`・`CloseProject`）は、アプリ全体ではなく各ウィンドウのルートのビュー（`Welcome`・`Workbench`・`FileWindow`・`SettingsView`）が受ける。そのためビューは開いたときに自分にフォーカスを置く。`cx.active_window()` で閉じる先を探さない（driver で操作するとウィンドウが前面に出ず、取れない）。
 - エディタのあるウィンドウ（`Workbench`・`FileWindow`）は、`windows.rs` の `views` に載せ（終了の前の保存と確認に使う）、閉じる処理は `src/window_closing.rs` に任せる。
 - パスから開くもの（「ファイルを開く…」・起動の引数・Finder と `taso` から届く URL）は、`windows::open_paths` に渡す（`windows/open_paths.rs`。前のものが開くのを待って 1 つずつ開く。ウィンドウは頼んでから開くまでに間があり、並行して開くと同じウィンドウが 2 つできる）。
 - 最近のプロジェクトは、ウェルカム画面からも Dock のメニュー（`windows/dock_menu.rs`）からも `windows::open_recent` で開く。開けなければ一覧から外し、返した文言を呼んだ側が見せる。
@@ -51,5 +52,5 @@ paths:
 
 ## 外観
 
-- テーマのライト・ダークは OS の外観に合わせ、起動中の切り替えにも追従する（`src/appearance.rs`。ウィンドウを開くときに呼ぶ）。アプリ側のテーマ設定はまだない。
+- テーマとフォントは設定（`settings.md`）で決まり、`src/appearance.rs` が当てる。テーマが「システムに合わせる」の間は、起動中の OS の切り替えにも追従する（`follow_system` をウィンドウを開くときに呼ぶ）。
 - プロジェクトのウィンドウは gpui-kit の `TitleBar` を使い、タイトルバーは `Workbench` が描く（`windows::open_project` で `TitleBar::title_bar_options()` を渡す）。
