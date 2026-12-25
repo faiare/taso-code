@@ -1,15 +1,19 @@
-#!/bin/zsh
+#!/bin/sh
 # コミットの前に、Rust のコードが変わっていれば fmt と clippy を通す。
 # 有効にするには、クローンした後に一度 `git config core.hooksPath .githooks` を実行する。
 set -u
 staged=$(git diff --cached --name-only -- '*.rs' Cargo.toml Cargo.lock rustfmt.toml clippy.toml)
-[[ -n "$staged" ]] || exit 0
+[ -n "$staged" ] || exit 0
 
+# GUI のアプリから動くと PATH に cargo がないことがあるので、そのときだけ rustup の設定を読む。
+if ! command -v cargo >/dev/null 2>&1 && [ -f "$HOME/.cargo/env" ]; then
+  . "$HOME/.cargo/env"
+fi
 if ! cargo fmt --all -- --check; then
-  print -u2 "pre-commit: cargo fmt --check が失敗しました。cargo fmt で整形してください。"
+  printf '%s\n' "pre-commit: cargo fmt --check が失敗しました。cargo fmt で整形してください。" >&2
   exit 1
 fi
 if ! cargo clippy --all-targets --all-features --quiet -- -D warnings; then
-  print -u2 "pre-commit: cargo clippy が警告またはエラーを出しました。"
+  printf '%s\n' "pre-commit: cargo clippy が警告またはエラーを出しました。" >&2
   exit 1
 fi
