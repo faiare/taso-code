@@ -52,7 +52,7 @@ impl FileWindow {
             notice.show_toast(window, cx);
         });
         window_closing::save_before_closing(&editor, window, cx);
-        let status_bar = cx.new(|cx| StatusBar::new(&editor, window, cx));
+        let status_bar = cx.new(|cx| StatusBar::new(&editor, cx));
         editor.update(cx, |editor, cx| editor.open(path, window, cx));
         let lost_focus = lost_focus::return_to_editor(&editor, &focus_handle, window, cx);
         Self {
@@ -142,7 +142,7 @@ impl Render for FileWindow {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(div().flex_1().min_h_0().child(self.editor.clone()))
-            .child(self.status_bar.clone())
+            .child(StatusBar::unless_changed(&self.status_bar))
     }
 }
 

@@ -45,8 +45,8 @@ sys-locale = "0.3"
 sha2 = { version = "0.11", default-features = false }
 # vim のカーソルを、見た目の 1 文字ずつ動かす。
 unicode-segmentation = "1"
-# ターミナルの PTY と、使った CPU 時間の読み取り（すでに入っているクレートに、フィーチャーを足すだけ）。
-rustix = { version = "1", features = ["pty", "termios", "process", "stdio", "time"] }
+# ターミナルの PTY（すでに入っているクレートに、フィーチャーを足すだけ）。
+rustix = { version = "1", features = ["pty", "termios", "process", "stdio"] }
 
 # gpui-component にない文法（`src/languages/grammars.rs` で登録する）。1 つにつき 10〜200 KB ほど。
 tree-sitter-blade = { path = "crates/tree-sitter-blade" }
@@ -65,7 +65,7 @@ tree-sitter-xml = "0.7"
 libghostty-vt = { git = "https://github.com/uzaaft/libghostty-rs", rev = "2ebb50de3415da4fe3c473f3a10951347a268c87", default-features = false, features = ["vendored"] }
 
 [target.'cfg(unix)'.dependencies]
-# ターミナルのシェルのシグナルの扱いと、使っているメモリの読み取り（すでに入っているもの）。
+# ターミナルのシェルのシグナルの扱い（すでに入っているもの）。
 libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]

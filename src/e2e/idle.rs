@@ -2,54 +2,36 @@
 //!
 //! 起動したアプリの CPU を測るテスト（`tests/perf`）は、ウィンドウが隠れていると描き直しを
 //! 見逃す。ここでは、繰り返すタイマーと、次のフレームを待つ処理が残っていないことを確かめる。
-//! 例外はステータスバーの使用量の計測だけで、プロジェクトのウィンドウがアクティブな間は、
-//! `SAMPLE_INTERVAL` ごとのタイマーが残る。
-
-use std::time::Duration;
+//! 例外は、フォーカスのあるエディタのカーソルの点滅だけ。
 
 use gpui_kit::{TestAppContext, VisualTestContext, Window};
 
 use super::{Dir, Win, open_file, open_trusted, secondary, start};
-use crate::status_bar::SAMPLE_INTERVAL;
 
 /// これだけタイマーとフレームを進めても終わらなければ、繰り返しているとみなす。
 /// 保存の待ちや、動きの終わりのような一度きりのものは、この間に終わる。
 const ROUNDS: usize = 100;
 
-/// 次のフレームを待つ処理と、次のタイマーまでの時計を 1 回ぶん進める。
-/// 進める前に待っていたフレームの処理の数と、タイマーまで進んだ時間（タイマーがなければ `None`）。
-fn step(cx: &mut TestAppContext) -> (usize, Option<Duration>) {
+/// 次のフレームを待つ処理と、次のタイマーまでの時計を 1 回ぶん進める。どちらもなければ `false`。
+fn step(cx: &mut TestAppContext) -> bool {
     cx.run_until_parked();
     let mut callbacks = 0;
     for handle in cx.windows() {
         callbacks += Win(handle).frame(cx, Window::simulate_next_frame);
     }
     cx.run_until_parked();
-    let before = cx.executor().now();
     let timer = cx
         .executor()
         .dispatcher()
         .as_test()
         .expect("test dispatcher")
         .advance_clock_to_next_timer();
-    (callbacks, timer.then(|| cx.executor().now() - before))
+    callbacks > 0 || timer
 }
 
 /// タイマーと次のフレームを待つ処理をすべて進め、尽きるかどうかを返す。
 fn becomes_idle(cx: &mut TestAppContext) -> bool {
-    (0..ROUNDS).any(|_| step(cx) == (0, None))
-}
-
-/// 一度きりのものが終わった後に、残って繰り返すのが使用量の計測のタイマーだけかを返す。
-///
-/// 続く `ROUNDS` 回のすべてで、フレームを待つ処理がなく、次のタイマーがちょうど
-/// `SAMPLE_INTERVAL` 後であることを求める。ほかの間隔のタイマーが混ざれば、間が短くなる。
-/// 計測が止まっていれば、タイマーがないので成り立たない。
-fn only_sampling_remains(cx: &mut TestAppContext) -> bool {
-    for _ in 0..ROUNDS {
-        step(cx);
-    }
-    (0..ROUNDS).all(|_| step(cx) == (0, Some(SAMPLE_INTERVAL)))
+    (0..ROUNDS).any(|_| !step(cx))
 }
 
 #[gpui_kit::test]
@@ -63,34 +45,21 @@ fn nothing_keeps_running_while_the_project_is_left_alone(cx: &mut TestAppContext
     window.frame(cx, |window, _| window.activate_window());
     window.wait_label(cx, "branch", "main");
     window.wait_for_label(cx, "Add files");
-    assert!(only_sampling_remains(cx), "開いただけのプロジェクト");
-    // 計測した値が表示に届いている。メモリを読めるのは macOS だけ。
-    let memory = if cfg!(target_os = "macos") {
-        " MB"
-    } else {
-        "–"
-    };
-    let usage = window.label(cx, "resource-usage").expect("使用量の表示");
-    assert!(
-        usage.starts_with("CPU ") && usage.contains('%') && usage.ends_with(memory),
-        "{usage}"
-    );
-
+    assert!(becomes_idle(cx), "開いただけのプロジェクト");
     // フォーカスのあるエディタは、カーソルを点滅させる。
     open_file(cx, window, &project, "note.txt");
-    assert!(!only_sampling_remains(cx), "点滅を見つけられない");
+    assert!(!becomes_idle(cx), "点滅を見つけられない");
 
     // フォーカスを移せば、タブが残っていても止まる。
     window.press(cx, "alt-f12");
     window.wait(cx, "new-terminal");
-    assert!(only_sampling_remains(cx), "ターミナルに移った後");
+    assert!(becomes_idle(cx), "ターミナルに移った後");
 
-    // 見ていないウィンドウでは、計測も止める。
     VisualTestContext::from_window(window.0, cx).deactivate_window();
     assert!(becomes_idle(cx), "アクティブでないプロジェクト");
 
     window.frame(cx, |window, _| window.activate_window());
-    assert!(only_sampling_remains(cx), "アクティブに戻したプロジェクト");
+    assert!(becomes_idle(cx), "アクティブに戻したプロジェクト");
 
     window.click(cx, &project.tab("note.txt"));
     window.wait_gone(cx, &project.tab("note.txt"));

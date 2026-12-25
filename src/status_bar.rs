@@ -1,42 +1,34 @@
 //! プロジェクトと単体のファイルのウィンドウの下端に出すステータスバー。
 //!
-//! 左にこのアプリが使っている CPU とメモリ、言語サーバーのダウンロードと準備の様子、右に前面の
-//! エディタのカーソルの位置と選択の大きさを出す。
+//! 左に vim のモードと、言語サーバーのダウンロードと準備の様子、右に前面のエディタのカーソルの
+//! 位置と選択の大きさを出す。
 
 use std::ops::Range;
-use std::time::Duration;
 
-use gpui_kit::component::input::{EditorState, Rope, RopeExt as _};
+use gpui_kit::component::input::{EditorState, Position, Rope, RopeExt as _};
 use gpui_kit::component::status_bar::StatusBar as Bar;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{
     Context, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    Role, SharedString, StatefulInteractiveElement, Styled as _, Subscription, Task,
+    Role, SharedString, StatefulInteractiveElement, StyleRefinement, Styled as _, Subscription,
     TestSupportExt as _, Window, div,
 };
 
 use crate::editor_tabs::EditorTabs;
 use crate::localization::{plural, tr, tr_format};
 use crate::lsp::{Download, DownloadProgress, LanguageServers};
-use crate::resource_usage::{self, CpuMeter};
-
-/// CPU とメモリを測り直す間隔。
-pub const SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
 
 pub struct StatusBar {
     editor: Option<ObservedEditor>,
     /// vim の組での、エディタのモード。
     vim: Option<SharedString>,
     language_servers: Option<ObservedServers>,
-    usage: Usage,
-    /// ウィンドウが前面にある間だけ動かす、使用量の計測。
-    sampling: Option<Task<()>>,
-    _subscriptions: [Subscription; 2],
+    _front_tab: Subscription,
 }
 
 /// 前面のタブのエディタと、そのカーソルの動きの見張り。
 struct ObservedEditor {
     state: Entity<EditorState>,
+    shown: CursorStatus,
     _changes: Subscription,
 }
 
@@ -47,7 +39,7 @@ struct ObservedServers {
 }
 
 impl StatusBar {
-    pub fn new(tabs: &Entity<EditorTabs>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(tabs: &Entity<EditorTabs>, cx: &mut Context<Self>) -> Self {
         let front_tab = cx.observe(tabs, |this, tabs, cx| {
             let vim = tabs.read(cx).vim_label(cx);
             if this.vim != vim {
@@ -57,17 +49,21 @@ impl StatusBar {
             let state = tabs.read(cx).active_editor().cloned();
             this.follow(state, cx);
         });
-        let activation = cx.observe_window_activation(window, Self::sample_while_active);
-        let mut this = Self {
+        Self {
             editor: None,
             vim: None,
             language_servers: None,
-            usage: Usage::default(),
-            sampling: None,
-            _subscriptions: [front_tab, activation],
-        };
-        this.sample_while_active(window, cx);
-        this
+            _front_tab: front_tab,
+        }
+    }
+
+    /// 親の幅いっぱいに出し、変わらない間は前のフレームの描画を使い回す。
+    ///
+    /// カーソルの点滅のたびに、エディタと一緒に描き直さないため。使い回すビューの大きさは中身から
+    /// 決まらないので、高さを決めておく。
+    pub fn unless_changed(this: &Entity<Self>) -> impl IntoElement {
+        this.clone()
+            .cached(StyleRefinement::default().flex_none().w_full().h_6())
     }
 
     /// ダウンロードと準備の様子を出す言語サーバーを替える。制限モードでは `None`。
@@ -89,43 +85,20 @@ impl StatusBar {
             return;
         }
         self.editor = state.map(|state| ObservedEditor {
-            _changes: cx.observe(&state, |_, _, cx| cx.notify()),
+            shown: CursorStatus::of(state.read(cx)),
+            _changes: cx.observe(&state, |this, state, cx| this.cursor_changed(&state, cx)),
             state,
         });
         cx.notify();
     }
 
-    /// ウィンドウが前面にある間だけ、使用量を測り続ける。見ていない間はアプリを起こさない。
-    fn sample_while_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !window.is_window_active() {
-            self.sampling = None;
-            return;
-        }
-        if self.sampling.is_some() {
-            return;
-        }
-        self.sampling = Some(cx.spawn(async move |this, cx| {
-            let mut cpu = CpuMeter::start();
-            loop {
-                cx.background_executor().timer(SAMPLE_INTERVAL).await;
-                let usage = Usage {
-                    cpu_percent: Some(rounded(cpu.lap())),
-                    memory_mb: memory_mb(),
-                };
-                if this
-                    .update(cx, |this, cx| this.show_usage(usage, cx))
-                    .is_err()
-                {
-                    return;
-                }
-            }
-        }));
-    }
-
-    /// 表示が変わるときだけ描き直す。
-    fn show_usage(&mut self, usage: Usage, cx: &mut Context<Self>) {
-        if self.usage != usage {
-            self.usage = usage;
+    /// 表示が変わるときだけ描き直す。エディタは、カーソルの点滅でも変わったと知らせる。
+    fn cursor_changed(&mut self, state: &Entity<EditorState>, cx: &mut Context<Self>) {
+        let status = CursorStatus::of(state.read(cx));
+        if let Some(editor) = &mut self.editor
+            && editor.shown != status
+        {
+            editor.shown = status;
             cx.notify();
         }
     }
@@ -133,16 +106,7 @@ impl StatusBar {
 
 impl Render for StatusBar {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut bar = Bar::new().flex_none().w_full().py_0p5().left(
-            item("resource-usage", self.usage.label()).tooltip(|window, cx| {
-                Tooltip::new(tr!(
-                    "このアプリの使用量（CPU は 1 コアを使い切ると 100%）",
-                    "Resources used by this app (100% CPU is one full core)",
-                    "이 앱의 사용량(CPU는 코어 하나를 모두 쓰면 100%)"
-                ))
-                .build(window, cx)
-            }),
-        );
+        let mut bar = Bar::new().size_full().py_0();
         if let Some(vim) = &self.vim {
             bar = bar.left(item("vim-mode", vim.clone()));
         }
@@ -166,12 +130,13 @@ impl Render for StatusBar {
             }
         }
         if let Some(editor) = &self.editor {
-            let editor = editor.state.read(cx);
-            let selections = editor.selections().into_iter().map(|(range, _)| range);
-            if let Some(selection) = SelectionSize::of(editor.text(), selections) {
+            let CursorStatus {
+                position,
+                selection,
+            } = editor.shown;
+            if let Some(selection) = selection {
                 bar = bar.right(item("selection-size", selection.label()));
             }
-            let position = editor.cursor_position();
             let (line, column) = (position.line + 1, position.character + 1);
             bar = bar.right(item(
                 "cursor-position",
@@ -225,36 +190,21 @@ fn download_label(download: &Download) -> String {
     }
 }
 
-/// 出す単位に丸めた使用量。まだ測っていないものと、読めないものは `None`。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Usage {
-    cpu_percent: Option<u32>,
-    memory_mb: Option<u64>,
+/// エディタのカーソルの位置と、選択の大きさ。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CursorStatus {
+    position: Position,
+    selection: Option<SelectionSize>,
 }
 
-impl Usage {
-    fn label(self) -> String {
-        let cpu = self
-            .cpu_percent
-            .map_or_else(|| "–".to_owned(), |percent| format!("{percent}%"));
-        let memory = self
-            .memory_mb
-            .map_or_else(|| "–".to_owned(), |mb| format!("{mb} MB"));
-        tr_format!(
-            "CPU {cpu}　メモリ {memory}",
-            "CPU {cpu}  Memory {memory}",
-            "CPU {cpu}  메모리 {memory}"
-        )
+impl CursorStatus {
+    fn of(editor: &EditorState) -> Self {
+        let selections = editor.selections().into_iter().map(|(range, _)| range);
+        Self {
+            position: editor.cursor_position(),
+            selection: SelectionSize::of(editor.text(), selections),
+        }
     }
-}
-
-#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn rounded(percent: f64) -> u32 {
-    percent.round() as u32
-}
-
-fn memory_mb() -> Option<u64> {
-    resource_usage::memory_bytes().map(|bytes| bytes / (1024 * 1024))
 }
 
 /// 選択している文字数（改行を含む）と行数。
@@ -312,11 +262,16 @@ impl SelectionSize {
 // 選択が 1 つだけの場合も、範囲の並びとして渡す。
 #[expect(clippy::single_range_in_vec_init)]
 mod tests {
+    use std::cell::Cell;
+    use std::fs;
     use std::ops::Range;
+    use std::rc::Rc;
 
-    use gpui_kit::component::input::Rope;
+    use gpui_kit::component::input::{Position, Rope};
+    use gpui_kit::{AppContext as _, TestAppContext};
 
-    use super::{SelectionSize, Usage};
+    use super::{SelectionSize, StatusBar};
+    use crate::editor_tabs::tests::{open_file, setup};
 
     fn size(text: &str, selections: &[Range<usize>]) -> Option<SelectionSize> {
         SelectionSize::of(&Rope::from(text), selections.iter().cloned())
@@ -438,33 +393,34 @@ mod tests {
         assert_eq!(size.label(), "16 文字、3 行を選択");
     }
 
-    #[test]
-    fn the_usage_label_shows_cpu_and_memory_separated_by_a_fullwidth_space() {
-        let usage = Usage {
-            cpu_percent: Some(3),
-            memory_mb: Some(120),
-        };
+    #[gpui_kit::test]
+    async fn only_a_change_of_the_cursor_redraws_the_bar(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.txt");
+        fs::write(&path, "one\ntwo\n").unwrap();
+        let (window, tabs) = setup(cx).await;
+        let bar = cx.update(|cx| cx.new(|cx| StatusBar::new(&tabs, cx)));
+        open_file(cx, window, &tabs, &path);
+        cx.run_until_parked();
+        let editor = cx
+            .read(|cx| tabs.read(cx).active_editor().cloned())
+            .expect("エディタ");
+        let redraws = Rc::new(Cell::new(0));
+        let count = redraws.clone();
+        let _observer = cx.update(|cx| cx.observe(&bar, move |_, _| count.set(count.get() + 1)));
 
-        assert_eq!(usage.label(), "CPU 3%\u{3000}メモリ 120 MB");
-    }
+        // カーソルの点滅と同じ、中身の変わらない知らせ。
+        editor.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(redraws.get(), 0);
 
-    #[test]
-    fn unmeasured_usage_is_shown_as_a_dash() {
-        assert_eq!(Usage::default().label(), "CPU –\u{3000}メモリ –");
-    }
-
-    #[test]
-    fn each_unmeasured_value_is_shown_as_a_dash_by_itself() {
-        let cpu_only = Usage {
-            cpu_percent: Some(250),
-            memory_mb: None,
-        };
-        let memory_only = Usage {
-            cpu_percent: None,
-            memory_mb: Some(0),
-        };
-
-        assert_eq!(cpu_only.label(), "CPU 250%\u{3000}メモリ –");
-        assert_eq!(memory_only.label(), "CPU –\u{3000}メモリ 0 MB");
+        cx.update_window(window, |_, window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.set_cursor_position(Position::new(1, 2), window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(redraws.get() > 0);
     }
 }

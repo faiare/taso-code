@@ -133,7 +133,7 @@ fn the_status_bar_follows_the_cursor_and_selection_of_the_front_editor(cx: &mut 
     let data = Dir::empty();
     start(cx, &data.path);
     let window = open_trusted(cx, &project.path);
-    window.wait(cx, "resource-usage");
+    window.wait(cx, &project.row("note.txt"));
     assert!(!window.has(cx, "cursor-position"));
     assert!(!window.has(cx, "selection-size"));
 
@@ -178,5 +178,4 @@ fn the_status_bar_follows_the_cursor_and_selection_of_the_front_editor(cx: &mut 
     window.wait_gone(cx, &project.tab("note.txt"));
     window.wait_gone(cx, "cursor-position");
     window.wait_gone(cx, "selection-size");
-    assert!(window.has(cx, "resource-usage"));
 }
