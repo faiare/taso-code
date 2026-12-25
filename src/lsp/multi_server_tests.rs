@@ -28,7 +28,9 @@ use super::{
 };
 use crate::editor_scroll::tests::assert_centered;
 use crate::file_watcher::FileChanges;
+use crate::localization::{self, Language};
 use crate::notifications::Notice;
+use crate::settings::Settings;
 use crate::test_wait;
 
 pub(super) const OPEN: &str = "textDocument/didOpen";
@@ -434,6 +436,34 @@ async fn php_taso_lsp_runs_without_arguments_and_needs_neither_node_nor_php(
         "\n"
     );
     assert_eq!(*session.events.borrow(), [] as [Seen; 0]);
+}
+
+#[gpui_kit::test]
+async fn servers_are_told_the_language_shown_when_they_start(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        Settings::init_with_file(None, cx);
+        localization::follow_settings(cx);
+    });
+    let fixture = Fixture::laravel(&json!({}), &pushing(&[]));
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    session.open(cx, window, &fixture.root.join("routes/web.php"), "<?php\n");
+    let logs = [&fixture.php_log, &fixture.laravel_log];
+    let locales = |log: &Path| -> Vec<Value> {
+        logged(log, "initialize")
+            .iter()
+            .map(|request| request["params"]["locale"].clone())
+            .collect()
+    };
+    wait_until(cx, |_| logs.iter().all(|log| opened(log).len() == 1));
+
+    cx.update(|cx| Settings::set_language(Some(Language::Korean), cx));
+    session.files_changed(cx, &too_many_changes(&fixture.root));
+    wait_until(cx, |_| logs.iter().all(|log| opened(log).len() == 2));
+
+    for log in logs {
+        assert_eq!(locales(log), ["ja", "ko"]);
+    }
 }
 
 #[gpui_kit::test]
