@@ -261,10 +261,10 @@ macro_rules! php_taso_lsp_artifact {
         Artifact {
             name: || "php-taso-lsp",
             slug: "php-taso-lsp",
-            version: "0.3.2",
+            version: "0.4.0",
             fetch: Fetch::File {
                 url: concat!(
-                    "https://github.com/faiare/php-taso-lsp/releases/download/v0.3.2/php-taso-lsp-0.3.2-",
+                    "https://github.com/faiare/php-taso-lsp/releases/download/v0.4.0/php-taso-lsp-0.4.0-",
                     $target,
                     ".tar.gz"
                 ),
@@ -273,7 +273,7 @@ macro_rules! php_taso_lsp_artifact {
             },
             source: Source::GitHub {
                 repository: "faiare/php-taso-lsp",
-                file: concat!("php-taso-lsp-0.3.2-", $target, ".tar.gz"),
+                file: concat!("php-taso-lsp-0.4.0-", $target, ".tar.gz"),
             },
             megabytes: $megabytes,
             purpose: || {
@@ -353,22 +353,22 @@ fn php_taso_lsp() -> Option<&'static Artifact> {
     static AARCH64_MACOS: Artifact = php_taso_lsp_artifact!(
         "aarch64-apple-darwin",
         7,
-        "05b3f629c48f0917cdface24de073399751d95a68732db8d89baa1c96cfdc58b"
+        "ebc9c4c8751d9591b23f9d70bd16d698806b701722d3bc26dd750347a43229ad"
     );
     static X86_64_MACOS: Artifact = php_taso_lsp_artifact!(
         "x86_64-apple-darwin",
         8,
-        "ede01af1021e7c797cf3cfacb7590fc7fca380e3654b21989bf8f770d73b156d"
+        "9cb8de15d60e36ed7c61f538fe613cef0b05de6972a88807eaf2bbfe4f4b7400"
     );
     static AARCH64_LINUX: Artifact = php_taso_lsp_artifact!(
         "aarch64-unknown-linux-gnu",
         7,
-        "b050bd44fe64e62db1842a664c274e3fce593ec9556893bd5b800b6c99d2e456"
+        "a2564ccb5fe97a5996fef9b5c36d7c61ce074f7cbacb826da62b90f19380b334"
     );
     static X86_64_LINUX: Artifact = php_taso_lsp_artifact!(
         "x86_64-unknown-linux-gnu",
         8,
-        "506a7325ecdc5aede8144caed18ac5edabd57f99e2915dcdc12446513ca0bab3"
+        "0f8ed581f3ecad25637746343654a66cdaec752fa3b04a3a9a870e0cc97de086"
     );
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("macos", "aarch64") => Some(&AARCH64_MACOS),

@@ -19,7 +19,7 @@ pub fn file_event(path: &Path, root: &Path) -> Option<FileEvent> {
             .any(|dir| dir.ends_with("storage/framework"));
     let is_dir = path.is_dir();
     let concerns_index = match path.extension() {
-        Some(extension) => extension == "php" || is_dir,
+        Some(extension) => extension == "php" || is_dir || is_schema_dump(path),
         // 消えたものは、もう種類を調べられないので、ディレクトリだったかもしれないものを含める。
         None => is_dir || !path.exists(),
     };
@@ -34,6 +34,13 @@ pub fn file_event(path: &Path, root: &Path) -> Option<FileEvent> {
         FileChangeType::DELETED
     };
     Some(FileEvent::new(uri::from_path(path)?, change))
+}
+
+/// `php artisan schema:dump` が書き出すファイルか。モデルの列は、マイグレーションとここから分かる。
+fn is_schema_dump(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with("-schema.sql") || name.ends_with("-schema.dump"))
 }
 
 #[cfg(test)]
@@ -61,12 +68,20 @@ mod tests {
 
     #[test]
     fn a_change_is_told_as_created_directory_changed_file_or_deleted() {
-        let (_dir, root) = project(&["app/User.php", "vendor/a/b/C.php"]);
+        let (_dir, root) = project(&[
+            "app/User.php",
+            "vendor/a/b/C.php",
+            "database/schema/mysql-schema.sql",
+            "database/schema/pgsql-schema.dump",
+        ]);
         for (path, kind) in [
             ("app/User.php", FileChangeType::CHANGED),
             ("vendor/a/b/C.php", FileChangeType::CHANGED),
             ("app", FileChangeType::CREATED),
             ("app/Gone.php", FileChangeType::DELETED),
+            ("database/schema/mysql-schema.sql", FileChangeType::CHANGED),
+            ("database/schema/pgsql-schema.dump", FileChangeType::CHANGED),
+            ("database/schema/sqlite-schema.sql", FileChangeType::DELETED),
             // 消えたものは、ディレクトリだったかを調べられない。
             ("app/Removed", FileChangeType::DELETED),
         ] {
@@ -90,6 +105,8 @@ mod tests {
             "backend/storage/framework/views/a.php",
             "public/app.js",
             "composer.lock",
+            "database/seed.sql",
+            "backup.dump",
         ];
         let (dir, root) = project(&files);
         for path in files {
