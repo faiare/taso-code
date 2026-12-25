@@ -5,6 +5,10 @@ set -u
 staged=$(git diff --cached --name-only -- '*.rs' Cargo.toml Cargo.lock rustfmt.toml clippy.toml)
 [ -n "$staged" ] || exit 0
 
+# GUI のアプリから動くと PATH に cargo がないことがあるので、そのときだけ rustup の設定を読む。
+if ! command -v cargo >/dev/null 2>&1 && [ -f "$HOME/.cargo/env" ]; then
+  . "$HOME/.cargo/env"
+fi
 if ! cargo fmt --all -- --check; then
   printf '%s\n' "pre-commit: cargo fmt --check が失敗しました。cargo fmt で整形してください。" >&2
   exit 1
