@@ -77,7 +77,7 @@ use serde_json::{Value, json};
 
 use crate::editor_scroll::center_cursor;
 use crate::file_watcher::FileChanges;
-use crate::localization::{tr, tr_format};
+use crate::localization::{self, tr, tr_format};
 use crate::notifications::Notice;
 use crate::settings::Settings;
 use crate::shutdown;
@@ -1681,6 +1681,8 @@ fn typed_initialize_params(
             name: "taso-code".into(),
             version: Some(env!("CARGO_PKG_VERSION").into()),
         }),
+        // 診断などの文の言語。起動した後に伝える方法は、LSP にない。
+        locale: Some(localization::current().code().into()),
         capabilities: ClientCapabilities {
             general: Some(GeneralClientCapabilities {
                 // エディタは列を文字で数えるので、UTF-32 を選んでくれれば変換が要らない。
