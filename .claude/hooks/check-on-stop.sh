@@ -1,13 +1,13 @@
-#!/bin/zsh
+#!/bin/sh
 # Stop: Rust のコードに変更があれば fmt を確かめ、失敗したら Claude に直させる。
 # clippy は重く、書きかけのコードでも止まるので、コミット前のフック（.githooks/pre-commit）で行う。
 set -u
 cd "${CLAUDE_PROJECT_DIR:-.}" || exit 0
 changed=$(git status --porcelain -- '*.rs' Cargo.toml Cargo.lock rustfmt.toml clippy.toml 2>/dev/null)
-[[ -n "$changed" ]] || exit 0
+[ -n "$changed" ] || exit 0
 
 if ! out=$(cargo fmt --all -- --check 2>&1); then
-  print -u2 "cargo fmt --check が失敗しました。cargo fmt で整形してください。"
-  print -u2 -- "$out"
+  printf '%s\n' "cargo fmt --check が失敗しました。cargo fmt で整形してください。" >&2
+  printf '%s\n' "$out" >&2
   exit 2
 fi
