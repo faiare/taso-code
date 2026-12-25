@@ -38,7 +38,6 @@ mod problems;
 mod project_states;
 mod quick_search;
 mod recent_projects;
-mod resource_usage;
 mod rewrite;
 mod run_configurations;
 mod run_tabs;

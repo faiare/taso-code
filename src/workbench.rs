@@ -178,7 +178,7 @@ impl Workbench {
         let terminal = cx.new(|cx| TerminalTabs::new(shell.clone(), root.clone(), cx));
         let terminal_events = cx.subscribe_in(&terminal, window, Self::terminal_event);
         let (run, run_events) = Self::new_run_tabs(shell, root.clone(), trusted, window, cx);
-        let status_bar = cx.new(|cx| StatusBar::new(&editor, window, cx));
+        let status_bar = cx.new(|cx| StatusBar::new(&editor, cx));
         let notifications = cx.new(|_| Notifications::default());
         // 見出しの「すべて消去」を描き直す。
         let notifications_changed = cx.observe(&notifications, |_, _, cx| cx.notify());
@@ -1460,7 +1460,7 @@ impl Render for Workbench {
             .child(self.render_title_bar(cx))
             .children(self.render_restricted_banner(cx))
             .child(body)
-            .child(self.status_bar.clone())
+            .child(StatusBar::unless_changed(&self.status_bar))
             .children(self.search.as_ref().map(|open| open.view.clone()))
     }
 }
