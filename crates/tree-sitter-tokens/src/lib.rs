@@ -1,8 +1,7 @@
 //! 似た言語で共有する、字句だけの tree-sitter の文法。
 //!
 //! 文法は `grammar.js` と `src/scanner.c` に書き、`src/parser.c` は生成する。`grammar.js` を変えたら、この
-//! クレートのディレクトリで `npx tree-sitter-cli@0.25.10 generate` を実行し、`parser.c` もコミットする
-//! （ほかに生成される `grammar.json`・`node-types.json`・`array.h` は要らない）。
+//! クレートのディレクトリで `npx tree-sitter-cli@0.25.10 generate` を実行し、`parser.c` もコミットする。
 
 use std::sync::Once;
 
