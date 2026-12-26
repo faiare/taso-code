@@ -8,6 +8,7 @@ mod element;
 mod emulator;
 mod keys;
 mod pty;
+mod title;
 
 use std::io;
 use std::ops::Range;
@@ -175,7 +176,16 @@ impl TerminalView {
         }
     }
 
-    /// タブに出す名前。
+    /// タブに出す、短くした題。
+    pub fn short_title(&self) -> SharedString {
+        let title = self.title();
+        match title::short(&title) {
+            short if short.len() == title.len() => title,
+            short => SharedString::from(short.to_owned()),
+        }
+    }
+
+    /// プログラムが付けた題。なければシェルの名前。
     pub fn title(&self) -> SharedString {
         self.title
             .clone()

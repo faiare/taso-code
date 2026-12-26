@@ -7,10 +7,12 @@ use std::path::{Path, PathBuf};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, v_flex};
 use gpui_kit::{
     App, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, Styled as _, Subscription, Window, actions, div,
+    IntoElement, ParentElement as _, Pixels, Render, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window, actions, div, px,
 };
 
 use crate::localization::{tr, tr_format};
@@ -33,6 +35,9 @@ actions!(
 );
 
 pub const CONTEXT: &str = "TerminalTabs";
+
+/// タブの幅の上限。長い題は、これに収まるよう省略する。
+const MAX_TAB_WIDTH: Pixels = px(200.);
 
 pub enum TerminalTabsEvent {
     /// 最後のタブが閉じた。
@@ -164,7 +169,12 @@ impl TerminalTabs {
                 cx.stop_propagation();
                 this.close(ix, window, cx);
             }));
-        Tab::new().label(open.view.read(cx).title()).suffix(close)
+        let view = open.view.read(cx);
+        let title = view.title();
+        Tab::new()
+            .label(view.short_title())
+            .suffix(close)
+            .tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx))
     }
 }
 
@@ -211,6 +221,7 @@ impl Render for TerminalTabs {
         content
             .child(
                 TabBar::new("terminal-tab-bar")
+                    .max_width(MAX_TAB_WIDTH)
                     .selected_index(self.tabs.active().unwrap_or_default())
                     .on_click(cx.listener(|this, ix: &usize, window, cx| {
                         this.activate(*ix, window, cx);
@@ -243,7 +254,7 @@ mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
 
-    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
     use gpui_kit::{
         AnyWindowHandle, AppContext as _, Bounds, Entity, TestAppContext, WindowBounds,
         WindowOptions, point, px, size,
@@ -385,6 +396,38 @@ mod tests {
         wait_until(cx, f.handle, |cx| {
             active_screen(cx, &f.tabs).contains("hello-42")
         });
+    }
+
+    #[gpui_kit::test]
+    async fn long_titles_are_shortened_and_kept_within_the_width(cx: &mut TestAppContext) {
+        let f = setup(cx).await;
+        let titles = |cx: &mut TestAppContext| {
+            cx.read(|cx| {
+                let view = f.tabs.read(cx).tabs.active_item().unwrap().view.read(cx);
+                (view.short_title().to_string(), view.title().to_string())
+            })
+        };
+
+        type_line(
+            cx,
+            f.handle,
+            r"printf '\033]0;me@my-mac.local: ~/work/app\007'",
+        );
+        wait_until(cx, f.handle, |cx| titles(cx).0 == "app");
+        assert_eq!(titles(cx).1, "me@my-mac.local: ~/work/app");
+        let label = |cx: &mut TestAppContext, label: &str| {
+            cx.update_window(f.handle, |_, window, _| {
+                window.try_find_by_label(label).map(|tab| tab.bounds())
+            })
+            .unwrap()
+        };
+        assert!(label(cx, "app").is_some());
+
+        let long = "x".repeat(200);
+        type_line(cx, f.handle, &format!(r"printf '\033]0;{long}\007'"));
+        wait_until(cx, f.handle, |cx| titles(cx).0 == long);
+        let tab = label(cx, &long).expect("tab");
+        assert!(tab.size.width <= super::MAX_TAB_WIDTH, "{tab:?}");
     }
 
     #[gpui_kit::test]
