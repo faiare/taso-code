@@ -1,7 +1,7 @@
 //! 関数・メソッドの補完を確定したときに入れる `()`。
 //!
-//! rust-analyzer と clangd はスニペットで `()` まで返すので、入れてはいけない所でだけ外す。
-//! TypeScript と php-taso-lsp は名前しか返さないので、候補の種類とカーソルの前後から決めて足す。
+//! rust-analyzer・clangd・gopls・Dart はスニペットで `()` まで返すので、入れてはいけない所でだけ外す。
+//! TypeScript・php-taso-lsp・ty は名前しか返さないので、候補の種類とカーソルの前後から決めて足す。
 //! 書きかけのコードなので、構文木でなくカーソルの前後の字句だけで判断する。
 
 use gpui_kit::component::input::Rope;
@@ -22,11 +22,16 @@ const GENERIC_CLASSES: [&str; 6] = ["Map", "Set", "WeakMap", "WeakSet", "Promise
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Syntax {
     Rust,
+    /// C と C++。
     C,
+    Go,
+    /// 関数を値として渡す所は、サーバーが見分ける。
+    Dart,
     /// JavaScript と TypeScript。
     Script,
     /// PHP と Blade。
     Php,
+    Python,
 }
 
 /// 補完する所の前後。
@@ -44,9 +49,12 @@ impl CallSite {
     pub fn new(text: &Rope, offset: usize, language: &str) -> Option<Self> {
         let syntax = match language {
             "rust" => Syntax::Rust,
-            "c" => Syntax::C,
+            "c" | "cpp" => Syntax::C,
+            "go" => Syntax::Go,
+            "dart" => Syntax::Dart,
             "typescript" | "tsx" | "javascript" => Syntax::Script,
             "php" | "blade" => Syntax::Php,
+            "python" => Syntax::Python,
             _ => return None,
         };
         let start = offset - word_before(text, offset).len();
@@ -67,10 +75,10 @@ impl CallSite {
         })
     }
 
-    /// 引数の始まりにいるので、そこが関数を受け取るかを尋ねる意味があるか。rust-analyzer は自分で
+    /// 引数の始まりにいるので、そこが関数を受け取るかを尋ねる意味があるか。rust-analyzer・gopls・Dart は自分で
     /// 見分け、PHP は名前だけでは関数を渡せない。
     pub fn may_pass_function(&self) -> bool {
-        matches!(self.syntax, Syntax::C | Syntax::Script)
+        matches!(self.syntax, Syntax::C | Syntax::Script | Syntax::Python)
             && self.path_start().trim_end().ends_with(['(', ','])
     }
 
@@ -87,10 +95,12 @@ impl CallSite {
             return item;
         };
         let changed = match self.syntax {
-            Syntax::Rust | Syntax::C if is_snippet => {
+            Syntax::Rust | Syntax::C | Syntax::Go | Syntax::Dart if is_snippet => {
                 self.shorten(&item, &new_text, passes_function)
             }
-            Syntax::Script | Syntax::Php if !is_snippet && !new_text.contains('(') => {
+            Syntax::Script | Syntax::Php | Syntax::Python
+                if !is_snippet && !new_text.contains('(') =>
+            {
                 self.is_call(&item, passes_function).then(|| {
                     let detail = detail.or(item.detail.as_deref());
                     let takes = detail.and_then(|detail| takes_arguments(detail, &item.label));
@@ -108,7 +118,7 @@ impl CallSite {
         item
     }
 
-    /// rust-analyzer と clangd のスニペット `snippet` のうち、入れる部分。エディタは入力する場所を
+    /// rust-analyzer・clangd・gopls・Dart のスニペット `snippet` のうち、入れる部分。エディタは入力する場所を
     /// 巡れないので、引数の仮の名前と、文の形（`match $1 {…}`）は入れない。
     fn shorten(
         &self,
@@ -161,7 +171,8 @@ impl CallSite {
                 || match self.syntax {
                     Syntax::Script => matches!(ch, '.' | '?' | '$' | '#'),
                     Syntax::Php => ch == '\\',
-                    Syntax::Rust | Syntax::C => false,
+                    Syntax::Python => ch == '.',
+                    Syntax::Rust | Syntax::C | Syntax::Go | Syntax::Dart => false,
                 }
         })
     }
@@ -176,6 +187,7 @@ impl CallSite {
         };
         match self.syntax {
             Syntax::Php => self.is_php_call(kind, &item.label),
+            Syntax::Python => self.is_python_call(kind, passes_function),
             _ => self.is_script_call(kind, &item.label, passes_function),
         }
     }
@@ -196,6 +208,28 @@ impl CallSite {
             CompletionItemKind::KEYWORD => matches!(name, "isset" | "empty" | "unset"),
             _ => false,
         }
+    }
+
+    fn is_python_call(&self, kind: CompletionItemKind, passes_function: bool) -> bool {
+        let start = self.path_start();
+        let line = self.before.rsplit('\n').next().unwrap_or_default();
+        let line = line.trim_start();
+        let is_named = line.starts_with('@')
+            || matches!(
+                line.split(|ch| !is_word(ch)).next(),
+                Some("import" | "from" | "def" | "class" | "del" | "global" | "nonlocal")
+            );
+        // `sorted(names, key=len` のような、関数を渡すことの多い名前付きの引数。
+        let is_keyword_argument = start
+            .strip_suffix('=')
+            .is_some_and(|name| name.ends_with(is_word));
+        matches!(
+            kind,
+            CompletionItemKind::FUNCTION | CompletionItemKind::METHOD
+        ) && !passes_function
+            && !is_named
+            && !is_keyword_argument
+            && !is_in_python_import(&self.before)
     }
 
     fn is_script_call(&self, kind: CompletionItemKind, name: &str, passes_function: bool) -> bool {
@@ -366,6 +400,13 @@ fn is_in_module_names(before: &str) -> bool {
     })
 }
 
+/// Python の、括弧で複数行にした `from a import (b, c` の中か。
+fn is_in_python_import(before: &str) -> bool {
+    before
+        .rsplit_once('(')
+        .is_some_and(|(outer, names)| !names.contains(')') && last_word(outer) == "import")
+}
+
 /// `… =` で終わる `text` の、代入される側。比較や `+=` なら `None`。
 fn assigned(text: &str) -> Option<&str> {
     text.trim_end()
@@ -452,13 +493,14 @@ pub fn takes_function(help: &SignatureHelp) -> bool {
     }
 }
 
-/// 引数の宣言 `label` の型が関数か。C は `int (*f)(int)`、TypeScript は `f: (a: number) => void`。
+/// 引数の宣言 `label` の型が関数か。C は `int (*f)(int)`、TypeScript は `f: (a: number) => void`、
+/// Python は `f: (int, /) -> str`。
 fn is_function_parameter(label: &str) -> bool {
     let Some((_, kind)) = label.split_once(": ") else {
         return label.contains("(*");
     };
     let name = &kind[..kind.find(|ch| !is_word(ch)).unwrap_or(kind.len())];
-    (kind.starts_with(['(', '<']) && kind.contains("=>"))
+    (kind.starts_with(['(', '<']) && (kind.contains("=>") || kind.contains("->")))
         // 名前の付いた型の中身は、答えに入っていない。
         || ["Handler", "Callback", "Listener"].iter().any(|end| name.ends_with(end))
         || name.starts_with("EventListener")

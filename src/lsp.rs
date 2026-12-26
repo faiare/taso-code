@@ -13,7 +13,9 @@ mod code_actions;
 mod code_actions_tests;
 mod combined;
 mod completion_items;
+mod dart;
 mod definitions;
+mod developer_tools;
 mod download;
 mod formatting;
 mod index_dirs;
@@ -21,12 +23,16 @@ mod laravel;
 mod moved_imports;
 #[cfg(test)]
 mod multi_server_tests;
+#[cfg(test)]
+mod new_servers_tests;
 mod php_files;
 mod position;
 mod problems;
 #[cfg(test)]
 mod problems_tests;
 mod providers;
+#[cfg(test)]
+mod real_servers_tests;
 mod rebuild;
 #[cfg(test)]
 mod rebuild_tests;
@@ -38,6 +44,7 @@ mod references;
 mod references_tests;
 mod servers;
 mod snippet;
+mod swift;
 mod symbols;
 mod transport;
 pub mod uri;
@@ -57,28 +64,29 @@ use gpui_kit::{
     App, AppContext as _, Context, Entity, EntityId, EventEmitter, Subscription, Task, Window,
 };
 use lsp_types::notification::{
-    DidChangeTextDocument, DidChangeWatchedFiles, DidCloseTextDocument, DidOpenTextDocument,
-    DidSaveTextDocument, Initialized, Notification as _, Progress, PublishDiagnostics, ShowMessage,
+    DidChangeConfiguration, DidChangeTextDocument, DidChangeWatchedFiles, DidCloseTextDocument,
+    DidOpenTextDocument, DidSaveTextDocument, Initialized, Notification as _, Progress,
+    PublishDiagnostics, ShowMessage,
 };
 use lsp_types::request::{
     DocumentDiagnosticRequest, RegisterCapability, Request, UnregisterCapability,
 };
 use lsp_types::{
     ClientCapabilities, ClientInfo, CompletionClientCapabilities, CompletionItemCapability,
-    CompletionItemCapabilityResolveSupport, Diagnostic, DidChangeTextDocumentParams,
-    DidChangeWatchedFilesClientCapabilities, DidChangeWatchedFilesParams,
-    DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
-    DocumentDiagnosticParams, DocumentDiagnosticReport, DocumentDiagnosticReportResult,
-    DynamicRegistrationClientCapabilities, FileChangeType, FileEvent, GeneralClientCapabilities,
-    GotoCapability, HoverClientCapabilities, InitializeParams, InitializeResult, MarkupKind,
-    MessageType, OneOf, PartialResultParams, Position, PositionEncodingKind, ProgressParams,
-    ProgressParamsValue, ProgressToken, PublishDiagnosticsClientCapabilities,
-    PublishDiagnosticsParams, RenameClientCapabilities, ResourceOperationKind, ShowMessageParams,
-    SignatureHelpClientCapabilities, TextDocumentClientCapabilities,
-    TextDocumentContentChangeEvent, TextDocumentIdentifier, TextDocumentItem,
-    TextDocumentSyncCapability, TextDocumentSyncClientCapabilities, TextDocumentSyncKind, Uri,
-    VersionedTextDocumentIdentifier, WindowClientCapabilities, WorkDoneProgress,
-    WorkDoneProgressParams, WorkspaceEditClientCapabilities,
+    CompletionItemCapabilityResolveSupport, Diagnostic, DidChangeConfigurationParams,
+    DidChangeTextDocumentParams, DidChangeWatchedFilesClientCapabilities,
+    DidChangeWatchedFilesParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
+    DidSaveTextDocumentParams, DocumentDiagnosticParams, DocumentDiagnosticReport,
+    DocumentDiagnosticReportResult, DynamicRegistrationClientCapabilities, FileChangeType,
+    FileEvent, GeneralClientCapabilities, GotoCapability, HoverClientCapabilities,
+    InitializeParams, InitializeResult, MarkupKind, MessageType, OneOf, PartialResultParams,
+    Position, PositionEncodingKind, ProgressParams, ProgressParamsValue, ProgressToken,
+    PublishDiagnosticsClientCapabilities, PublishDiagnosticsParams, RenameClientCapabilities,
+    ResourceOperationKind, ShowMessageParams, SignatureHelpClientCapabilities,
+    TextDocumentClientCapabilities, TextDocumentContentChangeEvent, TextDocumentIdentifier,
+    TextDocumentItem, TextDocumentSyncCapability, TextDocumentSyncClientCapabilities,
+    TextDocumentSyncKind, Uri, VersionedTextDocumentIdentifier, WindowClientCapabilities,
+    WorkDoneProgress, WorkDoneProgressParams, WorkspaceEditClientCapabilities,
     WorkspaceFileOperationsClientCapabilities, WorkspaceFolder,
 };
 
@@ -464,9 +472,18 @@ impl LanguageServers {
     /// `path` を見せるサーバー。
     fn kinds_for(&mut self, path: &Path, cx: &App) -> Vec<ServerKind> {
         let language = file_types::language_of(Some(&self.root), path, cx);
-        let Some(kind) = ServerKind::for_language(language) else {
+        let Some(kind) =
+            ServerKind::for_language(language).filter(|kind| kind.accepts(path, &self.root))
+        else {
             return Vec::new();
         };
+        #[cfg(test)]
+        if cx
+            .try_global::<tests::OnlyServers>()
+            .is_some_and(|only| !only.0.contains(&kind))
+        {
+            return Vec::new();
+        }
         if kind != ServerKind::Php {
             return vec![kind];
         }
@@ -687,7 +704,7 @@ impl LanguageServers {
                         }
                         Located::NotInstalled => {
                             this.unavailable(kind, None, cx);
-                            cx.emit(clangd::missing_notice());
+                            cx.emit(not_installed_notice(kind));
                         }
                         Located::Unavailable => this.unavailable(kind, None, cx),
                     }
@@ -878,13 +895,15 @@ impl LanguageServers {
             initialization_options,
         } = launch;
         let root = self.root_for(kind).to_path_buf();
+        let search_path = self.search_path(cx);
+        let can_format = kind.can_format(&search_path);
         let (incoming, mut messages) = async_mpsc::unbounded();
         let server = match LanguageServer::spawn(
             &program,
             &args,
             settings,
             &root,
-            &self.search_path(cx),
+            &search_path,
             incoming,
             shutdown::of(cx),
         ) {
@@ -930,10 +949,10 @@ impl LanguageServers {
                 if this.generation != generation {
                     return;
                 }
-                this.servers.insert(
-                    kind,
-                    Server::Running(running(kind, server, &result, receive)),
-                );
+                let mut running = running(kind, server, &result, receive);
+                running.formats &= can_format;
+                running.formats_ranges &= can_format;
+                this.servers.insert(kind, Server::Running(running));
                 this.report_files(kind, cx);
                 this.await_loading(kind, cx);
                 for ix in 0..this.documents.len() {
@@ -1022,13 +1041,18 @@ impl LanguageServers {
         Some(told)
     }
 
-    /// プロジェクトのファイルが変わった。自分で見張らないサーバー（rust-analyzer・php-taso-lsp・
-    /// Laravel LSP）に知らせる。ほかのサーバーは、自分で見張るか、開いているファイルだけで足りる。
+    /// プロジェクトのファイルが変わった。見張りを引き受けたサーバー
+    /// （`ServerKind::registers_watchers`）と Laravel LSP に知らせる。ほかのサーバーは、自分で
+    /// 見張るか、開いているファイルだけで足りる。
     pub fn files_changed(&mut self, changes: &FileChanges, cx: &mut Context<Self>) {
         for path in self.unopened.forget_missing(changes) {
             cx.emit(DiagnosticsChanged(path));
         }
-        self.pass_watching(ServerKind::RustAnalyzer, Watching::Changed(changes.clone()));
+        for kind in self.servers.keys() {
+            if *kind != ServerKind::Php {
+                self.pass_watching(*kind, Watching::Changed(changes.clone()));
+            }
+        }
         if changes.needs_rescan() {
             // どこが変わったか分からないので、PHP のサーバーは起動し直して集め直させる。
             // ビルドなどで続く間は待つ。
@@ -1149,11 +1173,19 @@ impl LanguageServers {
         let uri = document.uri.clone();
         let language = file_types::language_of(Some(&self.root), &document.path, cx);
         let language_id = servers::language_id(&document.path, language).to_owned();
+        let path = document.path.clone();
         let Some(view) = document.view_mut(kind) else {
             return;
         };
         view.version = 1;
         view.synced = text.clone();
+        if kind == ServerKind::Clangd
+            && let Some(settings) = clangd::compile_settings(&path, language)
+        {
+            running
+                .server
+                .notify::<DidChangeConfiguration>(&DidChangeConfigurationParams { settings });
+        }
         running
             .server
             .notify::<DidOpenTextDocument>(&DidOpenTextDocumentParams {
@@ -1747,6 +1779,34 @@ fn show_message(kind: ServerKind, params: Value, cx: &mut Context<LanguageServer
     cx.emit(notice.title(kind.name()));
 }
 
+/// 利用者が入れる `kind` のサーバーが見つからないという知らせ。
+fn not_installed_notice(kind: ServerKind) -> Notice {
+    match kind {
+        ServerKind::Clangd => clangd::missing_notice(),
+        ServerKind::SourceKit => swift::missing_notice(),
+        ServerKind::Dart => dart::missing_notice(),
+        _ => {
+            let name = kind.name();
+            Notice::warning(tr!(
+                "Go の診断や補完などを使うには、gopls を入れてください\
+                 （go install golang.org/x/tools/gopls@latest）。ほかの場所に入れてあれば、\
+                 「設定…」の「ツールの場所」に足せます",
+                "Install gopls to get problems, completion, and more for Go \
+                 (go install golang.org/x/tools/gopls@latest). If it is installed elsewhere, add its \
+                 directory under “Tool locations” in Settings.",
+                "Go의 문제 진단과 자동 완성 등을 사용하려면 gopls를 설치하세요\
+                 (go install golang.org/x/tools/gopls@latest). 다른 위치에 설치했다면 설정의 \
+                 ‘도구 위치’에서 추가할 수 있습니다."
+            ))
+            .title(tr_format!(
+                "{name} が見つかりません",
+                "{name} was not found",
+                "{name}을(를) 찾을 수 없습니다"
+            ))
+        }
+    }
+}
+
 /// 動かすのに要るもの（`runtime`）が見つからず、`kind` のサーバーを使えないという知らせ。
 fn runtime_notice(kind: ServerKind, runtime: &str) -> Notice {
     let name = kind.name();
@@ -1828,6 +1888,8 @@ fn typed_initialize_params(
             }),
             // 設定を尋ねられたら答える（vtsls は、これがないと設定を尋ねない）。
             workspace: Some(lsp_types::WorkspaceClientCapabilities {
+                // 書かずに `workspace_folders` を渡すと、terraform-ls が利用者への警告を出す。
+                workspace_folders: (kind == ServerKind::Terraform).then_some(true),
                 configuration: Some(true),
                 apply_edit: Some(true),
                 execute_command: Some(DynamicRegistrationClientCapabilities::default()),
@@ -1915,16 +1977,22 @@ pub(crate) mod tests {
     use lsp_types::Position;
     use serde_json::{Value, json};
 
-    use super::{LanguageServers, transport};
+    use super::{LanguageServers, ServerKind, transport};
     use crate::document::LIGHT_BYTES;
     use crate::editor_tabs::EditorTabs;
+
+    /// アプリ全体を通すテストで使う言語サーバー。ほかの言語のファイルでは、ダウンロードを尋ねず、
+    /// 利用者の `PATH` のサーバーも起動しない。
+    pub(crate) struct OnlyServers(pub &'static [ServerKind]);
+
+    impl gpui_kit::Global for OnlyServers {}
 
     const FAKE_ENV: &str = "TASO_FAKE_LSP";
     const LOG_ENV: &str = "TASO_FAKE_LSP_LOG";
     const CONFIG_ENV: &str = "TASO_FAKE_LSP_CONFIG";
 
     /// 偽のサーバーがログに残すメソッド。
-    const RECORDED: [&str; 24] = [
+    const RECORDED: [&str; 25] = [
         "initialize",
         "textDocument/didOpen",
         "textDocument/didChange",
@@ -1946,6 +2014,7 @@ pub(crate) mod tests {
         "workspace/willRenameFiles",
         "workspace/executeCommand",
         "workspace/didChangeWatchedFiles",
+        "workspace/didChangeConfiguration",
         "$/cancelRequest",
         "shutdown",
         "exit",

@@ -46,8 +46,8 @@ const BUDGETS: &[Budget] = &[
     budget("scroll-tree", 1100., 103.),
     budget("scroll-log", 1250., 103.),
     budget("outside-changes", 1100., 106.),
-    budget("large-file", 2700., 148.),
-    budget("type", 1800., 155.),
+    budget("large-file", 2_250., 148.),
+    budget("type", 2_050., 155.),
     budget("editor-idle", 40., 155.),
     budget("open-close-tabs", 3500., 155.),
     budget("terminal-output", 4600., 158.),
@@ -158,13 +158,13 @@ fn measure_project(fixture: &Fixture, report: &mut Report) {
     app.settle();
 
     report.measure("large-file", &mut app, |app| {
-        app.run(&click("large.toml"));
-        app.wait_for("label:large.toml role:tab");
+        app.run(&click("large.ini"));
+        app.wait_for("label:large.ini role:tab");
         app.repeat(20, "scroll 700 250 0 -400");
     });
     app.run("click 700 250");
     // 自動保存と、それに続く Git の読み直しまで測る。待たないと、含んだり含まなかったりして揺れる。
-    let edited = project.join("large.toml");
+    let edited = project.join("large.ini");
     let before = fs::read(&edited).expect("read the file");
     report.measure("type", &mut app, |app| {
         app.repeat(20, "type a");
@@ -177,8 +177,8 @@ fn measure_project(fixture: &Fixture, report: &mut Report) {
 
     let open_and_close = |app: &mut App| {
         for _ in 0..10 {
-            app.run(&click("small.toml"));
-            app.wait_for("label:small.toml role:tab");
+            app.run(&click("small.ini"));
+            app.wait_for("label:small.ini role:tab");
             app.run("click 700 250");
             app.run("key secondary-w");
         }

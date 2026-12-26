@@ -1,5 +1,5 @@
-//! 自分では見張らないサーバー（rust-analyzer・php-taso-lsp）に知らせる、プロジェクトのファイルの
-//! 変更。
+//! 見張りを引き受けたサーバー（`ServerKind::registers_watchers`）に知らせる、プロジェクトの
+//! ファイルの変更。
 //!
 //! rust-analyzer に自分で見張らせると、ディレクトリを 1 つずつ見張り、数が多いプロジェクトでは
 //! 準備に数十秒かかる。そこで見張りを引き受け、サーバーの登録した見張り（[`Registrations`]）に
@@ -68,10 +68,10 @@ impl WatchedFiles {
 
     /// 前にあったファイルの一覧が要るか。
     ///
-    /// rust-analyzer は、消えたディレクトリの中のファイルを 1 つずつ知らせないと気づかない。
+    /// rust-analyzer と gopls は、消えたディレクトリの中のファイルを 1 つずつ知らせないと気づかない。
     /// php-taso-lsp はディレクトリの削除も頼んでくるので、`vendor` の数万のパスを持たずに済ませる。
     fn needs_known(&self) -> bool {
-        self.kind == ServerKind::RustAnalyzer
+        matches!(self.kind, ServerKind::RustAnalyzer | ServerKind::Gopls)
             || self
                 .registrations
                 .as_ref()
@@ -140,7 +140,7 @@ impl WatchedFiles {
     fn watches(&self, path: &Path) -> bool {
         match &self.registrations {
             Some(registrations) => registrations.watches(path),
-            None => is_read_by_rust_analyzer(path),
+            None => self.kind == ServerKind::RustAnalyzer && is_read_by_rust_analyzer(path),
         }
     }
 
@@ -623,5 +623,42 @@ mod tests {
                 ("a/src/lib.rs".to_owned(), FileChangeType::DELETED),
             ]
         );
+    }
+
+    #[test]
+    fn gopls_is_told_each_file_of_a_removed_directory() {
+        let (_dir, root, _) = project(&["go.mod", "pkg/a.go", "pkg/sub/b.go", "pkg/notes.txt"]);
+        let mut files = WatchedFiles::new(ServerKind::Gopls, root.clone());
+        register(
+            &mut files,
+            &json!([{"globPattern": "**/*.{go,mod,sum,work}"}]),
+        );
+        fs::remove_dir_all(root.join("pkg")).unwrap();
+
+        assert_eq!(
+            update(&mut files, &changed(&root, &["pkg"])),
+            [
+                ("pkg/a.go".to_owned(), FileChangeType::DELETED),
+                ("pkg/sub/b.go".to_owned(), FileChangeType::DELETED),
+            ]
+        );
+    }
+
+    #[test]
+    fn only_rust_analyzer_is_told_about_rust_files_before_it_registers() {
+        let (_dir, root, _) = project(&["src/main.rs", "README.md"]);
+        for kind in [
+            ServerKind::Gopls,
+            ServerKind::Ty,
+            ServerKind::Terraform,
+            ServerKind::SourceKit,
+        ] {
+            let mut files = WatchedFiles::new(kind, root.clone());
+            assert_eq!(
+                update(&mut files, &changed(&root, &["src/main.rs", "README.md"])),
+                [],
+                "{kind:?}"
+            );
+        }
     }
 }

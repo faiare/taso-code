@@ -47,6 +47,8 @@ use gpui_kit::{
 };
 
 use crate::dependencies::registry;
+use crate::lsp::ServerKind;
+use crate::lsp::tests::OnlyServers;
 use crate::terminal::Program;
 use crate::test_wait::TIMEOUT;
 use crate::{app, windows};
@@ -78,6 +80,12 @@ fn start(cx: &mut TestAppContext, data_dir: &Path) {
     };
     cx.update(|cx| {
         app::init(Some(data_dir), shell, cx);
+        // 偽のサーバーを使うものだけ。
+        cx.set_global(OnlyServers(&[
+            ServerKind::Php,
+            ServerKind::TypeScript,
+            ServerKind::Json,
+        ]));
         // 依存の版を、本物のレジストリに尋ねない。
         registry::init(Arc::new(|requests| vec![None; requests.len()]), cx);
         // ダイアログなどの動きは実時間で進むので、止めて位置を固定する。

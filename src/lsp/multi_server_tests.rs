@@ -87,7 +87,9 @@ pub(super) fn make_app(dir: &Path) {
 impl Fixture {
     /// サーバーも PHP もない、空のプロジェクト。
     pub(super) fn empty() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        // 既定の名前は `.` で始まる。yaml-language-server は、途中に隠しディレクトリのあるファイルの
+        // スキーマを見つけない。
+        let dir = tempfile::Builder::new().prefix("taso-").tempdir().unwrap();
         let base = dir.path().canonicalize().unwrap();
         let root = base.join("project");
         let bin = base.join("bin");

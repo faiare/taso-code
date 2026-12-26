@@ -1,21 +1,23 @@
 //! 言語サーバーをまとめて止め、起動し直して索引を作り直させる。
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 
 use futures::FutureExt as _;
 use futures::future::join_all;
 use gpui_kit::{AppContext as _, Context};
 
-use super::{LanguageServers, Server, ServerKind, clangd};
+use super::index_dirs::is_reached_without_links;
+use super::{LanguageServers, Server, ServerKind};
 use crate::localization::{tr, tr_format};
 use crate::notifications::Notice;
 
 impl LanguageServers {
     /// このプロジェクトのサーバーを起動し直して、索引を作り直させる。
     ///
-    /// 索引をディスクに残すのは clangd だけなので、ほかは起動し直すだけでよい。
+    /// 索引をプロジェクトに残すサーバー（[`ServerKind::project_index`]）のものは、止めている間に消す。
     pub fn rebuild_indexes(&mut self, cx: &mut Context<Self>) {
         if self.pauses > 0 {
             cx.emit(Notice::info(tr!(
@@ -25,10 +27,10 @@ impl LanguageServers {
             )));
             return;
         }
-        let clangd_files = self
+        let indexes: Vec<_> = self
             .restartable()
-            .any(|kind| kind == ServerKind::Clangd)
-            .then(|| self.files_shown_to(ServerKind::Clangd));
+            .filter_map(|kind| Some((kind, kind.project_index()?, self.files_shown_to(kind))))
+            .collect();
         let mut names: Vec<_> = self.restartable().map(ServerKind::name).collect();
         names.sort_unstable();
         if names.is_empty() {
@@ -57,16 +59,19 @@ impl LanguageServers {
         let root = self.root.clone();
         cx.spawn(async move |this, cx| {
             stopped.await;
-            let unremoved = match clangd_files {
-                Some(files) => {
-                    cx.background_spawn(async move { clangd::remove_indexes(&files, &root) })
-                        .await
-                }
-                None => Vec::new(),
-            };
+            let unremoved = cx
+                .background_spawn(async move {
+                    let mut unremoved = Vec::new();
+                    for (kind, index, files) in indexes {
+                        let failed = remove_indexes(index, &files, &root);
+                        unremoved.extend(failed.into_iter().map(|(dir, error)| (kind, dir, error)));
+                    }
+                    unremoved
+                })
+                .await;
             this.update(cx, |this, cx| {
-                for (dir, error) in unremoved {
-                    cx.emit(clangd::unremoved_notice(&dir, &error));
+                for (kind, dir, error) in unremoved {
+                    cx.emit(unremoved_notice(kind, &dir, &error));
                 }
                 this.resume(cx);
             })
@@ -145,6 +150,84 @@ impl LanguageServers {
         self.readiness_changed(cx);
         for (file, kinds) in starts {
             self.start(kinds, file, cx);
+        }
+    }
+}
+
+fn unremoved_notice(kind: ServerKind, dir: &Path, error: &io::Error) -> Notice {
+    let dir = dir.display();
+    let name = kind.name();
+    Notice::warning(format!("{dir}: {error}")).title(tr_format!(
+        "{name} の索引を消せません",
+        "Couldn't clear the {name} index",
+        "{name} 색인을 지울 수 없습니다"
+    ))
+}
+
+/// `root` と、`files` のディレクトリから `root` までにある `index` を消し、消せなかったものを返す。
+/// サーバーを止めてから、バックグラウンドで呼ぶ。
+///
+/// プロジェクトの外の索引（`compile_commands.json` のない C のファイルのものなど）は、ほかの
+/// エディタと分け合うので消さない。
+fn remove_indexes(index: &str, files: &[PathBuf], root: &Path) -> Vec<(PathBuf, io::Error)> {
+    let dirs: BTreeSet<&Path> = files
+        .iter()
+        .flat_map(|file| file.ancestors().skip(1))
+        .filter(|dir| dir.starts_with(root))
+        .chain([root])
+        .collect();
+    dirs.into_iter()
+        .map(|dir| dir.join(index))
+        .filter(|index| is_reached_without_links(root, index))
+        .filter_map(|index| {
+            let error = std::fs::remove_dir_all(&index).err()?;
+            Some((index, error))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+
+    use super::remove_indexes;
+    use crate::lsp::{clangd, swift};
+
+    #[test]
+    fn only_indexes_in_the_project_are_removed() {
+        for name in [clangd::INDEX, swift::INDEX] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("project");
+            let index = |dir: &Path| {
+                let index = dir.join(name);
+                fs::create_dir_all(&index).unwrap();
+                fs::write(index.join("a.idx"), "").unwrap();
+                index
+            };
+            let removed = [index(&root), index(&root.join("lib"))];
+            let kept = [index(dir.path()), index(&root.join("other"))];
+            // リンクの先は、ほかの所のもの。
+            let elsewhere = index(&dir.path().join("elsewhere"));
+            fs::create_dir_all(root.join("lib/src")).unwrap();
+            let first = Path::new(name).iter().next().unwrap();
+            symlink(
+                dir.path().join("elsewhere").join(first),
+                root.join("lib/src").join(first),
+            )
+            .unwrap();
+
+            let unremoved = remove_indexes(name, &[root.join("lib/src/a.c")], &root);
+
+            assert!(unremoved.is_empty());
+            for index in removed {
+                assert!(!index.exists(), "{}", index.display());
+                assert!(index.parent().unwrap().exists());
+            }
+            for index in kept.into_iter().chain([elsewhere]) {
+                assert!(index.join("a.idx").exists(), "{}", index.display());
+            }
         }
     }
 }

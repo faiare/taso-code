@@ -1,7 +1,7 @@
 //! 言語サーバーのダウンロードとインストール。
 //!
 //! 取得先・バージョン・ハッシュはアプリに組み込んで固定し、取得したファイルはハッシュを
-//! 確かめてから展開する。通信と展開は利用者の `curl`・`gunzip`・`tar` に任せる
+//! 確かめてから展開する。通信と展開は利用者の `curl`・`gunzip`・`tar`・`unzip` に任せる
 //! （HTTP や展開のクレートを足さない）。npm のパッケージは、依存までハッシュを固定した
 //! `package-lock.json` を組み込み、利用者の `npm ci --ignore-scripts` で入れる（npm が
 //! すべてのパッケージのハッシュを確かめ、インストール時のスクリプトは実行しない）。
@@ -39,6 +39,18 @@ pub enum Package {
     /// Laravel 公式の言語サーバー。PHP を組み込んだ実行ファイル（同じ版の phar は、PHP 8.6 で
     /// 動かない）。
     LaravelLsp,
+    /// yaml-language-server（Node で動く）。
+    YamlServer,
+    /// dockerfile-language-server-nodejs（Node で動く）。
+    DockerfileServer,
+    /// bash-language-server（Node で動く）。
+    BashServer,
+    /// Python の言語サーバー。
+    Ty,
+    /// TOML の言語サーバー。
+    Tombi,
+    /// Terraform の言語サーバー。
+    TerraformLs,
 }
 
 /// 画面の文。言語が変わっても残らないよう、出すたびに作る。
@@ -50,6 +62,11 @@ pub enum Source {
     /// GitHub のリリースのファイル。
     GitHub {
         repository: &'static str,
+        file: &'static str,
+    },
+    /// 作っているところのサイトのファイル。
+    Site {
+        host: &'static str,
         file: &'static str,
     },
     Npm {
@@ -66,6 +83,9 @@ impl Source {
                 "{repository} on GitHub ({file})",
                 "GitHub의 {repository}({file})"
             ),
+            Self::Site { host, file } => {
+                tr_format!("{host}（{file}）", "{host} ({file})", "{host}({file})")
+            }
             Self::Npm {
                 package,
                 with_dependencies: true,
@@ -127,6 +147,8 @@ pub enum Format {
     TarGz,
     /// 中身を 1 つのディレクトリに包んだ tar.gz。ディレクトリの名前は OS・CPU で変わるので除く。
     WrappedTarGz,
+    /// zip。
+    Zip,
     /// そのまま使うファイル。
     Plain,
 }
@@ -187,7 +209,91 @@ pub fn artifact(package: Package) -> Option<&'static Artifact> {
         Package::WebServers => Some(&WEB_SERVERS),
         Package::PhpTasoLsp => php_taso_lsp(),
         Package::LaravelLsp => laravel_lsp(),
+        Package::YamlServer => Some(yaml_server()),
+        Package::DockerfileServer => Some(dockerfile_server()),
+        Package::BashServer => Some(bash_server()),
+        Package::Ty => ty(),
+        Package::Tombi => tombi(),
+        Package::TerraformLs => terraform_ls(),
     }
+}
+
+fn yaml_server() -> &'static Artifact {
+    static ARTIFACT: Artifact = Artifact {
+        name: || "yaml-language-server",
+        slug: "yaml-language-server",
+        version: "2.0.0",
+        source: Source::Npm {
+            package: "yaml-language-server",
+            with_dependencies: true,
+        },
+        megabytes: 21,
+        purpose: || {
+            tr!(
+                "YAML の補完・診断・整形（スキーマは schemastore.org などから取得します）",
+                "YAML completion, diagnostics, reformatting (fetches schemas from schemastore.org and other sites)",
+                "YAML 자동 완성, 진단, 서식 지정(스키마는 schemastore.org 등에서 가져옵니다)"
+            )
+        },
+        fetch: Fetch::Npm {
+            manifest: include_str!("packages/yaml/package.json"),
+            lockfile: include_str!("packages/yaml/package-lock.json"),
+        },
+        marker: "node_modules/yaml-language-server/bin/yaml-language-server",
+    };
+    &ARTIFACT
+}
+
+fn dockerfile_server() -> &'static Artifact {
+    static ARTIFACT: Artifact = Artifact {
+        name: || "dockerfile-language-server",
+        slug: "dockerfile-language-server-nodejs",
+        version: "0.15.0",
+        source: Source::Npm {
+            package: "dockerfile-language-server-nodejs",
+            with_dependencies: true,
+        },
+        megabytes: 4,
+        purpose: || {
+            tr!(
+                "Dockerfile の補完・診断・整形",
+                "Dockerfile completion, diagnostics, reformatting",
+                "Dockerfile 자동 완성, 진단, 서식 지정"
+            )
+        },
+        fetch: Fetch::Npm {
+            manifest: include_str!("packages/dockerfile/package.json"),
+            lockfile: include_str!("packages/dockerfile/package-lock.json"),
+        },
+        marker: "node_modules/dockerfile-language-server-nodejs/bin/docker-langserver",
+    };
+    &ARTIFACT
+}
+
+fn bash_server() -> &'static Artifact {
+    static ARTIFACT: Artifact = Artifact {
+        name: || "bash-language-server",
+        slug: "bash-language-server",
+        version: "5.8.1",
+        source: Source::Npm {
+            package: "bash-language-server",
+            with_dependencies: true,
+        },
+        megabytes: 18,
+        purpose: || {
+            tr!(
+                "シェルスクリプトの補完・定義へ移動（診断には ShellCheck も必要です）",
+                "Shell script completion, go to definition (diagnostics also need ShellCheck)",
+                "셸 스크립트 자동 완성, 정의로 이동(진단에는 ShellCheck도 필요합니다)"
+            )
+        },
+        fetch: Fetch::Npm {
+            manifest: include_str!("packages/bash/package.json"),
+            lockfile: include_str!("packages/bash/package-lock.json"),
+        },
+        marker: "node_modules/bash-language-server/out/cli.js",
+    };
+    &ARTIFACT
 }
 
 macro_rules! rust_analyzer_artifact {
@@ -319,6 +425,102 @@ macro_rules! laravel_lsp_artifact {
     };
 }
 
+macro_rules! ty_artifact {
+    ($target:literal, $megabytes:literal, $sha256:literal) => {
+        Artifact {
+            name: || "ty",
+            slug: "ty",
+            version: "1.5.0",
+            fetch: Fetch::File {
+                url: concat!(
+                    "https://github.com/astral-sh/ty/releases/download/1.5.0/ty-",
+                    $target,
+                    ".tar.gz"
+                ),
+                digest: Digest::Sha256($sha256),
+                format: Format::WrappedTarGz,
+            },
+            source: Source::GitHub {
+                repository: "astral-sh/ty",
+                file: concat!("ty-", $target, ".tar.gz"),
+            },
+            megabytes: $megabytes,
+            purpose: || {
+                tr!(
+                    "Python の補完・診断・定義へ移動・名前の変更",
+                    "Python completion, diagnostics, go to definition, rename",
+                    "Python 자동 완성, 진단, 정의로 이동, 이름 바꾸기"
+                )
+            },
+            marker: "ty",
+        }
+    };
+}
+
+macro_rules! tombi_artifact {
+    ($target:literal, $megabytes:literal, $sha256:literal) => {
+        Artifact {
+            name: || "Tombi",
+            slug: "tombi",
+            version: "1.12.7",
+            fetch: Fetch::File {
+                url: concat!(
+                    "https://github.com/tombi-toml/tombi/releases/download/v1.12.7/tombi-cli-1.12.7-",
+                    $target,
+                    ".tar.gz"
+                ),
+                digest: Digest::Sha256($sha256),
+                format: Format::WrappedTarGz,
+            },
+            source: Source::GitHub {
+                repository: "tombi-toml/tombi",
+                file: concat!("tombi-cli-1.12.7-", $target, ".tar.gz"),
+            },
+            megabytes: $megabytes,
+            purpose: || {
+                tr!(
+                    "TOML の補完・診断（スキーマはインターネットから取得します）",
+                    "TOML completion, diagnostics (fetches schemas from the internet)",
+                    "TOML 자동 완성, 진단(스키마는 인터넷에서 가져옵니다)"
+                )
+            },
+            marker: "tombi",
+        }
+    };
+}
+
+macro_rules! terraform_ls_artifact {
+    ($target:literal, $megabytes:literal, $sha256:literal) => {
+        Artifact {
+            name: || "terraform-ls",
+            slug: "terraform-ls",
+            version: "0.39.1",
+            fetch: Fetch::File {
+                url: concat!(
+                    "https://releases.hashicorp.com/terraform-ls/0.39.1/terraform-ls_0.39.1_",
+                    $target,
+                    ".zip"
+                ),
+                digest: Digest::Sha256($sha256),
+                format: Format::Zip,
+            },
+            source: Source::Site {
+                host: "releases.hashicorp.com",
+                file: concat!("terraform-ls_0.39.1_", $target, ".zip"),
+            },
+            megabytes: $megabytes,
+            purpose: || {
+                tr!(
+                    "Terraform の補完・診断・定義へ移動",
+                    "Terraform completion, diagnostics, go to definition",
+                    "Terraform 자동 완성, 진단, 정의로 이동"
+                )
+            },
+            marker: "terraform-ls",
+        }
+    };
+}
+
 fn rust_analyzer() -> Option<&'static Artifact> {
     static AARCH64_MACOS: Artifact = rust_analyzer_artifact!(
         "aarch64-apple-darwin",
@@ -340,13 +542,7 @@ fn rust_analyzer() -> Option<&'static Artifact> {
         16,
         "44c2436c03cc11c5d937bcb6724f7af28ee82912bc8dfd40d93d552b4f683584"
     );
-    match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("macos", "aarch64") => Some(&AARCH64_MACOS),
-        ("macos", "x86_64") => Some(&X86_64_MACOS),
-        ("linux", "aarch64") => Some(&AARCH64_LINUX),
-        ("linux", "x86_64") => Some(&X86_64_LINUX),
-        _ => None,
-    }
+    for_this_platform(&AARCH64_MACOS, &X86_64_MACOS, &AARCH64_LINUX, &X86_64_LINUX)
 }
 
 fn php_taso_lsp() -> Option<&'static Artifact> {
@@ -370,13 +566,7 @@ fn php_taso_lsp() -> Option<&'static Artifact> {
         8,
         "ee99b690a00b7f6484a3c39a7b9eeae144a04ae3284b53da9b0e98db4b9e61ab"
     );
-    match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("macos", "aarch64") => Some(&AARCH64_MACOS),
-        ("macos", "x86_64") => Some(&X86_64_MACOS),
-        ("linux", "aarch64") => Some(&AARCH64_LINUX),
-        ("linux", "x86_64") => Some(&X86_64_LINUX),
-        _ => None,
-    }
+    for_this_platform(&AARCH64_MACOS, &X86_64_MACOS, &AARCH64_LINUX, &X86_64_LINUX)
 }
 
 fn laravel_lsp() -> Option<&'static Artifact> {
@@ -400,13 +590,7 @@ fn laravel_lsp() -> Option<&'static Artifact> {
         35,
         "6ff952fa518d8b304fb8a4f8ddd18c3d67358a7fde38358066e5f3e611ea96cf"
     );
-    match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("macos", "aarch64") => Some(&AARCH64_MACOS),
-        ("macos", "x86_64") => Some(&X86_64_MACOS),
-        ("linux", "aarch64") => Some(&AARCH64_LINUX),
-        ("linux", "x86_64") => Some(&X86_64_LINUX),
-        _ => None,
-    }
+    for_this_platform(&AARCH64_MACOS, &X86_64_MACOS, &AARCH64_LINUX, &X86_64_LINUX)
 }
 
 fn typescript() -> Option<&'static Artifact> {
@@ -430,11 +614,93 @@ fn typescript() -> Option<&'static Artifact> {
         10,
         "2d2bff26d3793961426e9b51381525aa019a605d5fee817c8c30afad988621440965911f09623a40f5735772ffa3c6add0f6af3d2ceb8d585f50f76926f83472"
     );
+    for_this_platform(&DARWIN_ARM64, &DARWIN_X64, &LINUX_ARM64, &LINUX_X64)
+}
+
+fn ty() -> Option<&'static Artifact> {
+    static AARCH64_MACOS: Artifact = ty_artifact!(
+        "aarch64-apple-darwin",
+        30,
+        "96d7d389ffea673a1e5e2c4123a47eb59ea5726af0ffa120f9f7e3925afc2d0b"
+    );
+    static X86_64_MACOS: Artifact = ty_artifact!(
+        "x86_64-apple-darwin",
+        31,
+        "64919a4531c11e0af258d966fd0f87cb8e9db60d708885be50be695f2dce80ca"
+    );
+    static AARCH64_LINUX: Artifact = ty_artifact!(
+        "aarch64-unknown-linux-gnu",
+        30,
+        "c36bc9968dcc9dd8788bd220eef0b3d988e9e160cb4326ef43fb2796466eddd2"
+    );
+    static X86_64_LINUX: Artifact = ty_artifact!(
+        "x86_64-unknown-linux-gnu",
+        37,
+        "de0fbbcdecc1de7c6afc6f27719e342786113836ee1dc493c998b5a311e95e2e"
+    );
+    for_this_platform(&AARCH64_MACOS, &X86_64_MACOS, &AARCH64_LINUX, &X86_64_LINUX)
+}
+
+fn tombi() -> Option<&'static Artifact> {
+    static AARCH64_MACOS: Artifact = tombi_artifact!(
+        "aarch64-apple-darwin",
+        19,
+        "0aa9a21ff6b5fd71bc7c22ff748d6fa90c49358d84ce2191adceab62fe4ba240"
+    );
+    static X86_64_MACOS: Artifact = tombi_artifact!(
+        "x86_64-apple-darwin",
+        20,
+        "1de54fba2182e919404cbc77bb034b6ac1bdfbee184d9a41cbab53d334f588d8"
+    );
+    static AARCH64_LINUX: Artifact = tombi_artifact!(
+        "aarch64-unknown-linux-musl",
+        18,
+        "4df3a04d485f35069b5a65a93b145aba386591473b8d6a0721e18b3266e90dad"
+    );
+    static X86_64_LINUX: Artifact = tombi_artifact!(
+        "x86_64-unknown-linux-musl",
+        22,
+        "5290a3849fdc877c1fc403ed424f2b065d3ff43fa34a40fa7d6df5432114c72d"
+    );
+    for_this_platform(&AARCH64_MACOS, &X86_64_MACOS, &AARCH64_LINUX, &X86_64_LINUX)
+}
+
+fn terraform_ls() -> Option<&'static Artifact> {
+    static AARCH64_MACOS: Artifact = terraform_ls_artifact!(
+        "darwin_arm64",
+        44,
+        "07748aa989fc3b9f6e4538ff83bc2e607ebc20c7587ce6556ae555d631e70b1b"
+    );
+    static X86_64_MACOS: Artifact = terraform_ls_artifact!(
+        "darwin_amd64",
+        45,
+        "25814afdbec9163de4ad8db58960195b9fc65ddc5405a5df7163bbdbd08b5325"
+    );
+    static AARCH64_LINUX: Artifact = terraform_ls_artifact!(
+        "linux_arm64",
+        43,
+        "a72a6d9f72580cfc30cc06d3c973fd5f55790f62e3ddb195998435070d9af36d"
+    );
+    static X86_64_LINUX: Artifact = terraform_ls_artifact!(
+        "linux_amd64",
+        45,
+        "fe2a158e4a1a8ec8047dae9e06c439b468412aa579929ba28b2e1258cedef9c0"
+    );
+    for_this_platform(&AARCH64_MACOS, &X86_64_MACOS, &AARCH64_LINUX, &X86_64_LINUX)
+}
+
+/// この OS・CPU 向けのもの。
+fn for_this_platform(
+    aarch64_macos: &'static Artifact,
+    x86_64_macos: &'static Artifact,
+    aarch64_linux: &'static Artifact,
+    x86_64_linux: &'static Artifact,
+) -> Option<&'static Artifact> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("macos", "aarch64") => Some(&DARWIN_ARM64),
-        ("macos", "x86_64") => Some(&DARWIN_X64),
-        ("linux", "aarch64") => Some(&LINUX_ARM64),
-        ("linux", "x86_64") => Some(&LINUX_X64),
+        ("macos", "aarch64") => Some(aarch64_macos),
+        ("macos", "x86_64") => Some(x86_64_macos),
+        ("linux", "aarch64") => Some(aarch64_linux),
+        ("linux", "x86_64") => Some(x86_64_linux),
         _ => None,
     }
 }
@@ -835,6 +1101,29 @@ fn unpack(download: &Path, format: &Format, file: &str, staging: &Path) -> Resul
                 ));
             }
         }
+        Format::Zip => {
+            let output = ProcessGroup::output(
+                Command::new("unzip")
+                    .arg("-q")
+                    .arg(download)
+                    .arg("-d")
+                    .arg(staging),
+            )
+            .context(tr!(
+                "unzip を実行できません",
+                "Couldn't run unzip",
+                "unzip을 실행할 수 없습니다"
+            ))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let reason = stderr.trim();
+                bail!(tr_format!(
+                    "展開できません（unzip）: {reason}",
+                    "Couldn't extract the file (unzip): {reason}",
+                    "압축을 풀 수 없습니다(unzip): {reason}"
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -862,13 +1151,19 @@ mod tests {
         unpack, verify,
     };
 
-    const PACKAGES: [Package; 6] = [
+    const PACKAGES: [Package; 12] = [
         Package::RustAnalyzer,
         Package::Tsc,
         Package::Vtsls,
         Package::WebServers,
         Package::PhpTasoLsp,
         Package::LaravelLsp,
+        Package::YamlServer,
+        Package::DockerfileServer,
+        Package::BashServer,
+        Package::Ty,
+        Package::Tombi,
+        Package::TerraformLs,
     ];
 
     #[test]
@@ -1174,6 +1469,50 @@ mod tests {
                     .unwrap();
                 assert!(output.status.success(), "{package:?}");
             }
+        }
+    }
+
+    #[test]
+    fn unpacks_zip() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("terraform-ls"), "bin").unwrap();
+        fs::write(dir.path().join("LICENSE.txt"), "license").unwrap();
+        let archive = dir.path().join("p.zip");
+        assert!(
+            Command::new("python3")
+                .args(["-I", "-m", "zipfile", "-c"])
+                .arg(&archive)
+                .arg(dir.path().join("terraform-ls"))
+                .arg(dir.path().join("LICENSE.txt"))
+                .status()
+                .unwrap()
+                .success()
+        );
+        let staging = dir.path().join("staging");
+        fs::create_dir(&staging).unwrap();
+
+        unpack(&archive, &Format::Zip, "terraform-ls", &staging).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(staging.join("terraform-ls")).unwrap(),
+            "bin"
+        );
+        assert_eq!(
+            fs::read_to_string(staging.join("LICENSE.txt")).unwrap(),
+            "license"
+        );
+    }
+
+    #[test]
+    fn ty_tombi_and_terraform_ls_are_taken_from_the_release_of_their_version() {
+        for package in [Package::Ty, Package::Tombi, Package::TerraformLs] {
+            let Some(artifact) = artifact(package) else {
+                continue;
+            };
+            let Fetch::File { url, .. } = &artifact.fetch else {
+                panic!("リリースのファイルを取っていない: {package:?}");
+            };
+            assert!(url.contains(artifact.version), "{url}");
         }
     }
 }
