@@ -221,6 +221,53 @@ fn picks_the_language_of_well_known_files_from_the_name() {
 }
 
 #[test]
+fn picks_dockerfiles_from_their_conventional_names() {
+    for name in [
+        "Dockerfile.prod",
+        "Dockerfile.dev.local",
+        "Dockerfile.service",
+        "Dockerfile.template",
+        "Dockerfile.php",
+        "Dockerfile.8.2",
+        "Dockerfile-dev",
+        "Dockerfile_dev",
+        "dev.Dockerfile",
+        "app.dockerfile",
+        "Containerfile.dev",
+        "Containerfile-dev",
+        "dev.Containerfile",
+        "dockerfile.dev",
+        "DOCKERFILE",
+        "docker/php/Dockerfile.fpm",
+    ] {
+        assert_languages(&[(name, "containerfile")]);
+    }
+}
+
+#[test]
+fn leaves_other_files_that_mention_dockerfiles_alone() {
+    assert_languages(&[
+        ("Dockerfile.md", "markdown"),
+        ("Dockerfile.dev.md", "markdown"),
+        ("Dockerfile.json", "json"),
+        ("Dockerfile.yml", "yaml"),
+        ("Dockerfile.txt", "text"),
+        ("Dockerfile.sh", "bash"),
+        ("dockerfile.go", "go"),
+        ("dockerfile.py", "python"),
+        ("dockerfile.rb", "text"),
+        ("dockerfile-parser.js", "javascript"),
+        ("dockerfile_test.rb", "text"),
+        ("Dockerfiles", "text"),
+        ("my-dockerfile", "text"),
+        ("Dockerfile.dockerignore", "gitignore"),
+        ("dev.Dockerfile.dockerignore", "gitignore"),
+        ("Containerfile.containerignore", "gitignore"),
+        (".dockerignore", "gitignore"),
+    ]);
+}
+
+#[test]
 fn picks_nginx_from_the_name_or_the_parent_directory() {
     assert_languages(&[
         ("nginx.conf", "nginx"),
