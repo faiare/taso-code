@@ -3,7 +3,10 @@
 use gpui_kit::TestAppContext;
 
 use super::shortcuts::{double_shift, wait_first_result};
-use super::{Dir, Win, keep_restricted, open_file, start, wait_for_project_window, welcome_window};
+use super::{
+    Dir, Win, keep_restricted, open_file, open_trusted, open_welcome, start,
+    wait_for_project_window, welcome_window,
+};
 use crate::windows;
 
 const COMMAND: &str = "エディタとプレビューの切り替え";
@@ -40,4 +43,35 @@ fn the_preview_is_toggled_from_search_everywhere_in_restricted_mode(cx: &mut Tes
     toggle_from_search(cx, window);
     window.wait_gone(cx, "markdown-preview");
     window.wait_editor(cx, "# Title\n\nbody\n");
+}
+
+#[gpui_kit::test]
+fn a_split_shows_the_typing_and_comes_back_after_a_restart(
+    first: &mut TestAppContext,
+    second: &mut TestAppContext,
+) {
+    let project = Dir::with_files(&[("README.md", "# Title\n")]);
+    let data = Dir::empty();
+
+    start(first, &data.path);
+    let window = open_trusted(first, &project.path);
+    open_file(first, window, &project, "README.md");
+    window.click(first, "show-split");
+    window.wait(first, "markdown-preview");
+    window.input(first, "new ");
+    window.wait_editor(first, "new # Title\n");
+    first.quit();
+
+    start(second, &data.path);
+    open_welcome(second);
+    let before = second.windows();
+    second
+        .update(|cx| windows::open_project(&project.path, cx))
+        .expect("open project");
+    let window = wait_for_project_window(second, &before);
+    window.wait(second, "markdown-preview");
+    // 開いただけでは、エディタにフォーカスが移らない。
+    window.click(second, &project.row("README.md"));
+    window.wait_editor(second, "new # Title\n");
+    window.wait(second, "markdown-preview");
 }

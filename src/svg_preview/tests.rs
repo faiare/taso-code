@@ -186,3 +186,15 @@ async fn renaming_to_another_kind_returns_to_the_editor(cx: &mut TestAppContext)
     assert!(!has(cx, opened.handle, "markdown-preview"));
     assert!(has(cx, opened.handle, "show-preview"));
 }
+
+#[gpui_kit::test]
+async fn beside_the_editor_the_image_follows_the_typing(cx: &mut TestAppContext) {
+    let opened = Opened::new(cx, "").await;
+    click(cx, opened.handle, "show-split");
+    opened.wait_for(cx, "svg-preview-problem");
+
+    type_text(cx, opened.handle, RED);
+
+    let image = opened.wait_image(cx, None);
+    assert_eq!(first_pixel(&image), [0, 0, 255, 255]);
+}
