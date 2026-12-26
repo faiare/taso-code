@@ -155,6 +155,26 @@ fn the_file_selected_in_the_commit_panel_is_compared_and_rolled_back(cx: &mut Te
 }
 
 #[gpui_kit::test]
+fn the_compared_file_is_rolled_back_from_its_diff(cx: &mut TestAppContext) {
+    let (project, _data, window) = project(cx);
+    project.write("a.txt", "one\nchanged\n");
+    project.write("b.txt", "changed\n");
+    open_file(cx, window, &project, "a.txt");
+    open_popup(cx, window, COMPARE);
+    window.press(cx, "6");
+    window.wait_for_label(cx, "a.txt（未ステージ）");
+
+    open_popup(cx, window, ROLL_BACK);
+    window.press(cx, "3");
+    window.wait_for_label(cx, "「a.txt」をロールバックしますか？");
+    window.click(cx, "ok");
+    wait_for(cx, "ファイルが戻るの", |_| {
+        project.read("a.txt") == "one\ntwo\n"
+    });
+    assert_eq!(project.read("b.txt"), "changed\n");
+}
+
+#[gpui_kit::test]
 fn changes_are_stashed_and_the_stashes_shown_from_the_popup(cx: &mut TestAppContext) {
     const STASH: &str = "変更のスタッシュ…";
     let (project, _data, window) = project(cx);

@@ -148,10 +148,14 @@ impl Workbench {
             .collect()
     }
 
-    /// 前面のタブのファイルの、リポジトリの最上位からの相対パス。
+    /// 前面のタブで開いているか比べているファイルの、リポジトリの最上位からの相対パス。
     fn active_repository_path(&self, cx: &App) -> Option<String> {
         let repository = self.git_state()?.read(cx).repository();
-        repository.repo_path(self.editor.read(cx).active_path()?)
+        let editor = self.editor.read(cx);
+        if let Some(comparison) = editor.active_comparison(cx) {
+            return Some(comparison.file().path().to_owned());
+        }
+        repository.repo_path(editor.active_path()?)
     }
 
     fn target_paths(&self, window: &Window, cx: &App) -> Vec<String> {

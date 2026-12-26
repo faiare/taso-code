@@ -1185,6 +1185,14 @@ impl EditorTabs {
         self.tabs.active_item()?.path()
     }
 
+    /// 前面の比較のタブで比べているもの。
+    pub fn active_comparison<'a>(&self, cx: &'a App) -> Option<&'a Comparison> {
+        match self.tabs.active_item()? {
+            OpenTab::Diff(view) => Some(view.read(cx).comparison()),
+            _ => None,
+        }
+    }
+
     /// 前面のタブで編集しているファイル。
     fn active_file(&self) -> Option<&OpenFile> {
         self.tabs.active_item()?.file()
@@ -2652,10 +2660,7 @@ pub(crate) mod tests {
 
     /// 前面の比較のタブの比較。
     fn active_diff(cx: &TestAppContext, tabs: &Entity<EditorTabs>) -> Option<Comparison> {
-        cx.read(|cx| match tabs.read(cx).tabs.active_item() {
-            Some(super::OpenTab::Diff(view)) => Some(view.read(cx).comparison().clone()),
-            _ => None,
-        })
+        cx.read(|cx| tabs.read(cx).active_comparison(cx).cloned())
     }
 
     #[gpui_kit::test]
