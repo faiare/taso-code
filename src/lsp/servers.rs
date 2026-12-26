@@ -96,6 +96,12 @@ impl ServerKind {
         }
     }
 
+    /// ファイルの見張りをこちらに登録させるか。登録に従って、変わったファイルを知らせる
+    /// （`watched_files`）。
+    pub fn registers_watchers(self) -> bool {
+        matches!(self, Self::RustAnalyzer | Self::Php)
+    }
+
     /// 進み具合の題 `title` が、プロジェクトの索引を作り始めた知らせか。
     pub fn is_indexing_title(self, title: &str) -> bool {
         self == Self::Php && title == "Indexing workspace"

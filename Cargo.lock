@@ -7116,6 +7116,7 @@ dependencies = [
  "similar",
  "sys-locale",
  "tempfile",
+ "tree-sitter",
  "tree-sitter-blade",
  "tree-sitter-containerfile",
  "tree-sitter-hcl",
@@ -7125,7 +7126,9 @@ dependencies = [
  "tree-sitter-properties",
  "tree-sitter-vue-next",
  "tree-sitter-xml",
+ "tree-sitter-yaml",
  "unicode-segmentation",
+ "unicode-width",
 ]
 
 [[package]]

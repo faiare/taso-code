@@ -4,24 +4,30 @@
 
 mod commands;
 mod content;
+mod file_links;
 mod go_to_line;
 mod history;
 mod preview;
 mod recent;
 mod revision;
 mod saved_tabs;
+mod vim_actions;
+mod vim_bar;
 mod vim_input;
+mod vim_keys;
 
 use std::collections::HashSet;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures::lock::Mutex;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
-    Editor, EditorState, GoToDefinition, InputEvent, InputHitArea, Position, Rope, RopeExt as _,
-    TabSize, default_context_menu,
+    Editor, EditorState, GoToDefinition, InputEditsEvent, InputEvent, InputHitArea, Position, Rope,
+    RopeExt as _, TabSize, default_context_menu,
 };
 use gpui_kit::component::native_menu::NativeMenu;
 use gpui_kit::component::tab::{Tab, TabBar};
@@ -35,6 +41,7 @@ use gpui_kit::{
     Window, actions, div, prelude::FluentBuilder as _,
 };
 
+use crate::dependencies::{self, DependencyVersions};
 use crate::diff_view::DiffView;
 use crate::document::{LoadError, SaveOverError, fingerprint};
 use crate::editing::TextChange;
@@ -48,6 +55,7 @@ use crate::image_view::ImageView;
 use crate::languages::PLAIN_TEXT;
 use crate::localization::{tr, tr_format};
 use crate::notifications::Notice;
+use crate::path_location::PathLocation;
 use crate::tabs::Tabs;
 use crate::{document, file_types, languages, shutdown, unopenable, unsaved_dialog};
 pub use commands::{
@@ -56,13 +64,14 @@ pub use commands::{
     StartNewLineBefore, ToggleBlockComment, ToggleCase, ToggleLineComment, parse_position,
 };
 use content::{Content, OpenError};
+use file_links::FileLinks;
 pub use go_to_line::prompt_for_line;
 use history::{History, Place};
 use preview::Shown;
 use recent::RecentFiles;
 use revision::Revision;
 pub use saved_tabs::{EditorView, Layout, SavedTab, SavedTabs};
-use vim_input::{VimFile, VimShared};
+use vim_input::{VimFile, VimWindow};
 
 actions!(
     editor_tabs,
@@ -106,11 +115,18 @@ pub enum EditorTabsEvent {
         path: PathBuf,
         editor: Entity<EditorState>,
     },
+    /// 範囲の行を整形する。
+    Reformat {
+        editor: Entity<EditorState>,
+        range: Range<usize>,
+    },
     /// 開いたまま、利用者がファイルの種類を選び直した。
     TypeChanged {
         path: PathBuf,
         editor: Entity<EditorState>,
     },
+    /// ファイルの中のパスから、エディタで開かないもの（ディレクトリなど）へ移動する。
+    ShowPath(PathLocation),
 }
 
 impl EventEmitter<EditorTabsEvent> for EditorTabs {}
@@ -145,9 +161,13 @@ pub struct EditorTabs {
     recent: RecentFiles,
     /// 次にエディタとプレビューを並べるときの、エディタの幅の割合。
     split_ratio: f32,
+    /// ファイルの中のパスの、指す先を調べている移動。
+    following: Option<Task<()>>,
     focus_handle: FocusHandle,
-    vim: VimShared,
+    vim: VimWindow,
     _vim: [Subscription; 2],
+    /// 依存の行の右に重ねる版。
+    versions: Option<(Entity<DependencyVersions>, Subscription)>,
 }
 
 /// 初めて開くので、読んでいるファイル。
@@ -253,7 +273,10 @@ struct OpenFile {
     /// 選択範囲を広げた履歴。本文か選択がほかで変わったら捨てる。
     expansions: Box<Expansions>,
     vim: Box<VimFile>,
+    /// Compose のファイルか Dockerfile の、パスを指す所。
+    links: Option<Rc<FileLinks>>,
     _changes: Subscription,
+    _edits: Subscription,
     _selections: Subscription,
 }
 
@@ -299,15 +322,23 @@ impl EditorTabs {
             history: History::default(),
             recent: RecentFiles::default(),
             split_ratio: 0.5,
+            following: None,
             focus_handle: cx.focus_handle(),
-            vim: VimShared::default(),
+            vim: VimWindow::default(),
             _vim: Self::watch_vim(cx),
+            versions: None,
         }
     }
 
     pub fn with_root(mut self, root: PathBuf) -> Self {
         self.root = Some(root);
         self
+    }
+
+    /// 依存を書くファイルに重ねる版を、`versions` から読む。
+    pub fn show_versions(&mut self, versions: Entity<DependencyVersions>, cx: &mut Context<Self>) {
+        let changes = cx.observe(&versions, |_, _, cx| cx.notify());
+        self.versions = Some((versions, changes));
     }
 
     /// `path` を開いて前面に出す。開いていればそのタブを前面に出す。
@@ -675,6 +706,11 @@ impl EditorTabs {
                 }
             },
         );
+        let edits = cx.subscribe(&state, |this, state, event: &InputEditsEvent, cx| {
+            if let Some(file) = this.file_of(&state) {
+                file.vim_text_edited(event, cx);
+            }
+        });
         let selections = cx.observe(&state, |this, state, cx| {
             if let Some(file) = this.file_of(&state)
                 && !file.expansions.is_empty()
@@ -688,6 +724,7 @@ impl EditorTabs {
             path: path.clone(),
             editor: state.clone(),
         });
+        Self::connect_links(state.clone(), cx);
         OpenFile {
             name: display_name(&path).into(),
             path,
@@ -705,7 +742,9 @@ impl EditorTabs {
             preview: None,
             expansions: Box::default(),
             vim: Box::default(),
+            links: None,
             _changes: changes,
+            _edits: edits,
             _selections: selections,
         }
     }
@@ -1100,7 +1139,11 @@ impl EditorTabs {
             language.unwrap_or_else(|| languages::language_for(&path)),
             cx,
         );
-        cx.emit(EditorTabsEvent::TypeChanged { path, editor });
+        cx.emit(EditorTabsEvent::TypeChanged {
+            path,
+            editor: editor.clone(),
+        });
+        self.refresh_links(&editor, cx);
         cx.notify();
     }
 
@@ -1120,6 +1163,7 @@ impl EditorTabs {
         div()
             .relative()
             .size_full()
+            .capture_action(cx.listener(Self::follow_link))
             .capture_any_mouse_down({
                 let state = file.state.clone();
                 move |event, window, cx| go_to_clicked_definition(&state, event, window, cx)
@@ -1141,6 +1185,13 @@ impl EditorTabs {
                     })
                     .size_full(),
             )
+            .children(
+                self.versions
+                    .as_ref()
+                    .and_then(|(versions, _)| versions.read(cx).hints(&file.state))
+                    .map(|hints| dependencies::overlay(&file.state, hints)),
+            )
+            .children(self.render_vim_matches(file, cx))
             .children(file.render_vim_cursor(cx))
             .into_any_element()
     }
@@ -1180,6 +1231,7 @@ impl EditorTabs {
         self.recent.rename(renamed);
         let root = self.root.clone();
         file_types::renamed(root.as_deref(), from, to, cx);
+        let mut moved = Vec::new();
         for tab in self.tabs.iter_mut() {
             let Some(path) = tab.path().and_then(renamed) else {
                 continue;
@@ -1214,6 +1266,10 @@ impl EditorTabs {
                 path: file.path.clone(),
                 editor: file.state.clone(),
             });
+            moved.push(file.state.clone());
+        }
+        for editor in moved {
+            self.refresh_links(&editor, cx);
         }
         cx.notify();
     }
@@ -1670,18 +1726,19 @@ impl Focusable for EditorTabs {
 
 impl Render for EditorTabs {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = Self::on_edit_actions(v_flex().id("editor-tabs"), cx)
-            .key_context(CONTEXT)
-            .track_focus(&self.focus_handle)
-            .on_action(cx.listener(Self::save))
-            .on_action(cx.listener(Self::close_tab))
-            .on_action(cx.listener(Self::toggle_preview))
-            .on_action(cx.listener(Self::toggle_split))
-            .on_action(cx.listener(|this, _: &NextTab, window, cx| this.cycle(1, window, cx)))
-            .on_action(cx.listener(|this, _: &PreviousTab, window, cx| {
-                this.cycle(-1, window, cx);
-            }))
-            .size_full();
+        let content =
+            Self::on_vim_clipboard(Self::on_edit_actions(v_flex().id("editor-tabs"), cx), cx)
+                .key_context(CONTEXT)
+                .track_focus(&self.focus_handle)
+                .on_action(cx.listener(Self::save))
+                .on_action(cx.listener(Self::close_tab))
+                .on_action(cx.listener(Self::toggle_preview))
+                .on_action(cx.listener(Self::toggle_split))
+                .on_action(cx.listener(|this, _: &NextTab, window, cx| this.cycle(1, window, cx)))
+                .on_action(cx.listener(|this, _: &PreviousTab, window, cx| {
+                    this.cycle(-1, window, cx);
+                }))
+                .size_full();
         let Some(active) = self.tabs.active_item() else {
             return content
                 .items_center()
@@ -1737,7 +1794,7 @@ impl Render for EditorTabs {
             .children(switch)
             .children(light)
             .child(div().flex_1().min_h_0().child(body))
-            .children(self.render_vim_search(cx))
+            .children(self.render_vim_bar(cx))
     }
 }
 

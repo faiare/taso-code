@@ -8,9 +8,11 @@ mod formatting;
 use std::path::{Path, PathBuf};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, NumberInput};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
@@ -31,6 +33,7 @@ use crate::keymap;
 use crate::localization::{self, tr, tr_format};
 use crate::lsp::LanguageServers;
 use crate::notifications::Notice;
+use crate::vim::mappings::Mappings;
 use crate::welcome::display_path;
 use crate::windows::{self, CloseWindow};
 
@@ -275,6 +278,29 @@ impl SettingsView {
         Self::row(Item::Language, control, cx)
     }
 
+    fn render_dependency_versions(cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let control = Switch::new("dependency-versions")
+            .small()
+            .checked(Settings::shows_dependency_versions(cx))
+            .accessibility_label(title(Item::DependencyVersions))
+            .on_click(|shows, _, cx| Settings::set_shows_dependency_versions(*shows, cx));
+        v_flex()
+            .gap_2()
+            .child(Self::row(Item::DependencyVersions, control, cx))
+            .child(div().text_sm().text_color(muted).child(tr!(
+                "package.json と composer.json の行の右に、入っている版・範囲内の最新・最新を\
+                 出し、既知の脆弱性を知らせます。信頼したプロジェクトでは、パッケージの名前と\
+                 版を npm と Packagist に送って調べます。",
+                "Shows the installed, latest in range, and latest versions beside each line of \
+                 package.json and composer.json, and warns about known vulnerabilities. In \
+                 trusted projects, package names and versions are sent to npm and Packagist.",
+                "package.json과 composer.json의 각 줄 오른쪽에 설치된 버전, 범위 내 최신 버전, \
+                 최신 버전을 표시하고 알려진 취약점을 알립니다. 신뢰한 프로젝트에서는 패키지 \
+                 이름과 버전을 npm과 Packagist에 보내 조회합니다."
+            )))
+    }
+
     fn render_theme(cx: &mut Context<Self>) -> impl IntoElement {
         let control = choices::theme(cx);
         Self::row(Item::Theme, control, cx)
@@ -323,12 +349,64 @@ impl SettingsView {
                     ).into(),
                     cx.theme().muted_foreground,
                 ))
+                .child(Self::render_vim_clipboard(cx))
+                .child(Self::render_vim_keys(cx))
             })
             .children(
                 keymap::problem(cx)
                     .map(|problem| message("keymap-problem", problem, cx.theme().warning)),
             )
             .child(self.keymap.clone())
+    }
+
+    fn render_vim_clipboard(cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let item = Item::VimClipboard;
+        let control = Checkbox::new("vim-clipboard")
+            .checked(Settings::vim_clipboard(cx))
+            .accessibility_label(title(item))
+            .on_click(|synced, _, cx| Settings::set_vim_clipboard(*synced, cx));
+        v_flex().gap_1().child(Self::row(item, control, cx)).child(
+            div()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(tr!(
+                    "切っていても、「コピー」などの操作と、+ と * のレジスタでは、クリップボードを使えます。",
+"Even when off, actions such as Copy and the + and * registers use the clipboard.",
+"꺼져 있어도 복사 등의 작업과 +, * 레지스터에서는 클립보드를 사용할 수 있습니다."
+                )),
+        )
+    }
+
+    /// 数が少なく、書き方も自由なので、設定のファイルで変える。
+    fn render_vim_keys(cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (_, problems) = Mappings::read(Settings::vim_keys(cx));
+        let example = r#""vimKeys": {"insert": {"jj": "<Esc>"}}"#;
+        v_flex()
+            .gap_1()
+            .child(title(Item::VimKeys))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(tr_format!(
+                        "settings.json に {example} のように書きます。insert・normal・visual ごとに決められます。",
+                        "Write them in settings.json, for example {example}. Each of insert, normal and visual has its own.",
+                        "settings.json에 {example}처럼 작성합니다. insert, normal, visual별로 정할 수 있습니다."
+                    )),
+            )
+            .when(!problems.is_empty(), |this| {
+                let problems = problems.join(" / ");
+                this.child(message(
+                    "vim-keys-problem",
+                    tr_format!(
+                        "読み取れない書き方があります: {problems}",
+                        "Some of them can't be read: {problems}",
+                        "읽을 수 없는 항목이 있습니다: {problems}"
+                    )
+                    .into(),
+                    cx.theme().warning,
+                ))
+            })
     }
 
     fn render_font_family(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -569,7 +647,11 @@ fn has_problem(category: Category, cx: &App) -> bool {
         Category::Appearance => {
             unusable_font(cx).is_some() || Settings::color_problem(cx).is_some()
         }
-        Category::Keymap => keymap::problem(cx).is_some(),
+        Category::Keymap => {
+            keymap::problem(cx).is_some()
+                || (Settings::keymap(cx) == KeymapScheme::Vim
+                    && !Mappings::read(Settings::vim_keys(cx)).1.is_empty())
+        }
         Category::General | Category::Formatting | Category::Tools => false,
     }
 }
@@ -725,7 +807,11 @@ impl SettingsView {
 
     fn render_category_content(&self, category: Category, cx: &mut Context<Self>) -> AnyElement {
         match category {
-            Category::General => Self::render_display_language(cx).into_any_element(),
+            Category::General => v_flex()
+                .gap_6()
+                .child(Self::render_display_language(cx))
+                .child(Self::render_dependency_versions(cx))
+                .into_any_element(),
             Category::Appearance => v_flex()
                 .gap_6()
                 .child(Self::render_theme(cx))

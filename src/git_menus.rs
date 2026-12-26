@@ -312,6 +312,12 @@ pub fn check_out_commit(state: &Entity<GitState>, oid: &str, window: &mut Window
     }
 }
 
+/// GitHub のページ `url` を既定のブラウザで開く項目。
+fn github_item(url: String) -> PopupMenuItem {
+    PopupMenuItem::new(tr!("GitHub で開く", "Open on GitHub", "GitHub에서 열기"))
+        .on_click(move |_, _, cx| cx.open_url(&url))
+}
+
 /// ブランチかタグの操作を `menu` に足す。
 fn ref_actions(menu: PopupMenu, target: &Target, r: &Ref, snapshot: &Snapshot) -> PopupMenu {
     let current = snapshot.head().branch();
@@ -353,6 +359,9 @@ fn ref_actions(menu: PopupMenu, target: &Target, r: &Ref, snapshot: &Snapshot) -
                 ),
                 Operation::Rebase { onto: name.clone() },
             ));
+    }
+    if let Some(url) = snapshot.github_branch_url(r) {
+        menu = menu.item(github_item(url));
     }
 
     kind_actions(menu, target, r, snapshot, is_current)
@@ -545,6 +554,9 @@ pub fn commit_menu(
                 cx.write_to_clipboard(ClipboardItem::new_string(oid.clone()));
             })
     });
+    if let Some(url) = loaded.snapshot().github_commit_url(oid) {
+        menu = menu.item(github_item(url).icon(IconName::ExternalLink));
+    }
 
     let refs: Vec<Ref> = loaded.refs_at(oid).cloned().collect();
     if !refs.is_empty() {

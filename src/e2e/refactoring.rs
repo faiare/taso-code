@@ -362,9 +362,19 @@ fn php_project(cx: &mut TestAppContext) -> (Dir, Dir, FakePhpServer, Win) {
         uri(&project.join("index.php")),
         json!([replace(1, 4, 7, "Dom"), replace(2, 4, 7, "Dom")]),
     );
-    let php = FakePhpServer::new(&json!({"results": {
+    let config = json!({"results": {
         "workspace/willRenameFiles": {"changes": changes}
-    }}));
+    }});
+    open_with_php(cx, project, &config)
+}
+
+/// `project` を開き、`config` のとおりにふるまう偽の PHP のサーバーを使わせる。
+fn open_with_php(
+    cx: &mut TestAppContext,
+    project: Dir,
+    config: &Value,
+) -> (Dir, Dir, FakePhpServer, Win) {
+    let php = FakePhpServer::new(config);
     let data = Dir::empty();
     start(cx, &data.path);
     let window = open_trusted(cx, &project.path);
@@ -476,4 +486,56 @@ fn the_php_server_is_told_about_moved_files_before_it_is_asked_again(cx: &mut Te
     );
 
     test_wait::wait_until(cx, |_| renamed(&project));
+}
+
+#[gpui_kit::test]
+fn a_directory_moved_outside_the_app_is_told_as_the_php_server_registered(cx: &mut TestAppContext) {
+    let project = Dir::with_files(&[("src/A.php", A), ("src/a.txt", ""), ("index.php", INDEX)]);
+    let config = json!({"send": {"initialized": [[{
+        "id": "watch",
+        "method": "client/registerCapability",
+        "params": {"registrations": [{
+            "id": "watch",
+            "method": "workspace/didChangeWatchedFiles",
+            "registerOptions": {"watchers": [
+                {"globPattern": "**/*.php"},
+                {"globPattern": "**", "kind": 4}
+            ]}
+        }]}
+    }]]}});
+    let (project, _data, php, window) = open_with_php(cx, project, &config);
+    window.wait(cx, &project.row("index.php"));
+    open_file(cx, window, &project.join("index.php"));
+    wait_for(cx, "見張りの登録", |_| {
+        !logged(php.log(), "$response").is_empty()
+    });
+
+    fs::rename(project.join("src"), project.join("domain")).expect("move src");
+
+    let told = || -> Vec<(String, u64)> {
+        logged(php.log(), "workspace/didChangeWatchedFiles")
+            .iter()
+            .flat_map(|message| message["params"]["changes"].as_array().cloned().unwrap())
+            .map(|change| {
+                (
+                    change["uri"].as_str().unwrap().to_owned(),
+                    change["type"].as_u64().unwrap(),
+                )
+            })
+            .collect()
+    };
+    let (changed, deleted) = (2, 3);
+    wait_for(cx, "移したディレクトリの知らせ", |_| {
+        let told = told();
+        told.contains(&(uri(&project.join("domain/A.php")), changed))
+            && told.contains(&(uri(&project.join("src")), deleted))
+    });
+    // 登録していないものは知らせない。
+    let told = told();
+    assert!(
+        !told
+            .iter()
+            .any(|(uri, _)| uri.ends_with("domain/a.txt") || uri.ends_with("domain")),
+        "{told:?}"
+    );
 }

@@ -31,6 +31,8 @@ pub const MAX_FONT_SIZE: f32 = 72.;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Item {
     Language,
+    /// 依存の版を出すか。
+    DependencyVersions,
     Theme,
     LightColors,
     DarkColors,
@@ -45,11 +47,16 @@ pub enum Item {
     LanguageFormatting,
     Keymap,
     Keys,
+    /// vim で写した文字を、クリップボードにも入れるか。
+    VimClipboard,
+    /// vim のモードの中のキー。
+    VimKeys,
 }
 
 impl Item {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 15] = [
         Self::Language,
+        Self::DependencyVersions,
         Self::Theme,
         Self::LightColors,
         Self::DarkColors,
@@ -61,12 +68,15 @@ impl Item {
         Self::LanguageFormatting,
         Self::Keymap,
         Self::Keys,
+        Self::VimClipboard,
+        Self::VimKeys,
     ];
 
     /// ファイルでの名前。保存に使うので変えない。
     fn key(self) -> &'static str {
         match self {
             Self::Language => "language",
+            Self::DependencyVersions => "dependencyVersions",
             Self::Theme => "theme",
             Self::LightColors => "lightColors",
             Self::DarkColors => "darkColors",
@@ -78,6 +88,8 @@ impl Item {
             Self::LanguageFormatting => "languageFormatting",
             Self::Keymap => "keymap",
             Self::Keys => "keys",
+            Self::VimClipboard => "vimClipboard",
+            Self::VimKeys => "vimKeys",
         }
     }
 }
@@ -224,6 +236,13 @@ impl Settings {
             .and_then(Language::parse)
     }
 
+    /// `package.json` と `composer.json` に、依存の版を出すか（レジストリに尋ねるか）。
+    pub fn shows_dependency_versions(cx: &App) -> bool {
+        Self::value(Item::DependencyVersions, cx)
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+    }
+
     pub fn theme(cx: &App) -> ThemeChoice {
         Self::value(Item::Theme, cx)
             .and_then(Value::as_str)
@@ -287,6 +306,22 @@ impl Settings {
         Self::value(Item::Keys, cx)
     }
 
+    /// vim の `y`・`d`・`p` などで、名前を付けないレジスタの代わりにクリップボードを使うか。
+    pub fn vim_clipboard(cx: &App) -> bool {
+        Self::value(Item::VimClipboard, cx)
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    pub fn set_vim_clipboard(synced: bool, cx: &mut App) {
+        Self::set(Item::VimClipboard, synced.then(|| true.into()), cx);
+    }
+
+    /// vim のモードの中のキー。書いてあるままで、読むのは `vim::mappings`。
+    pub fn vim_keys(cx: &App) -> Option<&Value> {
+        Self::value(Item::VimKeys, cx)
+    }
+
     /// 既定から変えているか。
     pub fn is_changed(item: Item, cx: &App) -> bool {
         Self::value(item, cx).is_some()
@@ -324,6 +359,11 @@ impl Settings {
     pub fn set_language(language: Option<Language>, cx: &mut App) {
         let value = language.map(|language| language.code().into());
         Self::set(Item::Language, value, cx);
+    }
+
+    pub fn set_shows_dependency_versions(shows: bool, cx: &mut App) {
+        let value = (!shows).then_some(Value::Bool(false));
+        Self::set(Item::DependencyVersions, value, cx);
     }
 
     pub fn set_theme(theme: ThemeChoice, cx: &mut App) {

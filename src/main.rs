@@ -4,7 +4,9 @@ mod appearance;
 mod assets;
 mod child_process;
 mod command_line_tool;
+mod dependencies;
 mod diff_view;
+mod docker_paths;
 mod document;
 mod download_dialog;
 #[cfg(test)]

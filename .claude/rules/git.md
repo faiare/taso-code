@@ -29,5 +29,6 @@ paths:
 ## メニューとダイアログ
 
 - タイトルバーのメニューと、Git のツールウィンドウ（`src/git_log.rs`）・ファイルツリーの右クリックメニューは `src/git_menus.rs` の項目を共有する。名前の入力と取り消しにくい操作の確認は `src/git_dialogs.rs` のダイアログで行う（名前の入力欄はファイルツリーと共通の `src/name_dialog.rs`）。
+- 「GitHub で開く」の URL は `git/github.rs` が作る。リモートの URL は `insteadOf` の効く `git remote -v` で読み、認証情報が残らないよう `所有者/リポジトリ` だけを取り出して持つ。GitHub にあるかは確かめない。
 - ブランチの削除は、最初から強制しない。マージされていなくて失敗したら、`GitState` が `UnmergedBranch` を発行し、`Workbench` が強制的に削除するかを確かめる。`git` の文は利用者の言語で変わるので、失敗の理由は文から読み取らず、リポジトリを調べて決める（`Repository::unmerged_branch`）。
 - 前の操作が成功したときだけ続ける操作（リモートに続けてローカルのブランチを削除する、など）は、`GitState::run_then` で実行する。

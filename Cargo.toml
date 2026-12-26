@@ -45,8 +45,9 @@ similar = "2"
 # OS の言語。
 sys-locale = "0.3"
 sha2 = { version = "0.11", default-features = false }
-# vim のカーソルを、見た目の 1 文字ずつ動かす。
+# vim のカーソルを、見た目の 1 文字ずつ動かし、上下の移動で見た目の桁を保つ。
 unicode-segmentation = "1"
+unicode-width = "0.2"
 # ターミナルの PTY と、このコンピューターの名前（すでに入っているクレートに、フィーチャーを足すだけ）。
 rustix = { version = "1", features = ["pty", "termios", "process", "stdio", "system"] }
 
@@ -61,6 +62,9 @@ tree-sitter-nginx = "1"
 tree-sitter-properties = "0.3"
 tree-sitter-vue-next = "0.1"
 tree-sitter-xml = "0.7"
+# Compose のファイルと Dockerfile の中のパスを読む（どちらもハイライトですでに使っているもの）。
+tree-sitter = "0.27"
+tree-sitter-yaml = "0.7"
 
 # ターミナルのエミュレーション。Ghostty の libghostty-vt（1.1.0）を Zig でビルドし、静的に組み込む。
 # crates.io の版は古い Zig（0.15）を求めるので、Zig 0.17 で通る上流のコミットに固定する。

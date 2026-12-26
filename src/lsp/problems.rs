@@ -53,6 +53,19 @@ pub(super) fn merged<'a>(
     problems
 }
 
+/// サーバーの診断に、依存の脆弱性の警告を足す。同じ範囲を指していても、どちらも除かない。
+pub(super) fn with_warnings(
+    mut problems: Vec<Problem>,
+    warnings: &[Rc<Diagnostic>],
+) -> Vec<Problem> {
+    problems.extend(warnings.iter().map(|diagnostic| Problem {
+        diagnostic: diagnostic.clone(),
+        encoding: EDITOR_ENCODING,
+    }));
+    problems.sort_by_key(|problem| problem.diagnostic.range.start);
+    problems
+}
+
 /// 1 つのサーバーが知らせた、開いていないファイルの診断。本文がないので、位置はサーバーの
 /// 単位のまま持つ。
 struct Reported {
@@ -152,13 +165,13 @@ impl Unopened {
 impl LanguageServers {
     /// `path` の診断を、位置の順に返す。
     pub fn problems_in(&self, path: &Path) -> Vec<Problem> {
-        let opened = self
-            .documents
-            .iter()
-            .find(|document| document.path == path)
-            .into_iter()
-            .flat_map(Document::diagnostics);
-        merged(opened.chain(self.unopened.lists(path)))
+        let document = self.documents.iter().find(|document| document.path == path);
+        let opened = document.into_iter().flat_map(Document::diagnostics);
+        let warnings = document.map(|document| document.warnings.as_slice());
+        with_warnings(
+            merged(opened.chain(self.unopened.lists(path))),
+            warnings.unwrap_or_default(),
+        )
     }
 
     /// プロジェクトの中のファイルの診断を、パスの順に返す。診断のないファイルは含めない。

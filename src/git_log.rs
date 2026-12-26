@@ -1639,6 +1639,67 @@ mod tests {
         );
     }
 
+    /// `id` の行の右クリックメニューに「GitHub で開く」があれば選び、開いた URL を返す。
+    fn open_on_github(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        id: &str,
+    ) -> Option<String> {
+        let id = ElementId::Name(id.to_owned().into());
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.right_click(id, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let shown = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                // メニューが開いていること。
+                assert!(
+                    ["新しいブランチ…", "「main」から新しいブランチ…"]
+                        .iter()
+                        .any(|label| window.try_find_by_label(label).is_some())
+                );
+                let item = window.try_find_by_label("GitHub で開く")?.bounds().center();
+                window.pointer_down(item, MouseButton::Left, cx);
+                window.pointer_up(item, MouseButton::Left, cx);
+                Some(())
+            })
+            .unwrap();
+        cx.run_until_parked();
+        shown.and_then(|()| cx.opened_url())
+    }
+
+    #[gpui_kit::test]
+    async fn commits_and_branches_open_on_github(cx: &mut TestAppContext) {
+        let dir = init();
+        let url = "https://token@github.com/owner/repo.git";
+        git(dir.path(), &["remote", "add", "origin", url]);
+        let (handle, log) = open(cx, dir.path()).await;
+        let oid = oid_of(cx, &log, "Initial commit");
+
+        assert_eq!(
+            open_on_github(cx, handle, &oid),
+            Some(format!("https://github.com/owner/repo/commit/{oid}"))
+        );
+        assert_eq!(
+            open_on_github(cx, handle, "ref:local:main").as_deref(),
+            Some("https://github.com/owner/repo/tree/main")
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn a_repository_that_is_not_on_github_has_no_item_to_open_it(cx: &mut TestAppContext) {
+        let dir = init();
+        let url = "https://gitlab.com/owner/repo.git";
+        git(dir.path(), &["remote", "add", "origin", url]);
+        let (handle, log) = open(cx, dir.path()).await;
+        let oid = oid_of(cx, &log, "Initial commit");
+
+        assert_eq!(open_on_github(cx, handle, &oid), None);
+    }
+
     #[gpui_kit::test]
     async fn the_working_changes_row_returns_from_a_commit(cx: &mut TestAppContext) {
         let dir = changed_repo();

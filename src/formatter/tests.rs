@@ -37,6 +37,7 @@ fn a_file_of_a_chosen_type_is_named_after_that_type() {
         "html",
         "vue",
         "yaml",
+        "toml",
         "markdown",
         "php",
         "python",

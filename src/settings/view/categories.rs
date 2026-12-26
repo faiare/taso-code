@@ -29,7 +29,7 @@ impl Category {
     /// `item` を置く分類。
     fn of(item: Item) -> Self {
         match item {
-            Item::Language => Self::General,
+            Item::Language | Item::DependencyVersions => Self::General,
             Item::Theme
             | Item::LightColors
             | Item::DarkColors
@@ -38,7 +38,7 @@ impl Category {
             | Item::FontSize => Self::Appearance,
             Item::FormattingOrder | Item::LanguageFormatting => Self::Formatting,
             Item::ToolDirectories => Self::Tools,
-            Item::Keymap | Item::Keys => Self::Keymap,
+            Item::Keymap | Item::Keys | Item::VimClipboard | Item::VimKeys => Self::Keymap,
         }
     }
 
@@ -69,6 +69,11 @@ impl Category {
 pub fn title(item: Item) -> &'static str {
     match item {
         Item::Language => tr!("言語", "Language", "언어"),
+        Item::DependencyVersions => tr!(
+            "依存パッケージの版",
+            "Dependency versions",
+            "종속 패키지 버전"
+        ),
         Item::Theme => tr!("テーマ", "Theme", "테마"),
         Item::LightColors => tr!("ライトの配色", "Light color scheme", "라이트 색 구성표"),
         Item::DarkColors => tr!("ダークの配色", "Dark color scheme", "다크 색 구성표"),
@@ -86,6 +91,12 @@ pub fn title(item: Item) -> &'static str {
         }
         Item::Keymap => tr!("キーの組", "Keymap preset", "키맵 프리셋"),
         Item::Keys => tr!("操作のキー", "Action shortcuts", "작업 단축키"),
+        Item::VimClipboard => tr!(
+            "Vim のレジスタをクリップボードと同期",
+            "Sync Vim registers with the clipboard",
+            "Vim 레지스터를 클립보드와 동기화"
+        ),
+        Item::VimKeys => tr!("Vim のモードの中のキー", "Vim key mappings", "Vim 키 매핑"),
     }
 }
 

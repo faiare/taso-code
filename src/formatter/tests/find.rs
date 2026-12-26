@@ -178,6 +178,63 @@ fn biome_is_found_when_its_configuration_is_in_another_directory() {
 }
 
 #[test]
+fn oxfmt_wins_only_when_configured() {
+    let files = [
+        "node_modules/.bin/oxfmt",
+        "node_modules/.bin/biome",
+        "node_modules/.bin/prettier",
+        "biome.json",
+        // リンターの設定だけでは、整形に使うとはみなさない。
+        ".oxlintrc.json",
+    ];
+    let project = Project::new(&files);
+    assert_eq!(project.find("a.ts", "typescript").unwrap().name, "Biome");
+    assert_eq!(project.find("a.toml", "toml"), None);
+    for config in [
+        ".oxfmtrc.json",
+        ".oxfmtrc.jsonc",
+        "oxfmt.config.ts",
+        "oxfmt.config.mts",
+    ] {
+        let project = Project::new(&files);
+        write(&project.root(), config, "");
+        for (file, language) in [
+            ("src/a.ts", "typescript"),
+            ("a.vue", "vue"),
+            ("a.toml", "toml"),
+        ] {
+            assert_eq!(
+                project.find(file, language).unwrap().name,
+                "oxfmt",
+                "{config}: {file}"
+            );
+        }
+    }
+}
+
+#[test]
+fn oxfmt_reads_standard_input_next_to_its_node_modules() {
+    // 設定が `node_modules` より上にあっても下にあっても、`node_modules` のある所で動かす。
+    for (bin_dir, config) in [
+        ("packages/a", ".oxfmtrc.json"),
+        ("", "packages/a/.oxfmtrc.json"),
+    ] {
+        let bin_dir = std::path::Path::new(bin_dir);
+        let program = bin_dir.join("node_modules/.bin/oxfmt");
+        let project = Project::new(&[program.to_str().unwrap(), config]);
+        let formatter = project.find("packages/a/x.ts", "typescript").unwrap();
+        assert_eq!(formatter.program, project.root().join(&program));
+        // `join("")` は末尾に `/` を足すが、パスとしては等しい。
+        assert_eq!(formatter.dir, project.root().join(bin_dir));
+        let mut file = OsString::from("--stdin-filepath=");
+        file.push(project.path("packages/a/x.ts"));
+        assert_eq!(formatter.args, [file]);
+        assert_eq!(formatter.input, Input::Stdin);
+        assert_eq!(formatter.part, PartOption::None);
+    }
+}
+
+#[test]
 fn a_language_no_node_formatter_handles_has_none() {
     let project = Project::new(&["node_modules/.bin/prettier"]);
     assert_eq!(project.find("a.py", "python"), None);
@@ -447,9 +504,11 @@ fn the_chosen_formatter_wins_over_the_one_the_project_prefers() {
         "vendor/bin/pint",
         "vendor/bin/php-cs-fixer",
         ".php-cs-fixer.php",
+        "node_modules/.bin/oxfmt",
         "node_modules/.bin/biome",
         "node_modules/.bin/prettier",
         "biome.json",
+        ".oxfmtrc.json",
     ]);
     write(
         &project.root(),
@@ -459,6 +518,7 @@ fn the_chosen_formatter_wins_over_the_one_the_project_prefers() {
     for (file, language, tool) in [
         ("a.php", "php", Tool::Pint),
         ("a.php", "php", Tool::PhpCsFixer),
+        ("a.ts", "typescript", Tool::Oxfmt),
         ("a.ts", "typescript", Tool::Biome),
         ("a.ts", "typescript", Tool::Prettier),
         ("a.py", "python", Tool::Ruff),
@@ -476,6 +536,7 @@ fn the_chosen_formatter_needs_no_configuration() {
     let project = Project::new(&[
         "packages/a/vendor/bin/php-cs-fixer",
         "packages/a/node_modules/.bin/biome",
+        "packages/a/node_modules/.bin/oxfmt",
     ]);
     let fixer = project
         .find_chosen("packages/a/x.php", "php", Some(Tool::PhpCsFixer))
@@ -485,6 +546,10 @@ fn the_chosen_formatter_needs_no_configuration() {
         .find_chosen("packages/a/src/x.ts", "typescript", Some(Tool::Biome))
         .unwrap();
     assert_eq!(biome.dir, project.path("packages/a"));
+    let oxfmt = project
+        .find_chosen("packages/a/src/x.ts", "typescript", Some(Tool::Oxfmt))
+        .unwrap();
+    assert_eq!(oxfmt.dir, project.path("packages/a"));
     for tool in [Tool::Ruff, Tool::Black] {
         let formatter = project
             .find_chosen("src/a.py", "python", Some(tool))

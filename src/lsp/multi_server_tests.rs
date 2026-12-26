@@ -26,6 +26,8 @@ use super::{
     DownloadItem, DownloadOffer, Encoding, LanguageServers, LanguageServersEvent, Package,
     ServerKind, download, uri,
 };
+use crate::dependencies::DependencyVersions;
+use crate::dependencies::tests::{FakeRegistry, MANIFEST, lock};
 use crate::editor_scroll::tests::assert_centered;
 use crate::file_watcher::FileChanges;
 use crate::localization::{self, Language};
@@ -890,6 +892,128 @@ async fn missing_servers_are_offered_for_download_together_and_both_start_after_
     assert_eq!(session.laravel_enabled(), 1);
 }
 
+/// 偽の Node.js と HTML/CSS/JSON のサーバーを置き、そのログを返す。
+fn install_json_server(fixture: &Fixture, config: &Value) -> PathBuf {
+    let log = fixture.root.with_file_name("json.log");
+    script(&fixture.bin.join("node"), &log, config);
+    let artifact = download::artifact(Package::WebServers).unwrap();
+    let bin = fixture
+        .servers_dir
+        .join("vscode-langservers-extracted")
+        .join(artifact.version)
+        .join("node_modules/vscode-langservers-extracted/bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(bin.join("vscode-html-language-server"), "").unwrap();
+    log
+}
+
+/// `package.json` を、依存の版（偽のレジストリに尋ねる）とあわせて開く。
+fn open_manifest(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    fixture: &Fixture,
+    session: &Session,
+) -> Entity<EditorState> {
+    cx.update(|cx| crate::settings::Settings::init_with_file(None, cx));
+    cx.update(FakeRegistry::install);
+    fs::write(fixture.root.join("package-lock.json"), lock("1.0.0")).unwrap();
+    let versions = cx.update(|cx| cx.new(|cx| DependencyVersions::new(true, cx)));
+    session.servers.update(cx, |servers, cx| {
+        servers.set_dependencies(versions.clone(), cx);
+    });
+    let path = fixture.root.join("package.json");
+    let editor = session.open(cx, window, &path, MANIFEST);
+    versions.update(cx, |versions, cx| {
+        versions.open_document(path, editor.clone(), cx);
+    });
+    editor
+}
+
+/// `a` の版の文字列の終わりでの、補完の候補。
+async fn version_labels(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    editor: &Entity<EditorState>,
+) -> Vec<String> {
+    let answer = cx
+        .update_window(window, |_, window, cx| {
+            let editor = editor.read(cx);
+            let text = editor.text().clone();
+            let offset = text.to_string().find("^1.0.0").unwrap() + "^1.0.0".len();
+            let context = CompletionContext {
+                trigger_kind: CompletionTriggerKind::INVOKED,
+                trigger_character: None,
+            };
+            let provider = editor.lsp().completion_provider.clone().unwrap();
+            provider.completions(&text, offset, context, window, cx)
+        })
+        .unwrap();
+    let Ok(CompletionResponse::Array(items)) = answer.await else {
+        panic!("補完の候補がない");
+    };
+    items.into_iter().map(|item| item.label).collect()
+}
+
+const VERSIONS: [&str; 7] = [
+    "^2.1.0", "~2.1.0", "2.1.0", "^1.2.0", "^1.0.1", "^1.0.0", "schema",
+];
+
+#[gpui_kit::test]
+async fn dependency_warnings_and_versions_live_with_the_json_server(cx: &mut TestAppContext) {
+    let fixture = Fixture::empty();
+    // 2 つ目は、警告と同じ行。
+    let config = pushing(&[diagnostic(0, "json"), diagnostic(2, "line")]);
+    let mut config = answering(config, "schema");
+    // 版の文字列を置き換える候補。
+    config["results"]["textDocument/completion"] = json!([{"label": "schema", "filterText": "^1.0.0",
+    "textEdit": {"newText": "schema", "range": {
+        "start": {"line": 2, "character": 10}, "end": {"line": 2, "character": 16}
+    }}}]);
+    let log = install_json_server(&fixture, &config);
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    let editor = open_manifest(cx, window, &fixture, &session);
+    let first_lines = |cx: &mut TestAppContext| -> Vec<(u32, String)> {
+        diagnostics(cx, &editor)
+            .into_iter()
+            .map(|(line, message)| (line, message.lines().next().unwrap().to_owned()))
+            .collect()
+    };
+    wait_until(cx, |cx| first_lines(cx).len() == 3);
+
+    assert_eq!(opened(&log), ["package.json"]);
+    let warning = "a 1.0.0 には既知の脆弱性が 1 件あります";
+    assert_eq!(
+        first_lines(cx),
+        [
+            (0, "json".to_owned()),
+            (2, "line".to_owned()),
+            (2, warning.to_owned())
+        ]
+    );
+    cx.executor().allow_parking();
+    assert_eq!(version_labels(cx, window, &editor).await, VERSIONS);
+
+    // 問題の一覧にも、どちらも出る。
+    let path = fixture.root.join("package.json");
+    let listed = cx.update(|cx| session.servers.read(cx).problems_in(&path).len());
+    assert_eq!(listed, 3);
+}
+
+#[gpui_kit::test]
+async fn dependency_warnings_and_versions_are_shown_without_node(cx: &mut TestAppContext) {
+    let fixture = Fixture::empty();
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    let editor = open_manifest(cx, window, &fixture, &session);
+    wait_until(cx, |cx| {
+        !diagnostics(cx, &editor).is_empty() && !session.events.borrow().is_empty()
+    });
+
+    assert_eq!(diagnostics(cx, &editor)[0].0, 2);
+    assert_eq!(version_labels(cx, window, &editor).await, VERSIONS[..6]);
+}
+
 /// 本物と同じ流れでインストールさせるため、`npm` と Node を偽物にして、npm で入れるサーバーを使う。
 #[gpui_kit::test]
 async fn a_server_of_another_version_is_replaced_without_asking(cx: &mut TestAppContext) {
@@ -1080,7 +1204,7 @@ async fn php_taso_lsp_is_told_about_changed_files_that_concern_its_index(cx: &mu
     }
     let window = open_window(cx).await;
     let session = fixture.start(cx);
-    let editor = session.open(cx, window, &root.join("routes/web.php"), "<?php\n");
+    session.open(cx, window, &root.join("routes/web.php"), "<?php\n");
     wait_until(cx, |_| {
         !opened(&fixture.php_log).is_empty() && !opened(&fixture.laravel_log).is_empty()
     });
@@ -1101,10 +1225,7 @@ async fn php_taso_lsp_is_told_about_changed_files_that_concern_its_index(cx: &mu
             .map(|path| root.join(path)),
         ),
     );
-    session.saved(cx, &editor);
-    wait_until(cx, |_| {
-        !logged(&fixture.php_log, "textDocument/didSave").is_empty()
-    });
+    wait_until(cx, |_| !logged(&fixture.php_log, CHANGED).is_empty());
 
     let sent = logged(&fixture.php_log, CHANGED);
     assert_eq!(sent.len(), 1, "{sent:?}");
@@ -1219,7 +1340,7 @@ async fn files_the_app_changed_are_told_to_php_taso_lsp_only(cx: &mut TestAppCon
     );
     session.saved(cx, &editor);
     wait_until(cx, |_| {
-        !logged(&fixture.php_log, "textDocument/didSave").is_empty()
+        !logged(&fixture.php_log, CHANGED).is_empty()
             && !logged(&fixture.laravel_log, "textDocument/didSave").is_empty()
     });
 
@@ -1229,12 +1350,92 @@ async fn files_the_app_changed_are_told_to_php_taso_lsp_only(cx: &mut TestAppCon
     assert_eq!(
         sent[0]["params"]["changes"],
         json!([
-            change("app/User.php", 2),
             change("app/Gone.php", 3),
+            change("app/User.php", 2),
             change("lib", 1)
         ])
     );
     assert_eq!(logged(&fixture.laravel_log, CHANGED), [] as [Value; 0]);
+}
+
+/// `client/registerCapability`（`removed` なら外すほう）で、見張りを頼む要求。
+fn watch_request(id: &str, removed: bool, watchers: &Value) -> Value {
+    let watching = json!({
+        "id": id,
+        "method": "workspace/didChangeWatchedFiles",
+        "registerOptions": {"watchers": watchers},
+    });
+    if removed {
+        json!({
+            "id": format!("{id}-removed"),
+            "method": "client/unregisterCapability",
+            "params": {"unregisterations": [watching]}
+        })
+    } else {
+        json!({
+            "id": id,
+            "method": "client/registerCapability",
+            "params": {"registrations": [watching]}
+        })
+    }
+}
+
+#[gpui_kit::test]
+async fn php_taso_lsp_is_told_about_the_files_it_registered(cx: &mut TestAppContext) {
+    const CHANGED: &str = "workspace/didChangeWatchedFiles";
+    let fixture = Fixture::empty();
+    let root = fixture.root.clone();
+    let php = json!([{"globPattern": "**/*.php"}, {"globPattern": "**", "kind": 4}]);
+    let text = json!([{"globPattern": "*.txt"}]);
+    fixture.install_php_server(&json!({"send": {
+        "initialized": [[watch_request("php", false, &php)]],
+        // 保存するたびに、登録を変える。
+        "textDocument/didSave": [
+            [watch_request("text", false, &text), watch_request("php", true, &php)],
+        ],
+    }}));
+    for file in ["app/User.php", "storage/framework/v.php", "a.txt"] {
+        fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+        fs::write(root.join(file), "").unwrap();
+    }
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    let editor = session.open(cx, window, &root.join("index.php"), "<?php\n");
+    let answered = |count: usize| logged(&fixture.php_log, "$response").len() == count;
+    wait_until(cx, |_| answered(1));
+    assert_eq!(
+        logged(&fixture.php_log, "initialize")[0]["params"]["capabilities"]["workspace"]["didChangeWatchedFiles"],
+        json!({"dynamicRegistration": true, "relativePatternSupport": true})
+    );
+    let told = |nth: usize| logged(&fixture.php_log, CHANGED)[nth]["params"]["changes"].clone();
+    let change = |path: &str, kind: u8| json!({"uri": uri::from_path(&root.join(path)).unwrap().as_str(), "type": kind});
+    let all = FileChanges::of(
+        [
+            "app",
+            "storage/framework/v.php",
+            "a.txt",
+            "gone",
+            ".git/index.lock",
+        ]
+        .map(|path| root.join(path)),
+    );
+
+    session.files_changed(cx, &all);
+    wait_until(cx, |_| logged(&fixture.php_log, CHANGED).len() == 1);
+    assert_eq!(
+        told(0),
+        json!([
+            change("app/User.php", 2),
+            change("gone", 3),
+            change("storage/framework/v.php", 2),
+        ])
+    );
+
+    session.saved(cx, &editor);
+    wait_until(cx, |_| answered(3));
+    session.files_changed(cx, &all);
+    wait_until(cx, |_| logged(&fixture.php_log, CHANGED).len() == 2);
+    assert_eq!(told(1), json!([change("a.txt", 2)]));
 }
 
 /// 多すぎて、どこが変わったかを言えない変更。

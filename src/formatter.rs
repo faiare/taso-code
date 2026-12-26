@@ -1,7 +1,7 @@
 //! プロジェクトのフォーマッタによる整形。
 //!
-//! 使うのは、プロジェクトに入っているもの（`node_modules` の Prettier・Biome、`vendor` の Pint・
-//! PHP CS Fixer）、Cargo のプロジェクトの rustfmt、Go の gofmt と、設定のある Python の Ruff・Black
+//! 使うのは、プロジェクトに入っているもの（`node_modules` の Prettier・Biome・oxfmt、`vendor` の
+//! Pint・PHP CS Fixer）、Cargo のプロジェクトの rustfmt、Go の gofmt と、設定のある Python の Ruff・Black
 //! （[`python`]）。プロジェクトの設定に従ったり、プロジェクトの中のプログラムを動かしたりするので、
 //! 信頼したプロジェクトでだけ使う。ないときの整形の決まりは [`editorconfig`] が読む。
 //!
@@ -52,18 +52,20 @@ pub enum Tool {
     Black,
     Pint,
     PhpCsFixer,
+    Oxfmt,
     Biome,
     Prettier,
 }
 
 impl Tool {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Rustfmt,
         Self::Gofmt,
         Self::Ruff,
         Self::Black,
         Self::Pint,
         Self::PhpCsFixer,
+        Self::Oxfmt,
         Self::Biome,
         Self::Prettier,
     ];
@@ -82,6 +84,20 @@ impl Tool {
             Self::Gofmt => language == "go",
             Self::Ruff | Self::Black => language == "python",
             Self::Pint | Self::PhpCsFixer => language == "php",
+            Self::Oxfmt => matches!(
+                language,
+                "typescript"
+                    | "tsx"
+                    | "javascript"
+                    | "json"
+                    | "css"
+                    | "graphql"
+                    | "html"
+                    | "vue"
+                    | "yaml"
+                    | "markdown"
+                    | "toml"
+            ),
             Self::Biome => matches!(
                 language,
                 "typescript" | "tsx" | "javascript" | "json" | "css" | "graphql"
@@ -110,6 +126,7 @@ impl Tool {
             Self::Black => "Black",
             Self::Pint => "Pint",
             Self::PhpCsFixer => "PHP CS Fixer",
+            Self::Oxfmt => "oxfmt",
             Self::Biome => "Biome",
             Self::Prettier => "Prettier",
         }
@@ -260,11 +277,14 @@ impl Formatter {
             _ => dirs().find_map(|dir| {
                 let bin = dir.join("node_modules/.bin");
                 let biome = |needs_config| biome(path, root, dir, &bin, language, needs_config);
+                let oxfmt = |needs_config| oxfmt(path, root, dir, &bin, language, needs_config);
                 let prettier = || prettier(path, dir, &bin, language);
                 match chosen {
+                    Some(Tool::Oxfmt) => oxfmt(false),
                     Some(Tool::Biome) => biome(false),
                     Some(Tool::Prettier) => prettier(),
-                    _ => biome(true).or_else(prettier),
+                    // oxfmt は整形しかしないが、Biome の設定は lint だけのこともある。
+                    _ => oxfmt(true).or_else(|| biome(true)).or_else(prettier),
                 }
             }),
         }
@@ -320,7 +340,9 @@ impl Formatter {
             .args(&self.args)
             .args(part_args.unwrap_or_default())
             .current_dir(&self.dir)
-            .env("PATH", std::env::join_paths(search_path)?);
+            .env("PATH", std::env::join_paths(search_path)?)
+            // TypeScript の設定を読むときなどの Node.js の警告が、失敗の理由より先に出る。
+            .env("NODE_NO_WARNINGS", "1");
         match self.input {
             Input::Stdin => {
                 let output = self.output(command, Some(text), part_option)?;
@@ -529,9 +551,16 @@ fn php_cs_fixer(dir: &Path, needs_config: bool) -> Option<Formatter> {
     })
 }
 
-/// `dir` の `bin` にある Biome。`needs_config` なら、設定のファイルがあるときだけ使う。
+/// `path` に近い順に `root` まで探した、`names` のどれかのファイルがあるディレクトリ。
 ///
-/// モノレポでは設定と `node_modules` の階層が違うことがあるので、設定は `bin` と別に探す。
+/// モノレポでは設定と `node_modules` の階層が違うことがあるので、設定は `node_modules` と別に探す。
+fn config_dir<'a>(path: &'a Path, root: &Path, names: &[&str]) -> Option<&'a Path> {
+    path.ancestors()
+        .skip(1)
+        .take_while(|dir| dir.starts_with(root))
+        .find(|dir| names.iter().any(|name| dir.join(name).is_file()))
+}
+
 /// `language` として整形させるときの、`path` の名前。
 ///
 /// フォーマッタは拡張子から種類を決めるので、利用者がほかの種類を選んだファイルには、その種類の
@@ -552,6 +581,42 @@ fn named_as(path: &Path, language: &str) -> PathBuf {
     name.into()
 }
 
+/// `dir` の `bin` にある oxfmt。`needs_config` なら、設定のファイルがあるときだけ使う。
+fn oxfmt(
+    path: &Path,
+    root: &Path,
+    dir: &Path,
+    bin: &Path,
+    language: &str,
+    needs_config: bool,
+) -> Option<Formatter> {
+    let program = bin.join("oxfmt");
+    let configs = [
+        ".oxfmtrc.json",
+        ".oxfmtrc.jsonc",
+        "oxfmt.config.ts",
+        "oxfmt.config.mts",
+    ];
+    if !Tool::Oxfmt.supports(language)
+        || !program.is_file()
+        || (needs_config && config_dir(path, root, &configs).is_none())
+    {
+        return None;
+    }
+    let mut file = OsString::from("--stdin-filepath=");
+    file.push(named_as(path, language));
+    Some(Formatter {
+        name: Tool::Oxfmt.name(),
+        program,
+        args: vec![file],
+        // 設定は `path` から上に探され、`.prettierignore` は作業ディレクトリから探される。
+        dir: dir.to_path_buf(),
+        input: Input::Stdin,
+        part: PartOption::None,
+    })
+}
+
+/// `dir` の `bin` にある Biome。`needs_config` なら、設定のファイルがあるときだけ使う。
 fn biome(
     path: &Path,
     root: &Path,
@@ -564,16 +629,8 @@ fn biome(
     if !Tool::Biome.supports(language) || !program.is_file() {
         return None;
     }
-    let config_dir = path
-        .ancestors()
-        .skip(1)
-        .take_while(|dir| dir.starts_with(root))
-        .find(|dir| {
-            ["biome.json", "biome.jsonc"]
-                .iter()
-                .any(|name| dir.join(name).is_file())
-        });
-    let dir = config_dir.or((!needs_config).then_some(dir))?;
+    let dir =
+        config_dir(path, root, &["biome.json", "biome.jsonc"]).or((!needs_config).then_some(dir))?;
     let mut file = OsString::from("--stdin-file-path=");
     file.push(named_as(path, language));
     Some(Formatter {
