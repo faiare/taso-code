@@ -11,7 +11,7 @@ use crate::editor_tabs::{
     self, AcceptCompletion, CompleteStatement, DeleteLine, DuplicateLine, ExpandSelection,
     FindUsages, GoBack, GoForward, GoToLine, JoinLines, MoveLineDown, MoveLineUp, ReformatCode,
     RenameSymbol, Save, ShrinkSelection, StartNewLine, StartNewLineBefore, ToggleBlockComment,
-    ToggleCase, ToggleLineComment, TogglePreview,
+    ToggleCase, ToggleLineComment, TogglePreview, ToggleSplitPreview,
 };
 use crate::localization::tr;
 use crate::settings::KeymapScheme;
@@ -392,15 +392,29 @@ fn editing() -> Vec<Operation> {
         command(
             "togglePreview",
             tr!(
-                "マークダウンのエディタとプレビューの切り替え",
-                "Toggle Markdown editor and preview",
-                "Markdown 편집기/미리보기 전환"
+                "エディタとプレビューの切り替え",
+                "Toggle editor and preview",
+                "편집기/미리보기 전환"
             ),
             [on(
                 EDITOR_TABS,
                 TogglePreview,
                 os(&["cmd-shift-v"], &["ctrl-shift-v"]),
                 os(&["cmd-shift-v"], &["ctrl-shift-v"]),
+            )],
+        ),
+        command(
+            "splitPreview",
+            tr!(
+                "エディタとプレビューを並べて表示",
+                "Show editor and preview side by side",
+                "편집기와 미리보기를 나란히 표시"
+            ),
+            [on(
+                EDITOR_TABS,
+                ToggleSplitPreview,
+                &[],
+                os(&["cmd-k v"], &["ctrl-k v"]),
             )],
         ),
     ]
@@ -884,6 +898,11 @@ pub fn fixed() -> Vec<Fixed> {
         "Row selection in the Git log",
         "Git 로그의 행 선택"
     );
+    let categories = tr!(
+        "設定の分類の選択",
+        "Settings category selection",
+        "설정 분류 선택"
+    );
     vec![
         fixed(
             tr!("補完の候補の確定", "Accept completion", "자동 완성 적용"),
@@ -912,6 +931,18 @@ pub fn fixed() -> Vec<Fixed> {
             git_log::change_list::CONTEXT,
             "space",
             git_log::change_list::ToggleStaged,
+        ),
+        fixed(
+            categories,
+            settings::view::CATEGORIES,
+            "up",
+            settings::view::SelectPrevious,
+        ),
+        fixed(
+            categories,
+            settings::view::CATEGORIES,
+            "down",
+            settings::view::SelectNext,
         ),
     ]
 }

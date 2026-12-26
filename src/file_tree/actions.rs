@@ -305,7 +305,10 @@ impl FileTree {
                     rewritten.push(rewrite.path().to_path_buf());
                     continue;
                 }
-                FileOperation::CreateFile(path) => cx.emit(FileTreeEvent::Open(path.clone())),
+                FileOperation::CreateFile(path) => cx.emit(FileTreeEvent::Open {
+                    path: path.clone(),
+                    focus: true,
+                }),
                 FileOperation::CreateDirectory(_) | FileOperation::CopyInto { .. } => {}
             }
             if let Some(result) = result {

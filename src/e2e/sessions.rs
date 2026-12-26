@@ -27,7 +27,7 @@ fn move_cursor(cx: &mut TestAppContext, window: Win) {
 /// 開いているタブを前面に出して打ち、カーソルが戻っていることを確かめる。
 #[track_caller]
 fn assert_cursor_restored(cx: &mut TestAppContext, window: Win, dir: &Dir, name: &str) {
-    window.click(cx, &dir.row(name));
+    window.double_click(cx, &dir.row(name));
     window.wait_editor(cx, LINES);
     window.input(cx, "Z");
     window.wait_editor(cx, TYPED);

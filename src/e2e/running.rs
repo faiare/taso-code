@@ -3,7 +3,10 @@
 use std::fs;
 
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
-use gpui_kit::{ElementId, MouseButton, TestAppContext, point, px};
+use gpui_kit::{
+    ElementId, InputEvent as _, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
+    TestAppContext, point, px,
+};
 
 use super::shortcuts::{macos_key, wait_notice};
 use super::{
@@ -117,6 +120,52 @@ fn a_registered_command_runs_by_key_and_is_remembered_without_running(cx: &mut T
     window.wait_label(cx, "run-configurations", "build");
     assert!(!window.has(cx, "run-status"));
     assert_eq!(project.read("runs"), "x\nx\n");
+}
+
+/// 出力の最初の行の左端を、⌘（macOS 以外は Ctrl）を押してクリックする。
+fn follow_first_output(cx: &mut TestAppContext, window: Win) {
+    let modifiers = if cfg!(target_os = "macos") {
+        Modifiers::command()
+    } else {
+        Modifiers::control()
+    };
+    window.frame(cx, |window, cx| {
+        let rerun = window.find("rerun").bounds();
+        let position = point(rerun.left() + px(8.), rerun.bottom() + px(14.));
+        let down = MouseDownEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        };
+        window.dispatch_event(down.to_platform_input(), cx);
+        let up = MouseUpEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers,
+            click_count: 1,
+        };
+        window.dispatch_event(up.to_platform_input(), cx);
+    });
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn a_path_in_the_output_is_shown_in_the_tree(cx: &mut TestAppContext) {
+    let project = Dir::with_files(&[("src/deep/a.txt", "")]);
+    let data = Dir::empty();
+    let window = open(cx, &project, &data);
+    add_first(cx, window, "build", "echo src/deep/a.txt:3:1: error");
+    window.click(cx, "run-selected");
+    window.wait_label(cx, "run-status", "終了コード 0");
+    window.toggle_tool(cx, "project");
+    assert!(!window.tool_open(cx, "project"));
+
+    follow_first_output(cx, window);
+
+    window.wait(cx, &project.row("src/deep/a.txt"));
+    assert!(window.tool_open(cx, "project"));
 }
 
 #[gpui_kit::test]

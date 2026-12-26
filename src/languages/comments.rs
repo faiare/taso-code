@@ -15,7 +15,7 @@ pub fn comment_syntax(language: &str) -> CommentSyntax {
     const MARKUP: Option<(&str, &str)> = Some(("<!--", "-->"));
     let (line, block) = match language {
         // `tsconfig.json` などは、コメントを書ける JSON。
-        "rust" | "typescript" | "tsx" | "javascript" | "go" | "php" | "json" => {
+        "rust" | "c" | "typescript" | "tsx" | "javascript" | "go" | "php" | "json" => {
             (Some("//"), C_BLOCK)
         }
         // SCSS・Less の行のコメントは、素の CSS では使えない。

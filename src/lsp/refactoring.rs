@@ -355,7 +355,11 @@ impl LanguageServers {
                     .notify::<DidOpenTextDocument>(&DidOpenTextDocumentParams {
                         text_document: TextDocumentItem {
                             uri: uri.clone(),
-                            language_id: servers::language_id(&path).to_owned(),
+                            language_id: servers::language_id(
+                                &path,
+                                languages::language_for(&path),
+                            )
+                            .to_owned(),
                             version: 0,
                             text,
                         },
@@ -459,7 +463,7 @@ impl LanguageServers {
     fn readiness(&mut self, kind: ServerKind, file: &Path, cx: &mut Context<Self>) -> Readiness {
         match self.servers.get(&kind) {
             None => {
-                let mut kinds = self.kinds_for(file);
+                let mut kinds = self.kinds_for(file, cx);
                 kinds.retain(|kind| !self.servers.contains_key(kind));
                 if !kinds.contains(&kind) {
                     return Readiness::Unavailable;
@@ -545,6 +549,7 @@ fn with_module_dirs(moves: Vec<Move>) -> Vec<Move> {
 fn renames_symbols(kind: ServerKind) -> bool {
     match kind {
         ServerKind::RustAnalyzer
+        | ServerKind::Clangd
         | ServerKind::TypeScript
         | ServerKind::Html
         | ServerKind::Css

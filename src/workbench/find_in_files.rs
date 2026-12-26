@@ -14,14 +14,14 @@ use crate::file_tree::FileTree;
 use crate::localization::{plural, tr, tr_format};
 use crate::lsp::Encoding;
 use crate::notifications::Notice;
-use crate::text_search::{OpenMatch, Replacement, Target, TextSearch};
+use crate::text_search::{Dismiss, OpenMatch, Replacement, Target, TextSearch};
 use crate::windows::{FindInFiles, ReplaceInFiles};
 
 /// 置き換えなかったファイルを並べる数。
 const MAX_LEFT: usize = 5;
 
 impl Workbench {
-    /// 検索のツールウィンドウからの、移動・置換・知らせを受ける。
+    /// 検索のツールウィンドウからの、移動・置換・閉じる頼み・知らせを受ける。
     pub(super) fn watch_text_search(
         search: &Entity<TextSearch>,
         window: &Window,
@@ -32,7 +32,10 @@ impl Workbench {
                 cx.subscribe_in(search, window, Self::open_match),
                 cx.subscribe_in(search, window, Self::replace_matches),
             ),
-            Self::show_notices(search, window, cx),
+            Subscription::join(
+                cx.subscribe_in(search, window, Self::dismiss_text_search),
+                Self::show_notices(search, window, cx),
+            ),
         )
     }
 
@@ -125,6 +128,18 @@ impl Workbench {
     ) {
         let position = Position::new(found.line, found.column);
         self.jump_to(&found.path, position, Encoding::Utf8, window, cx);
+    }
+
+    /// 検索のツールウィンドウを閉じて、エディタに戻る。
+    fn dismiss_text_search(
+        &mut self,
+        search: &Entity<TextSearch>,
+        _: &Dismiss,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focus = search.focus_handle(cx);
+        self.toggle_focused(ToolWindow::Search, &focus, window, cx);
     }
 
     /// 検索のツールウィンドウで決めた置換を行う。

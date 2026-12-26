@@ -63,6 +63,10 @@ pub const GEMFILE: &str = "Gemfile";
 const VENDOR: &str = "vendor";
 const BUNDLE: &str = "bundle";
 
+/// clangd が、プロジェクトの索引を置く `.cache/clangd`。`.cache` には、ほかのものも入る。
+const CACHE: &str = ".cache";
+const CLANGD: &str = "clangd";
+
 /// 1 つのディレクトリの直下にある名前。
 pub type Names = HashSet<OsString>;
 
@@ -75,6 +79,7 @@ pub fn excludes(
     gemfile_beside_parent: bool,
 ) -> bool {
     name == ALWAYS
+        || (name == CLANGD && parent.is_some_and(|dir| dir == CACHE))
         || (name == BUNDLE && gemfile_beside_parent && parent.is_some_and(|dir| dir == VENDOR))
         || BESIDE
             .iter()
@@ -100,6 +105,7 @@ pub fn is_relevant(name: &OsStr) -> bool {
         Extension(extension) => Path::new(name).extension() == Some(OsStr::new(extension)),
     };
     name == ALWAYS
+        || name == CLANGD
         || name == GEMFILE
         || name == BUNDLE
         || INSIDE.iter().any(|inside| name == *inside)
@@ -196,6 +202,16 @@ mod tests {
             Some(OsStr::new("src")),
             true
         ));
+    }
+
+    #[test]
+    fn the_index_of_clangd_is_excluded_only_in_a_cache() {
+        let clangd = OsStr::new("clangd");
+        let excluded = |parent| excludes(clangd, &names(&[]), parent, false);
+        assert!(excluded(Some(OsStr::new(".cache"))));
+        assert!(!excluded(Some(OsStr::new("src"))));
+        assert!(!excluded(None));
+        assert!(is_relevant(clangd));
     }
 
     #[test]

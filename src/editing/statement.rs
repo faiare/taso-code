@@ -275,7 +275,7 @@ impl Context<'_> {
 
     /// 終わりに `:` の付く `case`・`default`。
     fn is_case(&self, code: &str) -> bool {
-        matches!(self.family, Family::Script | Family::Php)
+        matches!(self.family, Family::Script | Family::Php | Family::C)
             && (code == "default" || first_word(code) == "case")
             && !code.ends_with([':', ';', '}'])
     }
@@ -304,6 +304,11 @@ impl Context<'_> {
                     _ => is_header(word, self.family) || code.ends_with("=>"),
                 }
             }
+            // `} while (x)` は、`do` の終わり。
+            Family::C if code.starts_with('}') && word == "while" => false,
+            Family::C => {
+                is_header(word, self.family) || is_c_type_body(code) || self.is_c_function(code)
+            }
             Family::Script | Family::Php => {
                 let bodiless = word == "function"
                     && (code.split_whitespace().any(|word| word == "abstract")
@@ -331,6 +336,20 @@ impl Context<'_> {
         }
     }
 
+    /// C の関数の定義の始まりか。関数の中の呼び出しと、`extern` の付いた宣言は含まない。
+    fn is_c_function(&self, code: &str) -> bool {
+        let Some((head, _)) = code.split_once('(') else {
+            return false;
+        };
+        // 型と名前が要る（`MODULE_LICENSE("GPL")` のようなマクロは、名前だけ）。
+        let words = head.split([' ', '\t', '*']).filter(|word| !word.is_empty());
+        self.outer.is_none()
+            && code.ends_with(')')
+            && !head.contains('=')
+            && !["extern", "typedef", "return"].contains(&first_word(code))
+            && words.count() >= 2
+    }
+
     fn starts_css_block(&self, code: &str) -> bool {
         if let Some(rule) = code.strip_prefix('@') {
             return ![
@@ -347,6 +366,7 @@ impl Context<'_> {
         match self.family {
             Family::Css | Family::Json => false,
             _ if is_header(word, self.family) => false,
+            Family::C => is_c_type_body(code) || code.contains(" = "),
             _ => is_declaration(code) || code.contains(" = "),
         }
     }
@@ -356,7 +376,9 @@ impl Context<'_> {
         if code.ends_with(['{', '}']) {
             return !(self.family != Family::Css
                 && code.ends_with('}')
-                && (is_declaration(code) || self.separates_with_commas(code)));
+                && (is_declaration(code)
+                    || self.separates_with_commas(code)
+                    || (self.family == Family::C && code.contains(" = "))));
         }
         if code.ends_with([';', ',', '(', '[', ':', '.', '=', '&', '|', '%', '\\'])
             || ["=>", "->", "*/"].iter().any(|end| code.ends_with(end))
@@ -366,7 +388,7 @@ impl Context<'_> {
         match self.family {
             Family::Css | Family::Json => false,
             Family::Rust => code.starts_with('#') || continues_from_above(self.next),
-            Family::Script | Family::Php => {
+            Family::Script | Family::Php | Family::C => {
                 let unfinished = code.ends_with(['+', '-', '*', '/', '?', '<'])
                     && !code.ends_with("++")
                     && !code.ends_with("--");
@@ -424,6 +446,11 @@ impl Context<'_> {
                             || ["return", "default"]
                                 .iter()
                                 .any(|end| opening.ends_with(end))))
+            }
+            Family::C => {
+                opening.ends_with('=')
+                    || (opening.split_whitespace().any(|word| word == "enum")
+                        && !opening.contains('('))
             }
             Family::Php => opening.contains("match (") || opening.contains("match("),
         }
@@ -508,9 +535,24 @@ fn is_header(word: &str, family: Family) -> bool {
             "trait",
             "enum",
         ],
+        Family::C => &["if", "else", "for", "while", "do", "switch"],
         Family::Css | Family::Json => &[],
     };
     words.contains(&word)
+}
+
+/// `struct point`・`typedef enum` のように、C の型の中身が続くか。`{` までを見る。
+fn is_c_type_body(code: &str) -> bool {
+    let head = code.split_once('{').map_or(code, |(head, _)| head);
+    let mut words = head
+        .split_whitespace()
+        .skip_while(|word| ["typedef", "static", "const"].contains(word));
+    let is_type = words
+        .next()
+        .is_some_and(|word| ["struct", "union", "enum"].contains(&word));
+    // `struct point origin` は、変数の宣言。
+    let name = words.next().unwrap_or_default();
+    is_type && words.next().is_none() && name.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
 }
 
 /// 値を受け取る宣言か、値を返す文か。

@@ -254,6 +254,13 @@ pub(super) fn is_laravel_enabled(seen: &Seen) -> bool {
     matches!(seen, Seen::Notice(text) if text.starts_with("Laravel LSP を有効にしました: "))
 }
 
+/// 偽の clangd を `PATH` の代わりのディレクトリに置き、そのログを返す。
+pub(super) fn publishing_clangd(fixture: &Fixture, config: &Value) -> PathBuf {
+    let log = fixture.root.join("clangd.log");
+    script(&fixture.bin.join("clangd"), &log, config);
+    log
+}
+
 /// `log` のサーバーに開いたと知らせたファイルの名前。
 pub(super) fn opened(log: &Path) -> Vec<String> {
     logged(log, OPEN)

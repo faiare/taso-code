@@ -15,7 +15,7 @@ todo = "warn"
 unimplemented = "warn"
 
 [dependencies]
-gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-pre", "component", "assets", "tree-sitter-rust", "tree-sitter-typescript", "tree-sitter-tsx", "tree-sitter-javascript", "tree-sitter-html", "tree-sitter-css", "tree-sitter-php", "tree-sitter-toml", "tree-sitter-markdown", "tree-sitter-yaml", "tree-sitter-bash", "tree-sitter-python", "tree-sitter-go", "tree-sitter-make", "tree-sitter-diff", "tree-sitter-graphql"] }
+gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-pre", "component", "assets", "tree-sitter-rust", "tree-sitter-typescript", "tree-sitter-tsx", "tree-sitter-javascript", "tree-sitter-html", "tree-sitter-css", "tree-sitter-php", "tree-sitter-toml", "tree-sitter-markdown", "tree-sitter-yaml", "tree-sitter-bash", "tree-sitter-c", "tree-sitter-python", "tree-sitter-go", "tree-sitter-make", "tree-sitter-diff", "tree-sitter-graphql"] }
 
 # 以下は gpui・gpui-component がすでに使っているもの（同じバージョン・フィーチャー）で、バイナリは増えない。
 # LSP のメッセージ（JSON-RPC）と型に使う。
@@ -35,6 +35,8 @@ icu_normalizer = { version = "2", default-features = false, features = ["compile
 # プレビューのリンクの見出しを探す（表示の解析と同じクレート）のと、URL のパスを読むのに使う。
 markdown = "1"
 percent-encoding = "2"
+# SVG のプレビュー。GPUI の描画は、SVG の指すローカルのファイルを読むので、参照を断って直接使う。
+resvg = { version = "0.49", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
 # 全文検索の置換で、一致した部分（`$1` など）を取り出す。`regex-syntax` は、`git grep` と読み方の違う書き方を見分ける。
 regex = "1"
 regex-syntax = "0.8"
@@ -45,8 +47,8 @@ sys-locale = "0.3"
 sha2 = { version = "0.11", default-features = false }
 # vim のカーソルを、見た目の 1 文字ずつ動かす。
 unicode-segmentation = "1"
-# ターミナルの PTY（すでに入っているクレートに、フィーチャーを足すだけ）。
-rustix = { version = "1", features = ["pty", "termios", "process", "stdio"] }
+# ターミナルの PTY と、このコンピューターの名前（すでに入っているクレートに、フィーチャーを足すだけ）。
+rustix = { version = "1", features = ["pty", "termios", "process", "stdio", "system"] }
 
 # gpui-component にない文法（`src/languages/grammars.rs` で登録する）。1 つにつき 10〜200 KB ほど。
 tree-sitter-blade = { path = "crates/tree-sitter-blade" }
@@ -75,7 +77,7 @@ core-text = "21"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSError", "NSFileManager", "NSString", "NSURL"] }
 
 [dev-dependencies]
-gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-pre", "component", "assets", "test-support", "tree-sitter-rust", "tree-sitter-typescript", "tree-sitter-tsx", "tree-sitter-javascript", "tree-sitter-html", "tree-sitter-css", "tree-sitter-php", "tree-sitter-toml", "tree-sitter-markdown", "tree-sitter-yaml", "tree-sitter-bash", "tree-sitter-python", "tree-sitter-go", "tree-sitter-make", "tree-sitter-diff", "tree-sitter-graphql"] }
+gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-pre", "component", "assets", "test-support", "tree-sitter-rust", "tree-sitter-typescript", "tree-sitter-tsx", "tree-sitter-javascript", "tree-sitter-html", "tree-sitter-css", "tree-sitter-php", "tree-sitter-toml", "tree-sitter-markdown", "tree-sitter-yaml", "tree-sitter-bash", "tree-sitter-c", "tree-sitter-python", "tree-sitter-go", "tree-sitter-make", "tree-sitter-diff", "tree-sitter-graphql"] }
 tempfile = "3"
 # 退行テストで、起動したアプリのメモリと CPU を OS に尋ねる（すでに入っているもの）。
 libc = "0.2"

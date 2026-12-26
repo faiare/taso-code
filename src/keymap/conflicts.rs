@@ -11,13 +11,17 @@ use crate::localization::tr;
 
 /// フォーカスを置ける場所の名前と、そこでの文脈（外側から順）。ビューの `key_context` を足したり
 /// 入れ子を変えたりしたら、ここも直す。
-pub(super) fn places() -> [(&'static str, &'static [&'static str]); 18] {
+pub(super) fn places() -> [(&'static str, &'static [&'static str]); 19] {
     [
         (
             tr!("ウェルカム画面", "Welcome screen", "시작 화면"),
             &["Root", "Welcome"],
         ),
         (tr!("設定", "Settings", "설정"), &["Root", "Settings"]),
+        (
+            tr!("設定の分類", "Settings categories", "설정 분류"),
+            &["Root", "Settings", "SettingsCategories"],
+        ),
         (
             tr!("プロジェクトの画面", "Project window", "프로젝트 창"),
             &["Root", "Workbench"],

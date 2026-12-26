@@ -17,6 +17,11 @@ pub fn init() {
         graphql.highlights = include_str!("queries/graphql.scm").into();
         registry.register("graphql", &graphql);
     }
+    // 付属のクエリは、すべての名前に先に `variable` を当てるので、関数や定数に色が付かない。
+    if let Some(mut c) = registry.language("c") {
+        c.highlights = include_str!("queries/c.scm").into();
+        registry.register("c", &c);
+    }
     if let Some(mut make) = registry.language("make") {
         make.highlights = include_str!("queries/make.scm").into();
         make.injections = include_str!("queries/make_injections.scm").into();

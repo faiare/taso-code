@@ -10,6 +10,7 @@ mod code_actions;
 mod completion;
 mod editing;
 mod excluding;
+mod file_types;
 mod files;
 mod idle;
 mod indexes;
@@ -385,10 +386,10 @@ impl Dir {
     }
 }
 
-/// ツリーでファイルを開き、エディタに `contents` が出るまで待つ。
+/// ツリーでファイルをダブルクリックで開き、フォーカスの移ったエディタに中身が出るまで待つ。
 #[track_caller]
 fn open_file(cx: &mut TestAppContext, window: Win, dir: &Dir, name: &str) {
-    window.click(cx, &dir.row(name));
+    window.double_click(cx, &dir.row(name));
     window.wait(cx, &dir.tab(name));
     window.wait_editor(cx, &dir.read(name));
 }

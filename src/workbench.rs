@@ -56,6 +56,7 @@ use crate::localization::tr;
 use crate::lost_focus;
 use crate::lsp::{self, LanguageServers, LanguageServersEvent};
 use crate::notifications::{Notice, Notifications};
+use crate::path_location::PathLocation;
 use crate::problems::{self, OpenProblem, Problems};
 use crate::quick_search::Scope;
 use crate::run_tabs::RunTabs;
@@ -375,7 +376,8 @@ impl Workbench {
             }
             EditorTabsEvent::Saved(editor) => servers.saved(editor),
             EditorTabsEvent::Closed(editor) => servers.close_document(editor, cx),
-            EditorTabsEvent::Renamed { path, editor } => {
+            EditorTabsEvent::Renamed { path, editor }
+            | EditorTabsEvent::TypeChanged { path, editor } => {
                 servers.rename_document(path.clone(), editor, cx);
             }
         });
@@ -398,9 +400,13 @@ impl Workbench {
             }
         }
         match event {
-            FileTreeEvent::Open(path) => self
-                .editor
-                .update(cx, |editor, cx| editor.open(path.clone(), window, cx)),
+            FileTreeEvent::Open { path, focus } => self.editor.update(cx, |editor, cx| {
+                if *focus {
+                    editor.open(path.clone(), window, cx);
+                } else {
+                    editor.show(path.clone(), window, cx);
+                }
+            }),
             FileTreeEvent::Renamed { from, to } => {
                 self.editor
                     .update(cx, |editor, cx| editor.path_renamed(from, to, cx));
@@ -455,6 +461,18 @@ impl Workbench {
         let Some(path) = self.editor.read(cx).active_path().map(PathBuf::from) else {
             return;
         };
+        self.show_in_tree(path, window, cx);
+    }
+
+    /// パスを、プロジェクトの中ならファイルツリーで、外なら OS のファイルマネージャーで見せる。
+    fn show_path(&mut self, location: &PathLocation, window: &mut Window, cx: &mut Context<Self>) {
+        match location {
+            PathLocation::InTree(path) => self.show_in_tree(path.clone(), window, cx),
+            PathLocation::Outside(path) => cx.reveal_path(path),
+        }
+    }
+
+    fn show_in_tree(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if !self.layout.is_open(ToolWindow::Project) {
             self.layout.toggle(ToolWindow::Project);
         }
@@ -676,6 +694,7 @@ impl Workbench {
                     self.toggle_tool(ToolWindow::Terminal, window, cx);
                 }
             }
+            TerminalTabsEvent::ShowPath(location) => self.show_path(location, window, cx),
         }
     }
 
@@ -2299,6 +2318,45 @@ pub(crate) mod tests {
         cx.update_window(handle, |_, window, cx| window.render_frame(cx))
             .unwrap();
         assert_eq!(tab_names(cx, workbench).len(), 2);
+    }
+
+    #[gpui_kit::test]
+    fn removing_an_open_file_in_the_tree_moves_only_the_focus_of_the_editor(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (handle, workbench) = open_project_window(cx, &root);
+        open_two_files(cx, handle, &workbench, &root);
+        let (tree, editor) = cx.update(|cx| {
+            let workbench = workbench.read(cx);
+            (workbench.file_tree.clone(), workbench.editor.clone())
+        });
+        let is_focused = |cx: &mut TestAppContext, focus: gpui_kit::FocusHandle| {
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                focus.contains_focused(window, cx)
+            })
+            .unwrap()
+        };
+        let tree_focus = cx.update(|cx| gpui_kit::Focusable::focus_handle(tree.read(cx), cx));
+        let editor_focus = cx.update(|cx| gpui_kit::Focusable::focus_handle(editor.read(cx), cx));
+        let remove = |cx: &mut TestAppContext, name: &str| {
+            let event = crate::file_tree::FileTreeEvent::Removed(root.join(name));
+            tree.update(cx, |_, cx| cx.emit(event));
+            cx.run_until_parked();
+        };
+
+        assert!(is_focused(cx, editor_focus.clone()));
+        remove(cx, "b.txt");
+        assert!(is_focused(cx, editor_focus));
+
+        cx.update_window(handle, |_, window, cx| tree_focus.focus(window, cx))
+            .unwrap();
+        assert!(is_focused(cx, tree_focus.clone()));
+        remove(cx, "a.txt");
+        assert_eq!(tab_names(cx, &workbench), [] as [String; 0]);
+        assert!(is_focused(cx, tree_focus));
     }
 
     /// 閉じた後に残っているタブの名前（ウィンドウが閉じていたら `None`）。

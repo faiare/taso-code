@@ -6,6 +6,8 @@ use std::path::Path;
 
 use gpui_kit::assets::IconName;
 
+use crate::languages;
+
 pub fn directory_icon(expanded: bool) -> IconName {
     if expanded {
         IconName::FolderOpen
@@ -16,6 +18,10 @@ pub fn directory_icon(expanded: bool) -> IconName {
 
 /// ファイル名 `name` から決めたアイコン。分からなければ無地のファイル。
 pub fn file_icon(name: &str) -> IconName {
+    // 名前の形が多く、大文字と小文字で変わるものもあるので、判定を 1 か所に任せる。
+    if languages::language_for(Path::new(name)) == "containerfile" {
+        return IconName::FileCog;
+    }
     let lower = name.to_ascii_lowercase();
     if let Some(icon) = icon_for_name(&lower) {
         return icon;
@@ -32,9 +38,9 @@ fn icon_for_name(name: &str) -> Option<IconName> {
         "package-lock.json" | "pnpm-lock.yaml" | "bun.lockb" | "npm-shrinkwrap.json" => {
             IconName::FileLock
         }
-        "dockerfile" | "makefile" | "justfile" | "procfile" | ".gitignore" | ".gitattributes"
-        | ".gitmodules" | ".editorconfig" | ".npmrc" | ".nvmrc" | ".prettierrc" | ".eslintrc"
-        | ".dockerignore" | ".env" => IconName::FileCog,
+        "makefile" | "justfile" | "procfile" | ".gitignore" | ".gitattributes" | ".gitmodules"
+        | ".editorconfig" | ".npmrc" | ".nvmrc" | ".prettierrc" | ".eslintrc" | ".dockerignore"
+        | ".env" => IconName::FileCog,
         "license" | "licence" | "readme" | "changelog" | "authors" | "notice" => IconName::FileText,
         _ if name.starts_with(".env.") => IconName::FileCog,
         _ => return None,
@@ -52,9 +58,8 @@ fn icon_for_extension(extension: &str) -> Option<IconName> {
             IconName::FileCode
         }
         "json" | "jsonc" | "json5" => IconName::FileBraces,
-        "toml" | "yaml" | "yml" | "ini" | "cfg" | "conf" | "xml" | "plist" | "properties" => {
-            IconName::FileCog
-        }
+        "toml" | "yaml" | "yml" | "ini" | "cfg" | "conf" | "xml" | "plist" | "properties"
+        | "dockerignore" | "containerignore" => IconName::FileCog,
         "lock" => IconName::FileLock,
         "sh" | "bash" | "zsh" | "fish" | "ps1" | "bat" | "cmd" => IconName::FileTerminal,
         "md" | "mdx" | "markdown" | "txt" | "rst" | "adoc" | "org" | "pdf" => IconName::FileText,
@@ -100,6 +105,13 @@ mod tests {
             ("package-lock.json", I::FileLock),
             ("pnpm-lock.yaml", I::FileLock),
             ("Dockerfile", I::FileCog),
+            ("Dockerfile.dev", I::FileCog),
+            ("dev.Dockerfile", I::FileCog),
+            ("Containerfile", I::FileCog),
+            ("Dockerfile.php", I::FileCog),
+            ("Dockerfile.dockerignore", I::FileCog),
+            ("Dockerfile.md", I::FileText),
+            ("dockerfile.py", I::FileCode),
             ("Makefile", I::FileCog),
             (".gitignore", I::FileCog),
             (".env", I::FileCog),

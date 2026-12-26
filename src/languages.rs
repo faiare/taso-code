@@ -8,6 +8,9 @@ mod tests;
 use std::ffi::OsStr;
 use std::path::Path;
 
+/// ハイライトしない言語の名前。
+pub const PLAIN_TEXT: &str = "text";
+
 /// ハイライトに使う言語の名前（gpui-component か [`grammars`] で登録した名前）。
 /// 組み込んでいない言語は `"text"`。
 ///
@@ -17,6 +20,9 @@ pub fn language_for(path: &Path) -> &'static str {
     let Some(name) = lower(path.file_name()) else {
         return "text";
     };
+    if is_containerfile(path) {
+        return "containerfile";
+    }
     if let Some(language) = language_for_name(&name) {
         return language;
     }
@@ -35,20 +41,16 @@ fn language_for_name(name: &str) -> Option<&'static str> {
         ".gitattributes" | "codeowners" => "gitattributes",
         ".editorconfig" | ".gitconfig" | ".gitmodules" | ".npmrc" => "ini",
         ".htaccess" => "properties",
-        "dockerfile" | "containerfile" => "containerfile",
         "makefile" | "gnumakefile" => "make",
         "cargo.lock" | "poetry.lock" | "uv.lock" | "pipfile" => "toml",
         "composer.lock" | "package.resolved" | ".babelrc" | ".swcrc" => "json",
         // `.prettierrc` などは JSON でも YAML でも書ける（JSON は YAML としても読める）。
         ".prettierrc" | ".eslintrc" | ".stylelintrc" | ".clang-format" | ".clang-tidy"
-        | "podfile.lock" | "pubspec.lock" => "yaml",
+        | ".clangd" | "podfile.lock" | "pubspec.lock" => "yaml",
         // Laravel のコマンド。
         "artisan" => "php",
         _ if name.ends_with(".blade.php") => "blade",
         _ if name.starts_with(".env.") => "dotenv",
-        _ if name.starts_with("dockerfile.") || name.starts_with("containerfile.") => {
-            "containerfile"
-        }
         _ if name.starts_with('.') && name.ends_with("ignore") => "gitignore",
         _ => return None,
     };
@@ -67,11 +69,14 @@ fn language_for_extension(extension: &str) -> &'static str {
         "php" | "phtml" => "php",
         "py" | "pyi" => "python",
         "go" => "go",
+        // C++ の文法は大きいので入れていない。`.h` は C のヘッダーとして読む。
+        "c" | "h" => "c",
         "sh" | "bash" | "zsh" | "command" => "bash",
         "mk" => "make",
         "graphql" | "gql" => "graphql",
         "tf" | "tfvars" | "hcl" => "hcl",
-        "dockerfile" => "containerfile",
+        // `Dockerfile` ごとの除外（`Dockerfile.dockerignore`・`dev.Dockerfile.dockerignore`）。
+        "dockerignore" | "containerignore" => "gitignore",
         "json" | "jsonc" | "webmanifest" | "geojson" | "code-workspace" => "json",
         "toml" => "toml",
         "yaml" | "yml" => "yaml",
@@ -85,6 +90,46 @@ fn language_for_extension(extension: &str) -> &'static str {
         "diff" | "patch" => "diff",
         _ => "text",
     }
+}
+
+/// 慣例の名前の Dockerfile か（`Dockerfile`・`Dockerfile.dev`・`Dockerfile-dev`・`dev.Dockerfile` と、
+/// `Containerfile` の同じ形）。大文字と小文字は区別しない。
+///
+/// `Dockerfile.php` は PHP のイメージの、`dockerfile.py` は Dockerfile を扱うコードの名前なので、
+/// コードの拡張子が付くものだけは、`Dockerfile` と書いてあるかで見分ける。
+fn is_containerfile(path: &Path) -> bool {
+    /// 後に付いていれば、Dockerfile についての文書やデータとみなす拡張子。
+    const OTHER_KINDS: [&str; 24] = [
+        "md", "markdown", "mdx", "txt", "rst", "adoc", "html", "htm", "pdf", "json", "jsonc",
+        "yaml", "yml", "toml", "xml", "csv", "log", "diff", "patch", "sh", "png", "svg", "zip",
+        "gz",
+    ];
+    const CODE: [&str; 21] = [
+        "rs", "ts", "mts", "cts", "tsx", "js", "mjs", "cjs", "jsx", "vue", "php", "py", "pyi",
+        "go", "c", "h", "rb", "java", "kt", "cs", "swift",
+    ];
+    let Some(name) = path.file_name().and_then(OsStr::to_str) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    let extension = lower.rsplit_once('.').map(|(_, extension)| extension);
+    if matches!(extension, Some("dockerfile" | "containerfile")) {
+        return true;
+    }
+    ["Dockerfile", "Containerfile"].into_iter().any(|base| {
+        let Some(rest) = lower.strip_prefix(&base.to_ascii_lowercase()) else {
+            return false;
+        };
+        match (rest.chars().next(), extension) {
+            (None, _) => true,
+            // `dockerfile-parser.js` などを巻き込まない。
+            (Some('-' | '_'), extension) => extension.is_none(),
+            (Some('.'), Some("dockerignore" | "containerignore")) => false,
+            (Some('.'), Some(extension)) if CODE.contains(&extension) => name.starts_with(base),
+            (Some('.'), Some(extension)) => !OTHER_KINDS.contains(&extension),
+            _ => false,
+        }
+    })
 }
 
 /// `.conf` のうち、nginx の設定か。名前か、置いてあるディレクトリで見分ける。
@@ -102,7 +147,7 @@ fn is_nginx(name: &str, path: &Path) -> bool {
 /// 新しく字下げするときの幅。
 pub fn indent_width(language: &str) -> usize {
     match language {
-        "rust" | "php" | "blade" | "python" | "go" | "make" | "nginx" => 4,
+        "rust" | "c" | "php" | "blade" | "python" | "go" | "make" | "nginx" => 4,
         _ => 2,
     }
 }

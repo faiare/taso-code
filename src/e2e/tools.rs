@@ -73,7 +73,7 @@ fn shuts_down_child_processes(cx: &mut TestAppContext, end: impl FnOnce(&mut Tes
     start(cx, &data.path);
     let window = open_trusted(cx, &project.root);
     window.click(cx, &project.root.join("src").display().to_string());
-    window.click(cx, &project.file.display().to_string());
+    window.double_click(cx, &project.file.display().to_string());
     wait_for(cx, "言語サーバーがファイルを開くの", |_| {
         !logged(&project.log, "textDocument/didOpen").is_empty()
     });
@@ -104,7 +104,7 @@ fn opening_a_typescript_file_in_a_project_shows_the_server_diagnostics(cx: &mut 
     let window = open_trusted(cx, &project.root);
 
     window.click(cx, &project.root.join("src").display().to_string());
-    window.click(cx, &project.file.display().to_string());
+    window.double_click(cx, &project.file.display().to_string());
     window.wait_editor(cx, "let a = 1;\n");
 
     wait_for(cx, "診断", |cx| {
@@ -145,7 +145,7 @@ fn the_problems_panel_lists_diagnostics_and_moves_to_the_one_clicked(cx: &mut Te
     window.wait_label(cx, "problems-message", "開いているファイルはありません");
 
     window.click(cx, &project.root.join("src").display().to_string());
-    window.click(cx, &project.file.display().to_string());
+    window.double_click(cx, &project.file.display().to_string());
     window.wait_editor(cx, "let a = 1;\n");
     window.wait_label(cx, "problem:0", "src/main.ts、1 件");
     window.wait_label(cx, "problem:1", "警告、1 行、unused");
@@ -216,7 +216,7 @@ fn usages_are_listed_by_key_and_clicking_one_can_be_undone_by_going_back(cx: &mu
     start(cx, &data.path);
     let window = open_trusted(cx, &project.root);
     window.click(cx, &project.root.join("src").display().to_string());
-    window.click(cx, &project.file.display().to_string());
+    window.double_click(cx, &project.file.display().to_string());
     window.wait_editor(cx, "let a = 1;\n");
     for _ in 0..4 {
         window.press(cx, "right");
@@ -253,7 +253,7 @@ fn finding_usages_in_restricted_mode_tells_why_it_is_not_possible(cx: &mut TestA
         .unwrap();
     let window = wait_for_project_window(cx, &[]);
     keep_restricted(cx, window);
-    window.click(cx, &project.row("a.ts"));
+    window.double_click(cx, &project.row("a.ts"));
     window.wait_editor(cx, "let a = 1;\n");
 
     window.press(cx, "alt-f7");
@@ -273,7 +273,7 @@ fn going_to_a_definition_while_the_server_starts_jumps_when_it_is_ready(cx: &mut
     start(cx, &data.path);
     let window = open_trusted(cx, &project.root);
     window.click(cx, &project.root.join("src").display().to_string());
-    window.click(cx, &project.file.display().to_string());
+    window.double_click(cx, &project.file.display().to_string());
     window.wait_editor(cx, "let a = 1;\n");
     window.wait_label(
         cx,
@@ -305,7 +305,7 @@ fn back_and_forward_keys_retrace_a_definition_jump_within_a_file(cx: &mut TestAp
     start(cx, &data.path);
     let window = open_trusted(cx, &project.root);
     window.click(cx, &project.root.join("src").display().to_string());
-    window.click(cx, &project.file.display().to_string());
+    window.double_click(cx, &project.file.display().to_string());
     window.wait_editor(cx, "let a = 1;\n");
 
     // 偽のサーバーは、1 行目の定義を先頭の 3 文字と答える。
@@ -341,7 +341,7 @@ fn back_and_forward_buttons_retrace_a_definition_jump_and_keep_the_tab(cx: &mut 
     start(cx, &data.path);
     let window = open_trusted(cx, &project.root);
     window.click(cx, &project.root.join("src").display().to_string());
-    window.click(cx, &project.file.display().to_string());
+    window.double_click(cx, &project.file.display().to_string());
     window.wait_editor(cx, "let a = 1;\n");
     // 履歴がなければ、押しても何も起きない。
     window.click(cx, "go-back");
@@ -423,7 +423,7 @@ fn a_definition_click_reaches_the_word_under_the_hover_card_of_the_next_line(
     start(cx, &data.path);
     let window = open_trusted(cx, &project.root);
     window.click(cx, &project.root.join("src").display().to_string());
-    window.click(cx, &project.file.display().to_string());
+    window.double_click(cx, &project.file.display().to_string());
     window.wait_editor(cx, text);
     window.wait_gone(cx, "preparing-servers");
 

@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::{Formatter, Input, PartOption, Tool, on_search_path};
+use super::{Formatter, Input, PartOption, Tool, named_as, on_search_path};
 
 /// `path` に使うフォーマッタ。`dirs` は、`path` のあるディレクトリからプロジェクトのルートまで。
 ///
@@ -55,7 +55,11 @@ pub(super) fn find(
         // `--force-exclude` がないと、直接渡したファイルには除外の設定が効かない。
         vec!["format".into(), "--quiet".into(), "--force-exclude".into()]
     };
-    args.extend(["--stdin-filename".into(), path.into(), "-".into()]);
+    args.extend([
+        "--stdin-filename".into(),
+        named_as(path, "python").into(),
+        "-".into(),
+    ]);
     Some(Formatter {
         name: tool.name(),
         program: in_virtual_environment(command, dirs)

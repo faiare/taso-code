@@ -8,6 +8,11 @@ use std::path::Path;
 /// ツリーに出さない名前。
 const HIDDEN_NAMES: [&str; 2] = [".git", ".DS_Store"];
 
+/// ツリーに出さない名前か。
+pub fn is_hidden_name(name: &OsStr) -> bool {
+    HIDDEN_NAMES.iter().any(|hidden| name == *hidden)
+}
+
 /// ディレクトリの直下にある 1 つのエントリ。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListedEntry {
@@ -66,7 +71,7 @@ pub fn read_listing(dir: &Path, limit: usize) -> io::Result<Listing> {
     for entry in fs::read_dir(dir)? {
         let Ok(entry) = entry else { continue };
         let name = entry.file_name();
-        if HIDDEN_NAMES.iter().any(|hidden| name == *hidden) {
+        if is_hidden_name(&name) {
             continue;
         }
         if entries.len() >= limit {

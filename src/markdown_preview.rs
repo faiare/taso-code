@@ -3,10 +3,12 @@
 //! 開いただけで通信もプログラムの実行もしないよう、画像は [`images`]、リンクは [`links`] で
 //! 確かめたものだけを扱う。HTML は部品が文字と画像だけを取り出し、スクリプトは捨てる。
 
+mod following;
 mod images;
 mod links;
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use gpui_kit::component::input::{EditorState, InputEvent};
 use gpui_kit::component::text::{MarkdownExtensions, TextView, TextViewState};
@@ -14,12 +16,13 @@ use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::{
     App, AppContext as _, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable,
     ImageSource, InteractiveElement as _, IntoElement, ListOffset, MouseButton, ParentElement as _,
-    Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
     TestSupportExt as _, Window, canvas, div,
 };
 
 use crate::localization::{tr, tr_format};
 use crate::notifications::Notice;
+use following::Following;
 use images::Images;
 use links::Target;
 
@@ -27,6 +30,13 @@ use links::Target;
 /// 高さを画面のスレッドで測るので、大きいと固まる（1 MB では、解析に 5 秒、1 回の描画に 20 ミリ秒
 /// かかる）。
 const MAX_BYTES: usize = 256 * 1024;
+
+/// エディタと並べている間も、打つたびに反映する本文の大きさの上限。これより大きければ、反映の後の
+/// 測り直しで入力が遅れないよう、編集が止まるのを待つ。
+const LIVE_BYTES: usize = 16 * 1024;
+
+/// 編集が止まったとみなすまでの時間。
+const PAUSE: Duration = Duration::from_millis(200);
 
 /// `path` をプレビューできるか。
 pub fn is_supported(path: &Path) -> bool {
@@ -37,7 +47,11 @@ pub fn is_supported(path: &Path) -> bool {
 
 pub enum MarkdownPreviewEvent {
     /// プロジェクトの中のファイルへのリンクが押された。
-    OpenFile(PathBuf),
+    OpenFile {
+        path: PathBuf,
+        /// 開いた先で上に出す見出し。
+        anchor: Option<String>,
+    },
 }
 
 impl EventEmitter<MarkdownPreviewEvent> for MarkdownPreview {}
@@ -57,7 +71,13 @@ pub struct MarkdownPreview {
     too_large: bool,
     /// 解析し直した後に戻すスクロールの位置。部品は、段落の数が変わると先頭に戻してしまう。
     scroll: Option<ListOffset>,
+    /// 解析が終わったら上に出す見出し。
+    heading: Option<String>,
     images: Images,
+    /// エディタと並べている間のスクロールの同期。プレビューだけを出していれば `None`。
+    following: Option<Following>,
+    /// 編集が止まるのを待っている更新。次の編集で置き換える。
+    pause: Option<Task<()>>,
     _changes: Subscription,
 }
 
@@ -70,8 +90,7 @@ impl MarkdownPreview {
     ) -> Self {
         let changes = cx.subscribe(&editor, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
-                this.stale = true;
-                cx.notify();
+                this.text_changed(cx);
             }
         });
         cx.on_release(|this, cx| this.images.clear(cx)).detach();
@@ -84,7 +103,10 @@ impl MarkdownPreview {
             stale: true,
             too_large: false,
             scroll: None,
+            heading: None,
             images: Images::default(),
+            following: None,
+            pause: None,
             _changes: changes,
         }
     }
@@ -104,6 +126,24 @@ impl MarkdownPreview {
         self.load_next_image(cx);
     }
 
+    fn text_changed(&mut self, cx: &mut Context<Self>) {
+        if self.following.is_some() && self.editor.read(cx).text().len() > LIVE_BYTES {
+            self.pause = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(PAUSE).await;
+                this.update(cx, |this, cx| {
+                    this.pause = None;
+                    this.stale = true;
+                    cx.notify();
+                })
+                .ok();
+            }));
+            return;
+        }
+        self.pause = None;
+        self.stale = true;
+        cx.notify();
+    }
+
     /// エディタの本文に合わせる。
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let rope = self.editor.read(cx).text();
@@ -120,6 +160,7 @@ impl MarkdownPreview {
                 .get_or_insert_with(|| state.list_state().logical_scroll_top());
             state.set_text(&text, cx);
         });
+        self.find_blocks(text, cx);
     }
 
     fn click_link(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -168,12 +209,21 @@ impl MarkdownPreview {
             this.update(cx, |this, cx| match (resolved, anchor) {
                 // 自分の名前を付けて書いた、見出しへのリンク。
                 (Ok(path), Some(anchor)) if path == this.path => this.go_to_heading(anchor, cx),
-                (Ok(path), _) => cx.emit(MarkdownPreviewEvent::OpenFile(path)),
+                (Ok(path), anchor) => cx.emit(MarkdownPreviewEvent::OpenFile { path, anchor }),
                 (Err(error), _) => cx.emit(Self::refusal(&url, error.to_string())),
             })
             .ok();
         })
         .detach();
+    }
+
+    /// 解析が終わるのを待って、見出し `anchor` を上に出す。
+    pub fn show_heading(&mut self, anchor: String, cx: &mut Context<Self>) {
+        self.heading = Some(anchor);
+        if let Some(following) = &mut self.following {
+            following.hold();
+        }
+        cx.notify();
     }
 
     /// 見出し `anchor` が上に来るようにスクロールする。
@@ -217,10 +267,15 @@ impl MarkdownPreview {
     /// 解析し直した文書に、前のスクロールの位置を戻す。部品が段落を並べ直した後、測る前に呼ぶ。
     fn restore_scroll(&mut self, cx: &mut Context<Self>) {
         let text = self.text.read(cx);
-        if !text.is_parsing()
-            && let Some(scroll) = self.scroll.take()
-        {
+        if text.is_parsing() {
+            return;
+        }
+        if let Some(scroll) = self.scroll.take() {
             text.list_state().scroll_to(scroll);
+        }
+        self.follow_editor(cx);
+        if let Some(anchor) = self.heading.take() {
+            self.go_to_heading(anchor, cx);
         }
     }
 }

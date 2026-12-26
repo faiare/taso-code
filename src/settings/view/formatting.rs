@@ -9,7 +9,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
 };
 
-use super::SettingsView;
+use super::{SettingsView, labeled};
 use crate::formatter::Tool;
 use crate::localization::{tr, tr_format};
 use crate::lsp::ServerKind;
@@ -128,16 +128,10 @@ impl SettingsView {
                     this.focus_handle.focus(window, cx);
                 }))
         });
-        h_flex()
-            .gap_4()
-            .justify_between()
-            .child(
-                div()
-                    .flex_none()
-                    .text_sm()
-                    .child(tr!("言語", "Language", "언어")),
-            )
-            .child(h_flex().min_w_0().gap_1().children(reset).child(menu))
+        labeled(
+            tr!("言語", "Language", "언어"),
+            h_flex().min_w_0().gap_1().children(reset).child(menu),
+        )
     }
 
     fn render_method(
@@ -233,17 +227,10 @@ impl SettingsView {
         Some(
             v_flex()
                 .gap_1()
-                .child(
-                    h_flex()
-                        .gap_4()
-                        .justify_between()
-                        .child(div().flex_none().text_sm().child(tr!(
-                            "使うフォーマッタ",
-                            "Formatter",
-                            "포매터"
-                        )))
-                        .child(menu),
-                )
+                .child(labeled(
+                    tr!("使うフォーマッタ", "Formatter", "포매터"),
+                    menu,
+                ))
                 .when(current.is_some(), |this| {
                     this.child(
                         div()
