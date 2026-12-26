@@ -1,8 +1,10 @@
 //! どこでも検索と最近のファイルを、画面に重ねて出す。
 
+use gpui_kit::component::input::Rope;
 use gpui_kit::{Action, AppContext as _, Context, Entity, FocusHandle, Subscription, Window};
 
 use super::{GitIntegration, Workbench};
+use crate::editor_tabs::Tenure;
 use crate::lsp;
 use crate::quick_search::{QuickSearch, QuickSearchEvent, Scope, Sources};
 use crate::windows::RecentFiles;
@@ -89,7 +91,8 @@ impl Workbench {
                 let position = *position;
                 self.editor.update(cx, |tabs, cx| {
                     if let Some(position) = position {
-                        tabs.jump_to(path.clone(), Box::new(move |_| position), window, cx);
+                        let placement = Box::new(move |_: &Rope| position);
+                        tabs.jump_to(path.clone(), placement, Tenure::Kept, window, cx);
                     } else {
                         tabs.open(path.clone(), window, cx);
                     }
@@ -101,6 +104,7 @@ impl Workbench {
                     tabs.jump_to(
                         symbol.path.clone(),
                         Box::new(move |text| lsp::to_editor_position(text, position, encoding)),
+                        Tenure::Kept,
                         window,
                         cx,
                     );

@@ -6,7 +6,7 @@
 use gpui_kit::{App, Window, actions};
 use gpui_kit::{ClipboardItem, Context, Div, Entity, Focusable as _, InteractiveElement as _};
 
-use super::{GitIntegration, Workbench};
+use super::{GitIntegration, ToolWindow, Workbench};
 use crate::file_tree::history_target;
 use crate::git::{Comparison, HistoryTarget, Operation, Revisions, Rollback, rollback};
 use crate::git_log::change_list::ChangeList;
@@ -117,15 +117,10 @@ impl Workbench {
         let GitIntegration::Repository { log, commit, .. } = &self.git else {
             return None;
         };
-        let changes = if self.git_contains_focus(window, cx) {
-            log.read(cx).changes()
-        } else {
-            let (panel, _) = commit.as_ref()?;
-            let panel = panel.read(cx);
-            if !panel.contains_focus(window, cx) {
-                return None;
-            }
-            panel.shown_changes(cx)
+        let changes = match self.focused_tool(window, cx)? {
+            ToolWindow::Git => log.read(cx).changes(),
+            ToolWindow::Commit => commit.as_ref()?.0.read(cx).shown_changes(cx),
+            _ => return None,
         };
         Some(changes.read(cx))
     }

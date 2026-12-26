@@ -46,7 +46,7 @@ use crate::commit_panel::{self, CommitPanel};
 use crate::dependencies::DependencyVersions;
 use crate::download_dialog;
 use crate::editor_tabs::{
-    self, CloseTab, EditorTabs, EditorTabsEvent, FindUsages, GoBack, GoForward, GoToLine,
+    self, CloseTab, EditorTabs, EditorTabsEvent, FindUsages, GoBack, GoForward, GoToLine, Tenure,
 };
 use crate::exclusions::Exclusions;
 use crate::file_tree::{FileTree, FileTreeEvent};
@@ -73,7 +73,7 @@ use crate::trust::TrustStore;
 use crate::usages::{self, OpenUsage, Usages};
 use crate::window_closing;
 use crate::windows::{
-    CloseProject, CloseWindow, RevokeTrust, SearchEverywhere, SelectOpenFile, ToggleGit,
+    self, CloseProject, CloseWindow, RevokeTrust, SearchEverywhere, SelectOpenFile, ToggleGit,
     ToggleProject, ToggleTerminal,
 };
 use dock_sizes::DockSizes;
@@ -109,6 +109,9 @@ pub struct Workbench {
     /// 信頼したプロジェクトか。信頼するまでは制限モードで、Git と言語サーバーを使わない。
     trusted: bool,
     layout: ToolWindowLayout,
+    /// 辺ごとの、ツールウィンドウの枠のフォーカス（添字は `DockSide::index`）。中身のどこにフォーカスがあっても
+    /// 含み、中身がフォーカスを受けない所をクリックしたときは、枠が受ける。
+    dock_focus: [FocusHandle; 3],
     sizes: DockSizes,
     /// Git のツールウィンドウの中のペインの幅。
     log_panes: LogPaneSizes,
@@ -191,7 +194,7 @@ impl Workbench {
         // ファイルの名前を見るだけなので、制限モードでも使う。
         let exclusions = cx.new(|cx| Exclusions::new(root.clone(), cx));
         let file_tree = Self::new_file_tree(&root, &exclusions, cx);
-        let editor = cx.new(|cx| EditorTabs::new(cx).with_root(root.clone()));
+        let editor = cx.new(|cx| EditorTabs::new(cx).with_root(root.clone(), cx));
         let dependencies = Self::show_dependency_versions(&editor, trusted, cx);
         let open_file = cx.subscribe_in(&file_tree, window, Self::file_tree_event);
         let editor_events = cx.subscribe_in(&editor, window, Self::editor_event);
@@ -224,12 +227,14 @@ impl Workbench {
         let session = CurrentSession::new(&editor, &file_tree, cx);
         window_closing::save_before_closing(&editor, window, cx);
         let lost_focus = lost_focus::return_to_editor(&editor, &focus_handle, window, cx);
+        windows::uncover_dialogs(&focus_handle, window, cx);
         Self {
             focus_handle,
             root,
             name: name.into(),
             trusted,
             layout: panes.layout.clone(),
+            dock_focus: DockSide::ALL.map(|_| cx.focus_handle()),
             sizes: panes.sizes.clone(),
             log_panes: panes.log_panes,
             saved_panes: panes,
@@ -726,7 +731,8 @@ impl Workbench {
                     position,
                     encoding,
                 } => {
-                    this.jump_to(path, *position, *encoding, window, cx);
+                    this.editor.update(cx, EditorTabs::keep_active);
+                    this.jump_to(path, *position, *encoding, Tenure::Tentative, window, cx);
                 }
                 LanguageServersEvent::MovedWithin { editor, from } => {
                     this.editor
@@ -788,7 +794,13 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.jump_to(&event.path, event.position, event.encoding, window, cx);
+        let OpenProblem {
+            path,
+            position,
+            encoding,
+            tenure,
+        } = event;
+        self.jump_to(path, *position, *encoding, *tenure, window, cx);
     }
 
     fn open_usage(
@@ -798,7 +810,13 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.jump_to(&event.path, event.position, event.encoding, window, cx);
+        let OpenUsage {
+            path,
+            position,
+            encoding,
+            tenure,
+        } = event;
+        self.jump_to(path, *position, *encoding, *tenure, window, cx);
     }
 
     /// ⌥F7。前面のエディタのカーソルの位置にある名前の使用箇所を、ツールウィンドウに一覧で出す。
@@ -823,6 +841,7 @@ impl Workbench {
         path: &Path,
         position: lsp_types::Position,
         encoding: lsp::Encoding,
+        tenure: Tenure,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -830,6 +849,7 @@ impl Workbench {
             editor.jump_to(
                 path.to_path_buf(),
                 Box::new(move |text| lsp::to_editor_position(text, position, encoding)),
+                tenure,
                 window,
                 cx,
             );
@@ -843,7 +863,7 @@ impl Workbench {
         self.dependencies
             .update(cx, |versions, cx| versions.set_trusted(false, cx));
         // 消える欄に、フォーカスを残さない。
-        if self.commit_contains_focus(window, cx) {
+        if self.focused_tool(window, cx) == Some(ToolWindow::Commit) {
             self.focus_handle.focus(window, cx);
         }
         self.git = GitIntegration::Restricted;
@@ -857,7 +877,7 @@ impl Workbench {
         self.file_tree
             .update(cx, |tree, _| tree.set_updates_references(false));
         // 検索欄は画面から消えるので、フォーカスを残さない。
-        if self.text_search_contains_focus(window, cx) {
+        if self.focused_tool(window, cx) == Some(ToolWindow::Search) {
             self.focus_handle.focus(window, cx);
         }
         self.text_search
@@ -1220,6 +1240,7 @@ impl Workbench {
         };
         Some(
             v_flex()
+                .track_focus(&self.dock_focus[side.index()])
                 .flex_none()
                 .relative()
                 .overflow_hidden()
@@ -1235,6 +1256,13 @@ impl Workbench {
                         .text_sm()
                         .font_semibold()
                         .justify_between()
+                        // 見出しのボタンは、押してもフォーカスを動かさない。
+                        .on_any_mouse_down(cx.listener(move |this, _, window, cx| {
+                            if !window.default_prevented() {
+                                this.focus_tool(tool, side, window, cx);
+                                window.prevent_default();
+                            }
+                        }))
                         .child(tool.title())
                         .children(self.render_tool_actions(tool, cx)),
                 )
@@ -1323,15 +1351,10 @@ impl Workbench {
         }
     }
 
-    /// ツールウィンドウを開閉する。ターミナル・検索・コミットを開いたらフォーカスを移し、
-    /// フォーカスのあったターミナル・実行・Git・検索・コミットが閉じたらフォーカスをウィンドウに戻す（戻さないと、ウィンドウのキーが
-    /// 届かない）。
+    /// ツールウィンドウを開閉する。ターミナル・検索・コミットを開いたらフォーカスを移し、フォーカスのあった
+    /// ツールウィンドウが閉じたらエディタに戻す（戻さないと、ウィンドウのキーが届かない）。
     fn toggle_tool(&mut self, tool: ToolWindow, window: &mut Window, cx: &mut Context<Self>) {
-        let terminal_had_focus = self.terminal.read(cx).contains_focus(window, cx);
-        let run_had_focus = self.run.read(cx).contains_focus(window, cx);
-        let git_had_focus = self.git_contains_focus(window, cx);
-        let search_had_focus = self.text_search_contains_focus(window, cx);
-        let commit_had_focus = self.commit_contains_focus(window, cx);
+        let focused = self.focused_tool(window, cx);
         self.layout.toggle(tool);
         if tool == ToolWindow::Terminal && self.layout.is_open(tool) {
             self.terminal
@@ -1344,35 +1367,57 @@ impl Workbench {
             && let Some(panel) = self.commit_panel(window, cx)
         {
             panel.focus_handle(cx).focus(window, cx);
-        } else if (terminal_had_focus && !self.layout.is_open(ToolWindow::Terminal))
-            || (run_had_focus && !self.layout.is_open(ToolWindow::Run))
-            || (git_had_focus && !self.layout.is_open(ToolWindow::Git))
-            || (search_had_focus && !self.layout.is_open(ToolWindow::Search))
-            || (commit_had_focus && !self.layout.is_open(ToolWindow::Commit))
-        {
-            self.focus_handle.focus(window, cx);
+        } else if focused.is_some_and(|focused| !self.layout.is_open(focused)) {
+            self.focus_editor(window, cx);
         }
         cx.notify();
     }
 
-    /// Git のツールウィンドウの中（一覧や検索欄）にフォーカスがあるか。
-    fn git_contains_focus(&self, window: &Window, cx: &App) -> bool {
-        match &self.git {
-            GitIntegration::Repository { log, .. } => {
-                log.focus_handle(cx).contains_focused(window, cx)
-            }
-            _ => false,
-        }
+    /// フォーカスのあるツールウィンドウ。中身でなく枠で見るので、どのツールウィンドウでも分かる。
+    fn focused_tool(&self, window: &Window, cx: &App) -> Option<ToolWindow> {
+        DockSide::ALL
+            .into_iter()
+            .find(|side| self.dock_focus[side.index()].contains_focused(window, cx))
+            .and_then(|side| self.layout.open_tool(side))
     }
 
-    /// コミットのツールウィンドウの中にフォーカスがあるか。
-    fn commit_contains_focus(&self, window: &Window, cx: &App) -> bool {
-        match &self.git {
-            GitIntegration::Repository {
-                commit: Some((panel, _)),
-                ..
-            } => panel.read(cx).contains_focus(window, cx),
-            _ => false,
+    /// 続けて書けるよう、前面のファイルにフォーカスを移す。ファイルがなければウィンドウに移す。
+    fn focus_editor(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor
+            .read(cx)
+            .active_focus(cx)
+            .unwrap_or_else(|| self.focus_handle.clone())
+            .focus(window, cx);
+    }
+
+    /// `side` で開いている `tool` にフォーカスを移す。キーを受ける中身があればそこに、なければ枠に移す。
+    fn focus_tool(
+        &self,
+        tool: ToolWindow,
+        side: DockSide,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match (tool, &self.git) {
+            (ToolWindow::Project, _) => self.file_tree.focus_handle(cx).focus(window, cx),
+            (ToolWindow::Git, GitIntegration::Repository { log, .. }) => {
+                log.focus_handle(cx).focus(window, cx);
+            }
+            (
+                ToolWindow::Commit,
+                GitIntegration::Repository {
+                    commit: Some((panel, _)),
+                    ..
+                },
+            ) => panel.focus_handle(cx).focus(window, cx),
+            (ToolWindow::Terminal, _) => self
+                .terminal
+                .update(cx, |terminal, cx| terminal.focus_terminal(window, cx)),
+            (ToolWindow::Run, _) => self.run.update(cx, |run, cx| run.focus_active(window, cx)),
+            (ToolWindow::Search, _) if self.trusted => {
+                self.text_search.focus_handle(cx).focus(window, cx);
+            }
+            _ => self.dock_focus[side.index()].focus(window, cx),
         }
     }
 
@@ -1470,29 +1515,26 @@ impl Workbench {
         }
     }
 
-    /// ⌘W。Git・コミット・検索のツールウィンドウにフォーカスがあれば、それを閉じる。ほかでは前面のタブを閉じ、
-    /// タブがなければウィンドウを閉じる（ターミナルは、自分のタブを閉じるので届かない）。
+    /// ⌘W。ツールウィンドウにフォーカスがあれば、それを閉じる（ターミナルと実行は前面のタブを閉じ、
+    /// タブがなくなれば閉じる）。ほかではエディタの前面のタブを閉じ、タブがなければウィンドウを閉じる。
     fn close_focused(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
         if self.close_search(window, cx) {
             return;
         }
-        if self.layout.is_open(ToolWindow::Git) && self.git_contains_focus(window, cx) {
-            self.toggle_tool(ToolWindow::Git, window, cx);
-            return;
-        }
-        if self.layout.is_open(ToolWindow::Commit) && self.commit_contains_focus(window, cx) {
-            self.toggle_tool(ToolWindow::Commit, window, cx);
-            return;
-        }
-        if self.layout.is_open(ToolWindow::Search) && self.text_search_contains_focus(window, cx) {
-            self.toggle_tool(ToolWindow::Search, window, cx);
-            return;
-        }
-        let closed = self
-            .editor
-            .update(cx, |editor, cx| editor.close_active(window, cx));
-        if !closed {
-            self.close_window(window, cx);
+        match self.focused_tool(window, cx) {
+            Some(ToolWindow::Terminal) => self
+                .terminal
+                .update(cx, |terminal, cx| terminal.close_active(window, cx)),
+            Some(ToolWindow::Run) => self.run.update(cx, |run, cx| run.close_active(window, cx)),
+            Some(tool) => self.toggle_tool(tool, window, cx),
+            None => {
+                let closed = self
+                    .editor
+                    .update(cx, |editor, cx| editor.close_active(window, cx));
+                if !closed {
+                    self.close_window(window, cx);
+                }
+            }
         }
     }
 
@@ -1532,11 +1574,7 @@ impl Workbench {
     ) {
         if self.layout.is_open(tool) && focus.contains_focused(window, cx) {
             self.layout.toggle(tool);
-            // 続けて書けるよう、エディタに戻す。
-            let editor = self.editor.read(cx).active_focus(cx);
-            editor
-                .unwrap_or_else(|| self.focus_handle.clone())
-                .focus(window, cx);
+            self.focus_editor(window, cx);
         } else {
             if !self.layout.is_open(tool) {
                 self.layout.toggle(tool);
@@ -1758,6 +1796,7 @@ pub(crate) mod tests {
     use crate::commit_panel::CommitPanelStore;
     use crate::exclusions::ExclusionStore;
     use crate::run_configurations::RunConfigurationStore;
+    use crate::settings::{KeymapScheme, Settings};
 
     async fn open(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<Workbench>) {
         open_at(cx, PathBuf::from(env!("CARGO_MANIFEST_DIR"))).await
@@ -1783,6 +1822,7 @@ pub(crate) mod tests {
         cx.update(|cx| SessionStore::init_with_file(None, cx));
         cx.update(|cx| ExclusionStore::init_with_file(None, cx));
         cx.update(|cx| CommitPanelStore::init_with_file(None, cx));
+        cx.update(|cx| crate::file_tree::SplitDirsStore::init_with_file(None, cx));
         cx.update(|cx| RunConfigurationStore::init_with_file(None, cx));
         if trusted {
             cx.update(|cx| TrustStore::trust(root.clone(), cx));
@@ -2490,6 +2530,7 @@ pub(crate) mod tests {
         cx.update(|cx| SessionStore::init_with_file(None, cx));
         cx.update(|cx| ExclusionStore::init_with_file(None, cx));
         cx.update(|cx| CommitPanelStore::init_with_file(None, cx));
+        cx.update(|cx| crate::file_tree::SplitDirsStore::init_with_file(None, cx));
         cx.update(|cx| RunConfigurationStore::init_with_file(None, cx));
         cx.update(|cx| crate::windows::init(Program::login_shell(), cx));
         // 信頼の確認ダイアログが開いていると、キーはダイアログが受ける。
@@ -2634,7 +2675,7 @@ pub(crate) mod tests {
         assert_eq!(terminal_state(cx, handle, &workbench), (false, false));
         assert_eq!(tab_names(cx, &workbench), ["a.txt", "b.txt"]);
 
-        // フォーカスはウィンドウに戻るので、次の閉じるキーはエディタのタブに効く。
+        // フォーカスはエディタに戻るので、次の閉じるキーはエディタのタブに効く。
         cx.simulate_keystrokes(handle, CLOSE_KEY);
         assert_eq!(
             remaining_tabs(cx, &workbench),
@@ -2672,26 +2713,114 @@ pub(crate) mod tests {
         assert_eq!(cx.update(|cx| cx.windows()).len(), 1);
     }
 
-    #[gpui_kit::test]
-    fn close_shortcut_closes_only_the_active_tab_when_the_file_tree_is_focused(
+    /// `side` で開いているツールウィンドウの、見出しか、中身の下のほうの何もない所をクリックする。
+    fn click_dock(
         cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        side: DockSide,
+        on_header: bool,
     ) {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let (id, inside) = match side {
+                DockSide::Left => ("resize-left", point(px(-40.), px(0.))),
+                DockSide::Right => ("resize-right", point(px(40.), px(0.))),
+                DockSide::Bottom => ("resize-bottom", point(px(0.), px(0.))),
+            };
+            let border = window.find(id).bounds();
+            let at = match (side, on_header) {
+                (DockSide::Bottom, true) => point(border.center().x, border.bottom() + px(12.)),
+                (DockSide::Bottom, false) => {
+                    point(border.center().x, window.viewport_size().height - px(60.))
+                }
+                (_, true) => point(border.center().x + inside.x, border.top() + px(16.)),
+                (_, false) => point(border.center().x + inside.x, border.bottom() - px(20.)),
+            };
+            window.pointer_down(at, MouseButton::Left, cx);
+            window.pointer_up(at, MouseButton::Left, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    /// 中身が空のものも含めて、クリックするだけで閉じるキーが効く。
+    #[gpui_kit::test]
+    fn close_shortcut_closes_any_clicked_tool_window_in_every_scheme(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(|cx| Settings::init_with_file(None, cx));
         let temp = tempfile::tempdir().unwrap();
         let (handle, workbench) = open_project_window(cx, temp.path());
         open_two_files(cx, handle, &workbench, temp.path());
-        cx.update_window(handle, |_, window, cx| {
-            let tree = workbench.read(cx).file_tree.clone();
-            let focus = gpui_kit::Focusable::focus_handle(tree.read(cx), cx);
-            window.focus(&focus, cx);
-        })
-        .unwrap();
+        wait_until(cx, handle, |cx, _| {
+            cx.read(|cx| matches!(workbench.read(cx).git, super::GitIntegration::None))
+        });
+        for scheme in KeymapScheme::ALL {
+            cx.update(|cx| Settings::set_keymap(scheme, cx));
+            cx.run_until_parked();
+            for (tool, side) in ToolWindow::DEFAULT_PLACEMENT {
+                for on_header in [true, false] {
+                    // 中身のクリックで受けるのはシェルなので、ターミナルは別のテストで確かめる。
+                    if tool == ToolWindow::Terminal {
+                        continue;
+                    }
+                    cx.update_window(handle, |_, window, cx| {
+                        window.render_frame(cx);
+                        workbench.update(cx, |workbench, cx| {
+                            if !workbench.layout.is_open(tool) {
+                                workbench.toggle_tool(tool, window, cx);
+                            }
+                            workbench.focus_editor(window, cx);
+                        });
+                    })
+                    .unwrap();
+                    click_dock(cx, handle, side, on_header);
 
+                    cx.simulate_keystrokes(handle, CLOSE_KEY);
+                    cx.run_until_parked();
+
+                    let case = format!("{tool:?} {scheme:?} 見出し: {on_header}");
+                    assert!(
+                        !cx.read(|cx| workbench.read(cx).layout.is_open(tool)),
+                        "{case}"
+                    );
+                    assert_eq!(tab_names(cx, &workbench), ["a.txt", "b.txt"], "{case}");
+                    let in_editor = cx.update_window(handle, |_, window, cx| {
+                        window.render_frame(cx);
+                        let editor = workbench.read(cx).editor.clone();
+                        gpui_kit::Focusable::focus_handle(editor.read(cx), cx)
+                            .contains_focused(window, cx)
+                    });
+                    assert!(in_editor.unwrap(), "{case}");
+                }
+            }
+        }
+
+        // フォーカスはエディタに戻っているので、次の閉じるキーは前面のタブを閉じる。
         cx.simulate_keystrokes(handle, CLOSE_KEY);
-
         assert_eq!(
             remaining_tabs(cx, &workbench),
             Some(vec!["a.txt".to_owned()])
         );
+    }
+
+    #[gpui_kit::test]
+    fn clicking_the_terminal_header_focuses_the_shell(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let temp = tempfile::tempdir().unwrap();
+        let (handle, workbench) = open_project_window(cx, temp.path());
+        cx.simulate_keystrokes(handle, "alt-f12");
+        cx.update_window(handle, |_, window, cx| {
+            workbench.read(cx).focus_handle.clone().focus(window, cx);
+        })
+        .unwrap();
+        assert_eq!(terminal_state(cx, handle, &workbench), (true, false));
+
+        click_dock(cx, handle, DockSide::Bottom, true);
+
+        assert_eq!(terminal_state(cx, handle, &workbench), (true, true));
+        cx.simulate_keystrokes(handle, TERMINAL_CLOSE_KEY);
+        assert_eq!(terminal_state(cx, handle, &workbench), (false, false));
     }
 
     #[gpui_kit::test]
@@ -2946,7 +3075,7 @@ pub(crate) mod tests {
         );
         assert!(!git_is_open(cx, &workbench));
 
-        // フォーカスはウィンドウに戻るので、次の閉じるキーは前面のタブを閉じる。
+        // フォーカスはエディタに戻るので、次の閉じるキーは前面のタブを閉じる。
         cx.simulate_keystrokes(handle, CLOSE_KEY);
         assert_eq!(
             remaining_tabs(cx, &workbench),

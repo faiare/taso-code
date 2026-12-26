@@ -145,9 +145,12 @@ impl CompletionProvider for CombinedProvider {
         cx.spawn(async move |cx| {
             // エディタは、編集を知らせ終える前にここを呼ぶ。更新が終わってから尋ねて、打った文字
             // （`didChange`）を先にサーバーに届ける。
+            let executor = cx.background_executor().clone();
             let requests: Vec<_> = asked
                 .into_iter()
-                .map(|(provider, context)| provider.completions(&text, offset, context))
+                .map(|(provider, context)| {
+                    provider.completions(&text, offset, context, executor.clone())
+                })
                 .collect();
             let answer = cx.background_spawn(async move {
                 let items = merge_completions(join_all(requests).await)?;

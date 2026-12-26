@@ -13,7 +13,7 @@ pub enum DockSide {
 }
 
 impl DockSide {
-    const ALL: [Self; 3] = [Self::Left, Self::Right, Self::Bottom];
+    pub const ALL: [Self; 3] = [Self::Left, Self::Right, Self::Bottom];
 
     /// `ElementId` と保存に使う、辺ごとに一意な名前。
     pub fn key(self) -> &'static str {
@@ -28,7 +28,7 @@ impl DockSide {
         Self::ALL.into_iter().find(|side| side.key() == key)
     }
 
-    fn index(self) -> usize {
+    pub fn index(self) -> usize {
         match self {
             Self::Left => 0,
             Self::Right => 1,

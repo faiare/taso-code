@@ -189,11 +189,6 @@ impl CommitPanel {
         cx.notify();
     }
 
-    /// 中（一覧やメッセージの欄）にフォーカスがあるか。
-    pub fn contains_focus(&self, window: &Window, cx: &App) -> bool {
-        self.focus_handle.contains_focused(window, cx)
-    }
-
     /// 読み直した Git の状態に合わせる。
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         cx.notify();

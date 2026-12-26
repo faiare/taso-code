@@ -23,10 +23,15 @@ pub enum DirState {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RowKind {
+    /// ディレクトリ。子がディレクトリ 1 つだけの並びは、`jp/co/taso` のように 1 行にまとめる。
     Directory {
+        /// まとめた並びなら、最も深いもの。開閉も操作も、これに効く。
         path: PathBuf,
+        /// まとめた並びなら、すべての階層の名前を `/` でつないだもの。
         name: SharedString,
         state: DirState,
+        /// `path` の上に、一緒にまとめた階層の数。
+        merged: usize,
     },
     File {
         path: PathBuf,
@@ -72,11 +77,44 @@ impl Row {
         }
     }
 
+    /// ディレクトリの行の、まとめた階層のパス。深いものから並ぶ。ディレクトリでなければ空。
+    pub fn levels(&self) -> impl Iterator<Item = &Path> {
+        let (path, count) = match &self.kind {
+            RowKind::Directory { path, merged, .. } => (path.as_path(), merged + 1),
+            _ => (Path::new(""), 0),
+        };
+        path.ancestors().take(count)
+    }
+
+    /// ディレクトリの行の、最も浅い階層。親の一覧に現れるのはこれ。ディレクトリでなければ `None`。
+    pub fn head(&self) -> Option<&Path> {
+        match &self.kind {
+            RowKind::Directory { path, merged, .. } => path.ancestors().nth(*merged),
+            _ => None,
+        }
+    }
+
+    /// 2 つ以上の階層をまとめたディレクトリか。
+    pub fn is_merged(&self) -> bool {
+        matches!(self.kind, RowKind::Directory { merged, .. } if merged > 0)
+    }
+
+    /// `path` のディレクトリかファイルの行か。まとめた途中の階層も含む。
+    fn shows(&self, path: &Path) -> bool {
+        self.path() == Some(path) || (self.is_merged() && self.levels().any(|level| level == path))
+    }
+
     /// ディレクトリの開閉の状態。ディレクトリでなければ `None`。
     pub fn dir_state(&self) -> Option<DirState> {
         match self.kind {
             RowKind::Directory { state, .. } => Some(state),
             _ => None,
+        }
+    }
+
+    fn set_state(&mut self, new: DirState) {
+        if let RowKind::Directory { state, .. } = &mut self.kind {
+            *state = new;
         }
     }
 
@@ -102,6 +140,17 @@ pub struct VisibleRows {
     /// 開いておきたいが、まだ行に出ていないディレクトリ。前に開いていた状態に戻している途中か、
     /// 開いたまま消えたもの。行に出たら開く（`take_reopenable`）。
     reopen: BTreeSet<PathBuf>,
+    /// まとめ方が変わって新しく開いたので、直下を読む必要のあるディレクトリ。
+    unread: Vec<PathBuf>,
+}
+
+/// 変更のあった、まとめ方の変わりうる行。
+#[derive(Debug, PartialEq, Eq)]
+pub struct TouchedRow {
+    /// 行の現れる一覧のディレクトリ。
+    pub listed_in: PathBuf,
+    pub head: PathBuf,
+    pub path: PathBuf,
 }
 
 impl VisibleRows {
@@ -118,12 +167,14 @@ impl VisibleRows {
                     path: root,
                     name: name.into(),
                     state: DirState::Collapsed,
+                    merged: 0,
                 },
             }],
             selected: None,
             marked: HashSet::new(),
             anchor: None,
             reopen: BTreeSet::new(),
+            unread: Vec::new(),
         }
     }
 
@@ -135,9 +186,48 @@ impl VisibleRows {
         self.rows.get(ix)
     }
 
-    /// `path` のディレクトリかファイルの行。
+    /// `path` のディレクトリかファイルの行。まとめた途中の階層なら、それを含む行。
     pub fn position(&self, path: &Path) -> Option<usize> {
+        self.rows.iter().position(|row| row.shows(path))
+    }
+
+    /// `path` がそのまま操作の対象になる行。まとめた途中の階層なら `None`。
+    pub fn exact_position(&self, path: &Path) -> Option<usize> {
         self.rows.iter().position(|row| row.path() == Some(path))
+    }
+
+    /// `ix` のディレクトリが開いていて、直下が 1 つのディレクトリだけではないと分かっているか。
+    pub fn is_known_to_branch(&self, ix: usize) -> bool {
+        let Some(row) = self.rows.get(ix) else {
+            return false;
+        };
+        let mut children = self.rows[ix + 1..self.subtree_end(ix, row.depth)]
+            .iter()
+            .filter(|child| child.depth == row.depth + 1);
+        let only_a_dir = children.next().is_some_and(|child| child.head().is_some())
+            && children.next().is_none();
+        row.dir_state() == Some(DirState::Expanded) && !only_a_dir
+    }
+
+    /// `touched` の直下が変わったときに、まとめ方が変わりうる行。開いているディレクトリ自身は、
+    /// 読み直した一覧から分かるので含めない。
+    pub fn touched_rows(&self, touched: &HashSet<&Path>) -> Vec<TouchedRow> {
+        self.rows[1..]
+            .iter()
+            .filter(|row| {
+                row.levels()
+                    .skip(usize::from(row.is_open()))
+                    .any(|level| touched.contains(level))
+            })
+            .filter_map(|row| {
+                let head = row.head()?;
+                Some(TouchedRow {
+                    listed_in: head.parent()?.to_path_buf(),
+                    head: head.to_path_buf(),
+                    path: row.path()?.to_path_buf(),
+                })
+            })
+            .collect()
     }
 
     /// 開いている（読み終えた）ディレクトリ。
@@ -149,6 +239,7 @@ impl VisibleRows {
     }
 
     /// 利用者が開いている、ルートより下のディレクトリ。読み込み中のものと、`reopen` も含む。
+    /// まとめ方が変わっても戻せるよう、まとめた途中の階層も含む。
     pub fn wanted_dirs(&self) -> BTreeSet<PathBuf> {
         self.open_rows(1..self.rows.len())
             .chain(self.reopen.iter().cloned())
@@ -160,7 +251,7 @@ impl VisibleRows {
         self.rows[range]
             .iter()
             .filter(|row| row.is_open())
-            .filter_map(|row| row.path().map(Path::to_path_buf))
+            .flat_map(|row| row.levels().map(Path::to_path_buf))
     }
 
     /// `dirs` を開いておくようにし、ほかに開いているディレクトリは閉じる。
@@ -184,11 +275,17 @@ impl VisibleRows {
 
     /// 開いておきたいディレクトリのうち、行に出ているものを読み込み中にし、読むべきパスを返す。
     pub fn take_reopenable(&mut self) -> Vec<PathBuf> {
+        let mut dirs = std::mem::take(&mut self.unread);
         if self.reopen.is_empty() {
-            return Vec::new();
+            return dirs;
         }
-        let mut dirs = Vec::new();
         for row in &mut self.rows {
+            // まとめた途中の階層は、もう行に出ている。開閉は、最も深いものだけで決まる。
+            if row.is_merged() {
+                for level in row.levels().skip(1) {
+                    self.reopen.remove(level);
+                }
+            }
             if let RowKind::Directory { path, state, .. } = &mut row.kind
                 && *state == DirState::Collapsed
                 && self.reopen.remove(path)
@@ -394,9 +491,15 @@ impl VisibleRows {
         let found = (from..self.rows.len())
             .chain(0..from.min(self.rows.len()))
             .find(|ix| match &self.rows[*ix].kind {
-                RowKind::Directory { name, .. } | RowKind::File { name, .. } => {
-                    name.to_lowercase().starts_with(&prefix)
+                // まとめた行は、どの階層の名前からでも探せる。
+                RowKind::Directory { name, .. } => {
+                    let name = name.to_lowercase();
+                    name.starts_with(&prefix)
+                        || name
+                            .match_indices('/')
+                            .any(|(at, _)| name[at + 1..].starts_with(&prefix))
                 }
+                RowKind::File { name, .. } => name.to_lowercase().starts_with(&prefix),
                 RowKind::Omitted { .. } | RowKind::Unreadable { .. } => false,
             });
         if let Some(ix) = found {
@@ -431,16 +534,17 @@ impl VisibleRows {
     /// 捨てた行を選んでいたら、選択は `ix` に移る。複数を選んでいて中心の行を捨てたら、
     /// `ix` だけを選ぶ（選んでいないディレクトリが、ほかの選択に混ざらないように）。
     pub fn collapse(&mut self, ix: usize) {
-        let Some(Row {
-            depth,
-            kind: RowKind::Directory { path, state, .. },
-        }) = self.rows.get_mut(ix)
-        else {
+        let Some(row) = self.rows.get_mut(ix) else {
+            return;
+        };
+        let RowKind::Directory { state, .. } = &mut row.kind else {
             return;
         };
         *state = DirState::Collapsed;
-        self.reopen.retain(|dir| !dir.starts_with(&*path));
-        let depth = *depth;
+        if let Some(head) = row.head() {
+            self.reopen.retain(|dir| !dir.starts_with(head));
+        }
+        let depth = row.depth;
         let end = self.subtree_end(ix, depth);
         self.rows.drain(ix + 1..end);
         match self.selected {
@@ -469,9 +573,11 @@ impl VisibleRows {
     /// 開いたまま消えたものは覚えておき、また現れたら開く（ブランチを行き来したときなど）。
     /// 選んでいたパスが消えたら、同じ位置に来た行（なければ `dir`）を選ぶ。複数を選んでいて
     /// ほかが残っていれば、その中から選ぶ。
-    /// 読んでいる間に折りたたまれていたら、結果は捨てる。
+    /// まとめ方が変わったら、同じディレクトリの開閉と選択を引き継ぐ。分かれて新しく開いた
+    /// ディレクトリは、続けて `take_reopenable` が返す。
+    /// 読んでいる間に折りたたまれたか、ほかの行にまとめられていたら、結果は捨てる。
     pub fn apply_listing(&mut self, dir: &Path, result: io::Result<Listing>) -> bool {
-        let Some(ix) = self.position(dir) else {
+        let Some(ix) = self.exact_position(dir) else {
             return false;
         };
         let was_loading = match self.rows[ix].dir_state() {
@@ -483,22 +589,17 @@ impl VisibleRows {
         let start = ix + 1;
         let end = self.subtree_end(ix, depth);
         let mut open = self.open_subtrees(start, end, depth + 1);
-        let rows: Vec<Row> = child_rows(dir, depth + 1, result)
-            .into_iter()
-            .flat_map(|row| {
-                row.dir_state()
-                    .and(row.path())
-                    .and_then(|path| open.remove(path))
-                    .unwrap_or_else(|| vec![row])
-            })
-            .collect();
+        let mut rows = Vec::new();
+        for row in child_rows(dir, depth + 1, result) {
+            match row.head().and_then(|head| open.remove(head)) {
+                Some(old) => rows.extend(self.carry_over(old, row)),
+                None => rows.push(row),
+            }
+        }
         // 残っているのは、一覧から消えたもの。
-        self.reopen.extend(
-            open.into_values()
-                .flatten()
-                .filter(Row::is_open)
-                .filter_map(|row| row.path().map(Path::to_path_buf)),
-        );
+        for old in open.into_values() {
+            self.remember_open(&old);
+        }
         if let RowKind::Directory { state, .. } = &mut self.rows[ix].kind {
             *state = DirState::Expanded;
         }
@@ -515,6 +616,16 @@ impl VisibleRows {
             (Some(selected), Some(path)) => Some(
                 (start..new_end)
                     .find(|ix| self.rows[*ix].path() == Some(&path))
+                    .or_else(|| (start..new_end).find(|ix| self.rows[*ix].shows(&path)))
+                    // まとめた行が分かれて見えなくなったなら、それを含む最も深い行。
+                    .or_else(|| {
+                        (start..new_end).rev().find(|ix| {
+                            self.rows[*ix]
+                                .head()
+                                .and(self.rows[*ix].path())
+                                .is_some_and(|dir| path.starts_with(dir))
+                        })
+                    })
                     .or_else(|| {
                         (start..new_end.min(selected + 1))
                             .rev()
@@ -538,17 +649,85 @@ impl VisibleRows {
         true
     }
 
-    /// `start..end` にある深さ `depth` のディレクトリのうち、閉じていないものの行と子孫。
+    /// 前にあった行と子孫 `old` を、同じディレクトリから始まる新しい行 `new` に引き継ぐ。
+    fn carry_over(&mut self, old: Vec<Row>, mut new: Row) -> Vec<Row> {
+        let (Some(old_path), Some(new_path)) = (old[0].path(), new.path().map(Path::to_path_buf))
+        else {
+            return vec![new];
+        };
+        if old_path == new_path {
+            return old;
+        }
+        // 途中で分かれた。続きは子の行として残し、分かれ目の直下を読んで揃える。
+        if let Ok(rest) = old_path.strip_prefix(&new_path) {
+            let rest = directory(old_path.to_path_buf(), rest.components().count() - 1);
+            let state = old[0].dir_state().unwrap_or(DirState::Collapsed);
+            new.set_state(DirState::Loading);
+            self.unread.push(new_path);
+            let mut child = Row {
+                depth: new.depth + 1,
+                kind: rest,
+            };
+            child.set_state(state);
+            let below = old.into_iter().skip(1).map(|mut row| {
+                row.depth += 1;
+                row
+            });
+            return [new, child].into_iter().chain(below).collect();
+        }
+        // さらに下までまとまった。開閉は、新しく最も深くなったディレクトリのものにする。
+        if new_path.starts_with(old_path) {
+            // 並んでいたものが消えて 1 つだけになったので、消えたほうを覚えておく。
+            self.remember_open(old.iter().filter(|row| {
+                row.path()
+                    .is_some_and(|path| !path.starts_with(&new_path) && !new_path.starts_with(path))
+            }));
+            if let Some(at) = old.iter().position(|row| row.path() == Some(&new_path)) {
+                let shift = old[at].depth - new.depth;
+                new.set_state(old[at].dir_state().unwrap_or(DirState::Collapsed));
+                let below = old[at + 1..]
+                    .iter()
+                    .take_while(|row| row.depth > old[at].depth)
+                    .cloned()
+                    .map(|mut row| {
+                        row.depth -= shift;
+                        row
+                    });
+                return std::iter::once(new).chain(below).collect();
+            }
+            // 開こうとして読んでいる途中だった。
+            if old[0].dir_state() == Some(DirState::Loading) && old.len() == 1 {
+                new.set_state(DirState::Loading);
+                self.unread.push(new_path);
+            }
+            return vec![new];
+        }
+        self.remember_open(&old);
+        vec![new]
+    }
+
+    /// 消えた `rows` のうち開いていたものを、また現れたら開くように覚える。
+    fn remember_open<'a>(&mut self, rows: impl IntoIterator<Item = &'a Row>) {
+        self.reopen.extend(
+            rows.into_iter()
+                .filter(|row| row.is_open())
+                .flat_map(|row| row.levels().map(Path::to_path_buf)),
+        );
+    }
+
+    /// `start..end` にある深さ `depth` のディレクトリのうち、引き継ぐものがある（閉じていないか、
+    /// まとめた階層を選んでいる）ものの行と子孫。親の一覧に現れるパスから引く。
     fn open_subtrees(&self, start: usize, end: usize, depth: usize) -> HashMap<PathBuf, Vec<Row>> {
         (start..end)
             .filter(|ix| self.rows[*ix].depth == depth)
             .filter_map(|ix| {
                 let row = &self.rows[ix];
-                if row.dir_state()? == DirState::Collapsed {
+                let chosen = row.is_merged() && self.selected == Some(ix);
+                if row.dir_state()? == DirState::Collapsed && !chosen {
                     return None;
                 }
                 let rows = self.rows[ix..self.subtree_end(ix, depth)].to_vec();
-                Some((row.path()?.to_path_buf(), rows))
+                Some((row.head()?.to_path_buf(), rows))
             })
             .collect()
     }
@@ -607,6 +786,24 @@ impl VisibleRows {
     }
 }
 
+/// `path` と、その上の `merged` 個の階層をまとめた、折りたたんだディレクトリの行。
+fn directory(path: PathBuf, merged: usize) -> RowKind {
+    let mut names: Vec<_> = path
+        .iter()
+        .rev()
+        .take(merged + 1)
+        .map(|name| name.to_string_lossy())
+        .collect();
+    names.reverse();
+    let name = names.join("/").into();
+    RowKind::Directory {
+        path,
+        name,
+        state: DirState::Collapsed,
+        merged,
+    }
+}
+
 /// `dir` の直下を読んだ結果を、深さ `depth` の行にしたもの。
 fn child_rows(dir: &Path, depth: usize, result: io::Result<Listing>) -> Vec<Row> {
     let listing = match result {
@@ -625,15 +822,12 @@ fn child_rows(dir: &Path, depth: usize, result: io::Result<Listing>) -> Vec<Row>
     let mut rows: Vec<Row> = entries
         .into_iter()
         .map(|entry| {
-            let path = dir.join(entry.name());
-            let name = SharedString::from(entry.name().to_string_lossy().into_owned());
+            let mut path = dir.join(entry.name());
             let kind = if entry.is_dir() {
-                RowKind::Directory {
-                    path,
-                    name,
-                    state: DirState::Collapsed,
-                }
+                path.extend(entry.nested());
+                directory(path, entry.nested().len())
             } else {
+                let name = SharedString::from(entry.name().to_string_lossy().into_owned());
                 RowKind::File { path, name }
             };
             Row { depth, kind }
@@ -727,6 +921,7 @@ mod tests {
                 path: PathBuf::from("/home/me/proj"),
                 name: "proj".into(),
                 state: DirState::Collapsed,
+                merged: 0,
             }
         );
         assert!(rows.row(1).is_none());
@@ -1715,5 +1910,250 @@ mod tests {
 
         assert_eq!(rows.take_reopenable(), Vec::<PathBuf>::new());
         assert_eq!(rows.wanted_dirs(), dirs(&[]));
+    }
+
+    // ---- 1 行にまとめた並び ----
+
+    /// `/` を含む名前は、まとめた並びにする。`/` で終わればディレクトリ。
+    fn merged_listing(names: &[&str]) -> Listing {
+        let entry = |name: &&str| {
+            let mut levels = name.trim_end_matches('/').split('/');
+            let first = levels.next().unwrap();
+            let mut entry = ListedEntry::new(first, name.ends_with('/'));
+            entry.set_nested(levels.map(Into::into).collect());
+            entry
+        };
+        Listing::new(names.iter().map(entry).collect(), 0)
+    }
+
+    fn apply(rows: &mut VisibleRows, dir: &str, names: &[&str]) {
+        rows.apply_listing(Path::new(dir), Ok(merged_listing(names)));
+    }
+
+    fn select_path(rows: &mut VisibleRows, path: &str) {
+        rows.select(rows.position(Path::new(path)).unwrap());
+    }
+
+    fn selected_path(rows: &VisibleRows) -> &str {
+        let row = rows.row(rows.selected().unwrap()).unwrap();
+        row.path().unwrap().to_str().unwrap()
+    }
+
+    fn at(names: &[(usize, &str)]) -> Vec<(usize, String)> {
+        names
+            .iter()
+            .map(|(depth, name)| (*depth, (*name).to_owned()))
+            .collect()
+    }
+
+    /// proj
+    ///   jp/co/taso (dir, expanded)
+    ///     app (dir, expanded)
+    ///       x.kt
+    ///     Main.kt
+    fn merged_sample() -> VisibleRows {
+        let mut rows = VisibleRows::new(root());
+        rows.expand(0);
+        apply(&mut rows, "/proj", &["jp/co/taso/"]);
+        assert_eq!(rows.expand(1), Some("/proj/jp/co/taso".into()));
+        apply(&mut rows, "/proj/jp/co/taso", &["app/", "Main.kt"]);
+        rows.expand(2);
+        apply(&mut rows, "/proj/jp/co/taso/app", &["x.kt"]);
+        rows
+    }
+
+    #[test]
+    fn a_merged_row_stands_for_every_level_and_acts_on_the_deepest() {
+        let rows = merged_sample();
+        assert_eq!(
+            outline(&rows),
+            at(&[
+                (0, "proj"),
+                (1, "jp/co/taso"),
+                (2, "app"),
+                (3, "x.kt"),
+                (2, "Main.kt")
+            ])
+        );
+        let row = rows.row(1).unwrap();
+        assert_eq!(row.path(), Some(Path::new("/proj/jp/co/taso")));
+        assert_eq!(row.head(), Some(Path::new("/proj/jp")));
+        for level in ["/proj/jp", "/proj/jp/co", "/proj/jp/co/taso"] {
+            assert_eq!(rows.position(Path::new(level)), Some(1), "{level}");
+        }
+        assert_eq!(rows.exact_position(Path::new("/proj/jp/co")), None);
+        // 分かれても開いておけるよう、途中の階層も覚える。
+        assert_eq!(rows.wanted_dirs().len(), 4);
+    }
+
+    #[test]
+    fn a_branch_in_the_middle_splits_the_row_and_keeps_what_is_below() {
+        let mut rows = merged_sample();
+        select_path(&mut rows, "/proj/jp/co/taso/app/x.kt");
+
+        apply(&mut rows, "/proj", &["jp/"]);
+
+        // 直下を読み終える前も、開いていたものは消えない。
+        assert_eq!(
+            outline(&rows),
+            at(&[
+                (0, "proj"),
+                (1, "jp"),
+                (2, "co/taso"),
+                (3, "app"),
+                (4, "x.kt"),
+                (3, "Main.kt")
+            ])
+        );
+        assert_eq!(selected_path(&rows), "/proj/jp/co/taso/app/x.kt");
+        assert_eq!(rows.take_reopenable(), [PathBuf::from("/proj/jp")]);
+        assert_eq!(rows.take_reopenable(), [] as [PathBuf; 0]);
+
+        apply(&mut rows, "/proj/jp", &["co/taso/", "new.txt"]);
+        assert_eq!(state(&rows, 1), DirState::Expanded);
+        assert_eq!(state(&rows, 2), DirState::Expanded);
+        assert_eq!(outline(&rows).last(), Some(&(2, "new.txt".to_owned())));
+        assert_eq!(selected_path(&rows), "/proj/jp/co/taso/app/x.kt");
+    }
+
+    #[test]
+    fn a_selected_closed_row_stays_visible_when_it_splits() {
+        let mut rows = VisibleRows::new(root());
+        rows.expand(0);
+        apply(&mut rows, "/proj", &["a/b/", "jp/co/taso/"]);
+        select_path(&mut rows, "/proj/jp/co/taso");
+
+        apply(&mut rows, "/proj", &["a/", "jp/co/"]);
+
+        // 選んでいない、閉じた行は、閉じたまま短くなる。
+        assert_eq!(
+            outline(&rows),
+            at(&[(0, "proj"), (1, "a"), (1, "jp/co"), (2, "taso")])
+        );
+        assert_eq!(state(&rows, 1), DirState::Collapsed);
+        assert_eq!(state(&rows, 3), DirState::Collapsed);
+        assert_eq!(selected_path(&rows), "/proj/jp/co/taso");
+    }
+
+    #[test]
+    fn rows_that_become_one_keep_what_is_open_below() {
+        let mut rows = merged_sample();
+        apply(&mut rows, "/proj", &["jp/"]);
+        rows.take_reopenable();
+        apply(&mut rows, "/proj/jp", &["co/taso/", "new.txt"]);
+        select_path(&mut rows, "/proj/jp");
+
+        apply(&mut rows, "/proj", &["jp/co/taso/"]);
+
+        assert_eq!(outline(&rows), outline(&merged_sample()));
+        assert_eq!(state(&rows, 1), DirState::Expanded);
+        assert_eq!(rows.selected(), Some(1));
+        assert_eq!(rows.take_reopenable(), [] as [PathBuf; 0]);
+        // まとめられたディレクトリの、遅れて届いた一覧は使わない。
+        assert!(!rows.apply_listing(Path::new("/proj/jp"), Ok(merged_listing(&["old"]))));
+    }
+
+    #[test]
+    fn a_row_being_opened_stays_open_when_it_grows() {
+        let mut rows = VisibleRows::new(root());
+        rows.expand(0);
+        apply(&mut rows, "/proj", &["jp/"]);
+        rows.expand(1);
+
+        apply(&mut rows, "/proj", &["jp/co/"]);
+
+        assert_eq!(state(&rows, 1), DirState::Loading);
+        assert_eq!(rows.take_reopenable(), [PathBuf::from("/proj/jp/co")]);
+    }
+
+    #[test]
+    fn losing_the_deepest_directory_selects_what_is_left_of_the_row() {
+        let mut rows = merged_sample();
+        select_path(&mut rows, "/proj/jp/co/taso");
+        apply(&mut rows, "/proj", &["jp/co/"]);
+        rows.take_reopenable();
+        apply(&mut rows, "/proj/jp/co", &[]);
+
+        assert_eq!(outline(&rows), at(&[(0, "proj"), (1, "jp/co")]));
+        assert_eq!(selected_path(&rows), "/proj/jp/co");
+        // また現れたら開く。
+        assert!(rows.wanted_dirs().contains(Path::new("/proj/jp/co/taso")));
+    }
+
+    #[test]
+    fn a_level_that_was_not_chosen_does_not_join_several_selected_rows() {
+        let mut rows = VisibleRows::new(root());
+        rows.expand(0);
+        apply(&mut rows, "/proj", &["a/", "jp/", "z.txt"]);
+        rows.select(1);
+        rows.toggle_selected(2);
+        rows.toggle_selected(3);
+
+        // jp を選んだのであって、中の co は選んでいない。
+        apply(&mut rows, "/proj", &["a/", "jp/co/", "z.txt"]);
+
+        let selected: Vec<_> = rows.selected_rows().filter_map(|row| row.path()).collect();
+        assert_eq!(selected, [Path::new("/proj/a"), Path::new("/proj/z.txt")]);
+    }
+
+    #[test]
+    fn open_directories_are_restored_whether_or_not_they_are_merged() {
+        let wanted = merged_sample().wanted_dirs();
+        let mut rows = VisibleRows::new(root());
+        rows.expand(0);
+        rows.set_wanted_dirs(wanted.clone());
+        apply(&mut rows, "/proj", &["jp/co/taso/"]);
+        assert_eq!(rows.take_reopenable(), [PathBuf::from("/proj/jp/co/taso")]);
+        assert_eq!(rows.wanted_dirs(), wanted);
+
+        let mut rows = VisibleRows::new(root());
+        rows.expand(0);
+        rows.set_wanted_dirs(wanted.clone());
+        apply(&mut rows, "/proj", &["jp/"]);
+        assert_eq!(rows.take_reopenable(), [PathBuf::from("/proj/jp")]);
+        apply(&mut rows, "/proj/jp", &["co/taso/", "x"]);
+        assert_eq!(rows.take_reopenable(), [PathBuf::from("/proj/jp/co/taso")]);
+        assert_eq!(rows.wanted_dirs(), wanted);
+    }
+
+    #[test]
+    fn closing_a_merged_row_forgets_every_level() {
+        let mut rows = merged_sample();
+        rows.collapse(1);
+        assert!(rows.wanted_dirs().is_empty());
+    }
+
+    #[test]
+    fn every_level_is_found_by_typing_its_name() {
+        let mut rows = merged_sample();
+        for prefix in ["jp", "co", "taso", "co/ta"] {
+            rows.select(0);
+            rows.select_by_prefix(prefix, 1);
+            assert_eq!(rows.selected(), Some(1), "{prefix}");
+        }
+    }
+
+    #[test]
+    fn only_the_rows_whose_levels_may_change_are_touched() {
+        let mut rows = VisibleRows::new(root());
+        rows.expand(0);
+        apply(&mut rows, "/proj", &["closed/", "jp/co/", "open/", "z.txt"]);
+        rows.expand(2);
+        apply(&mut rows, "/proj/jp/co", &["a", "b"]);
+        let open = rows.position(Path::new("/proj/open")).unwrap();
+        rows.expand(open);
+        let touched = |path: &str| {
+            let touched = std::collections::HashSet::from([Path::new(path)]);
+            rows.touched_rows(&touched)
+                .into_iter()
+                .map(|row| row.path.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(touched("/proj/closed"), ["/proj/closed"]);
+        assert_eq!(touched("/proj/jp"), ["/proj/jp/co"]);
+        // 開いているものは、読み直した一覧から分かる。
+        for path in ["/proj/jp/co", "/proj/open", "/proj", "/proj/z.txt"] {
+            assert!(touched(path).is_empty(), "{path}");
+        }
     }
 }

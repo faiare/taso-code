@@ -14,7 +14,7 @@ use gpui_kit::{
 
 use super::rows::{Row, RowKind};
 use super::undo::{Origin, Step};
-use super::{Exclusion, FileTree, FileTreeEvent};
+use super::{FileTree, FileTreeEvent};
 use crate::file_ops::{
     self, Done, Failed, FileOperation, OperationLabel, describe_paths, display_name, rebase,
     run_all, run_each,
@@ -50,6 +50,10 @@ actions!(
         FindInDirectory,
         Reload,
         CollapseAll,
+        /// 1 行にまとめたディレクトリを、階層ごとの行に分ける。
+        SplitRow,
+        /// 分けたディレクトリを、1 行にまとめ直す。
+        MergeRow,
         /// 選んでいるディレクトリを、検索などの対象から外す。
         Exclude,
         /// 選んでいるディレクトリの除外を解除する。
@@ -66,7 +70,7 @@ const MAX_FAILURES: usize = 5;
 /// 操作の前に確かめる文。
 struct Confirmation {
     title: String,
-    description: &'static str,
+    description: String,
     ok_label: &'static str,
 }
 
@@ -283,6 +287,7 @@ impl FileTree {
         for (operation, result) in done {
             match operation {
                 FileOperation::Rename { from, to } => {
+                    self.split.renamed(from, to, &self.root, cx);
                     self.reload_around(from, cx);
                     renamed.insert(from.clone(), to.clone());
                     for path in &mut rewritten {
@@ -418,7 +423,16 @@ impl FileTree {
         let [from] = &self.selected_entries()[..] else {
             return;
         };
-        let from = from.clone();
+        self.rename_entry(from.clone(), window, cx);
+    }
+
+    /// `from` の新しい名前を尋ねて変える。
+    pub(super) fn rename_entry(
+        &mut self,
+        from: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(dir) = from.parent().map(Path::to_path_buf) else {
             return;
         };
@@ -521,6 +535,8 @@ impl FileTree {
         }
         self.focus_handle.focus(window, cx);
         let has_dir = paths.iter().any(|path| path.is_dir());
+        // まとめた行では、行に出ている上の階層まで消すように見える。
+        let kept = self.merged_above(&paths);
         let operations = paths.iter().cloned().map(FileOperation::Trash).collect();
         Self::confirm(
             move || {
@@ -531,19 +547,29 @@ impl FileTree {
                         "Move {what} to the Trash?",
                         "{what}을(를) 휴지통으로 이동하시겠습니까?"
                     ),
-                    description: if has_dir {
+                    description: if let Some(kept) = &kept {
+                        tr_format!(
+                            "中のファイルもすべて移します。上の {kept} は残ります。ゴミ箱から元に戻せます。",
+                            "Everything in it is moved too. {kept} above it stays. You can restore \
+                             it from the Trash.",
+                            "안의 파일도 모두 이동합니다. 상위의 {kept}은(는) 남습니다. 휴지통에서 복원할 수 \
+                             있습니다."
+                        )
+                    } else if has_dir {
                         tr!(
                             "ディレクトリは、中のファイルもすべて移します。ゴミ箱から元に戻せます。",
                             "Directories are moved with everything in them. You can restore them \
                              from the Trash.",
                             "디렉터리는 안의 파일도 모두 이동합니다. 휴지통에서 복원할 수 있습니다."
                         )
+                        .to_owned()
                     } else {
                         tr!(
                             "ゴミ箱から元に戻せます。",
                             "Items in the Trash can be restored.",
                             "휴지통에서 복원할 수 있습니다."
                         )
+                        .to_owned()
                     },
                     ok_label: tr!("ゴミ箱に移す", "Move to Trash", "휴지통으로 이동"),
                 }
@@ -553,6 +579,15 @@ impl FileTree {
             window,
             cx,
         );
+    }
+
+    /// `paths` がまとめた行の 1 つだけなら、その行の、操作の効かない上の階層の名前。
+    pub(super) fn merged_above(&self, paths: &[PathBuf]) -> Option<String> {
+        let [path] = paths else { return None };
+        let row = self.rows.row(self.rows.exact_position(path)?)?;
+        let above = path.parent()?.strip_prefix(row.head()?.parent()?).ok()?;
+        row.is_merged()
+            .then(|| above.to_string_lossy().into_owned())
     }
 
     /// ドラッグした行を動かすときに、一緒に動かすもの。選んでいる行なら、選んでいるすべて。
@@ -605,12 +640,14 @@ impl FileTree {
                              language server can find them.",
                             "파일 안의 참조(import 등)도 언어 서버가 찾을 수 있는 범위에서 수정합니다."
                         )
+                        .to_owned()
                     } else {
                         tr!(
                             "ファイルの中の参照（import など）は書き換えません。",
                             "References in files (such as imports) are not updated.",
                             "파일 안의 참조(import 등)는 수정하지 않습니다."
                         )
+                        .to_owned()
                     },
                     ok_label: tr!("移動", "Move", "이동"),
                 }
@@ -792,23 +829,75 @@ impl FileTree {
 }
 
 impl FileTree {
+    /// 選んでいるのがまとめた行なら、その階層。深いものから並ぶ。
+    pub(super) fn merged_levels(&self) -> Vec<PathBuf> {
+        self.rows
+            .selected()
+            .and_then(|ix| self.rows.row(ix))
+            .filter(|row| row.is_merged())
+            .map_or_default(|row| row.levels().map(Path::to_path_buf).collect())
+    }
+
+    /// 選んでいるディレクトリの前後の、分けたディレクトリのうち、まとめ直せるもの。上から並べる。
+    pub(super) fn mergeable_dirs(&self) -> Vec<PathBuf> {
+        let Some(dir) = self
+            .rows
+            .selected()
+            .and_then(|ix| self.rows.row(ix)?.head())
+        else {
+            return Vec::new();
+        };
+        let mut dirs = self.split.around(dir);
+        dirs.retain(|dir| {
+            !self
+                .rows
+                .exact_position(dir)
+                .is_some_and(|ix| self.rows.is_known_to_branch(ix))
+        });
+        dirs
+    }
+
+    pub(super) fn split_row(&mut self, _: &SplitRow, _: &mut Window, cx: &mut Context<Self>) {
+        let mut dirs = self.merged_levels();
+        if dirs.is_empty() {
+            return;
+        }
+        // 最も深いものは、もともと子とまとまらない。
+        dirs.remove(0);
+        dirs.reverse();
+        self.set_split(&dirs, true, cx);
+    }
+
+    pub(super) fn merge_row(&mut self, _: &MergeRow, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_split(&self.mergeable_dirs(), false, cx);
+    }
+
+    /// `dirs` は上から並べる。
+    fn set_split(&mut self, dirs: &[PathBuf], split: bool, cx: &mut Context<Self>) {
+        let Some(top) = dirs.first() else { return };
+        self.split.set(dirs, split, &self.root, cx);
+        self.reload_around(top, cx);
+    }
+
     /// 選んでいるディレクトリのうち、除外できるものと、除外を解除できるもの。プロジェクトの
     /// ルートと、除外しているディレクトリの中にあるものは、どちらにも入らない。
     pub(super) fn exclusion_targets(&self, cx: &App) -> (Vec<PathBuf>, Vec<PathBuf>) {
-        let dirs = self
+        let rows = self
             .rows
             .selected_rows()
-            .filter(|row| row.depth() > 0 && row.dir_state().is_some())
-            .filter_map(Row::path);
+            .filter(|row| row.depth() > 0 && row.dir_state().is_some());
         let (mut exclude, mut include) = (Vec::new(), Vec::new());
         if self.exclusions.is_none() {
             return (exclude, include);
         }
-        for dir in dirs {
-            match self.exclusion(dir, cx) {
-                None => exclude.push(dir.to_path_buf()),
-                Some(Exclusion::Directory) => include.push(dir.to_path_buf()),
-                Some(Exclusion::Inside) => {}
+        for row in rows {
+            // まとめた行では、途中の階層を除外していることがある。
+            if let Some(dir) = self.excluded_level(row, cx) {
+                include.push(dir.to_path_buf());
+            } else if let Some(dir) = row.path()
+                && self.exclusion(dir, cx).is_none()
+            {
+                exclude.push(dir.to_path_buf());
             }
         }
         (exclude, include)

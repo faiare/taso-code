@@ -11,7 +11,7 @@ use lsp_types::CompletionTextEdit;
 use serde_json::{Value, json};
 
 use super::{Dir, Win, open_file, open_trusted, secondary, start, wait_for};
-use crate::lsp::tests::{FakePhpServer, logged};
+use crate::lsp::tests::{FakePhpServer, logged, project};
 use crate::workbench::tests::language_servers;
 
 /// カーソルを置く 2 行目が空のファイル。
@@ -35,6 +35,15 @@ fn php_editor(cx: &mut TestAppContext, labels: &[&str]) -> (Dir, Dir, FakePhpSer
 
 /// [`php_editor`] の、補完の要求への答えをそのまま渡す版。
 fn php_editor_answering(cx: &mut TestAppContext, answer: &Value) -> (Dir, Dir, FakePhpServer, Win) {
+    php_editor_with(cx, answer, "{}")
+}
+
+/// [`php_editor_answering`] の、設定のファイルの中身を渡す版。
+fn php_editor_with(
+    cx: &mut TestAppContext,
+    answer: &Value,
+    settings: &str,
+) -> (Dir, Dir, FakePhpServer, Win) {
     let php = FakePhpServer::new(&json!({
         "capabilities": {
             "positionEncoding": "utf-16",
@@ -44,7 +53,7 @@ fn php_editor_answering(cx: &mut TestAppContext, answer: &Value) -> (Dir, Dir, F
         "results": {REQUEST: answer}
     }));
     let project = Dir::with_files(&[("index.php", SOURCE)]);
-    let data = Dir::empty();
+    let data = Dir::with_files(&[("settings.json", settings)]);
     start(cx, &data.path);
     let window = open_trusted(cx, &project.path);
     let servers = language_servers(cx, window.0);
@@ -303,4 +312,166 @@ fn one_undo_reverts_the_whole_accepted_snippet(cx: &mut TestAppContext) {
     window.press(cx, &secondary("z"));
 
     window.wait_editor(cx, "<?php\n->");
+}
+
+/// 引数のある `run_all` と、ない `run_now`。
+fn functions() -> Value {
+    json!([
+        {"label": "run_all", "kind": 3, "detail": "function run_all(int $a): int"},
+        {"label": "run_now", "kind": 3, "detail": "function run_now(): int"}
+    ])
+}
+
+/// `typed` を打って、`label` だけになった候補を確定する。
+#[track_caller]
+fn accept(cx: &mut TestAppContext, window: Win, typed: &str, label: &str) {
+    type_chars(cx, window, typed);
+    wait_menu(cx, window, &[label]);
+    window.press(cx, "tab");
+    wait_menu_closed(cx, window);
+}
+
+#[gpui_kit::test]
+fn an_accepted_function_is_called_and_typed_parentheses_are_not_doubled(cx: &mut TestAppContext) {
+    let (_project, _data, _php, window) = php_editor_answering(cx, &functions());
+
+    accept(cx, window, "run_a", "run_all");
+    window.wait_editor(cx, "<?php\nrun_all()");
+    type_chars(cx, window, "(1);");
+    window.wait_editor(cx, "<?php\nrun_all(1);");
+
+    accept(cx, window, " run_n", "run_now");
+    window.wait_editor(cx, "<?php\nrun_all(1); run_now()");
+    type_chars(cx, window, ";");
+    window.wait_editor(cx, "<?php\nrun_all(1); run_now();");
+
+    accept(cx, window, " run_n", "run_now");
+    type_chars(cx, window, "();");
+    window.wait_editor(cx, "<?php\nrun_all(1); run_now(); run_now();");
+}
+
+#[gpui_kit::test]
+fn a_parenthesis_typed_later_in_an_accepted_call_is_inserted(cx: &mut TestAppContext) {
+    let (_project, _data, _php, window) = php_editor_answering(cx, &functions());
+
+    accept(cx, window, "run_a", "run_all");
+    // 読み飛ばすのは、確定した直後の 1 つだけ。
+    type_chars(cx, window, "((1)");
+    window.wait_editor(cx, "<?php\nrun_all((1))");
+}
+
+#[gpui_kit::test]
+fn one_undo_reverts_an_accepted_call(cx: &mut TestAppContext) {
+    let (_project, _data, _php, window) = php_editor_answering(cx, &functions());
+
+    for (typed, label) in [("run_a", "run_all"), ("run_n", "run_now")] {
+        accept(cx, window, typed, label);
+        window.wait_editor(cx, &format!("<?php\n{label}()"));
+        window.press(cx, &secondary("z"));
+        window.wait_editor(cx, &format!("<?php\n{typed}"));
+        for _ in typed.chars() {
+            window.press(cx, "backspace");
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn the_vim_repeat_inserts_an_accepted_call_again(cx: &mut TestAppContext) {
+    let (_project, _data, _php, window) = php_editor_with(cx, &functions(), r#"{"keymap": "vim"}"#);
+
+    window.input(cx, "o");
+    accept(cx, window, "run_a", "run_all");
+    type_chars(cx, window, "(1");
+    window.press(cx, "escape");
+    window.wait_editor(cx, "<?php\nrun_all(1)\n");
+    window.input(cx, ".");
+    window.wait_editor(cx, "<?php\nrun_all(1)\nrun_all(1)\n");
+    window.input(cx, "u");
+    window.wait_editor(cx, "<?php\nrun_all(1)\n");
+}
+
+/// 偽の TypeScript 7 が `completions` を答えるプロジェクトの、空にした `src/main.ts`。
+fn typescript_editor(
+    cx: &mut TestAppContext,
+    results: &Value,
+) -> (crate::lsp::tests::Project, Dir, Win) {
+    let project = project("7.1.2");
+    project.configure(&json!({
+        "capabilities": {
+            "textDocumentSync": 2,
+            "completionProvider": {"resolveProvider": true, "triggerCharacters": ["."]},
+            "signatureHelpProvider": {"triggerCharacters": ["("]}
+        },
+        "results": results
+    }));
+    fs::write(&project.file, "").expect("empty the file");
+    let data = Dir::empty();
+    start(cx, &data.path);
+    let window = open_trusted(cx, &project.root);
+    let file = project.file.clone();
+    window.click(cx, &project.root.join("src").display().to_string());
+    window.double_click(cx, &file.display().to_string());
+    window.wait_editor(cx, "");
+    wait_for(cx, "サーバーがファイルを開くの", |_| {
+        !logged(&project.log, "textDocument/didOpen").is_empty()
+    });
+    (project, data, window)
+}
+
+#[gpui_kit::test]
+fn the_arguments_and_the_import_of_a_candidate_are_asked_before_it_is_shown(
+    cx: &mut TestAppContext,
+) {
+    let start = json!({"line": 0, "character": 0});
+    let candidate = json!({"label": "runNow", "kind": 3, "data": {"id": 1}});
+    let (project, _data, window) = typescript_editor(
+        cx,
+        &json!({
+            REQUEST: [candidate],
+            "completionItem/resolve": {
+                "label": "runNow",
+                "kind": 3,
+                "detail": "function runNow(): void",
+                "additionalTextEdits": [{
+                    "range": {"start": start, "end": start},
+                    "newText": "import { runNow } from \"./a\";\n"
+                }]
+            }
+        }),
+    );
+
+    // 前の行の先頭に足す編集が、打っている語と重ならないようにする。
+    window.press(cx, "enter");
+    accept(cx, window, "run", "runNow");
+    window.wait_editor(cx, "import { runNow } from \"./a\";\n\nrunNow()");
+    // カーソルは、足した行の分もずれて、呼び出しの後ろにある。
+    type_chars(cx, window, "();");
+    window.wait_editor(cx, "import { runNow } from \"./a\";\n\nrunNow();");
+
+    // サーバーには、受け取った候補をそのまま返す。
+    for request in logged(&project.log, "completionItem/resolve") {
+        assert_eq!(request["params"], candidate);
+    }
+}
+
+#[gpui_kit::test]
+fn a_function_passed_to_a_callback_is_not_called(cx: &mut TestAppContext) {
+    let (_project, _data, window) = typescript_editor(
+        cx,
+        &json!({
+            REQUEST: [{"label": "runNow", "kind": 3}],
+            "textDocument/signatureHelp": {
+                "signatures": [{
+                    "label": "map(f: (a: number) => void)",
+                    "parameters": [{"label": "f: (a: number) => void"}]
+                }],
+                "activeSignature": 0,
+                "activeParameter": 0
+            }
+        }),
+    );
+
+    type_chars(cx, window, "a.map(");
+    accept(cx, window, "run", "runNow");
+    window.wait_editor(cx, "a.map(runNow)");
 }

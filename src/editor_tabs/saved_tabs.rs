@@ -12,6 +12,9 @@ pub struct SavedTabs {
     pub tabs: Vec<SavedTab>,
     /// 前面のタブがファイルでなければ `None`。
     pub active: Option<PathBuf>,
+    /// 仮のタブのファイル。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tentative: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
