@@ -40,6 +40,7 @@ fn prompt_name(
                     checkout,
                 )
             }),
+            blank: None,
         },
         move |name, checkout, _, cx| {
             if name.contains(char::is_whitespace) {
@@ -51,6 +52,49 @@ fn prompt_name(
                 .into());
             }
             submit(name.to_owned(), checkout, cx);
+            Ok(())
+        },
+        window,
+        cx,
+    );
+}
+
+/// 変更をスタッシュするダイアログ。`include_untracked` は、追跡していないファイルを含めるかの
+/// 最初の値。
+pub fn stash(
+    include_untracked: bool,
+    submit: impl Fn(Operation, &mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    name_dialog::open(
+        NamePrompt {
+            title: tr!("変更をスタッシュ", "Stash changes", "변경 사항 스태시").into(),
+            initial: String::new(),
+            selected: None,
+            ok_label: tr!("スタッシュ", "Stash", "스태시"),
+            checkbox: Some((
+                tr!(
+                    "追跡していないファイルも含める",
+                    "Include untracked files",
+                    "추적되지 않는 파일도 포함"
+                ),
+                include_untracked,
+            )),
+            blank: Some(|| {
+                tr!(
+                    "メッセージ（省略できます）",
+                    "Message (optional)",
+                    "메시지(선택 사항)"
+                )
+            }),
+        },
+        move |message, include_untracked, window, cx| {
+            let operation = Operation::StashPush {
+                message: message.to_owned(),
+                include_untracked,
+            };
+            submit(operation, window, cx);
             Ok(())
         },
         window,

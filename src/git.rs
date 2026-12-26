@@ -14,6 +14,7 @@ mod log;
 mod operation;
 mod path_filter;
 mod refs;
+mod stash;
 mod status;
 mod tree_status;
 
@@ -22,7 +23,7 @@ use std::fmt;
 use std::io::{Read as _, Write as _};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 
 use rustix::process::Pid;
 
@@ -40,7 +41,8 @@ pub use log::{
 pub use operation::{Operation, ResetMode, short_rev};
 pub use path_filter::PathFilter;
 pub use refs::{Head, LogScope, Ref, RefKind};
-pub use status::WorkingChanges;
+pub use stash::{Stash, StashFiles};
+pub use status::{InProgress, WorkingChanges};
 pub use tree_status::{PathStatus, Stage, TreeStatus, compose};
 
 /// 一覧に出す日時の書式。利用者の地域の時刻で出す。
@@ -249,7 +251,7 @@ impl Repository {
 
     /// コミットしていない変更と、無視しているパスを読む。
     pub fn changes(&self) -> Result<WorkingChanges> {
-        Ok(status::parse_status(&self.run([
+        let mut changes = status::parse_status(&self.run([
             // 読むだけなので、ほかの `git` の邪魔になるロックを取らない。
             "--no-optional-locks",
             "status",
@@ -259,7 +261,70 @@ impl Repository {
             // 無視しているディレクトリは、中を見ずに 1 件で出る。
             "--ignored=matching",
             "--find-renames",
-        ])?))
+        ])?);
+        changes.set_in_progress(self.in_progress());
+        Ok(changes)
+    }
+
+    /// マージ・チェリーピック・リバートの途中なら、その様子。途中でなければ `git` を呼ばない。
+    fn in_progress(&self) -> Option<InProgress> {
+        // 作業ツリー専用のものが先にある。
+        let dir = self.git_dirs.first()?;
+        let merging = dir.join("MERGE_HEAD").exists();
+        if !merging
+            && !["CHERRY_PICK_HEAD", "REVERT_HEAD"]
+                .iter()
+                .any(|name| dir.join(name).exists())
+        {
+            return None;
+        }
+        // 競合したファイルの一覧などの、コメントの行を除く。
+        let message = std::fs::read_to_string(dir.join("MERGE_MSG"))
+            .ok()
+            .and_then(|message| {
+                let mut command = git_command(&self.workdir);
+                command.args(["stripspace", "--strip-comments"]);
+                run_with_input(&mut command, Some(&message), |_| ()).ok()
+            })
+            .unwrap_or_default();
+        Some(InProgress {
+            merging,
+            message: message.trim_end().to_owned(),
+        })
+    }
+
+    /// スタッシュを、新しい順に読む。
+    pub fn stashes(&self) -> Result<Vec<Stash>> {
+        self.run(["stash", "list", "-z", stash::FORMAT, DATE_FORMAT])
+            .map(|output| stash::parse_stashes(&output))
+    }
+
+    /// `stash` に入っているファイル。
+    pub fn stash_files(&self, stash: &Stash) -> Result<StashFiles> {
+        let tracked = self.commit_details(stash.oid())?;
+        let untracked = stash
+            .untracked()
+            .map(|oid| self.commit_details(oid))
+            .transpose()?;
+        Ok(StashFiles::new(
+            stash,
+            tracked.changes(),
+            untracked
+                .as_ref()
+                .map(|details| (details.oid(), details.changes())),
+        ))
+    }
+
+    /// コミット `oid` が、リモートのブランチのどれかに入っているか。
+    pub fn is_published(&self, oid: &str) -> bool {
+        self.run_allowing_failure([
+            "for-each-ref",
+            "--count=1",
+            "--format=%(refname)",
+            &format!("--contains={oid}"),
+            "refs/remotes",
+        ])
+        .is_some_and(|refs| !refs.trim().is_empty())
     }
 
     /// 開いたディレクトリの中の、無視していないファイル（まだ追跡していないものも含む）。
@@ -489,7 +554,72 @@ impl Repository {
 
     /// 操作を実行する。成功したら `git` の出力を返す。アプリの終了は、`shutdown` で少し待たせる。
     pub fn perform(&self, operation: &Operation, shutdown: &Shutdown) -> Result<String> {
-        run_change(git_command(&self.workdir).args(operation.args()), shutdown)
+        let run = |args: Vec<String>| {
+            run_change(
+                git_command(&self.workdir).args(args),
+                operation.input(),
+                shutdown,
+            )
+        };
+        match operation {
+            // メッセージは直す前のコミットのものなので、ほかのコミットに付けない。
+            Operation::Commit {
+                amend: Some(oid), ..
+            } if self.head()?.oid() != Some(oid) => Err(GitError::new(tr!(
+                "直前のコミットが変わっています。もう一度、直すコミットを確かめてください。",
+                "The last commit has changed. Check the commit to amend again.",
+                "마지막 커밋이 변경되었습니다. 수정할 커밋을 다시 확인하세요."
+            ))),
+            Operation::StashPush { .. } => {
+                let before = self.stash_top();
+                let output = run(operation.args())?;
+                // 移すものがないとき、`git` は成功で終わる。
+                if self.stash_top() == before {
+                    return Err(GitError::new(tr!(
+                        "スタッシュする変更がありません",
+                        "There are no changes to stash",
+                        "스태시할 변경 사항이 없습니다"
+                    )));
+                }
+                Ok(output)
+            }
+            Operation::StashPop { oid } => {
+                self.stash_name(oid)?;
+                run(operation.args())?;
+                let drop = Operation::StashDrop { oid: oid.clone() };
+                self.perform(&drop, shutdown)
+            }
+            Operation::StashApply { oid } => {
+                self.stash_name(oid)?;
+                run(operation.args())
+            }
+            Operation::StashDrop { oid } => {
+                let mut args = operation.args();
+                args.push(self.stash_name(oid)?);
+                run(args)
+            }
+            _ => run(operation.args()),
+        }
+    }
+
+    /// いちばん新しいスタッシュのコミット。
+    fn stash_top(&self) -> Option<String> {
+        self.run_allowing_failure(["rev-parse", "--verify", "-q", "refs/stash"])
+    }
+
+    /// スタッシュ `oid` の、今の番号での名前（`stash@{0}`）。
+    fn stash_name(&self, oid: &str) -> Result<String> {
+        self.stashes()?
+            .iter()
+            .position(|stash| stash.oid() == oid)
+            .map(|ix| format!("stash@{{{ix}}}"))
+            .ok_or_else(|| {
+                GitError::new(tr!(
+                    "このスタッシュはもうありません",
+                    "This stash no longer exists",
+                    "이 스태시는 더 이상 없습니다"
+                ))
+            })
     }
 
     #[cfg(test)]
@@ -628,7 +758,11 @@ fn reload_for_git_file(path: &Path) -> Option<Reload> {
     let first = path.components().next()?.as_os_str().to_str()?;
     match first {
         "HEAD" | "packed-refs" | "refs" | "reftable" | "config" => Some(Reload::All),
-        "index" | "info" | "MERGE_HEAD" => Some(Reload::Changes),
+        // いちばん新しいもののほかのスタッシュを消すと、これだけが変わる。
+        "logs" if path.ends_with("refs/stash") => Some(Reload::All),
+        "index" | "info" | "MERGE_HEAD" | "CHERRY_PICK_HEAD" | "REVERT_HEAD" => {
+            Some(Reload::Changes)
+        }
         _ => None,
     }
 }
@@ -646,6 +780,7 @@ pub fn clone(url: &str, dest: &Path, shutdown: &Shutdown) -> Result<()> {
     // `--` の後に置くので、`-` で始まる URL もオプションとしては読まれない。
     run_change(
         git_command(parent).args(["clone", "--"]).arg(url).arg(dest),
+        None,
         shutdown,
     )
     .map(drop)
@@ -683,20 +818,46 @@ fn run(command: &mut Command) -> Result<String> {
 ///
 /// アプリが先に終わると、`git` は出力先を失い、作業ツリーを書き換えている途中でも止まりうる。
 /// 終了を待たせ、長引いたら、`git` が起動したフックや `ssh` ごと SIGTERM で止める。
-fn run_change(command: &mut Command, shutdown: &Shutdown) -> Result<String> {
-    let child = command
+fn run_change(command: &mut Command, input: Option<&str>, shutdown: &Shutdown) -> Result<String> {
+    command
         // 端末から起動したアプリでも、`ssh` に端末で尋ねさせない。別のプロセスグループから
         // 端末を読むと、止まったままになる。
         .env("SSH_ASKPASS_REQUIRE", "force")
-        .process_group(0)
+        // 署名のパスフレーズも同じ。`gpg` は、画面に出す pinentry がなければ失敗する。
+        .env_remove("GPG_TTY")
+        .process_group(0);
+    run_with_input(command, input, |child| {
+        shutdown.hold_command(Pid::from_child(child))
+    })
+}
+
+/// `input` を標準入力に渡して実行する。`started` の返したものは、終わるまで持つ。
+fn run_with_input<T>(
+    command: &mut Command,
+    input: Option<&str>,
+    started: impl FnOnce(&Child) -> T,
+) -> Result<String> {
+    if input.is_some() {
+        command.stdin(Stdio::piped());
+    }
+    let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| cannot_run(&error))?;
-    let _hold = shutdown.hold_command(Pid::from_child(&child));
-    let output = child
-        .wait_with_output()
-        .map_err(|error| cannot_run(&error))?;
+    let _held = started(&child);
+    let stdin = child.stdin.take();
+    // フックの出力がたまっている間は `git` が入力を読まないので、書くのと読むのを並行させる。
+    let output = std::thread::scope(|scope| {
+        if let Some((mut stdin, input)) = stdin.zip(input) {
+            scope.spawn(move || {
+                // 読まずに終わったときの理由は、`git` の出力で分かる。
+                stdin.write_all(input.as_bytes()).ok();
+            });
+        }
+        child.wait_with_output()
+    })
+    .map_err(|error| cannot_run(&error))?;
     finished(&output)
 }
 
@@ -715,10 +876,13 @@ fn cannot_run(error: &impl std::fmt::Display) -> GitError {
     ))
 }
 
-/// 失敗で終わった `git` が標準エラーに書いた文。
+/// 失敗で終わった `git` が標準エラーに書いた文。競合の知らせなどは、標準出力にだけ出る。
 fn failure(output: &Output) -> GitError {
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let message = stderr.trim();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let message = Some(stderr.trim())
+        .filter(|message| !message.is_empty())
+        .unwrap_or(stdout.trim());
     GitError::new(if message.is_empty() {
         let status = output.status;
         tr_format!(
@@ -1399,6 +1563,246 @@ mod tests {
     // ---- ファイルツリー向けの、パス・読み直し・無視・ステージ ----
 
     /// `sub` を開いたプロジェクトとして見つけたリポジトリ。
+    fn commit_operation(message: &str, amend: Option<String>) -> Operation {
+        Operation::Commit {
+            message: message.into(),
+            amend,
+        }
+    }
+
+    fn stash(message: &str, include_untracked: bool) -> Operation {
+        Operation::StashPush {
+            message: message.into(),
+            include_untracked,
+        }
+    }
+
+    fn head(dir: &Path) -> String {
+        git(dir, &["rev-parse", "HEAD"]).trim().to_owned()
+    }
+
+    /// `.git/hooks` にフックを置く。
+    fn write_hook(dir: &Path, name: &str, script: &str) {
+        let hooks = dir.join(".git/test-hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        // このプロセスで書き込み用に開くと、並行するテストの子プロセスが引き継ぎ、Linux では
+        // 実行に失敗しうる（Text file busy）。
+        let written = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"printf '#!/bin/sh\n%s\n' "$1" > "$2" && chmod 755 "$2""#,
+            ])
+            .arg("sh")
+            .arg(script)
+            .arg(hooks.join(name))
+            .status()
+            .unwrap();
+        assert!(written.success());
+        git(dir, &["config", "core.hooksPath", hooks.to_str().unwrap()]);
+    }
+
+    #[test]
+    fn committing_takes_only_what_is_staged_and_keeps_the_message_as_written() {
+        let dir = init();
+        write(dir.path(), "README.md", "staged\n");
+        git(dir.path(), &["add", "README.md"]);
+        write(dir.path(), "README.md", "staged\nwork\n");
+        let repo = Repository::discover(dir.path()).unwrap();
+
+        repo.run_operation(&commit_operation("--件名\n\n# 本文\n", None))
+            .unwrap();
+
+        assert_eq!(
+            git(dir.path(), &["log", "-1", "--format=%B"]).trim(),
+            "--件名\n\n# 本文"
+        );
+        assert_eq!(git(dir.path(), &["show", "HEAD:README.md"]), "staged\n");
+        let changes = repo.changes().unwrap();
+        assert_eq!(changes.staged(), []);
+        assert_eq!(changes.unstaged().len(), 1);
+    }
+
+    #[test]
+    fn the_first_commit_can_be_made() {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-q", "-b", "main"]);
+        git(dir.path(), &["config", "user.name", "Tester"]);
+        git(dir.path(), &["config", "user.email", "tester@example.com"]);
+        git(dir.path(), &["config", "commit.gpgsign", "false"]);
+        write(dir.path(), "a.txt", "a\n");
+        git(dir.path(), &["add", "a.txt"]);
+        let repo = Repository::discover(dir.path()).unwrap();
+
+        repo.run_operation(&commit_operation("First", None))
+            .unwrap();
+
+        assert_eq!(repo.snapshot(10).unwrap().commits().len(), 1);
+    }
+
+    #[test]
+    fn amending_replaces_the_expected_commit_only() {
+        let dir = init();
+        commit(dir.path(), "a.txt", "Second");
+        let repo = Repository::discover(dir.path()).unwrap();
+        let second = head(dir.path());
+        repo.run_operation(&commit_operation("Fixed", Some(second.clone())))
+            .unwrap();
+        let fixed = head(dir.path());
+        assert_ne!(fixed, second);
+        assert_eq!(
+            git(dir.path(), &["rev-list", "--count", "HEAD"]).trim(),
+            "2"
+        );
+
+        // HEAD が動いた後では、ほかのコミットを直してしまう。
+        repo.run_operation(&commit_operation("Again", Some(second)))
+            .unwrap_err();
+        assert_eq!(head(dir.path()), fixed);
+    }
+
+    #[test]
+    fn a_failing_hook_stops_the_commit_and_tells_why() {
+        let dir = init();
+        // メッセージもフックの出力も、パイプに入りきらない量にする。
+        write_hook(
+            dir.path(),
+            "pre-commit",
+            "head -c 300000 /dev/zero | tr '\\0' 'x'; echo; echo 'lint failed'; exit 1",
+        );
+        write(dir.path(), "a.txt", "a\n");
+        git(dir.path(), &["add", "a.txt"]);
+        let repo = Repository::discover(dir.path()).unwrap();
+        let before = head(dir.path());
+
+        let error = repo
+            .run_operation(&commit_operation(&"m".repeat(300_000), None))
+            .unwrap_err();
+
+        assert!(error.to_string().ends_with("lint failed"));
+        assert_eq!(head(dir.path()), before);
+    }
+
+    #[test]
+    fn a_merge_in_progress_offers_its_message_and_is_concluded_by_a_commit() {
+        let dir = init();
+        git(dir.path(), &["switch", "-q", "-c", "topic"]);
+        commit(dir.path(), "README.md", "On topic");
+        git(dir.path(), &["switch", "-q", "main"]);
+        commit(dir.path(), "README.md", "On main");
+        let repo = Repository::discover(dir.path()).unwrap();
+        assert_eq!(repo.changes().unwrap().in_progress(), None);
+        let error = repo
+            .run_operation(&Operation::Merge {
+                rev: "topic".into(),
+            })
+            .unwrap_err();
+        // 競合は、標準出力にだけ書かれる。
+        assert!(error.to_string().contains("README.md"), "{error}");
+
+        let changes = repo.changes().unwrap();
+        assert!(changes.has_conflicts());
+        let in_progress = changes.in_progress().unwrap();
+        assert!(in_progress.merging);
+        assert_eq!(in_progress.message, "Merge branch 'topic'");
+
+        // 自分の側をそのまま選ぶと、HEAD との違いはなくなる。
+        git(dir.path(), &["checkout", "-q", "--ours", "README.md"]);
+        git(dir.path(), &["add", "README.md"]);
+        assert_eq!(repo.changes().unwrap().staged(), []);
+        repo.run_operation(&commit_operation("Merged", None))
+            .unwrap();
+        assert_eq!(
+            git(dir.path(), &["log", "-1", "--format=%p"])
+                .split_whitespace()
+                .count(),
+            2
+        );
+        assert_eq!(repo.changes().unwrap().in_progress(), None);
+    }
+
+    #[test]
+    fn a_commit_on_a_remote_branch_is_published() {
+        let remote = tempfile::tempdir().unwrap();
+        git(remote.path(), &["init", "-q", "--bare", "-b", "main"]);
+        let dir = init();
+        let url = remote.path().to_str().unwrap();
+        git(dir.path(), &["remote", "add", "origin", url]);
+        let repo = Repository::discover(dir.path()).unwrap();
+        assert!(!repo.is_published(&head(dir.path())));
+        git(dir.path(), &["push", "-q", "-u", "origin", "main"]);
+        assert!(repo.is_published(&head(dir.path())));
+        commit(dir.path(), "a.txt", "Local");
+        assert!(!repo.is_published(&head(dir.path())));
+    }
+
+    #[test]
+    fn a_stash_lists_its_files_and_returns_to_the_work_tree() {
+        let dir = init();
+        write(dir.path(), "README.md", "work\n");
+        write(dir.path(), "new.txt", "new\n");
+        let repo = Repository::discover(dir.path()).unwrap();
+        assert_eq!(repo.stashes().unwrap(), []);
+
+        repo.run_operation(&stash("作業中", true)).unwrap();
+
+        assert_eq!(repo.changes().unwrap().unstaged(), []);
+        let stashes = repo.stashes().unwrap();
+        assert_eq!(stashes.len(), 1);
+        assert_eq!(stashes[0].message(), "On main: 作業中");
+        let files = repo.stash_files(&stashes[0]).unwrap();
+        assert_eq!(files.tracked[0].file().path(), "README.md");
+        assert_eq!(files.untracked[0].file().path(), "new.txt");
+        assert!(has_line(&repo.patch(&files.tracked[0]).unwrap(), "+work"));
+        assert!(has_line(&repo.patch(&files.untracked[0]).unwrap(), "+new"));
+
+        let oid = stashes[0].oid().to_owned();
+        repo.run_operation(&Operation::StashPop { oid }).unwrap();
+        assert_eq!(repo.changes().unwrap().unstaged().len(), 2);
+        assert_eq!(repo.stashes().unwrap(), []);
+    }
+
+    #[test]
+    fn stashing_nothing_or_only_untracked_files_without_asking_is_an_error() {
+        let dir = init();
+        write(dir.path(), "new.txt", "new\n");
+        let repo = Repository::discover(dir.path()).unwrap();
+
+        repo.run_operation(&stash("", false)).unwrap_err();
+
+        assert!(dir.path().join("new.txt").exists());
+        repo.run_operation(&stash("", true)).unwrap();
+        assert!(!dir.path().join("new.txt").exists());
+    }
+
+    #[test]
+    fn dropping_a_stash_finds_it_after_the_numbers_have_moved() {
+        let dir = init();
+        let repo = Repository::discover(dir.path()).unwrap();
+        let push = |message: &str| {
+            write(dir.path(), "README.md", message);
+            repo.run_operation(&stash(message, false)).unwrap();
+            repo.stashes().unwrap()[0].oid().to_owned()
+        };
+        let old = push("old");
+        let new = push("new");
+
+        // 一覧を見た後に、番号がずれている。
+        repo.run_operation(&Operation::StashDrop { oid: old.clone() })
+            .unwrap();
+        let left: Vec<_> = repo.stashes().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].oid(), new);
+
+        for gone in [
+            Operation::StashDrop { oid: old.clone() },
+            Operation::StashApply { oid: old.clone() },
+            Operation::StashPop { oid: old },
+        ] {
+            repo.run_operation(&gone).unwrap_err();
+        }
+        assert_eq!(repo.stashes().unwrap().len(), 1);
+    }
+
     fn discover_sub(dir: &Path) -> Repository {
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         Repository::discover(&dir.join("sub")).unwrap()
@@ -2149,22 +2553,7 @@ mod tests {
         quit: impl FnOnce(&Shutdown),
     ) -> super::Result<String> {
         git(dir, &["branch", "topic"]);
-        let hooks = dir.join(".git/test-hooks");
-        std::fs::create_dir(&hooks).unwrap();
-        // このプロセスで書き込み用に開くと、並行するテストの子プロセスが引き継ぎ、Linux では
-        // 実行に失敗しうる（Text file busy）。
-        let written = std::process::Command::new("/bin/sh")
-            .args([
-                "-c",
-                r#"printf '#!/bin/sh\n%s\n' "$1" > "$2" && chmod 755 "$2""#,
-            ])
-            .arg("sh")
-            .arg(script)
-            .arg(hooks.join("post-checkout"))
-            .status()
-            .unwrap();
-        assert!(written.success());
-        git(dir, &["config", "core.hooksPath", hooks.to_str().unwrap()]);
+        write_hook(dir, "post-checkout", script);
         let repo = Repository::discover(dir).unwrap();
         let shutdown = Shutdown::default();
         std::thread::scope(|scope| {

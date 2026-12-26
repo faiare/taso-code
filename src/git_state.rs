@@ -12,7 +12,7 @@ use crate::file_watcher::FileChanges;
 use crate::git::graph::{self, GraphRow};
 use crate::git::{
     CommitDetails, Comparison, GitError, HistoryTarget, LogScope, Operation, PathHistory, Ref,
-    Reload, Repository, Snapshot, TreeStatus, UnmergedBranch, WorkingChanges,
+    Reload, Repository, Snapshot, Stash, StashFiles, TreeStatus, UnmergedBranch, WorkingChanges,
 };
 use crate::localization::tr;
 use crate::notifications::Notice;
@@ -95,6 +95,8 @@ pub struct GitState {
     reload_pending: Option<Reload>,
     /// 実行中の操作の説明。操作は同時に 1 つだけ。
     running: Option<String>,
+    /// すべてを読み直した回数。
+    full_reloads: u64,
 }
 
 impl EventEmitter<Notice> for GitState {}
@@ -102,9 +104,19 @@ impl EventEmitter<Notice> for GitState {}
 /// マージされていないので削除しなかったブランチ。受けた側が、強制的に削除するかを確かめる。
 impl EventEmitter<UnmergedBranch> for GitState {}
 
+/// 成功した操作。
+pub struct Completed(pub Operation);
+
+impl EventEmitter<Completed> for GitState {}
+
+/// 知らせに出す、`git` やフックの出力の行の数の上限。
+const FAILURE_LINES: usize = 20;
+
 /// 操作が成功しなかった理由。
 enum Failure {
     Git(GitError),
+    /// スタッシュを戻したら競合した。スタッシュは残っている。
+    StashConflict,
     Unmerged(UnmergedBranch),
 }
 
@@ -119,6 +131,7 @@ impl GitState {
             loading: None,
             reload_pending: None,
             running: None,
+            full_reloads: 0,
         };
         state.refresh(cx);
         state
@@ -142,6 +155,12 @@ impl GitState {
 
     pub fn running(&self) -> Option<&str> {
         self.running.as_deref()
+    }
+
+    /// すべてを読み直すたびに増える番号。[`Loaded`] に入らないもの（スタッシュなど）を、ファイルの
+    /// 変更のたびでなく、ブランチなどが変わりうるときにだけ読み直すのに使う。
+    pub fn full_reloads(&self) -> u64 {
+        self.full_reloads
     }
 
     /// リポジトリを読み直す。読み込み中なら、終わってからもう一度読む。
@@ -196,6 +215,7 @@ impl GitState {
                             this.log_scope = loaded.snapshot.scope().clone();
                         }
                         this.loaded = Arc::new(loaded);
+                        this.full_reloads += u64::from(reload == Reload::All);
                         this.load_error = None;
                     }
                     Err(error) => this.load_error = Some(error.to_string()),
@@ -254,7 +274,20 @@ impl GitState {
                 .background_spawn({
                     let operation = operation.clone();
                     async move {
+                        let restores_stash = matches!(
+                            operation,
+                            Operation::StashApply { .. } | Operation::StashPop { .. }
+                        );
+                        let has_conflicts = || {
+                            repository
+                                .changes()
+                                .is_ok_and(|changes| changes.has_conflicts())
+                        };
+                        let conflicted_before = restores_stash && has_conflicts();
                         repository.perform(&operation, &shutdown).map_err(|error| {
+                            if restores_stash && !conflicted_before && has_conflicts() {
+                                return Failure::StashConflict;
+                            }
                             let unmerged = match &operation {
                                 Operation::DeleteBranch { name, force: false } => {
                                     repository.unmerged_branch(name)
@@ -273,6 +306,7 @@ impl GitState {
                         if let Some(label) = operation.success_label() {
                             cx.emit(Notice::success(label));
                         }
+                        cx.emit(Completed(operation));
                         if let Some(next) = next {
                             // 読み直すのは、続きも終わってから。
                             this.run(next, cx);
@@ -280,8 +314,21 @@ impl GitState {
                         }
                     }
                     Err(Failure::Unmerged(branch)) => cx.emit(branch),
+                    Err(Failure::StashConflict) => cx.emit(
+                        Notice::warning(tr!(
+                            "スタッシュは消さずに残しています。競合を解決してから、要らなければ削除してください。",
+                            "The stash has been kept. Resolve the conflicts, then delete it if you no longer need it.",
+                            "스태시는 삭제하지 않고 남겨 두었습니다. 충돌을 해결한 뒤 필요 없으면 삭제하세요."
+                        ))
+                        .title(tr!(
+                            "スタッシュを戻したら競合しました",
+                            "Restoring the stash caused conflicts",
+                            "스태시를 복원하는 중 충돌이 발생했습니다"
+                        )),
+                    ),
                     Err(Failure::Git(error)) => {
-                        cx.emit(Notice::error(error.to_string()).title(operation.failure_label()));
+                        let message = last_lines(&error.to_string(), FAILURE_LINES);
+                        cx.emit(Notice::error(message).title(operation.failure_label()));
                     }
                 }
                 this.refresh(cx);
@@ -328,6 +375,35 @@ impl GitState {
         cx.background_spawn(async move { repository.commit_details(&oid) })
     }
 
+    /// スタッシュの一覧をバックグラウンドで読む。
+    pub fn stashes(&self, cx: &mut Context<Self>) -> Task<crate::git::Result<Vec<Stash>>> {
+        let repository = self.repository.clone();
+        cx.background_spawn(async move { repository.stashes() })
+    }
+
+    /// `stash` に入っているファイルをバックグラウンドで読む。
+    pub fn stash_files(
+        &self,
+        stash: Stash,
+        cx: &mut Context<Self>,
+    ) -> Task<crate::git::Result<StashFiles>> {
+        let repository = self.repository.clone();
+        cx.background_spawn(async move { repository.stash_files(&stash) })
+    }
+
+    /// 直そうとするコミット `oid` のメッセージと、プッシュ済みかをバックグラウンドで読む。
+    pub fn amend_target(
+        &self,
+        oid: String,
+        cx: &mut Context<Self>,
+    ) -> Task<crate::git::Result<(String, bool)>> {
+        let repository = self.repository.clone();
+        cx.background_spawn(async move {
+            let details = repository.commit_details(&oid)?;
+            Ok((details.message().to_owned(), repository.is_published(&oid)))
+        })
+    }
+
     /// `target` の履歴を、新しい方から `limit` 件、バックグラウンドで読む。
     pub fn path_history(
         &self,
@@ -350,6 +426,15 @@ impl GitState {
     }
 }
 
+/// `text` の最後の `limit` 行。フックの失敗の理由は、長い出力の終わりに出る。
+fn last_lines(text: &str, limit: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    match lines.len().checked_sub(limit) {
+        None | Some(0) => text.to_owned(),
+        Some(start) => format!("…\n{}", lines[start..].join("\n")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -357,7 +442,7 @@ mod tests {
 
     use gpui_kit::{AppContext as _, Entity, TestAppContext};
 
-    use super::GitState;
+    use super::{GitState, last_lines};
     use crate::file_watcher::FileChanges;
     use crate::git::test_repo::{commit, git, init};
     use crate::git::{Head, LogScope, Operation, RefKind, Repository, Stage, UnmergedBranch};
@@ -534,6 +619,37 @@ mod tests {
             assert_eq!(stage_of("a.log"), Some(Stage::Ignored));
             assert_eq!(stage_of("out/b.txt"), Some(Stage::Ignored));
             assert_eq!(stage_of("keep.txt"), Some(Stage::Untracked));
+        });
+    }
+
+    #[test]
+    fn a_long_failure_keeps_its_last_lines() {
+        assert_eq!(last_lines("a\nb", 2), "a\nb");
+        assert_eq!(last_lines("a\nb\nc", 2), "…\nb\nc");
+    }
+
+    #[gpui_kit::test]
+    fn a_conflict_while_popping_is_told_and_keeps_the_stash(cx: &mut TestAppContext) {
+        let dir = init();
+        std::fs::write(dir.path().join("README.md"), "stashed\n").unwrap();
+        git(dir.path(), &["stash", "push", "-q"]);
+        commit(dir.path(), "README.md", "Conflicting");
+        let state = open(cx, dir.path());
+        let notices = record_notices(&state, cx);
+        let oid = git(dir.path(), &["rev-parse", "stash@{0}"])
+            .trim()
+            .to_owned();
+
+        state.update(cx, |state, cx| state.run(Operation::StashPop { oid }, cx));
+        cx.run_until_parked();
+
+        let notices = notices.borrow();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].starts_with("スタッシュを戻したら競合しました: "));
+        assert_eq!(git(dir.path(), &["stash", "list"]).lines().count(), 1);
+        cx.read(|cx| {
+            let changes = state.read(cx).loaded().snapshot().changes().clone();
+            assert!(changes.has_conflicts());
         });
     }
 

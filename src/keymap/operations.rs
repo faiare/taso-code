@@ -21,7 +21,9 @@ use crate::windows::{
     ReplaceInFiles, RevokeTrust, RunConfigured, SearchEverywhere, SelectOpenFile, StopRunning,
     ToggleGit, ToggleProject, ToggleTerminal,
 };
-use crate::{file_tree, file_window, git_log, run_tabs, settings, terminal, terminal_tabs};
+use crate::{
+    commit_panel, file_tree, file_window, git_log, run_tabs, settings, terminal, terminal_tabs,
+};
 use crate::{welcome, workbench};
 
 /// すべてのウィンドウの最も外側の文脈（部品のルートのビュー）。文脈のない割り当てはどの文脈よりも
@@ -651,6 +653,7 @@ fn tabs() -> Vec<Operation> {
     let paste = os(&["cmd-v"], &["ctrl-shift-v"]);
     // VS Code の ⌃⇧` は、フォーカスがターミナルの中にあるときの操作なのでシェルに譲る。
     let new = os(&["cmd-t"], &["ctrl-shift-t"]);
+    let commit = os(&["cmd-enter"], &["ctrl-enter"]);
     let find = os(&["cmd-f"], &["ctrl-f"]);
     vec![
         operation(
@@ -722,6 +725,15 @@ fn tabs() -> Vec<Operation> {
                 "Git 로그: 검색란으로 이동"
             ),
             [on(git_log::CONTEXT, git_log::FocusSearch, find, find)],
+        ),
+        operation(
+            "commitChanges",
+            tr!("コミットを実行", "Commit changes", "변경 사항 커밋"),
+            [
+                on(commit_panel::CONTEXT, commit_panel::Commit, commit, commit),
+                // メッセージの欄では、部品の改行の割り当てより優先する。
+                on("CommitPanel > Input", commit_panel::Commit, commit, commit),
+            ],
         ),
     ]
 }
@@ -898,6 +910,11 @@ pub fn fixed() -> Vec<Fixed> {
         "Row selection in the Git log",
         "Git 로그의 행 선택"
     );
+    let commit = tr!(
+        "コミットの画面の行の選択",
+        "Row selection in the commit panel",
+        "커밋 패널의 행 선택"
+    );
     let categories = tr!(
         "設定の分類の選択",
         "Settings category selection",
@@ -922,6 +939,9 @@ pub fn fixed() -> Vec<Fixed> {
         fixed(log, git_log::CONTEXT, "up", git_log::SelectPrevious),
         fixed(log, git_log::CONTEXT, "down", git_log::SelectNext),
         fixed(log, git_log::CONTEXT, "enter", git_log::Activate),
+        fixed(commit, commit_panel::LIST, "up", git_log::SelectPrevious),
+        fixed(commit, commit_panel::LIST, "down", git_log::SelectNext),
+        fixed(commit, commit_panel::LIST, "enter", git_log::Activate),
         fixed(
             tr!(
                 "変更のステージの切り替え",

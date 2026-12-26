@@ -9,9 +9,35 @@ pub struct WorkingChanges {
     staged: Vec<ChangedFile>,
     unstaged: Vec<ChangedFile>,
     ignored: Vec<String>,
+    in_progress: Option<InProgress>,
+}
+
+/// コミットすると終わる、途中の操作。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InProgress {
+    /// マージの途中か。違いがなくてもコミットできる。
+    pub merging: bool,
+    /// `git` が用意したメッセージ。
+    pub message: String,
 }
 
 impl WorkingChanges {
+    /// マージやチェリーピックなどの途中なら、その様子。
+    pub fn in_progress(&self) -> Option<&InProgress> {
+        self.in_progress.as_ref()
+    }
+
+    pub(super) fn set_in_progress(&mut self, in_progress: Option<InProgress>) {
+        self.in_progress = in_progress;
+    }
+
+    /// 競合しているファイルがあるか。
+    pub fn has_conflicts(&self) -> bool {
+        self.unstaged
+            .iter()
+            .any(|file| file.kind() == ChangeKind::Unmerged)
+    }
+
     /// ステージ済みの変更（HEAD とインデックスの違い）。
     pub fn staged(&self) -> &[ChangedFile] {
         &self.staged

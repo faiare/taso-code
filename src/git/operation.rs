@@ -91,6 +91,28 @@ pub enum Operation {
     Discard {
         paths: Vec<String>,
     },
+    /// ステージ済みの変更をコミットする。`amend` は、直すコミット。HEAD がそれから動いていたら
+    /// 失敗する。
+    Commit {
+        message: String,
+        amend: Option<String>,
+    },
+    /// 変更をスタッシュに移す。
+    StashPush {
+        message: String,
+        include_untracked: bool,
+    },
+    /// スタッシュを作業ツリーに戻す。`oid` はスタッシュのコミット。番号はほかの操作でずれる。
+    StashApply {
+        oid: String,
+    },
+    /// 作業ツリーに戻せたら、スタッシュを消す。
+    StashPop {
+        oid: String,
+    },
+    StashDrop {
+        oid: String,
+    },
 }
 
 impl Operation {
@@ -157,8 +179,44 @@ impl Operation {
             Self::Stage { paths } => with_paths(&["add"], paths),
             Self::Unstage { paths } => with_paths(&["reset", "--quiet"], paths),
             Self::Discard { paths } => with_paths(&["restore", "--worktree"], paths),
+            // 打った文をそのまま使う（`#` で始まる行も、利用者の設定で消させない）。
+            Self::Commit { amend, .. } => {
+                let mut args = vec!["commit", "--quiet", "--file=-", "--cleanup=whitespace"];
+                if amend.is_some() {
+                    args.push("--amend");
+                }
+                args
+            }
+            Self::StashPush {
+                message,
+                include_untracked,
+            } => {
+                let mut args = vec!["stash".to_owned(), "push".into()];
+                if *include_untracked {
+                    args.push("--include-untracked".into());
+                }
+                // `stash` は、メッセージを引数でしか受け取らない。
+                if !message.is_empty() {
+                    args.push(format!("--message={message}"));
+                }
+                return args;
+            }
+            // 取り出しは適用から始め、できたときだけ `Repository::perform` が消す。
+            Self::StashApply { oid } | Self::StashPop { oid } => {
+                vec!["stash", "apply", "--quiet", oid]
+            }
+            // 消す番号は、`Repository::perform` が直前に調べて足す。
+            Self::StashDrop { .. } => vec!["stash", "drop", "--quiet"],
         };
         args.into_iter().map(str::to_owned).collect()
+    }
+
+    /// `git` の標準入力に渡すもの。
+    pub(super) fn input(&self) -> Option<&str> {
+        match self {
+            Self::Commit { message, .. } => Some(message),
+            _ => None,
+        }
     }
 
     /// 実行中に出す説明。
@@ -271,6 +329,28 @@ impl Operation {
                     "{files} 스테이지 해제 중…"
                 )
             }
+            Self::Commit { .. } => tr!("コミットしています…", "Committing…", "커밋 중…").to_owned(),
+            Self::StashPush { .. } => {
+                tr!("スタッシュしています…", "Stashing changes…", "스태시 중…").to_owned()
+            }
+            Self::StashApply { .. } => tr!(
+                "スタッシュを適用しています…",
+                "Applying the stash…",
+                "스태시 적용 중…"
+            )
+            .to_owned(),
+            Self::StashPop { .. } => tr!(
+                "スタッシュを取り出しています…",
+                "Popping the stash…",
+                "스태시 꺼내는 중…"
+            )
+            .to_owned(),
+            Self::StashDrop { .. } => tr!(
+                "スタッシュを削除しています…",
+                "Deleting the stash…",
+                "스태시 삭제 중…"
+            )
+            .to_owned(),
             Self::Discard { paths } => {
                 let files = summarize(paths);
                 tr_format!(
@@ -376,6 +456,39 @@ impl Operation {
                     "{rev}(으)로 재설정했습니다"
                 )
             }
+            Self::Commit { amend: None, .. } => {
+                tr!("コミットしました", "Committed", "커밋했습니다").to_owned()
+            }
+            Self::Commit { .. } => tr!(
+                "直前のコミットを直しました",
+                "Amended the last commit",
+                "마지막 커밋을 수정했습니다"
+            )
+            .to_owned(),
+            Self::StashPush { .. } => tr!(
+                "変更をスタッシュしました",
+                "Stashed the changes",
+                "변경 사항을 스태시했습니다"
+            )
+            .to_owned(),
+            Self::StashApply { .. } => tr!(
+                "スタッシュを適用しました",
+                "Applied the stash",
+                "스태시를 적용했습니다"
+            )
+            .to_owned(),
+            Self::StashPop { .. } => tr!(
+                "スタッシュを取り出しました",
+                "Popped the stash",
+                "스태시를 꺼냈습니다"
+            )
+            .to_owned(),
+            Self::StashDrop { .. } => tr!(
+                "スタッシュを削除しました",
+                "Deleted the stash",
+                "스태시를 삭제했습니다"
+            )
+            .to_owned(),
             Self::Discard { paths } => {
                 let files = summarize(paths);
                 tr_format!(
@@ -506,6 +619,36 @@ impl Operation {
                     "{files}을(를) 스테이지 해제할 수 없습니다"
                 )
             }
+            Self::Commit { .. } => tr!(
+                "コミットできませんでした",
+                "Couldn't commit",
+                "커밋할 수 없습니다"
+            )
+            .to_owned(),
+            Self::StashPush { .. } => tr!(
+                "スタッシュできませんでした",
+                "Couldn't stash the changes",
+                "스태시할 수 없습니다"
+            )
+            .to_owned(),
+            Self::StashApply { .. } => tr!(
+                "スタッシュを適用できませんでした",
+                "Couldn't apply the stash",
+                "스태시를 적용할 수 없습니다"
+            )
+            .to_owned(),
+            Self::StashPop { .. } => tr!(
+                "スタッシュを取り出せませんでした",
+                "Couldn't pop the stash",
+                "스태시를 꺼낼 수 없습니다"
+            )
+            .to_owned(),
+            Self::StashDrop { .. } => tr!(
+                "スタッシュを削除できませんでした",
+                "Couldn't delete the stash",
+                "스태시를 삭제할 수 없습니다"
+            )
+            .to_owned(),
             Self::Discard { paths } => {
                 let files = summarize(paths);
                 tr_format!(
@@ -686,6 +829,34 @@ mod tests {
         assert_eq!(
             one.success_label().as_deref(),
             Some("a.txt の変更を破棄しました")
+        );
+    }
+
+    #[test]
+    fn a_commit_message_goes_to_the_standard_input_and_hooks_are_not_skipped() {
+        let commit = |amend| Operation::Commit {
+            message: "--amend\n\n# body".into(),
+            amend,
+        };
+        let new = ["commit", "--quiet", "--file=-", "--cleanup=whitespace"];
+        assert_eq!(commit(None).args(), new);
+        assert_eq!(commit(None).input(), Some("--amend\n\n# body"));
+        let amended = commit(Some("abc".into())).args();
+        assert_eq!(amended[..4], new);
+        assert_eq!(amended[4..], ["--amend"]);
+        assert_eq!(Operation::Pull.input(), None);
+    }
+
+    #[test]
+    fn a_stash_message_cannot_become_an_option() {
+        let push = |message: &str, include_untracked| Operation::StashPush {
+            message: message.into(),
+            include_untracked,
+        };
+        assert_eq!(push("", false).args(), ["stash", "push"]);
+        assert_eq!(
+            push("--all", true).args(),
+            ["stash", "push", "--include-untracked", "--message=--all"]
         );
     }
 

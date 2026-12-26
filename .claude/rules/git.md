@@ -7,6 +7,8 @@ paths:
   - "src/git_dialogs.rs"
   - "src/git_log.rs"
   - "src/git_log/**"
+  - "src/commit_panel.rs"
+  - "src/commit_panel/**"
   - "src/diff_view.rs"
 ---
 
