@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use gpui_kit::App;
 
+use crate::commit_panel::CommitPanelStore;
 use crate::editor_tabs::RecentFilesStore;
 use crate::exclusions::ExclusionStore;
 use crate::file_tree::SplitDirsStore;
@@ -46,5 +47,6 @@ pub fn init(data_dir: Option<PathBuf>, shell: Program, cx: &mut App) {
     FileTypeStore::init(cx);
     RecentFilesStore::init(cx);
     RunConfigurationStore::init(cx);
+    CommitPanelStore::init(cx);
     windows::init(shell, cx);
 }

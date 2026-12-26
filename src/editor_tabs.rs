@@ -2,6 +2,7 @@
 //! マークダウンと SVG は、プレビュー（`preview`）に切り替えられる。
 //! 画像（`ImageView`）と、ファイルの新旧の比較（`DiffView`）も、同じ並びのタブに出す。
 
+mod annotations;
 mod commands;
 mod completed_call;
 mod content;
@@ -61,6 +62,7 @@ use crate::path_location::PathLocation;
 use crate::settings::Settings;
 use crate::tabs::Tabs;
 use crate::{document, file_types, languages, shutdown, unopenable, unsaved_dialog};
+use annotations::Annotations;
 pub use commands::{
     AcceptCompletion, CompleteStatement, DeleteLine, DuplicateLine, ExpandSelection, FindUsages,
     GoToLine, JoinLines, MoveLineDown, MoveLineUp, ReformatCode, ShrinkSelection, StartNewLine,
@@ -287,6 +289,8 @@ struct OpenFile {
     vim: Box<VimFile>,
     /// Compose のファイルか Dockerfile の、パスを指す所。
     links: Option<Rc<FileLinks>>,
+    /// 行の左に出す、最後に変えたコミット。
+    annotations: Option<Annotations>,
     _changes: Subscription,
     _edits: Subscription,
     _selections: Subscription,
@@ -738,6 +742,9 @@ impl EditorTabs {
                     let was_dirty = file.revision.is_dirty();
                     file.revision.edited();
                     file.expansions.clear();
+                    if file.annotations.take().is_some() {
+                        cx.notify();
+                    }
                     // 止めている間も待たせる（手動の保存で再開したとき、保存中の編集を残さない）。
                     file.auto_save
                         .replace(Self::auto_save_later(state.clone(), window, cx));
@@ -787,6 +794,7 @@ impl EditorTabs {
             completed_call: None,
             vim: Box::default(),
             links: None,
+            annotations: None,
             _changes: changes,
             _edits: edits,
             _selections: selections,
@@ -1177,6 +1185,14 @@ impl EditorTabs {
         self.tabs.active_item()?.path()
     }
 
+    /// 前面の比較のタブで比べているもの。
+    pub fn active_comparison<'a>(&self, cx: &'a App) -> Option<&'a Comparison> {
+        match self.tabs.active_item()? {
+            OpenTab::Diff(view) => Some(view.read(cx).comparison()),
+            _ => None,
+        }
+    }
+
     /// 前面のタブで編集しているファイル。
     fn active_file(&self) -> Option<&OpenFile> {
         self.tabs.active_item()?.file()
@@ -1230,9 +1246,14 @@ impl EditorTabs {
     }
 
     fn render_editor(&self, file: &OpenFile, cx: &Context<Self>) -> AnyElement {
+        let blame = match &file.annotations {
+            Some(Annotations::Shown { blame, .. }) => Some(blame.clone()),
+            Some(Annotations::Reading { .. }) | None => None,
+        };
         div()
             .relative()
             .size_full()
+            .when(blame.is_some(), |this| this.pl(annotations::WIDTH))
             .capture_action(cx.listener(Self::follow_link))
             .capture_any_mouse_down({
                 let state = file.state.clone();
@@ -1261,6 +1282,7 @@ impl EditorTabs {
                     .and_then(|(versions, _)| versions.read(cx).hints(&file.state))
                     .map(|hints| dependencies::overlay(&file.state, hints)),
             )
+            .children(blame.map(|blame| annotations::column(&file.state, blame)))
             .children(self.render_vim_matches(file, cx))
             .children(file.render_vim_cursor(cx))
             .into_any_element()
@@ -2638,10 +2660,7 @@ pub(crate) mod tests {
 
     /// 前面の比較のタブの比較。
     fn active_diff(cx: &TestAppContext, tabs: &Entity<EditorTabs>) -> Option<Comparison> {
-        cx.read(|cx| match tabs.read(cx).tabs.active_item() {
-            Some(super::OpenTab::Diff(view)) => Some(view.read(cx).comparison().clone()),
-            _ => None,
-        })
+        cx.read(|cx| tabs.read(cx).active_comparison(cx).cloned())
     }
 
     #[gpui_kit::test]

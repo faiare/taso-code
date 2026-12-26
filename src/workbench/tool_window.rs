@@ -8,6 +8,7 @@ use crate::localization::tr;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolWindow {
     Project,
+    Commit,
     Notifications,
     Git,
     Terminal,
@@ -19,8 +20,9 @@ pub enum ToolWindow {
 
 impl ToolWindow {
     /// 起動時のアイコンの並びと置き場所。
-    pub const DEFAULT_PLACEMENT: [(Self, DockSide); 8] = [
+    pub const DEFAULT_PLACEMENT: [(Self, DockSide); 9] = [
         (Self::Project, DockSide::Left),
+        (Self::Commit, DockSide::Left),
         (Self::Notifications, DockSide::Right),
         (Self::Git, DockSide::Bottom),
         (Self::Terminal, DockSide::Bottom),
@@ -33,6 +35,7 @@ impl ToolWindow {
     pub fn title(self) -> SharedString {
         match self {
             Self::Project => tr!("プロジェクト", "Project", "프로젝트"),
+            Self::Commit => tr!("コミット", "Commit", "커밋"),
             Self::Notifications => tr!("通知", "Notifications", "알림"),
             Self::Git => "Git",
             Self::Terminal => tr!("ターミナル", "Terminal", "터미널"),
@@ -47,6 +50,7 @@ impl ToolWindow {
     pub fn icon(self) -> IconName {
         match self {
             Self::Project => IconName::Folder,
+            Self::Commit => IconName::GitCommitHorizontal,
             Self::Notifications => IconName::Bell,
             Self::Git => IconName::GitGraph,
             Self::Terminal => IconName::SquareTerminal,
@@ -61,6 +65,7 @@ impl ToolWindow {
     pub fn key(self) -> &'static str {
         match self {
             Self::Project => "project",
+            Self::Commit => "commit",
             Self::Notifications => "notifications",
             Self::Git => "git",
             Self::Terminal => "terminal",

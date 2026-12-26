@@ -2,7 +2,7 @@
 //!
 //! 言語は `cx` のないところ（`git` や言語サーバーの処理）からも読むので、アプリに 1 つだけ持つ。
 
-use gpui_kit::component::input::InputState;
+use gpui_kit::base::input::{InputBaseState, InputModeKind};
 use gpui_kit::{App, Context, Global, Window};
 
 use crate::settings::Settings;
@@ -134,11 +134,11 @@ fn apply(cx: &mut App) {
 }
 
 /// 入力欄に、薄く出す文を付ける。欄が覚えるので、言語が変わるたびに付け直す。
-pub fn set_placeholder(
-    input: &mut InputState,
+pub fn set_placeholder<M: InputModeKind>(
+    input: &mut InputBaseState<M>,
     text: fn() -> &'static str,
     window: &mut Window,
-    cx: &mut Context<InputState>,
+    cx: &mut Context<InputBaseState<M>>,
 ) {
     input.set_placeholder(text(), window, cx);
     cx.observe_global_in::<Shown>(window, move |input, window, cx| {

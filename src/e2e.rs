@@ -7,6 +7,7 @@
 //! 別のスレッドやプロセスから届くので、固定の時間は待たず、[`wait_for`] で条件を待つ。
 
 mod code_actions;
+mod committing;
 mod completion;
 mod dependencies;
 mod docker;
@@ -14,6 +15,7 @@ mod editing;
 mod excluding;
 mod file_types;
 mod files;
+mod git_actions;
 mod idle;
 mod indexes;
 mod markdown;

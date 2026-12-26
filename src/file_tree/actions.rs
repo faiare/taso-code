@@ -394,6 +394,7 @@ impl FileTree {
                 selected: None,
                 ok_label: tr!("作成", "Create", "만들기"),
                 checkbox: None,
+                blank: None,
             },
             move |name, _, window, cx| {
                 let operation = operation(file_ops::check_name(&dir, name, true, None)?);
@@ -457,6 +458,7 @@ impl FileTree {
                 selected: Some(0..stem),
                 ok_label: tr!("名前を変更", "Rename", "이름 바꾸기"),
                 checkbox: None,
+                blank: None,
             },
             move |name, _, window, cx| {
                 let to = file_ops::check_name(&dir, name, false, Some(&from))?;

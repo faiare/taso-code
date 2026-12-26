@@ -43,7 +43,7 @@ use crate::selected_row;
 use file_icon::{directory_icon, file_icon};
 pub use listing::is_hidden_name;
 use listing::{Listing, read_listing};
-pub use menu::reveal_label;
+pub use menu::{history_target, reveal_label};
 pub use nesting::SplitDirsStore;
 use nesting::{SIBLING_LIMIT, SplitDirs, deepest, nest};
 use rows::{DirState, Row, RowKind, TouchedRow, VisibleRows};

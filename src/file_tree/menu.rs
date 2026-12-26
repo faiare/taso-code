@@ -10,7 +10,7 @@ use super::actions::{
 };
 use super::{FileTree, FileTreeEvent, ToggleSelected};
 use crate::file_ops::{OperationLabel, display_name};
-use crate::git::{ChangedFile, HistoryTarget, PathStatus, Stage};
+use crate::git::{ChangedFile, HistoryTarget, PathStatus, Repository, Stage};
 use crate::git_menus;
 use crate::git_state::GitState;
 use crate::localization::{tr, tr_format};
@@ -268,6 +268,23 @@ fn undo_item(menu: PopupMenu, undo: Option<OperationLabel>) -> PopupMenu {
     }
 }
 
+impl FileTree {
+    /// 選んでいるものの、`repository` の最上位からの相対パスと、ディレクトリか。
+    pub fn selected_in_repository(&self, repository: &Repository) -> Vec<(String, bool)> {
+        self.selected_entries()
+            .iter()
+            .filter_map(|path| {
+                let is_dir = self
+                    .rows
+                    .position(path)
+                    .and_then(|ix| self.rows.row(ix)?.dir_state())
+                    .is_some();
+                Some((repository.repo_path(path)?, is_dir))
+            })
+            .collect()
+    }
+}
+
 /// Git の操作のサブメニュー。Git を使っていないか、できることがなければ何も足さない。
 fn git_submenu(
     menu: PopupMenu,
@@ -278,22 +295,8 @@ fn git_submenu(
     let this = tree.read(cx);
     let Some(git) = &this.git else { return menu };
     let state = git.state.clone();
-    let entries = this.selected_entries();
-    let paths: Vec<(String, bool)> = {
-        let repository = state.read(cx).repository();
-        entries
-            .iter()
-            .filter_map(|path| {
-                let is_dir = this
-                    .rows
-                    .position(path)
-                    .and_then(|ix| this.rows.row(ix)?.dir_state())
-                    .is_some();
-                Some((repository.repo_path(path)?, is_dir))
-            })
-            .collect()
-    };
-    let changed = entries.iter().any(|path| {
+    let paths = this.selected_in_repository(state.read(cx).repository());
+    let changed = this.selected_entries().iter().any(|path| {
         this.git_status(path, cx)
             .is_some_and(|status| status.stage() != Stage::Ignored)
     });
@@ -334,7 +337,7 @@ fn git_submenu(
 }
 
 /// `path` の履歴として調べるもの。まだコミットにないものと無視しているものなら `None`。
-fn history_target(
+pub fn history_target(
     state: &Entity<GitState>,
     path: &str,
     is_dir: bool,

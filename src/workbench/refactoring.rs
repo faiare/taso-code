@@ -141,6 +141,7 @@ impl Workbench {
                 initial: name.clone(),
                 ok_label: tr!("名前を変更", "Rename", "이름 바꾸기"),
                 checkbox: None,
+                blank: None,
             },
             move |new_name, _, window, cx| {
                 if new_name != name {

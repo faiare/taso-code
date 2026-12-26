@@ -14,8 +14,10 @@ gpui_kit::assets::icon_assets!(
         Cloud,
         CloudDownload,
         GitBranch,
+        GitCommitHorizontal,
         GitGraph,
         ListFilter,
+        ListTree,
         RotateCcwClock,
         Tag,
         // ファイルの種類。
