@@ -33,6 +33,8 @@ pub enum Item {
     Language,
     /// 依存の版を出すか。
     DependencyVersions,
+    /// 眺めるだけのファイルを、1 つの仮のタブで開くか。
+    PreviewTabs,
     Theme,
     LightColors,
     DarkColors,
@@ -54,9 +56,10 @@ pub enum Item {
 }
 
 impl Item {
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 16] = [
         Self::Language,
         Self::DependencyVersions,
+        Self::PreviewTabs,
         Self::Theme,
         Self::LightColors,
         Self::DarkColors,
@@ -77,6 +80,7 @@ impl Item {
         match self {
             Self::Language => "language",
             Self::DependencyVersions => "dependencyVersions",
+            Self::PreviewTabs => "previewTabs",
             Self::Theme => "theme",
             Self::LightColors => "lightColors",
             Self::DarkColors => "darkColors",
@@ -243,6 +247,13 @@ impl Settings {
             .unwrap_or(true)
     }
 
+    /// ツリーのクリックなどで開いたファイルを、次に開いたもので置き換える仮のタブに出すか。
+    pub fn opens_preview_tabs(cx: &App) -> bool {
+        Self::value(Item::PreviewTabs, cx)
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
     pub fn theme(cx: &App) -> ThemeChoice {
         Self::value(Item::Theme, cx)
             .and_then(Value::as_str)
@@ -364,6 +375,10 @@ impl Settings {
     pub fn set_shows_dependency_versions(shows: bool, cx: &mut App) {
         let value = (!shows).then_some(Value::Bool(false));
         Self::set(Item::DependencyVersions, value, cx);
+    }
+
+    pub fn set_opens_preview_tabs(opens: bool, cx: &mut App) {
+        Self::set(Item::PreviewTabs, opens.then(|| true.into()), cx);
     }
 
     pub fn set_theme(theme: ThemeChoice, cx: &mut App) {

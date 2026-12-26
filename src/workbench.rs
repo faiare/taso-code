@@ -43,7 +43,7 @@ use std::path::{Path, PathBuf};
 use crate::dependencies::DependencyVersions;
 use crate::download_dialog;
 use crate::editor_tabs::{
-    self, CloseTab, EditorTabs, EditorTabsEvent, FindUsages, GoBack, GoForward, GoToLine,
+    self, CloseTab, EditorTabs, EditorTabsEvent, FindUsages, GoBack, GoForward, GoToLine, Tenure,
 };
 use crate::exclusions::Exclusions;
 use crate::file_tree::{FileTree, FileTreeEvent};
@@ -172,7 +172,7 @@ impl Workbench {
         // ファイルの名前を見るだけなので、制限モードでも使う。
         let exclusions = cx.new(|cx| Exclusions::new(root.clone(), cx));
         let file_tree = Self::new_file_tree(&root, &exclusions, cx);
-        let editor = cx.new(|cx| EditorTabs::new(cx).with_root(root.clone()));
+        let editor = cx.new(|cx| EditorTabs::new(cx).with_root(root.clone(), cx));
         let dependencies = Self::show_dependency_versions(&editor, trusted, cx);
         let open_file = cx.subscribe_in(&file_tree, window, Self::file_tree_event);
         let editor_events = cx.subscribe_in(&editor, window, Self::editor_event);
@@ -705,7 +705,8 @@ impl Workbench {
                     position,
                     encoding,
                 } => {
-                    this.jump_to(path, *position, *encoding, window, cx);
+                    this.editor.update(cx, EditorTabs::keep_active);
+                    this.jump_to(path, *position, *encoding, Tenure::Tentative, window, cx);
                 }
                 LanguageServersEvent::MovedWithin { editor, from } => {
                     this.editor
@@ -767,7 +768,13 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.jump_to(&event.path, event.position, event.encoding, window, cx);
+        let OpenProblem {
+            path,
+            position,
+            encoding,
+            tenure,
+        } = event;
+        self.jump_to(path, *position, *encoding, *tenure, window, cx);
     }
 
     fn open_usage(
@@ -777,7 +784,13 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.jump_to(&event.path, event.position, event.encoding, window, cx);
+        let OpenUsage {
+            path,
+            position,
+            encoding,
+            tenure,
+        } = event;
+        self.jump_to(path, *position, *encoding, *tenure, window, cx);
     }
 
     /// ⌥F7。前面のエディタのカーソルの位置にある名前の使用箇所を、ツールウィンドウに一覧で出す。
@@ -802,6 +815,7 @@ impl Workbench {
         path: &Path,
         position: lsp_types::Position,
         encoding: lsp::Encoding,
+        tenure: Tenure,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -809,6 +823,7 @@ impl Workbench {
             editor.jump_to(
                 path.to_path_buf(),
                 Box::new(move |text| lsp::to_editor_position(text, position, encoding)),
+                tenure,
                 window,
                 cx,
             );

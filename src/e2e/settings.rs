@@ -31,7 +31,7 @@ fn settings_window(cx: &mut TestAppContext) -> Option<Win> {
 
 /// `from` のウィンドウから、キーで設定を開く。
 #[track_caller]
-fn open_settings(cx: &mut TestAppContext, from: Win) -> Win {
+pub(super) fn open_settings(cx: &mut TestAppContext, from: Win) -> Win {
     from.press(cx, &secondary(","));
     wait_for(cx, "設定のウィンドウ", |cx| {
         settings_window(cx).is_some()

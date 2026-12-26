@@ -120,7 +120,14 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let position = Position::new(found.line, found.column);
-        self.jump_to(&found.path, position, Encoding::Utf8, window, cx);
+        self.jump_to(
+            &found.path,
+            position,
+            Encoding::Utf8,
+            found.tenure,
+            window,
+            cx,
+        );
     }
 
     /// 検索のツールウィンドウを閉じて、エディタに戻る。

@@ -7,7 +7,7 @@ use gpui_kit::{Context, Entity, Window};
 
 use super::vim_bar::Asking;
 use super::vim_input::SharedVim;
-use super::{EditorTabs, EditorTabsEvent, SaveMode};
+use super::{EditorTabs, EditorTabsEvent, SaveMode, Tenure};
 use crate::app_data::home_dir;
 use crate::editor_scroll::scroll_rows;
 use crate::localization::tr;
@@ -156,6 +156,7 @@ impl EditorTabs {
             let at = file.vim().mark(name, &text.to_string())?;
             Some(text.offset_to_position(at))
         });
+        self.keep_active(cx);
         self.jump_to(
             mark.path,
             Box::new(move |text| {
@@ -174,6 +175,7 @@ impl EditorTabs {
                     .count();
                 Position::new(position.line, u32::try_from(blanks).unwrap_or(0))
             }),
+            Tenure::Tentative,
             window,
             cx,
         );
