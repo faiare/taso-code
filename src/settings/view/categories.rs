@@ -38,7 +38,7 @@ impl Category {
             | Item::FontSize => Self::Appearance,
             Item::FormattingOrder | Item::LanguageFormatting => Self::Formatting,
             Item::ToolDirectories => Self::Tools,
-            Item::Keymap | Item::Keys | Item::VimClipboard => Self::Keymap,
+            Item::Keymap | Item::Keys | Item::VimClipboard | Item::VimKeys => Self::Keymap,
         }
     }
 
@@ -91,6 +91,7 @@ pub fn title(item: Item) -> &'static str {
             "Sync Vim registers with the clipboard",
             "Vim 레지스터를 클립보드와 동기화"
         ),
+        Item::VimKeys => tr!("Vim のモードの中のキー", "Vim key mappings", "Vim 키 매핑"),
     }
 }
 

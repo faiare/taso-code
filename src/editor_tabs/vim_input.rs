@@ -17,6 +17,7 @@ use gpui_kit::{
 
 use super::commands::{apply, indent_unit};
 use super::vim_bar::VimBar;
+use super::vim_keys::PendingKeys;
 use super::{EditorTabs, OpenFile};
 use crate::languages::PLAIN_TEXT;
 use crate::notifications::Notice;
@@ -32,6 +33,7 @@ pub(super) struct VimFile {
     selections: Vec<Selection>,
     /// 取り消しを 1 度にまとめている挿入の途中か。
     inserting: bool,
+    pending: PendingKeys,
 }
 
 /// レジスタなど、ウィンドウをまたいで使うもの。キーを打つたびに変わるので、グローバルの変化としては
@@ -127,6 +129,9 @@ impl EditorTabs {
         };
         let state = file.state.clone();
         self.see_selection(&state, cx);
+        if self.map_vim_key(&state, key, window, cx) {
+            return true;
+        }
         let is_insert = self
             .file_of(&state)
             .is_some_and(|file| file.vim.vim.mode() == Mode::Insert);
@@ -328,6 +333,10 @@ impl EditorTabs {
 impl OpenFile {
     pub(super) fn vim_mut(&mut self) -> &mut Vim {
         &mut self.vim.vim
+    }
+
+    pub(super) fn vim_parts(&mut self) -> (&mut Vim, &mut PendingKeys) {
+        (&mut self.vim.vim, &mut self.vim.pending)
     }
 
     /// 文字を入れないモードの間、エディタの上に重ねるもの。カーソルのある文字を塗り、日本語入力などが

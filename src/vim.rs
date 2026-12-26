@@ -8,6 +8,7 @@ mod brackets;
 pub mod column;
 mod cursors;
 mod history;
+pub mod mappings;
 mod message;
 mod motion;
 mod object;
@@ -17,6 +18,7 @@ mod search;
 #[cfg(test)]
 mod tests;
 mod text;
+pub mod typing;
 
 use std::ops::Range;
 use std::rc::Rc;
@@ -337,6 +339,11 @@ impl Vim {
         self.register = None;
         self.prefix = None;
         self.typed.clear();
+    }
+
+    /// 次の 1 文字を、命令でなく文字として待っているか。
+    pub fn awaits_char(&self) -> bool {
+        self.prefix.is_some()
     }
 
     fn is_waiting(&self) -> bool {

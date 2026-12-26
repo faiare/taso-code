@@ -6,8 +6,12 @@ use super::{Dir, Win, open_file, open_trusted, secondary, start};
 use crate::settings::{KeymapScheme, Settings};
 
 fn project(cx: &mut TestAppContext, text: &str) -> (Dir, Dir, Win) {
+    project_with(cx, text, r#"{"keymap": "vim"}"#)
+}
+
+fn project_with(cx: &mut TestAppContext, text: &str, settings: &str) -> (Dir, Dir, Win) {
     let project = Dir::with_files(&[("a.txt", text), ("b.txt", "other\n")]);
-    let data = Dir::with_files(&[("settings.json", r#"{"keymap": "vim"}"#)]);
+    let data = Dir::with_files(&[("settings.json", settings)]);
     start(cx, &data.path);
     let window = open_trusted(cx, &project.path);
     open_file(cx, window, &project, "a.txt");
@@ -196,4 +200,27 @@ fn every_cursor_types_and_repeats_the_motion(cx: &mut TestAppContext) {
     window.press(cx, "escape");
     window.input(cx, "x");
     window.wait_editor(cx, "x\nx \n");
+}
+
+#[gpui_kit::test]
+fn keys_can_be_mapped_in_each_mode(cx: &mut TestAppContext) {
+    let settings = r#"{"keymap": "vim", "vimKeys": {
+        "insert": {"jj": "<Esc>", "kx": "<Esc>uix"},
+        "normal": {" d": "/two<CR>dd", "gz": "x"}
+    }}"#;
+    let (_project, _data, window) = project_with(cx, "one\ntwo\nthree\n", settings);
+    window.input(cx, "iajbjj");
+    mode(cx, window, "NORMAL");
+    window.wait_editor(cx, "ajbone\ntwo\nthree\n");
+    window.input(cx, " d");
+    window.wait_editor(cx, "ajbone\nthree\n");
+    // 割り当ての途中でほかのキーを打てば、打ったとおりに動く。
+    window.input(cx, "gg");
+    window.input(cx, "gz");
+    window.wait_editor(cx, "jbone\nthree\n");
+    window.input(cx, " x");
+    window.wait_editor(cx, "jone\nthree\n");
+    // `f` の後の文字は、割り当てにしない。
+    window.input(cx, "f x");
+    window.wait_editor(cx, "jne\nthree\n");
 }

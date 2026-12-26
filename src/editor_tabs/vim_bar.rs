@@ -110,6 +110,25 @@ impl EditorTabs {
         true
     }
 
+    /// 割り当てたキーで、欄に打つ。
+    pub(super) fn type_in_vim_bar(
+        &mut self,
+        key: Key,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match (key, &self.vim.bar) {
+            (Key::Enter, _) => self.submit_vim_bar(window, cx),
+            (Key::Char(char), Some(bar)) => {
+                let input = bar.input.clone();
+                input.update(cx, |input, cx| input.insert(char.to_string(), window, cx));
+            }
+            _ => {
+                self.press_in_vim_bar(key, window, cx);
+            }
+        }
+    }
+
     /// 履歴をさかのぼるか、戻る。打ってあった文字で始まるものだけを出す。
     fn browse_vim_history(&mut self, older: bool, window: &mut Window, cx: &mut Context<Self>) {
         let shared = SharedVim::get(cx);

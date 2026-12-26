@@ -32,6 +32,7 @@ use crate::keymap;
 use crate::localization::{self, tr, tr_format};
 use crate::lsp::LanguageServers;
 use crate::notifications::Notice;
+use crate::vim::mappings::Mappings;
 use crate::welcome::display_path;
 use crate::windows::{self, CloseWindow};
 
@@ -325,6 +326,7 @@ impl SettingsView {
                     cx.theme().muted_foreground,
                 ))
                 .child(Self::render_vim_clipboard(cx))
+                .child(Self::render_vim_keys(cx))
             })
             .children(
                 keymap::problem(cx)
@@ -349,6 +351,38 @@ impl SettingsView {
 "꺼져 있어도 복사 등의 작업과 +, * 레지스터에서는 클립보드를 사용할 수 있습니다."
                 )),
         )
+    }
+
+    /// 数が少なく、書き方も自由なので、設定のファイルで変える。
+    fn render_vim_keys(cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (_, problems) = Mappings::read(Settings::vim_keys(cx));
+        let example = r#""vimKeys": {"insert": {"jj": "<Esc>"}}"#;
+        v_flex()
+            .gap_1()
+            .child(title(Item::VimKeys))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(tr_format!(
+                        "settings.json に {example} のように書きます。insert・normal・visual ごとに決められます。",
+                        "Write them in settings.json, for example {example}. Each of insert, normal and visual has its own.",
+                        "settings.json에 {example}처럼 작성합니다. insert, normal, visual별로 정할 수 있습니다."
+                    )),
+            )
+            .when(!problems.is_empty(), |this| {
+                let problems = problems.join(" / ");
+                this.child(message(
+                    "vim-keys-problem",
+                    tr_format!(
+                        "読み取れない書き方があります: {problems}",
+                        "Some of them can't be read: {problems}",
+                        "읽을 수 없는 항목이 있습니다: {problems}"
+                    )
+                    .into(),
+                    cx.theme().warning,
+                ))
+            })
     }
 
     fn render_font_family(&self, cx: &mut Context<Self>) -> impl IntoElement {

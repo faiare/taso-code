@@ -12,6 +12,7 @@ mod revision;
 mod saved_tabs;
 mod vim_bar;
 mod vim_input;
+mod vim_keys;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
