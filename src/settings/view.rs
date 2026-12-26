@@ -11,6 +11,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, NumberInput};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
@@ -273,6 +274,29 @@ impl SettingsView {
     fn render_display_language(cx: &mut Context<Self>) -> impl IntoElement {
         let control = choices::language(cx);
         Self::row(Item::Language, control, cx)
+    }
+
+    fn render_dependency_versions(cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let control = Switch::new("dependency-versions")
+            .small()
+            .checked(Settings::shows_dependency_versions(cx))
+            .accessibility_label(title(Item::DependencyVersions))
+            .on_click(|shows, _, cx| Settings::set_shows_dependency_versions(*shows, cx));
+        v_flex()
+            .gap_2()
+            .child(Self::row(Item::DependencyVersions, control, cx))
+            .child(div().text_sm().text_color(muted).child(tr!(
+                "package.json と composer.json の行の右に、入っている版・範囲内の最新・最新を\
+                 出し、既知の脆弱性を知らせます。信頼したプロジェクトでは、パッケージの名前と\
+                 版を npm と Packagist に送って調べます。",
+                "Shows the installed, latest in range, and latest versions beside each line of \
+                 package.json and composer.json, and warns about known vulnerabilities. In \
+                 trusted projects, package names and versions are sent to npm and Packagist.",
+                "package.json과 composer.json의 각 줄 오른쪽에 설치된 버전, 범위 내 최신 버전, \
+                 최신 버전을 표시하고 알려진 취약점을 알립니다. 신뢰한 프로젝트에서는 패키지 \
+                 이름과 버전을 npm과 Packagist에 보내 조회합니다."
+            )))
     }
 
     fn render_theme(cx: &mut Context<Self>) -> impl IntoElement {
@@ -725,7 +749,11 @@ impl SettingsView {
 
     fn render_category_content(&self, category: Category, cx: &mut Context<Self>) -> AnyElement {
         match category {
-            Category::General => Self::render_display_language(cx).into_any_element(),
+            Category::General => v_flex()
+                .gap_6()
+                .child(Self::render_display_language(cx))
+                .child(Self::render_dependency_versions(cx))
+                .into_any_element(),
             Category::Appearance => v_flex()
                 .gap_6()
                 .child(Self::render_theme(cx))

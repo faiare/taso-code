@@ -40,6 +40,7 @@ use gpui_kit::{
 
 use std::path::{Path, PathBuf};
 
+use crate::dependencies::DependencyVersions;
 use crate::download_dialog;
 use crate::editor_tabs::{
     self, CloseTab, EditorTabs, EditorTabsEvent, FindUsages, GoBack, GoForward, GoToLine,
@@ -108,6 +109,7 @@ pub struct Workbench {
     problems: Entity<Problems>,
     usages: Entity<Usages>,
     text_search: Entity<TextSearch>,
+    dependencies: Entity<DependencyVersions>,
     git: GitIntegration,
     /// 信頼したプロジェクトでだけ持つ。
     language_servers: Option<LanguageIntegration>,
@@ -166,12 +168,9 @@ impl Workbench {
         let activation = Self::refresh_git_on_activation(window, cx);
         // ファイルの名前を見るだけなので、制限モードでも使う。
         let exclusions = cx.new(|cx| Exclusions::new(root.clone(), cx));
-        let file_tree = cx.new(|cx| {
-            let mut tree = FileTree::new(root.clone(), cx);
-            tree.set_exclusions(exclusions.clone(), cx);
-            tree
-        });
+        let file_tree = Self::new_file_tree(&root, &exclusions, cx);
         let editor = cx.new(|cx| EditorTabs::new(cx).with_root(root.clone()));
+        let dependencies = Self::show_dependency_versions(&editor, trusted, cx);
         let open_file = cx.subscribe_in(&file_tree, window, Self::file_tree_event);
         let editor_events = cx.subscribe(&editor, Self::editor_event);
         // 見張るだけならプロジェクトの中身を実行しないので、制限モードでも使う。
@@ -224,6 +223,7 @@ impl Workbench {
             problems,
             usages,
             text_search,
+            dependencies,
             git: if trusted {
                 GitIntegration::Discovering
             } else {
@@ -267,6 +267,31 @@ impl Workbench {
                 Self::ask_trust(window, cx);
             });
         }
+    }
+
+    fn new_file_tree(
+        root: &Path,
+        exclusions: &Entity<Exclusions>,
+        cx: &mut Context<Self>,
+    ) -> Entity<FileTree> {
+        cx.new(|cx| {
+            let mut tree = FileTree::new(root.to_path_buf(), cx);
+            tree.set_exclusions(exclusions.clone(), cx);
+            tree
+        })
+    }
+
+    /// 依存を書くファイルの、行の右に出す版。入っている版を読むだけなら、制限モードでもできる。
+    fn show_dependency_versions(
+        editor: &Entity<EditorTabs>,
+        trusted: bool,
+        cx: &mut Context<Self>,
+    ) -> Entity<DependencyVersions> {
+        let dependencies = cx.new(|cx| DependencyVersions::new(trusted, cx));
+        editor.update(cx, |editor, cx| {
+            editor.show_versions(dependencies.clone(), cx);
+        });
+        dependencies
     }
 
     /// ほかのアプリ（ターミナルなど）で Git を操作して戻ってきたら、読み直す。
@@ -367,6 +392,17 @@ impl Workbench {
         {
             state.update(cx, GitState::refresh);
         }
+        self.dependencies.update(cx, |versions, cx| match event {
+            EditorTabsEvent::Opened { path, editor } => {
+                versions.open_document(path.clone(), editor.clone(), cx);
+            }
+            EditorTabsEvent::Closed(editor) => versions.close_document(editor, cx),
+            EditorTabsEvent::Renamed { path, editor } => {
+                versions.close_document(editor, cx);
+                versions.open_document(path.clone(), editor.clone(), cx);
+            }
+            EditorTabsEvent::Saved(_) | EditorTabsEvent::TypeChanged { .. } => {}
+        });
         let Some(language) = &self.language_servers else {
             return;
         };
@@ -559,6 +595,8 @@ impl Workbench {
             .update(cx, |exclusions, cx| exclusions.files_changed(changes, cx));
         self.editor
             .update(cx, |editor, cx| editor.files_changed(changes, window, cx));
+        self.dependencies
+            .update(cx, |versions, cx| versions.files_changed(changes, cx));
         if let GitIntegration::Repository { state, .. } = &self.git {
             state.update(cx, |state, cx| state.files_changed(changes, cx));
         }
@@ -614,6 +652,8 @@ impl Workbench {
         }
         TrustStore::trust(self.root.clone(), cx);
         self.trusted = true;
+        self.dependencies
+            .update(cx, |versions, cx| versions.set_trusted(true, cx));
         self.git = GitIntegration::Discovering;
         Self::discover_git(self.root.clone(), window, cx);
         self.start_language_servers(window, cx);
@@ -663,6 +703,7 @@ impl Workbench {
             .map(|(path, editor)| (path.to_path_buf(), editor.clone()))
             .collect();
         servers.update(cx, |servers, cx| {
+            servers.set_dependencies(self.dependencies.clone(), cx);
             for (path, editor) in open {
                 servers.open_document(path, editor, cx);
             }
@@ -757,6 +798,8 @@ impl Workbench {
     fn revoke_trust(&mut self, _: &RevokeTrust, window: &mut Window, cx: &mut Context<Self>) {
         TrustStore::revoke(&self.root, cx);
         self.trusted = false;
+        self.dependencies
+            .update(cx, |versions, cx| versions.set_trusted(false, cx));
         self.git = GitIntegration::Restricted;
         self.leave_branch(window, cx);
         self.file_tree.update(cx, |tree, cx| tree.set_git(None, cx));

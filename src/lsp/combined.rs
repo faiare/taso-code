@@ -18,15 +18,21 @@ use lsp_types::{CompletionContext, CompletionItem, CompletionResponse, Hover, Sh
 use super::completion_items::arrange;
 use super::position::Encoding;
 use super::providers::DocumentProvider;
+use crate::dependencies::VersionCompletions;
 use crate::localization::tr;
 
 pub struct CombinedProvider {
     providers: Vec<Rc<DocumentProvider>>,
+    /// 依存を書くファイルの、版の補完。
+    versions: Option<VersionCompletions>,
 }
 
 impl CombinedProvider {
-    pub fn new(providers: Vec<Rc<DocumentProvider>>) -> Self {
-        Self { providers }
+    pub fn new(providers: Vec<Rc<DocumentProvider>>, versions: Option<VersionCompletions>) -> Self {
+        Self {
+            providers,
+            versions,
+        }
     }
 
     /// 開こうとしている定義の位置の数え方（その定義を答えたサーバーのもの）。
@@ -99,6 +105,20 @@ fn merge_completions(answers: Vec<Result<Vec<CompletionItem>>>) -> Result<Vec<Co
     }
 }
 
+/// 版の候補を先に置き、同じものを除いたサーバーの候補を続ける。
+fn versions_first(versions: Vec<CompletionItem>, more: Vec<CompletionItem>) -> Vec<CompletionItem> {
+    let known: HashSet<String> = versions
+        .iter()
+        .map(|item| name(&item.label).trim_matches('"').to_owned())
+        .collect();
+    let mut items = versions;
+    items.extend(
+        more.into_iter()
+            .filter(|item| !known.contains(name(&item.label).trim_matches('"'))),
+    );
+    items
+}
+
 impl CompletionProvider for CombinedProvider {
     fn completions(
         &self,
@@ -117,6 +137,10 @@ impl CompletionProvider for CombinedProvider {
                 Some((provider.clone(), context))
             })
             .collect();
+        let versions = self
+            .versions
+            .as_ref()
+            .map(|versions| versions.completions(text, offset, trigger.trigger_kind, cx));
         let text = text.clone();
         cx.spawn(async move |cx| {
             // エディタは、編集を知らせ終える前にここを呼ぶ。更新が終わってから尋ねて、打った文字
@@ -125,11 +149,20 @@ impl CompletionProvider for CombinedProvider {
                 .into_iter()
                 .map(|(provider, context)| provider.completions(&text, offset, context))
                 .collect();
-            cx.background_spawn(async move {
+            let answer = cx.background_spawn(async move {
                 let items = merge_completions(join_all(requests).await)?;
-                Ok(CompletionResponse::Array(arrange(items, &text, offset)))
-            })
-            .await
+                anyhow::Ok(arrange(items, &text, offset))
+            });
+            let versions = match versions {
+                Some(versions) => versions.await,
+                None => Vec::new(),
+            };
+            let items = match answer.await {
+                Ok(items) => versions_first(versions, items),
+                Err(error) if versions.is_empty() => return Err(error),
+                Err(_) => versions,
+            };
+            Ok(CompletionResponse::Array(items))
         })
     }
 
@@ -137,6 +170,7 @@ impl CompletionProvider for CombinedProvider {
         self.providers
             .iter()
             .any(|provider| provider.starts_completion(new_text))
+            || self.versions.is_some() && VersionCompletions::starts_completion(new_text)
     }
 }
 

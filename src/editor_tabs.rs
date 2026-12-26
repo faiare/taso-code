@@ -35,6 +35,7 @@ use gpui_kit::{
     Window, actions, div, prelude::FluentBuilder as _,
 };
 
+use crate::dependencies::{self, DependencyVersions};
 use crate::diff_view::DiffView;
 use crate::document::{LoadError, SaveOverError, fingerprint};
 use crate::editing::TextChange;
@@ -148,6 +149,8 @@ pub struct EditorTabs {
     focus_handle: FocusHandle,
     vim: VimShared,
     _vim: [Subscription; 2],
+    /// 依存の行の右に重ねる版。
+    versions: Option<(Entity<DependencyVersions>, Subscription)>,
 }
 
 /// 初めて開くので、読んでいるファイル。
@@ -302,12 +305,19 @@ impl EditorTabs {
             focus_handle: cx.focus_handle(),
             vim: VimShared::default(),
             _vim: Self::watch_vim(cx),
+            versions: None,
         }
     }
 
     pub fn with_root(mut self, root: PathBuf) -> Self {
         self.root = Some(root);
         self
+    }
+
+    /// 依存を書くファイルに重ねる版を、`versions` から読む。
+    pub fn show_versions(&mut self, versions: Entity<DependencyVersions>, cx: &mut Context<Self>) {
+        let changes = cx.observe(&versions, |_, _, cx| cx.notify());
+        self.versions = Some((versions, changes));
     }
 
     /// `path` を開いて前面に出す。開いていればそのタブを前面に出す。
@@ -1140,6 +1150,12 @@ impl EditorTabs {
                         }
                     })
                     .size_full(),
+            )
+            .children(
+                self.versions
+                    .as_ref()
+                    .and_then(|(versions, _)| versions.read(cx).hints(&file.state))
+                    .map(|hints| dependencies::overlay(&file.state, hints)),
             )
             .children(file.render_vim_cursor(cx))
             .into_any_element()

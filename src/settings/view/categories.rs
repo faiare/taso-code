@@ -29,7 +29,7 @@ impl Category {
     /// `item` を置く分類。
     fn of(item: Item) -> Self {
         match item {
-            Item::Language => Self::General,
+            Item::Language | Item::DependencyVersions => Self::General,
             Item::Theme
             | Item::LightColors
             | Item::DarkColors
@@ -69,6 +69,11 @@ impl Category {
 pub fn title(item: Item) -> &'static str {
     match item {
         Item::Language => tr!("言語", "Language", "언어"),
+        Item::DependencyVersions => tr!(
+            "依存パッケージの版",
+            "Dependency versions",
+            "종속 패키지 버전"
+        ),
         Item::Theme => tr!("テーマ", "Theme", "테마"),
         Item::LightColors => tr!("ライトの配色", "Light color scheme", "라이트 색 구성표"),
         Item::DarkColors => tr!("ダークの配色", "Dark color scheme", "다크 색 구성표"),
