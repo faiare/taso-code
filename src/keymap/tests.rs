@@ -296,7 +296,11 @@ fn only_keys_that_meet_in_the_same_place_conflict(cx: &mut TestAppContext) {
         // どこでも効く操作は、どちらとも重なる。
         let found = conflicts::find(&operation("toggleGit"), &keys(&duplicate), cx);
         let ids: Vec<_> = found.iter().map(|it| it.operation).collect();
-        assert_eq!(ids, [Some("duplicateLine"), Some("treeDuplicate")]);
+        let mut expected = vec![Some("duplicateLine"), Some("treeDuplicate")];
+        if cfg!(target_os = "macos") {
+            expected.insert(1, Some("gitDiff"));
+        }
+        assert_eq!(ids, expected);
         // 部品のキーと、変えられないキー。
         let found = conflicts::find(&operation("goToLine"), &keys(&secondary("c")), cx);
         assert_eq!(found.len(), 1, "{found:?}");

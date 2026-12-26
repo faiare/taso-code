@@ -21,6 +21,7 @@ pub fn prompt_for_line(tabs: &Entity<EditorTabs>, window: &mut Window, cx: &mut 
             initial,
             ok_label: tr!("移動", "Go", "이동"),
             checkbox: None,
+            blank: None,
         },
         move |answer, _, window, cx| {
             let position = parse_position(answer).ok_or_else(|| {

@@ -28,11 +28,14 @@ pub struct NamePrompt {
     pub ok_label: &'static str,
     /// 名前と一緒に選ばせる項目の説明と、最初の値。
     pub checkbox: Option<(&'static str, bool)>,
+    /// 空のままでもよいなら、入力欄に薄く出す文。`None` なら、名前を必ず入れさせる。
+    pub blank: Option<fn() -> &'static str>,
 }
 
 struct NameForm {
     input: Entity<InputState>,
     checkbox: Option<(&'static str, bool)>,
+    allows_empty: bool,
     error: Option<SharedString>,
     submit: Submit,
 }
@@ -42,7 +45,7 @@ impl NameForm {
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let name = self.input.read(cx).value().trim().to_owned();
         let checked = self.checkbox.is_some_and(|(_, checked)| checked);
-        let result = if name.is_empty() {
+        let result = if name.is_empty() && !self.allows_empty {
             Err(tr!("名前を入れてください", "Enter a name", "이름을 입력하세요").into())
         } else {
             (self.submit.clone())(&name, checked, window, cx)
@@ -88,15 +91,18 @@ pub fn open(
         selected,
         ok_label,
         checkbox,
+        blank,
     } = prompt;
     let input = cx.new(|cx| {
         let mut input = InputState::new(window, cx).default_value(initial);
-        localization::set_placeholder(&mut input, || tr!("名前", "Name", "이름"), window, cx);
+        let placeholder = blank.unwrap_or(|| tr!("名前", "Name", "이름"));
+        localization::set_placeholder(&mut input, placeholder, window, cx);
         input
     });
     let form = cx.new(|_| NameForm {
         input: input.clone(),
         checkbox,
+        allows_empty: blank.is_some(),
         error: None,
         submit: Rc::new(submit),
     });

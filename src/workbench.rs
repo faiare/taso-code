@@ -12,6 +12,8 @@ mod dock_sizes;
 mod double_shift;
 mod find_in_files;
 mod formatting;
+pub mod git_actions;
+mod git_popup;
 mod indexes;
 mod layout;
 mod refactoring;
@@ -31,15 +33,16 @@ use gpui_kit::component::{
     StyledExt as _, TitleBar, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Axis, Context, DragMoveEvent, Empty, Entity, EventEmitter,
-    FocusHandle, Focusable as _, InteractiveElement as _, IntoElement, ModifiersChangedEvent,
-    MouseButton, NavigationDirection, ParentElement as _, Pixels, Render, SharedString,
-    StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription, Task, Window, div,
-    prelude::FluentBuilder as _, px,
+    AnyElement, App, AppContext as _, Axis, Context, Div, DragMoveEvent, Empty, Entity,
+    EventEmitter, FocusHandle, Focusable as _, InteractiveElement as _, IntoElement,
+    ModifiersChangedEvent, MouseButton, NavigationDirection, ParentElement as _, Pixels, Render,
+    SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription,
+    Task, Window, actions, div, prelude::FluentBuilder as _, px,
 };
 
 use std::path::{Path, PathBuf};
 
+use crate::commit_panel::{self, CommitPanel};
 use crate::dependencies::DependencyVersions;
 use crate::download_dialog;
 use crate::editor_tabs::{
@@ -48,8 +51,9 @@ use crate::editor_tabs::{
 use crate::exclusions::Exclusions;
 use crate::file_tree::{FileTree, FileTreeEvent};
 use crate::file_watcher::{FileChanges, FileWatcher};
-use crate::git::{Head, Repository, UnmergedBranch};
+use crate::git::{Head, HistoryTarget, Repository, UnmergedBranch};
 use crate::git_dialogs;
+use crate::git_log::change_list::ChangeListEvent;
 use crate::git_log::{GitLog, GitLogEvent, LogPaneSizes};
 use crate::git_menus;
 use crate::git_state::GitState;
@@ -74,6 +78,7 @@ use crate::windows::{
 };
 use dock_sizes::DockSizes;
 use double_shift::DoubleShift;
+use git_popup::GitPopup;
 use layout::{DockSide, ToolWindowLayout};
 pub use saved_panes::PaneStateStore;
 use saved_panes::SavedPanes;
@@ -81,6 +86,18 @@ use search::OpenSearch;
 use session::CurrentSession;
 pub use session::SessionStore;
 use tool_window::ToolWindow;
+
+actions!(
+    workbench,
+    [
+        /// コミットのツールウィンドウを開き、メッセージの欄にフォーカスを移す。
+        OpenCommitPanel,
+        /// 変更をスタッシュするダイアログを開く。
+        StashChanges,
+        /// コミットのツールウィンドウで、スタッシュの一覧を開く。
+        ShowStashes
+    ]
+);
 
 /// プロジェクトのウィンドウのキーの文脈。
 pub const CONTEXT: &str = "Workbench";
@@ -115,6 +132,8 @@ pub struct Workbench {
     language_servers: Option<LanguageIntegration>,
     /// 開いているどこでも検索か、最近のファイル。
     search: Option<OpenSearch>,
+    /// 開いている Git の操作のポップアップか、ブランチ・作業ツリーのメニュー。
+    git_popup: Option<GitPopup>,
     double_shift: DoubleShift,
     /// 残っている索引を調べて、消してよいかを確かめるまでの処理。
     index_search: Option<Task<()>>,
@@ -131,6 +150,7 @@ struct LanguageIntegration {
 }
 
 /// プロジェクトが Git のリポジトリかどうかと、そうなら Git の状態とツールウィンドウ。
+#[expect(clippy::large_enum_variant, reason = "ウィンドウに 1 つしか作らない")]
 enum GitIntegration {
     /// 制限モード。Git はリポジトリの設定（`.git/config`）に従ってコマンドを実行できるので、
     /// 信頼するまで呼ばない。
@@ -141,6 +161,8 @@ enum GitIntegration {
     Repository {
         state: Entity<GitState>,
         log: Entity<GitLog>,
+        /// コミットのツールウィンドウ。初めて開いたときに作る。
+        commit: Option<(Entity<CommitPanel>, Subscription)>,
         /// `.git` がプロジェクトの外にあるときの見張り。
         _outside_watcher: Option<(Entity<FileWatcher>, Subscription)>,
         _subscriptions: [Subscription; 4],
@@ -231,6 +253,7 @@ impl Workbench {
             },
             language_servers: None,
             search: None,
+            git_popup: None,
             double_shift: DoubleShift::default(),
             index_search: None,
             rename_check: None,
@@ -483,16 +506,7 @@ impl Workbench {
                 cx.notify();
             }
             FileTreeEvent::FindIn(dir) => self.find_in_directory(dir, window, cx),
-            FileTreeEvent::ShowHistory(target) => {
-                if let GitIntegration::Repository { log, .. } = &self.git {
-                    log.update(cx, |log, cx| log.show_history(target.clone(), cx));
-                    log.focus_handle(cx).focus(window, cx);
-                    if !self.layout.is_open(ToolWindow::Git) {
-                        self.layout.toggle(ToolWindow::Git);
-                    }
-                    cx.notify();
-                }
-            }
+            FileTreeEvent::ShowHistory(target) => self.show_history(target.clone(), window, cx),
             FileTreeEvent::Compare(comparison) => {
                 if let GitIntegration::Repository { state, .. } = &self.git {
                     self.editor.update(cx, |editor, cx| {
@@ -500,6 +514,18 @@ impl Workbench {
                     });
                 }
             }
+        }
+    }
+
+    /// `target` の履歴を、Git のツールウィンドウに出す。
+    fn show_history(&mut self, target: HistoryTarget, window: &mut Window, cx: &mut Context<Self>) {
+        if let GitIntegration::Repository { log, .. } = &self.git {
+            log.update(cx, |log, cx| log.show_history(target, cx));
+            log.focus_handle(cx).focus(window, cx);
+            if !self.layout.is_open(ToolWindow::Git) {
+                self.layout.toggle(ToolWindow::Git);
+            }
+            cx.notify();
         }
     }
 
@@ -816,11 +842,18 @@ impl Workbench {
         self.trusted = false;
         self.dependencies
             .update(cx, |versions, cx| versions.set_trusted(false, cx));
+        // 消える欄に、フォーカスを残さない。
+        if self.commit_contains_focus(window, cx) {
+            self.focus_handle.focus(window, cx);
+        }
         self.git = GitIntegration::Restricted;
         self.leave_branch(window, cx);
         self.file_tree.update(cx, |tree, cx| tree.set_git(None, cx));
-        self.editor
-            .update(cx, |editor, cx| editor.close_diffs(window, cx));
+        self.editor.update(cx, |editor, cx| {
+            editor.close_diffs(window, cx);
+            editor.keep_annotations(None, cx);
+        });
+        self.git_popup = None;
         self.file_tree
             .update(cx, |tree, _| tree.set_updates_references(false));
         // 検索欄は画面から消えるので、フォーカスを残さない。
@@ -941,6 +974,11 @@ impl Workbench {
         // タイトルバーのブランチを描き直し、ブランチごとの状態に替える。
         let redraw = cx.observe_in(&state, window, |this, state, window, cx| {
             this.follow_branch(&state, window, cx);
+            let head = state.read(cx).loaded().snapshot().head().oid();
+            let head = head.map(str::to_owned);
+            this.editor.update(cx, |editor, cx| {
+                editor.keep_annotations(head.as_deref(), cx);
+            });
             cx.notify();
         });
         let notices = Self::show_notices(&state, window, cx);
@@ -971,9 +1009,27 @@ impl Workbench {
         GitIntegration::Repository {
             state,
             log,
+            commit: None,
             _outside_watcher: outside_watcher,
             _subscriptions: [redraw, notices, unmerged, log_events],
         }
+    }
+
+    /// 戻る・進むを、キーとマウスのサイドボタンで受ける。
+    fn on_navigation(element: Div, cx: &Context<Self>) -> Div {
+        element
+            .on_action(cx.listener(|this, _: &GoBack, window, cx| this.go_back(window, cx)))
+            .on_action(cx.listener(|this, _: &GoForward, window, cx| {
+                this.go_forward(window, cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(|this, _, window, cx| this.go_back(window, cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Forward),
+                cx.listener(|this, _, window, cx| this.go_forward(window, cx)),
+            )
     }
 
     fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1200,7 +1256,7 @@ impl Workbench {
     fn render_tool_content(&self, tool: ToolWindow, cx: &Context<Self>) -> AnyElement {
         match tool {
             ToolWindow::Project => unless_changed(&self.file_tree),
-            ToolWindow::Git => match &self.git {
+            ToolWindow::Git | ToolWindow::Commit => match &self.git {
                 GitIntegration::Restricted => v_flex()
                     .size_full()
                     .items_center()
@@ -1213,6 +1269,12 @@ impl Workbench {
                         "제한 모드에서는 Git을 사용할 수 없습니다"
                     ))
                     .into_any_element(),
+                GitIntegration::Repository { commit, .. } if tool == ToolWindow::Commit => {
+                    match commit {
+                        Some((panel, _)) => unless_changed(panel),
+                        None => div().into_any_element(),
+                    }
+                }
                 GitIntegration::Repository { log, .. } => unless_changed(log),
                 GitIntegration::Discovering => div().into_any_element(),
                 GitIntegration::None => v_flex()
@@ -1261,14 +1323,15 @@ impl Workbench {
         }
     }
 
-    /// ツールウィンドウを開閉する。ターミナルか検索を開いたらフォーカスを移し、フォーカスのあった
-    /// ターミナル・実行・Git・検索が閉じたらフォーカスをウィンドウに戻す（戻さないと、ウィンドウのキーが
+    /// ツールウィンドウを開閉する。ターミナル・検索・コミットを開いたらフォーカスを移し、
+    /// フォーカスのあったターミナル・実行・Git・検索・コミットが閉じたらフォーカスをウィンドウに戻す（戻さないと、ウィンドウのキーが
     /// 届かない）。
     fn toggle_tool(&mut self, tool: ToolWindow, window: &mut Window, cx: &mut Context<Self>) {
         let terminal_had_focus = self.terminal.read(cx).contains_focus(window, cx);
         let run_had_focus = self.run.read(cx).contains_focus(window, cx);
         let git_had_focus = self.git_contains_focus(window, cx);
         let search_had_focus = self.text_search_contains_focus(window, cx);
+        let commit_had_focus = self.commit_contains_focus(window, cx);
         self.layout.toggle(tool);
         if tool == ToolWindow::Terminal && self.layout.is_open(tool) {
             self.terminal
@@ -1276,10 +1339,16 @@ impl Workbench {
         } else if tool == ToolWindow::Search && self.layout.is_open(tool) && self.trusted {
             self.text_search
                 .update(cx, |search, cx| search.open(None, window, cx));
+        } else if tool == ToolWindow::Commit
+            && self.layout.is_open(tool)
+            && let Some(panel) = self.commit_panel(window, cx)
+        {
+            panel.focus_handle(cx).focus(window, cx);
         } else if (terminal_had_focus && !self.layout.is_open(ToolWindow::Terminal))
             || (run_had_focus && !self.layout.is_open(ToolWindow::Run))
             || (git_had_focus && !self.layout.is_open(ToolWindow::Git))
             || (search_had_focus && !self.layout.is_open(ToolWindow::Search))
+            || (commit_had_focus && !self.layout.is_open(ToolWindow::Commit))
         {
             self.focus_handle.focus(window, cx);
         }
@@ -1296,7 +1365,112 @@ impl Workbench {
         }
     }
 
-    /// ⌘W。Git か検索のツールウィンドウにフォーカスがあれば、それを閉じる。ほかでは前面のタブを閉じ、
+    /// コミットのツールウィンドウの中にフォーカスがあるか。
+    fn commit_contains_focus(&self, window: &Window, cx: &App) -> bool {
+        match &self.git {
+            GitIntegration::Repository {
+                commit: Some((panel, _)),
+                ..
+            } => panel.read(cx).contains_focus(window, cx),
+            _ => false,
+        }
+    }
+
+    /// コミットのツールウィンドウの中身。まだなければ作る。Git を使えなければ `None`。
+    fn commit_panel(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<CommitPanel>> {
+        let GitIntegration::Repository { state, commit, .. } = &mut self.git else {
+            return None;
+        };
+        if let Some((panel, _)) = commit {
+            return Some(panel.clone());
+        }
+        let (root, editor, git) = (self.root.clone(), self.editor.clone(), state.clone());
+        let panel = cx.new(|cx| CommitPanel::new(root, git, editor, window, cx));
+        let events = cx.subscribe_in(&panel, window, Self::commit_panel_event);
+        *commit = Some((panel.clone(), events));
+        Some(panel)
+    }
+
+    /// 開いたまま復元したときや、Git の確認が済む前に開いたときのために、描く前に中身を作る。
+    fn prepare_commit_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.layout.is_open(ToolWindow::Commit) {
+            self.commit_panel(window, cx);
+        }
+    }
+
+    fn commit_panel_event(
+        &mut self,
+        _: &Entity<CommitPanel>,
+        event: &ChangeListEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let GitIntegration::Repository { state, .. } = &self.git else {
+            return;
+        };
+        match event {
+            ChangeListEvent::Compare(comparison) => self.editor.update(cx, |editor, cx| {
+                editor.open_diff(comparison.clone(), state, window, cx);
+            }),
+            ChangeListEvent::Open(path) => {
+                let path = state.read(cx).repository().full_path(path);
+                self.editor
+                    .update(cx, |editor, cx| editor.open(path, window, cx));
+            }
+            ChangeListEvent::ShowHistory(target) => self.show_history(target.clone(), window, cx),
+        }
+    }
+
+    /// コミットのツールウィンドウを出して、中身を返す。Git を使えなければ、理由だけを見せる。
+    fn show_commit_panel(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<CommitPanel>> {
+        if !self.layout.is_open(ToolWindow::Commit) {
+            self.layout.toggle(ToolWindow::Commit);
+        }
+        cx.notify();
+        self.commit_panel(window, cx)
+    }
+
+    fn on_commit_actions(element: Div, cx: &Context<Self>) -> Div {
+        element
+            .on_action(cx.listener(Self::open_commit_panel))
+            .on_action(cx.listener(Self::show_stashes))
+            .on_action(cx.listener(Self::stash_changes))
+    }
+
+    fn open_commit_panel(
+        &mut self,
+        _: &OpenCommitPanel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(panel) = self.show_commit_panel(window, cx) {
+            panel.update(cx, |panel, cx| panel.focus_message(window, cx));
+        }
+    }
+
+    fn show_stashes(&mut self, _: &ShowStashes, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(panel) = self.show_commit_panel(window, cx) {
+            panel.update(cx, |panel, cx| panel.focus_stashes(window, cx));
+        }
+    }
+
+    fn stash_changes(&mut self, _: &StashChanges, window: &mut Window, cx: &mut Context<Self>) {
+        if let GitIntegration::Repository { state, .. } = &self.git {
+            commit_panel::prompt_stash(&self.editor, &state.clone(), window, cx);
+        } else {
+            self.show_commit_panel(window, cx);
+        }
+    }
+
+    /// ⌘W。Git・コミット・検索のツールウィンドウにフォーカスがあれば、それを閉じる。ほかでは前面のタブを閉じ、
     /// タブがなければウィンドウを閉じる（ターミナルは、自分のタブを閉じるので届かない）。
     fn close_focused(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
         if self.close_search(window, cx) {
@@ -1304,6 +1478,10 @@ impl Workbench {
         }
         if self.layout.is_open(ToolWindow::Git) && self.git_contains_focus(window, cx) {
             self.toggle_tool(ToolWindow::Git, window, cx);
+            return;
+        }
+        if self.layout.is_open(ToolWindow::Commit) && self.commit_contains_focus(window, cx) {
+            self.toggle_tool(ToolWindow::Commit, window, cx);
             return;
         }
         if self.layout.is_open(ToolWindow::Search) && self.text_search_contains_focus(window, cx) {
@@ -1440,6 +1618,7 @@ fn unless_changed<V: Render>(view: &Entity<V>) -> AnyElement {
 
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.prepare_commit_panel(window, cx);
         // ストリップに挟まれた領域。ペインの大きさはこの領域の端からポインタまでの距離で決まる。
         let dock_area = v_flex()
             .id("dock-area")
@@ -1484,7 +1663,8 @@ impl Render for Workbench {
                     .child(self.render_strip("right-strip", &[DockSide::Right], cx)),
             );
 
-        Self::on_run_actions(v_flex(), cx)
+        let element = Self::on_navigation(Self::on_run_actions(v_flex(), cx), cx);
+        Self::on_git_actions(element, cx)
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::close_focused))
@@ -1526,23 +1706,12 @@ impl Render for Workbench {
             }))
             .on_action(cx.listener(Self::find_usages))
             .on_action(cx.listener(Self::reformat_code))
-            .on_action(cx.listener(|this, _: &GoBack, window, cx| this.go_back(window, cx)))
-            .on_action(cx.listener(|this, _: &GoForward, window, cx| {
-                this.go_forward(window, cx);
-            }))
-            .on_mouse_down(
-                MouseButton::Navigate(NavigationDirection::Back),
-                cx.listener(|this, _, window, cx| this.go_back(window, cx)),
-            )
-            .on_mouse_down(
-                MouseButton::Navigate(NavigationDirection::Forward),
-                cx.listener(|this, _, window, cx| this.go_forward(window, cx)),
-            )
             .child(self.render_title_bar(cx))
             .children(self.render_restricted_banner(cx))
             .child(body)
             .child(StatusBar::unless_changed(&self.status_bar))
             .children(self.search.as_ref().map(|open| open.view.clone()))
+            .children(self.render_git_popup(cx))
     }
 }
 
@@ -1586,6 +1755,7 @@ pub(crate) mod tests {
     use super::{
         DockSide, PaneStateStore, Program, SessionStore, ToolWindow, TrustStore, Workbench,
     };
+    use crate::commit_panel::CommitPanelStore;
     use crate::exclusions::ExclusionStore;
     use crate::run_configurations::RunConfigurationStore;
 
@@ -1612,6 +1782,7 @@ pub(crate) mod tests {
         cx.update(|cx| PaneStateStore::init_with_file(None, cx));
         cx.update(|cx| SessionStore::init_with_file(None, cx));
         cx.update(|cx| ExclusionStore::init_with_file(None, cx));
+        cx.update(|cx| CommitPanelStore::init_with_file(None, cx));
         cx.update(|cx| RunConfigurationStore::init_with_file(None, cx));
         if trusted {
             cx.update(|cx| TrustStore::trust(root.clone(), cx));
@@ -2318,6 +2489,7 @@ pub(crate) mod tests {
         cx.update(|cx| PaneStateStore::init_with_file(None, cx));
         cx.update(|cx| SessionStore::init_with_file(None, cx));
         cx.update(|cx| ExclusionStore::init_with_file(None, cx));
+        cx.update(|cx| CommitPanelStore::init_with_file(None, cx));
         cx.update(|cx| RunConfigurationStore::init_with_file(None, cx));
         cx.update(|cx| crate::windows::init(Program::login_shell(), cx));
         // 信頼の確認ダイアログが開いていると、キーはダイアログが受ける。
@@ -2820,6 +2992,24 @@ pub(crate) mod tests {
             Some(vec!["a.txt".to_owned()])
         );
         assert!(git_is_open(cx, &workbench));
+    }
+
+    /// ウィンドウのプロジェクトの Git の状態。
+    pub(crate) fn git_state(
+        window: &mut Window,
+        cx: &mut gpui_kit::App,
+    ) -> Entity<super::GitState> {
+        let root = window
+            .root::<gpui_kit::base::Root>()
+            .flatten()
+            .expect("window root");
+        let workbench = root
+            .read(cx)
+            .view()
+            .clone()
+            .downcast::<Workbench>()
+            .expect("workbench");
+        workbench.read(cx).git_state().expect("Git").clone()
     }
 
     /// `handle` のプロジェクトのウィンドウの言語サーバー。E2E がサーバーを偽のものに替える。

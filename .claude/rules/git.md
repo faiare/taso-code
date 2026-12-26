@@ -7,6 +7,11 @@ paths:
   - "src/git_dialogs.rs"
   - "src/git_log.rs"
   - "src/git_log/**"
+  - "src/workbench/git_actions.rs"
+  - "src/workbench/git_popup.rs"
+  - "src/editor_tabs/annotations.rs"
+  - "src/commit_panel.rs"
+  - "src/commit_panel/**"
   - "src/diff_view.rs"
 ---
 
@@ -16,7 +21,7 @@ paths:
 
 - 出力の解析（`git/refs.rs`・`git/log.rs`）、操作の引数（`git/operation.rs`）、グラフのレーン割り当て（`git/graph.rs`）は純粋な関数として単体テストする。
 - 利用者が入れた名前・リビジョンは `--` の後か、オプションと取り違えない位置に置く。`GIT_TERMINAL_PROMPT=0`・`GIT_EDITOR=true` で、端末の入力やエディタを待って止まらないようにする。
-- リポジトリを変える `git`（操作とクローン）は `run_change` で実行し、アプリの終了を待たせる。長引いたら SIGTERM で止める（SIGKILL ではロックが残る）。
+- リポジトリを変える `git`（操作とクローン）は `run_change` で実行し、アプリの終了を待たせる。長引いたら SIGTERM で止める（SIGKILL ではロックが残る）。子は `setsid` で制御端末から切り離す（フックや `ssh` が `/dev/tty` を読んで、止まったままにならないように）。
 - プロジェクトごとの状態は `src/git_state.rs` の `GitState`（エンティティ）が持つ。読み込み・操作はこれを通し、操作は同時に 1 つだけ。結果は `Notice` で知らせる。ウィンドウが前面に戻るたびに読み直す。ファイルの変更では、影響する範囲（`Reload`）だけを読み直し、無視しているパスと `.git` の中のオブジェクト・ロックでは読み直さない。
 - コミットしていない変更（`git/status.rs`）はログと一緒に読むほか、これだけを読み直せる（`Reload::Changes`）。
 
@@ -32,3 +37,11 @@ paths:
 - 「GitHub で開く」の URL は `git/github.rs` が作る。リモートの URL は `insteadOf` の効く `git remote -v` で読み、認証情報が残らないよう `所有者/リポジトリ` だけを取り出して持つ。GitHub にあるかは確かめない。
 - ブランチの削除は、最初から強制しない。マージされていなくて失敗したら、`GitState` が `UnmergedBranch` を発行し、`Workbench` が強制的に削除するかを確かめる。`git` の文は利用者の言語で変わるので、失敗の理由は文から読み取らず、リポジトリを調べて決める（`Repository::unmerged_branch`）。
 - 前の操作が成功したときだけ続ける操作（リモートに続けてローカルのブランチを削除する、など）は、`GitState::run_then` で実行する。
+
+## キーとポップアップ
+
+- キー・どこでも検索・ポップアップ（`workbench/git_popup.rs`）から行う操作は、`workbench/git_actions.rs` のアクションとして `Workbench` が受ける。できないときは理由を知らせる。ポップアップは、元の所にフォーカスを戻してからアクションを送る（対象のファイルをフォーカスで決めるため）。
+  - 対象は、フォーカスのあるファイルツリーか変更の一覧（Git・コミット）で選んでいるもの、ほかでは前面のタブのファイル。変更の一覧を持つツールウィンドウを足したら、`focused_changes` にも足す。
+  - 「ファイルのコミット」は、コミットのパネルで対象を選ぶだけにし、ステージは変えない。
+- プッシュとロールバックは、キーで誤って始めないよう必ず確かめる。ロールバックの手順（`git/rollback.rs`）は、HEAD にないファイルを消さず、競合しているファイルに触らない。
+- Blame の注釈（`editor_tabs/annotations.rs`）は、保存してから調べ、本文を編集するか HEAD が動いたら消す。
