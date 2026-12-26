@@ -43,7 +43,7 @@ fn language_for_name(name: &str) -> Option<&'static str> {
         "composer.lock" | "package.resolved" | ".babelrc" | ".swcrc" => "json",
         // `.prettierrc` などは JSON でも YAML でも書ける（JSON は YAML としても読める）。
         ".prettierrc" | ".eslintrc" | ".stylelintrc" | ".clang-format" | ".clang-tidy"
-        | "podfile.lock" | "pubspec.lock" => "yaml",
+        | ".clangd" | "podfile.lock" | "pubspec.lock" => "yaml",
         // Laravel のコマンド。
         "artisan" => "php",
         _ if name.ends_with(".blade.php") => "blade",
@@ -66,6 +66,8 @@ fn language_for_extension(extension: &str) -> &'static str {
         "php" | "phtml" => "php",
         "py" | "pyi" => "python",
         "go" => "go",
+        // C++ の文法は大きいので入れていない。`.h` は C のヘッダーとして読む。
+        "c" | "h" => "c",
         "sh" | "bash" | "zsh" | "command" => "bash",
         "mk" => "make",
         "graphql" | "gql" => "graphql",
@@ -142,7 +144,7 @@ fn is_nginx(name: &str, path: &Path) -> bool {
 /// 新しく字下げするときの幅。
 pub fn indent_width(language: &str) -> usize {
     match language {
-        "rust" | "php" | "blade" | "python" | "go" | "make" | "nginx" => 4,
+        "rust" | "c" | "php" | "blade" | "python" | "go" | "make" | "nginx" => 4,
         _ => 2,
     }
 }

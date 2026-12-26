@@ -14,6 +14,7 @@ pub enum Family {
     Php,
     Css,
     Json,
+    C,
 }
 
 impl Family {
@@ -24,6 +25,7 @@ impl Family {
             "php" => Self::Php,
             "css" => Self::Css,
             "json" => Self::Json,
+            "c" => Self::C,
             _ => return None,
         })
     }
@@ -32,7 +34,7 @@ impl Family {
         match self {
             Self::Rust | Self::Json => ch == '"',
             Self::Script => matches!(ch, '"' | '\'' | '`'),
-            Self::Php | Self::Css => matches!(ch, '"' | '\''),
+            Self::Php | Self::Css | Self::C => matches!(ch, '"' | '\''),
         }
     }
 
@@ -41,7 +43,7 @@ impl Family {
         match self {
             Self::Rust | Self::Php => true,
             Self::Script => quote == '`',
-            Self::Css | Self::Json => false,
+            Self::Css | Self::Json | Self::C => false,
         }
     }
 }

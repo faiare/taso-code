@@ -15,7 +15,7 @@ todo = "warn"
 unimplemented = "warn"
 
 [dependencies]
-gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-pre", "component", "assets", "tree-sitter-rust", "tree-sitter-typescript", "tree-sitter-tsx", "tree-sitter-javascript", "tree-sitter-html", "tree-sitter-css", "tree-sitter-php", "tree-sitter-toml", "tree-sitter-markdown", "tree-sitter-yaml", "tree-sitter-bash", "tree-sitter-python", "tree-sitter-go", "tree-sitter-make", "tree-sitter-diff", "tree-sitter-graphql"] }
+gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-pre", "component", "assets", "tree-sitter-rust", "tree-sitter-typescript", "tree-sitter-tsx", "tree-sitter-javascript", "tree-sitter-html", "tree-sitter-css", "tree-sitter-php", "tree-sitter-toml", "tree-sitter-markdown", "tree-sitter-yaml", "tree-sitter-bash", "tree-sitter-c", "tree-sitter-python", "tree-sitter-go", "tree-sitter-make", "tree-sitter-diff", "tree-sitter-graphql"] }
 
 # 以下は gpui・gpui-component がすでに使っているもの（同じバージョン・フィーチャー）で、バイナリは増えない。
 # LSP のメッセージ（JSON-RPC）と型に使う。
@@ -75,7 +75,7 @@ core-text = "21"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSError", "NSFileManager", "NSString", "NSURL"] }
 
 [dev-dependencies]
-gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-pre", "component", "assets", "test-support", "tree-sitter-rust", "tree-sitter-typescript", "tree-sitter-tsx", "tree-sitter-javascript", "tree-sitter-html", "tree-sitter-css", "tree-sitter-php", "tree-sitter-toml", "tree-sitter-markdown", "tree-sitter-yaml", "tree-sitter-bash", "tree-sitter-python", "tree-sitter-go", "tree-sitter-make", "tree-sitter-diff", "tree-sitter-graphql"] }
+gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-pre", "component", "assets", "test-support", "tree-sitter-rust", "tree-sitter-typescript", "tree-sitter-tsx", "tree-sitter-javascript", "tree-sitter-html", "tree-sitter-css", "tree-sitter-php", "tree-sitter-toml", "tree-sitter-markdown", "tree-sitter-yaml", "tree-sitter-bash", "tree-sitter-c", "tree-sitter-python", "tree-sitter-go", "tree-sitter-make", "tree-sitter-diff", "tree-sitter-graphql"] }
 tempfile = "3"
 # 退行テストで、起動したアプリのメモリと CPU を OS に尋ねる（すでに入っているもの）。
 libc = "0.2"

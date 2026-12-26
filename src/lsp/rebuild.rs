@@ -6,16 +6,16 @@ use std::path::PathBuf;
 
 use futures::FutureExt as _;
 use futures::future::join_all;
-use gpui_kit::Context;
+use gpui_kit::{AppContext as _, Context};
 
-use super::{LanguageServers, Server, ServerKind};
+use super::{LanguageServers, Server, ServerKind, clangd};
 use crate::localization::{tr, tr_format};
 use crate::notifications::Notice;
 
 impl LanguageServers {
     /// このプロジェクトのサーバーを起動し直して、索引を作り直させる。
     ///
-    /// いま使っているサーバーは、どれも索引をディスクに残さないので、消すファイルはない。
+    /// 索引をディスクに残すのは clangd だけなので、ほかは起動し直すだけでよい。
     pub fn rebuild_indexes(&mut self, cx: &mut Context<Self>) {
         if self.pauses > 0 {
             cx.emit(Notice::info(tr!(
@@ -25,6 +25,10 @@ impl LanguageServers {
             )));
             return;
         }
+        let clangd_files = self
+            .restartable()
+            .any(|kind| kind == ServerKind::Clangd)
+            .then(|| self.files_shown_to(ServerKind::Clangd));
         let mut names: Vec<_> = self.restartable().map(ServerKind::name).collect();
         names.sort_unstable();
         if names.is_empty() {
@@ -50,11 +54,34 @@ impl LanguageServers {
                 "색인을 다시 만듭니다"
             )),
         );
+        let root = self.root.clone();
         cx.spawn(async move |this, cx| {
             stopped.await;
-            this.update(cx, Self::resume).ok();
+            let unremoved = match clangd_files {
+                Some(files) => {
+                    cx.background_spawn(async move { clangd::remove_indexes(&files, &root) })
+                        .await
+                }
+                None => Vec::new(),
+            };
+            this.update(cx, |this, cx| {
+                for (dir, error) in unremoved {
+                    cx.emit(clangd::unremoved_notice(&dir, &error));
+                }
+                this.resume(cx);
+            })
+            .ok();
         })
         .detach();
+    }
+
+    /// `kind` のサーバーに見せるファイル。
+    fn files_shown_to(&self, kind: ServerKind) -> Vec<PathBuf> {
+        self.documents
+            .iter()
+            .filter(|document| document.views.iter().any(|view| view.kind == kind))
+            .map(|document| document.path.clone())
+            .collect()
     }
 
     /// 止めて起動し直すサーバー。ダウンロードの途中と、ダウンロードを断られたものは含めない。

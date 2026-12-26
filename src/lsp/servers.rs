@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
+use super::clangd;
 use super::download::{self, Package};
 use super::position::Encoding;
 use crate::languages;
@@ -16,6 +17,8 @@ use crate::languages;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ServerKind {
     RustAnalyzer,
+    /// C とそのヘッダー。利用者の clangd だけを使う。
+    Clangd,
     /// TypeScript・JavaScript。プロジェクトの TypeScript が 7 以降なら、その `tsc --lsp`。
     /// 6 以前なら vtsls。入っていなければ、ダウンロードした TypeScript 7 の `tsc --lsp`。
     TypeScript,
@@ -50,6 +53,8 @@ pub enum Located {
     Update(Package),
     /// 動かすのに要るもの（Node.js・PHP）が見つからない。
     NeedsRuntime(&'static str),
+    /// 利用者が入れるもの（clangd）が見つからない。
+    NotInstalled,
     /// この OS・CPU では使えない。
     Unavailable,
 }
@@ -59,6 +64,7 @@ impl ServerKind {
     pub fn for_language(language: &str) -> Option<Self> {
         match language {
             "rust" => Some(Self::RustAnalyzer),
+            "c" => Some(Self::Clangd),
             "typescript" | "tsx" | "javascript" => Some(Self::TypeScript),
             "html" => Some(Self::Html),
             "css" => Some(Self::Css),
@@ -71,6 +77,7 @@ impl ServerKind {
     pub fn name(self) -> &'static str {
         match self {
             Self::RustAnalyzer => "rust-analyzer",
+            Self::Clangd => "clangd",
             Self::TypeScript => "TypeScript",
             Self::Html => "HTML",
             Self::Css => "CSS",
@@ -133,6 +140,11 @@ pub fn locate(
                 return Located::Ready(plain(program, &[]));
             }
             Package::RustAnalyzer
+        }
+        ServerKind::Clangd => {
+            return clangd::find(search_path).map_or(Located::NotInstalled, |program| {
+                Located::Ready(clangd::launch(program))
+            });
         }
         ServerKind::TypeScript => match project_typescript(file, root) {
             Some(ProjectTypeScript::Native(program)) => {
@@ -245,7 +257,7 @@ pub fn find_runtime(
     }
 }
 
-fn plain(program: PathBuf, args: &[&str]) -> Launch {
+pub(super) fn plain(program: PathBuf, args: &[&str]) -> Launch {
     Launch {
         program,
         args: args.iter().map(|arg| (*arg).to_owned()).collect(),
@@ -435,7 +447,9 @@ mod tests {
         assert_eq!(ServerKind::for_language("php"), Some(ServerKind::Php));
         assert_eq!(ServerKind::for_language("blade"), Some(ServerKind::Php));
         assert_eq!(ServerKind::for_language("css"), Some(ServerKind::Css));
+        assert_eq!(ServerKind::for_language("c"), Some(ServerKind::Clangd));
         assert_eq!(ServerKind::for_language("toml"), None);
+        assert_eq!(language_id(Path::new("a.h")), "c");
         assert_eq!(language_id(Path::new("a.scss")), "scss");
         assert_eq!(language_id(Path::new("a.phtml")), "php");
         // Blade はハイライトだけの言語なので、サーバーには PHP として見せる。

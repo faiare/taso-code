@@ -143,7 +143,7 @@ pub fn remove(servers_dir: &Path, dirs: Vec<IndexDir>) -> Vec<Unremoved> {
 
 /// `path` が `servers_dir` の中のディレクトリで、`servers_dir` からそこまでに
 /// シンボリックリンクがないか。
-fn is_reached_without_links(servers_dir: &Path, path: &Path) -> bool {
+pub(super) fn is_reached_without_links(servers_dir: &Path, path: &Path) -> bool {
     path.starts_with(servers_dir)
         && path
             .ancestors()

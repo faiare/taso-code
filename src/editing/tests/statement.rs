@@ -208,3 +208,45 @@ fn an_unknown_language_only_gets_a_new_line_with_the_same_indent() {
 fn an_empty_text_only_gets_a_new_line() {
     check("rust", "|", "\n|");
 }
+
+#[test]
+fn c_ends_statements_and_opens_blocks() {
+    for (before, after) in [
+        ("    printf(\"%d\", a|", "    printf(\"%d\", a);\n    |"),
+        ("    char c = 'a|", "    char c = 'a';\n    |"),
+        (
+            "    struct point origin|",
+            "    struct point origin;\n    |",
+        ),
+        ("if (a|", "if (a) {\n    |\n}"),
+        ("int main(void|", "int main(void) {\n    |\n}"),
+        (
+            "static char *name(int a)|",
+            "static char *name(int a) {\n    |\n}",
+        ),
+        ("extern int f(void)|", "extern int f(void);\n|"),
+        ("MODULE_LICENSE(\"GPL|", "MODULE_LICENSE(\"GPL\");\n|"),
+        ("struct point|", "struct point {\n    |\n};"),
+        ("typedef struct {|", "typedef struct {\n    |\n};"),
+        ("int a[] = {1, 2|", "int a[] = {1, 2};\n|"),
+        ("#include <stdio.h>|", "#include <stdio.h>\n|"),
+        (
+            "switch (a) {\ncase 1|\n}",
+            "switch (a) {\ncase 1:\n    |\n}",
+        ),
+        (
+            "enum color {\n    RED|\n};",
+            "enum color {\n    RED,\n    |\n};",
+        ),
+        (
+            "void f(void) {\n    int x = g(1|\n}",
+            "void f(void) {\n    int x = g(1);\n    |\n}",
+        ),
+        (
+            "do {\n    a();\n} while (a|",
+            "do {\n    a();\n} while (a);\n|",
+        ),
+    ] {
+        check("c", before, after);
+    }
+}

@@ -545,6 +545,7 @@ fn with_module_dirs(moves: Vec<Move>) -> Vec<Move> {
 fn renames_symbols(kind: ServerKind) -> bool {
     match kind {
         ServerKind::RustAnalyzer
+        | ServerKind::Clangd
         | ServerKind::TypeScript
         | ServerKind::Html
         | ServerKind::Css

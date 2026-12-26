@@ -3,6 +3,9 @@
 //! プロジェクトを信頼したときだけ使う。サーバーは言語ごとに、その言語のファイルを
 //! 初めて開いたときに起動し、プロジェクトのウィンドウを閉じると止める。
 
+mod clangd;
+#[cfg(test)]
+mod clangd_tests;
 mod client;
 mod code_actions;
 #[cfg(test)]
@@ -626,6 +629,10 @@ impl LanguageServers {
                         Located::NeedsRuntime(runtime) => {
                             this.unavailable(kind, None, cx);
                             cx.emit(runtime_notice(kind, runtime));
+                        }
+                        Located::NotInstalled => {
+                            this.unavailable(kind, None, cx);
+                            cx.emit(clangd::missing_notice());
                         }
                         Located::Unavailable => this.unavailable(kind, None, cx),
                     }

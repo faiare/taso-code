@@ -156,6 +156,9 @@ fn picks_config_and_code_languages_from_the_added_extensions() {
         ("a.py", "python"),
         ("a.pyi", "python"),
         ("a.go", "go"),
+        ("a.c", "c"),
+        ("a.h", "c"),
+        ("a.cpp", "text"),
         ("a.mk", "make"),
         ("a.tf", "hcl"),
         ("a.tfvars", "hcl"),
@@ -316,7 +319,7 @@ fn falls_back_to_text() {
 
 #[test]
 fn indents_by_four_or_two_depending_on_the_language() {
-    for language in ["rust", "php", "blade", "python", "go", "make", "nginx"] {
+    for language in ["rust", "c", "php", "blade", "python", "go", "make", "nginx"] {
         assert_eq!(indent_width(language), 4, "{language}");
     }
     for language in [
@@ -357,6 +360,7 @@ fn every_language_has_a_grammar_that_colors_something() {
         ("bash", "echo a\n"),
         ("python", "def f():\n    pass\n"),
         ("go", "package main\n"),
+        ("c", "int a;\n"),
         ("make", "A = b\n"),
         ("hcl", "a = \"b\"\n"),
         ("diff", "+a\n"),
@@ -582,6 +586,42 @@ fn highlights_keywords_of_bash_python_and_go() {
         "go",
         "package main\n\nfunc main() {}\n",
         &[("func main", "func", "keyword")],
+    );
+}
+
+#[test]
+fn highlights_c() {
+    let code = "#include <stdio.h>\n#define LIMIT 10\n#define SQUARE(x) ((x) * (x))\n\n\
+                /* a point */\ntypedef struct point {\n    int x;\n    char *name;\n} point_t;\n\n\
+                enum color { Red, Green };\n\n\
+                static int area(const point_t *p) {\n    // twice\n    \
+                if (p->x > LIMIT) return -1;\n    printf(\"%d\", 42);\n    \
+                return p->name == NULL ? 'a' : SQUARE(p->x);\n}\n";
+    assert_highlights(
+        "c",
+        code,
+        &[
+            ("#include <stdio.h>", "#include", "keyword"),
+            ("#include <stdio.h>", "<stdio.h>", "string"),
+            ("#define LIMIT 10", "LIMIT", "constant"),
+            ("#define SQUARE(x)", "SQUARE", "function"),
+            ("/* a point */", "/* a point */", "comment"),
+            ("typedef struct point", "struct", "keyword"),
+            ("typedef struct point", "point", "type"),
+            ("int x;", "int", "type"),
+            ("int x;", "x", "attribute"),
+            ("{ Red, Green }", "Red", "constant"),
+            ("static int area", "static", "keyword"),
+            ("static int area", "area", "function"),
+            ("const point_t *p", "point_t", "type"),
+            ("// twice", "// twice", "comment"),
+            ("p->x > LIMIT", "LIMIT", "constant"),
+            ("printf(\"%d\", 42)", "printf", "function"),
+            ("printf(\"%d\", 42)", "\"%d\"", "string"),
+            ("printf(\"%d\", 42)", "42", "number"),
+            ("== NULL", "NULL", "constant"),
+            ("? 'a'", "'a'", "string"),
+        ],
     );
 }
 
