@@ -20,7 +20,7 @@
 ] @keyword
   (#any-of? @keyword "final" "override"))
 
-; `public:`
+; 名前にも使える語は、後ろに語が続くときだけキーワード。
 ((leading) @keyword
   (#any-of? @keyword "import" "module"))
 
@@ -48,9 +48,6 @@
 ((scope) @variable
   (#any-of? @variable
     "cerr" "cin" "clog" "cout" "endl" "flush" "ignore" "npos" "nullopt" "nothrow"))
-
-((name) @boolean
-  (#any-of? @boolean "false" "true"))
 
 ((name) @constant
   (#eq? @constant "nullptr"))

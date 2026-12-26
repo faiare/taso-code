@@ -42,9 +42,6 @@
 ] @keyword
   (#any-of? @keyword "init" "self"))
 
-((name) @boolean
-  (#any-of? @boolean "false" "true"))
-
 ([
   (name)
   (leading)

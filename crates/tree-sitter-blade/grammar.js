@@ -9,7 +9,6 @@
 module.exports = grammar({
   name: 'blade',
   externals: $ => [$.text, $.raw_text, $._double_quoted, $._single_quoted, $._open],
-  extras: _ => [/\s/],
   rules: {
     template: $ => repeat(choice($._blade, $.raw_element, $.tag, $.html_comment, $.doctype, $.text)),
 
@@ -44,7 +43,7 @@ module.exports = grammar({
       '<', alias($._raw_name, $.tag_name), repeat($._attribute),
       choice('/>', seq('>', repeat(choice($._blade, $.raw_text)), '</', alias($._raw_name, $.tag_name), '>')),
     ),
-    _raw_name: _ => /[sS][cC][rR][iI][pP][tT]|[sS][tT][yY][lL][eE]/,
+    _raw_name: _ => /script|style/i,
 
     tag: $ => seq(choice('<', '</'), $.tag_name, repeat($._attribute), choice('>', '/>')),
     tag_name: _ => /[A-Za-z][A-Za-z0-9:._\-]*/,
