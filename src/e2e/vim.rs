@@ -2,6 +2,7 @@
 
 use gpui_kit::TestAppContext;
 
+use super::tools::focused_editor;
 use super::{Dir, Win, open_file, open_trusted, secondary, start, wait_for};
 use crate::settings::{KeymapScheme, Settings};
 
@@ -185,13 +186,13 @@ fn the_clipboard_follows_the_setting_and_the_standard_keys(cx: &mut TestAppConte
 
 #[gpui_kit::test]
 fn every_cursor_types_and_repeats_the_motion(cx: &mut TestAppContext) {
-    let add_cursor_below = if cfg!(target_os = "macos") {
-        "cmd-alt-down"
-    } else {
-        "ctrl-alt-down"
-    };
     let (_project, _data, window) = project(cx, "one a\ntwo b\n");
-    window.press(cx, add_cursor_below);
+    // Linux では、カーソルを足すキーに別の操作が割り当ててある。
+    window.frame(cx, |window, cx| {
+        focused_editor(window, cx).update(cx, |editor, cx| {
+            editor.set_selections(vec![(0..0, false), (6..6, false)], cx);
+        });
+    });
     window.input(cx, "cwx");
     window.wait_editor(cx, "x a\nx b\n");
     window.press(cx, "escape");
