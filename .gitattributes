@@ -1,3 +1,5 @@
 # tree-sitter-cli が生成する。
 crates/tree-sitter-blade/src/parser.c linguist-generated -diff
 crates/tree-sitter-blade/src/tree_sitter/parser.h linguist-generated -diff
+crates/tree-sitter-tokens/src/parser.c linguist-generated -diff
+crates/tree-sitter-tokens/src/tree_sitter/parser.h linguist-generated -diff
