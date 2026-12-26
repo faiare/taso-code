@@ -11,9 +11,13 @@ mod preview;
 mod recent;
 mod revision;
 mod saved_tabs;
+mod vim_actions;
+mod vim_bar;
 mod vim_input;
+mod vim_keys;
 
 use std::collections::HashSet;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -22,8 +26,8 @@ use std::time::Duration;
 use futures::lock::Mutex;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
-    Editor, EditorState, GoToDefinition, InputEvent, InputHitArea, Position, Rope, RopeExt as _,
-    TabSize, default_context_menu,
+    Editor, EditorState, GoToDefinition, InputEditsEvent, InputEvent, InputHitArea, Position, Rope,
+    RopeExt as _, TabSize, default_context_menu,
 };
 use gpui_kit::component::native_menu::NativeMenu;
 use gpui_kit::component::tab::{Tab, TabBar};
@@ -67,7 +71,7 @@ use preview::Shown;
 use recent::RecentFiles;
 use revision::Revision;
 pub use saved_tabs::{EditorView, Layout, SavedTab, SavedTabs};
-use vim_input::{VimFile, VimShared};
+use vim_input::{VimFile, VimWindow};
 
 actions!(
     editor_tabs,
@@ -110,6 +114,11 @@ pub enum EditorTabsEvent {
     Renamed {
         path: PathBuf,
         editor: Entity<EditorState>,
+    },
+    /// 範囲の行を整形する。
+    Reformat {
+        editor: Entity<EditorState>,
+        range: Range<usize>,
     },
     /// 開いたまま、利用者がファイルの種類を選び直した。
     TypeChanged {
@@ -155,7 +164,7 @@ pub struct EditorTabs {
     /// ファイルの中のパスの、指す先を調べている移動。
     following: Option<Task<()>>,
     focus_handle: FocusHandle,
-    vim: VimShared,
+    vim: VimWindow,
     _vim: [Subscription; 2],
     /// 依存の行の右に重ねる版。
     versions: Option<(Entity<DependencyVersions>, Subscription)>,
@@ -267,6 +276,7 @@ struct OpenFile {
     /// Compose のファイルか Dockerfile の、パスを指す所。
     links: Option<Rc<FileLinks>>,
     _changes: Subscription,
+    _edits: Subscription,
     _selections: Subscription,
 }
 
@@ -314,7 +324,7 @@ impl EditorTabs {
             split_ratio: 0.5,
             following: None,
             focus_handle: cx.focus_handle(),
-            vim: VimShared::default(),
+            vim: VimWindow::default(),
             _vim: Self::watch_vim(cx),
             versions: None,
         }
@@ -696,6 +706,11 @@ impl EditorTabs {
                 }
             },
         );
+        let edits = cx.subscribe(&state, |this, state, event: &InputEditsEvent, cx| {
+            if let Some(file) = this.file_of(&state) {
+                file.vim_text_edited(event, cx);
+            }
+        });
         let selections = cx.observe(&state, |this, state, cx| {
             if let Some(file) = this.file_of(&state)
                 && !file.expansions.is_empty()
@@ -729,6 +744,7 @@ impl EditorTabs {
             vim: Box::default(),
             links: None,
             _changes: changes,
+            _edits: edits,
             _selections: selections,
         }
     }
@@ -1175,6 +1191,7 @@ impl EditorTabs {
                     .and_then(|(versions, _)| versions.read(cx).hints(&file.state))
                     .map(|hints| dependencies::overlay(&file.state, hints)),
             )
+            .children(self.render_vim_matches(file, cx))
             .children(file.render_vim_cursor(cx))
             .into_any_element()
     }
@@ -1709,18 +1726,19 @@ impl Focusable for EditorTabs {
 
 impl Render for EditorTabs {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = Self::on_edit_actions(v_flex().id("editor-tabs"), cx)
-            .key_context(CONTEXT)
-            .track_focus(&self.focus_handle)
-            .on_action(cx.listener(Self::save))
-            .on_action(cx.listener(Self::close_tab))
-            .on_action(cx.listener(Self::toggle_preview))
-            .on_action(cx.listener(Self::toggle_split))
-            .on_action(cx.listener(|this, _: &NextTab, window, cx| this.cycle(1, window, cx)))
-            .on_action(cx.listener(|this, _: &PreviousTab, window, cx| {
-                this.cycle(-1, window, cx);
-            }))
-            .size_full();
+        let content =
+            Self::on_vim_clipboard(Self::on_edit_actions(v_flex().id("editor-tabs"), cx), cx)
+                .key_context(CONTEXT)
+                .track_focus(&self.focus_handle)
+                .on_action(cx.listener(Self::save))
+                .on_action(cx.listener(Self::close_tab))
+                .on_action(cx.listener(Self::toggle_preview))
+                .on_action(cx.listener(Self::toggle_split))
+                .on_action(cx.listener(|this, _: &NextTab, window, cx| this.cycle(1, window, cx)))
+                .on_action(cx.listener(|this, _: &PreviousTab, window, cx| {
+                    this.cycle(-1, window, cx);
+                }))
+                .size_full();
         let Some(active) = self.tabs.active_item() else {
             return content
                 .items_center()
@@ -1776,7 +1794,7 @@ impl Render for EditorTabs {
             .children(switch)
             .children(light)
             .child(div().flex_1().min_h_0().child(body))
-            .children(self.render_vim_search(cx))
+            .children(self.render_vim_bar(cx))
     }
 }
 

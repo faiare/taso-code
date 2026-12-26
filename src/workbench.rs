@@ -391,6 +391,13 @@ impl Workbench {
             self.show_path(location, window, cx);
             return;
         }
+        if let EditorTabsEvent::Reformat { editor, range } = event {
+            // 頼んだ後に、ほかのタブが前面に出ていれば、整形しない。
+            if self.editor.read(cx).active_editor() == Some(editor) {
+                self.reformat(std::slice::from_ref(range), window, cx);
+            }
+            return;
+        }
         // 保存すると、コミットしていない変更が変わる。
         if let (EditorTabsEvent::Saved(_), GitIntegration::Repository { state, .. }) =
             (event, &self.git)
@@ -408,7 +415,8 @@ impl Workbench {
             }
             EditorTabsEvent::Saved(_)
             | EditorTabsEvent::TypeChanged { .. }
-            | EditorTabsEvent::ShowPath(_) => {}
+            | EditorTabsEvent::ShowPath(_)
+            | EditorTabsEvent::Reformat { .. } => {}
         });
         let Some(language) = &self.language_servers else {
             return;
@@ -423,7 +431,7 @@ impl Workbench {
             | EditorTabsEvent::TypeChanged { path, editor } => {
                 servers.rename_document(path.clone(), editor, cx);
             }
-            EditorTabsEvent::ShowPath(_) => {}
+            EditorTabsEvent::ShowPath(_) | EditorTabsEvent::Reformat { .. } => {}
         });
     }
 

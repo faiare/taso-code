@@ -38,7 +38,7 @@ impl Category {
             | Item::FontSize => Self::Appearance,
             Item::FormattingOrder | Item::LanguageFormatting => Self::Formatting,
             Item::ToolDirectories => Self::Tools,
-            Item::Keymap | Item::Keys => Self::Keymap,
+            Item::Keymap | Item::Keys | Item::VimClipboard | Item::VimKeys => Self::Keymap,
         }
     }
 
@@ -91,6 +91,12 @@ pub fn title(item: Item) -> &'static str {
         }
         Item::Keymap => tr!("キーの組", "Keymap preset", "키맵 프리셋"),
         Item::Keys => tr!("操作のキー", "Action shortcuts", "작업 단축키"),
+        Item::VimClipboard => tr!(
+            "Vim のレジスタをクリップボードと同期",
+            "Sync Vim registers with the clipboard",
+            "Vim 레지스터를 클립보드와 동기화"
+        ),
+        Item::VimKeys => tr!("Vim のモードの中のキー", "Vim key mappings", "Vim 키 매핑"),
     }
 }
 

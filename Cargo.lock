@@ -7128,6 +7128,7 @@ dependencies = [
  "tree-sitter-xml",
  "tree-sitter-yaml",
  "unicode-segmentation",
+ "unicode-width",
 ]
 
 [[package]]
