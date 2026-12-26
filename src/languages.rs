@@ -3,7 +3,7 @@
 pub mod comments;
 pub mod grammars;
 #[cfg(test)]
-mod tests;
+pub mod tests;
 
 use std::ffi::OsStr;
 use std::path::Path;

@@ -1,7 +1,8 @@
 //! gpui-component に入っていない文法を、ハイライトの言語として登録する。
 //!
 //! クエリ（`queries/*.scm`）の名前は、テーマに色があるもの（`attribute`・`string` など）を使う。
-//! 同じノードに 2 つのパターンが当たると、先に書いたほうが効く。
+//! 同じノードに 2 つのパターンが当たると、外側のノードから書いたものが効き、同じなら先に書いたほうが
+//! 効く。
 
 use gpui_kit::component::highlighter::{LanguageConfig, LanguageRegistry};
 use tree_sitter_language::LanguageFn;
@@ -12,14 +13,30 @@ pub fn init() {
     for config in configs() {
         registry.register(&config.name, &config);
     }
-    // 部品に文法だけがあってクエリが空か（GraphQL）、付属のクエリの名前にテーマの色がない（Make）。
-    if let Some(mut graphql) = registry.language("graphql") {
-        graphql.highlights = include_str!("queries/graphql.scm").into();
-        registry.register("graphql", &graphql);
+    for (name, highlights) in replaced_highlights() {
+        if let Some(mut config) = registry.language(name) {
+            config.highlights = highlights.into();
+            // 変数の定義と参照の組。部品は使わず、名前の色を先に取ってしまう。
+            config.locals = "".into();
+            registry.register(name, &config);
+        }
     }
-    // 付属のクエリは、すべての名前に先に `variable` を当てるので、関数や定数に色が付かない。
+    // 付属のクエリに、色のない名前の代わりを足す。先に書いたほうが効く。
+    for (name, highlights) in [
+        ("yaml", "[(anchor_name) (alias_name)] @constant\n"),
+        (
+            "markdown",
+            "(link_destination) @link_uri\n(link_label) @link_text\n",
+        ),
+    ] {
+        if let Some(mut config) = registry.language(name) {
+            config.highlights = [highlights, &config.highlights].concat().into();
+            registry.register(name, &config);
+        }
+    }
     if let Some(mut c) = registry.language("c") {
-        c.highlights = include_str!("queries/c.scm").into();
+        c.injections = include_str!("queries/c_injections.scm").into();
+        c.injection_languages = vec!["c".into()];
         registry.register("c", &c);
     }
     if let Some(mut make) = registry.language("make") {
@@ -28,6 +45,33 @@ pub fn init() {
         make.injection_languages = vec!["bash".into()];
         registry.register("make", &make);
     }
+}
+
+/// 部品に文法のある言語の、付属のものと置き換えるクエリ。
+///
+/// 付属のクエリは、後に書いたものが勝つ前提のもの・空のもの・テーマに色のない名前を使うものなので、
+/// 変数・型・モジュールなどの名前に色が付かない。
+fn replaced_highlights() -> [(&'static str, String); 12] {
+    let javascript = include_str!("queries/javascript.scm");
+    let typescript = include_str!("queries/typescript.scm");
+    let jsx = include_str!("queries/jsx.scm");
+    // TypeScript の文法では、名前の違う節。
+    let field = "(field_definition property: (property_identifier) @function \
+                 value: [(function_expression) (arrow_function)])\n";
+    [
+        ("rust", include_str!("queries/rust.scm").into()),
+        ("javascript", [field, jsx, javascript].concat()),
+        ("typescript", [typescript, javascript].concat()),
+        ("tsx", [jsx, typescript, javascript].concat()),
+        ("php", include_str!("queries/php.scm").into()),
+        ("python", include_str!("queries/python.scm").into()),
+        ("go", include_str!("queries/go.scm").into()),
+        ("bash", include_str!("queries/bash.scm").into()),
+        ("css", include_str!("queries/css.scm").into()),
+        ("toml", include_str!("queries/toml.scm").into()),
+        ("c", include_str!("queries/c.scm").into()),
+        ("graphql", include_str!("queries/graphql.scm").into()),
+    ]
 }
 
 fn configs() -> [LanguageConfig; 11] {

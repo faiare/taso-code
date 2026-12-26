@@ -19,6 +19,11 @@
 (function_call
   (identifier) @function)
 
+(get_attr
+  (identifier) @property)
+
+(identifier) @variable
+
 (string_lit) @string
 
 [
