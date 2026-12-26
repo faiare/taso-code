@@ -11,6 +11,7 @@ use super::{
 use crate::git::test_repo::git;
 use crate::settings::{KeymapScheme, Settings};
 use crate::windows;
+use crate::workbench::OpenCommitPanel;
 use crate::workbench::git_actions::{
     CompareChanges, CopyBranchName, OpenGitPopup, PullBranch, PushBranch, RollBackChanges,
 };
@@ -63,11 +64,13 @@ fn the_popup_acts_on_the_front_file_by_digits_and_by_enter(cx: &mut TestAppConte
     // フォーカスはエディタに戻る。
     window.wait_editor(cx, "one\nchanged\n");
 
-    // 最初に選べる項目が選んである。
+    // 最初の項目（コミット）が選んである。
     open_popup(cx, window, ROLL_BACK);
     for _ in 0..2 {
         window.frame(cx, gpui_kit::Window::simulate_next_frame);
     }
+    window.press(cx, "down");
+    window.press(cx, "down");
     window.press(cx, "enter");
     window.wait(cx, "ok");
     assert!(!window.has(cx, POPUP));
@@ -92,6 +95,85 @@ fn the_popup_acts_on_the_front_file_by_digits_and_by_enter(cx: &mut TestAppConte
     window.wait_gone(cx, POPUP);
     window.wait(cx, "close-history");
     window.wait_for_label(cx, "Add files");
+}
+
+/// ステージ済みのファイルのパス。
+fn staged(project: &Dir) -> String {
+    git(&project.path, &["diff", "--cached", "--name-only"])
+}
+
+#[gpui_kit::test]
+fn the_front_file_is_selected_in_the_commit_panel_without_staging_it(cx: &mut TestAppContext) {
+    let (project, _data, window) = project(cx);
+    project.write("a.txt", "one\nchanged\n");
+    project.write("b.txt", "changed\n");
+    git(&project.path, &["add", "b.txt"]);
+    open_file(cx, window, &project, "a.txt");
+    // 同じ変更の並ぶ Git のツールウィンドウは、閉じておく。
+    if window.tool_open(cx, "git") {
+        window.toggle_tool(cx, "git");
+    }
+
+    open_popup(cx, window, "ファイルのコミット…");
+    window.press(cx, "2");
+    window.wait_gone(cx, POPUP);
+    window.wait(cx, "change:unstaged:a.txt");
+    assert_eq!(staged(&project), "b.txt\n");
+
+    // 一覧で選んでいるので、そのままステージできる。
+    window.press(cx, "space");
+    window.wait(cx, "change:staged:a.txt");
+    assert_eq!(staged(&project), "a.txt\nb.txt\n");
+}
+
+#[gpui_kit::test]
+fn the_file_selected_in_the_commit_panel_is_compared_and_rolled_back(cx: &mut TestAppContext) {
+    let (project, _data, window) = project(cx);
+    project.write("a.txt", "one\nchanged\n");
+    project.write("b.txt", "changed\n");
+    open_file(cx, window, &project, "a.txt");
+    if window.tool_open(cx, "git") {
+        window.toggle_tool(cx, "git");
+    }
+
+    macos_key(cx, window, "cmd-k", OpenCommitPanel);
+    window.wait(cx, "change:unstaged:b.txt");
+    window.input(cx, "Message");
+    window.click(cx, "change:unstaged:b.txt");
+    macos_key(cx, window, "cmd-d", CompareChanges);
+    window.wait_for_label(cx, "b.txt（未ステージ）");
+
+    window.click(cx, "change:unstaged:b.txt");
+    open_popup(cx, window, ROLL_BACK);
+    window.press(cx, "3");
+    window.wait_for_label(cx, "「b.txt」をロールバックしますか？");
+    window.click(cx, "ok");
+    wait_for(cx, "ファイルが戻るの", |_| {
+        project.read("b.txt") == "same\n"
+    });
+    assert_eq!(project.read("a.txt"), "one\nchanged\n");
+}
+
+#[gpui_kit::test]
+fn changes_are_stashed_and_the_stashes_shown_from_the_popup(cx: &mut TestAppContext) {
+    const STASH: &str = "変更のスタッシュ…";
+    let (project, _data, window) = project(cx);
+    project.write("a.txt", "one\nchanged\n");
+    open_file(cx, window, &project, "a.txt");
+
+    open_popup(cx, window, STASH);
+    window.press(cx, "9");
+    window.wait(cx, "ok");
+    assert_eq!(git(&project.path, &["stash", "list"]), "");
+    window.click(cx, "ok");
+    wait_for(cx, "スタッシュ", |_| {
+        project.read("a.txt") == "one\ntwo\n"
+    });
+
+    open_popup(cx, window, "変更のスタッシュ解除…");
+    window.press(cx, "0");
+    window.wait_gone(cx, POPUP);
+    window.wait(cx, "change:stash:a.txt");
 }
 
 #[gpui_kit::test]

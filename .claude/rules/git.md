@@ -10,6 +10,8 @@ paths:
   - "src/workbench/git_actions.rs"
   - "src/workbench/git_popup.rs"
   - "src/editor_tabs/annotations.rs"
+  - "src/commit_panel.rs"
+  - "src/commit_panel/**"
   - "src/diff_view.rs"
 ---
 
@@ -39,5 +41,7 @@ paths:
 ## キーとポップアップ
 
 - キー・どこでも検索・ポップアップ（`workbench/git_popup.rs`）から行う操作は、`workbench/git_actions.rs` のアクションとして `Workbench` が受ける。できないときは理由を知らせる。ポップアップは、元の所にフォーカスを戻してからアクションを送る（対象のファイルをフォーカスで決めるため）。
+  - 対象は、フォーカスのあるファイルツリーか変更の一覧（Git・コミット）で選んでいるもの、ほかでは前面のタブのファイル。変更の一覧を持つツールウィンドウを足したら、`focused_changes` にも足す。
+  - 「ファイルのコミット」は、コミットのパネルで対象を選ぶだけにし、ステージは変えない。
 - プッシュとロールバックは、キーで誤って始めないよう必ず確かめる。ロールバックの手順（`git/rollback.rs`）は、HEAD にないファイルを消さず、競合しているファイルに触らない。
 - Blame の注釈（`editor_tabs/annotations.rs`）は、保存してから調べ、本文を編集するか HEAD が動いたら消す。

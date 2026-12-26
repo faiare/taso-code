@@ -8,6 +8,7 @@
 mod branch_list;
 mod branch_rows;
 pub mod change_list;
+pub mod change_rows;
 mod commit_filter;
 mod graph_cell;
 
@@ -68,7 +69,7 @@ const SEARCH_PAGE: usize = 10 * LOG_PAGE;
 const AUTHORS_IN_MENU: usize = 15;
 
 /// ログの 1 行の高さ。
-const ROW_HEIGHT: f32 = 24.;
+pub const ROW_HEIGHT: f32 = 24.;
 
 pub enum GitLogEvent {
     /// 変更の一覧で選んだファイルの新旧を比べる。
@@ -268,9 +269,9 @@ impl GitLog {
         }
     }
 
-    /// 右の一覧で選んでいる変更。
-    pub fn selected_comparison(&self, cx: &App) -> Option<Comparison> {
-        self.changes.read(cx).selected_comparison().cloned()
+    /// 右の、変わったファイルの一覧。
+    pub fn changes(&self) -> &Entity<ChangeList> {
+        &self.changes
     }
 
     /// ログの代わりに、`target` を変えたコミットだけを並べる。
@@ -1342,7 +1343,7 @@ fn unix_now() -> i64 {
 }
 
 /// 枠の中央に出すお知らせ。
-fn message(text: impl Into<SharedString>, color: gpui_kit::Hsla) -> impl IntoElement {
+pub fn message(text: impl Into<SharedString>, color: gpui_kit::Hsla) -> impl IntoElement {
     v_flex()
         .size_full()
         .items_center()

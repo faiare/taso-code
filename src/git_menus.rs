@@ -233,6 +233,19 @@ fn push_current(target: &Target, snapshot: &Snapshot) -> PopupMenuItem {
     }
 }
 
+/// 次のコミットの後に、今のブランチをプッシュする操作。最初のコミットの前で、ブランチがまだ
+/// なくても決められる。ブランチを離れているか、リモートがなければ `None`。
+pub fn push_after_commit(snapshot: &Snapshot) -> Option<Operation> {
+    if let Some(branch) = current_branch(snapshot) {
+        return push_operation(branch, snapshot);
+    }
+    Some(Operation::Push {
+        branch: snapshot.head().branch()?.to_owned(),
+        remote: snapshot.default_remote()?.to_owned(),
+        set_upstream: true,
+    })
+}
+
 /// ローカルブランチをプッシュする操作。上流があればそのリモートへ、なければ既定のリモートへ送って上流にする。
 fn push_operation(branch: &Ref, snapshot: &Snapshot) -> Option<Operation> {
     let upstream_remote = branch.upstream().and_then(|upstream| {
@@ -731,16 +744,21 @@ pub fn file_items(
     menu
 }
 
+/// 競合しているファイルをステージする項目の名前。
+pub fn resolved_label() -> &'static str {
+    tr!(
+        "解決済みとしてステージ",
+        "Stage as resolved",
+        "해결됨으로 스테이지"
+    )
+}
+
 /// `all` 件のうち `conflicted` 件が競合しているファイルを、ステージする項目の名前。
 fn stage_label(conflicted: usize, all: usize) -> &'static str {
     if conflicted == 0 {
         tr!("ステージ", "Stage", "스테이지")
     } else if conflicted == all {
-        tr!(
-            "解決済みとしてステージ",
-            "Stage as resolved",
-            "해결됨으로 스테이지"
-        )
+        resolved_label()
     } else {
         tr!(
             "ステージ（競合は解決済みにする）",
@@ -799,14 +817,7 @@ pub fn change_items(
         return menu.item(target.run(tr!("アンステージ", "Unstage", "스테이지 해제"), operation));
     }
     match file.kind() {
-        ChangeKind::Unmerged => menu.item(target.run(
-            tr!(
-                "解決済みとしてステージ",
-                "Stage as resolved",
-                "해결됨으로 스테이지"
-            ),
-            operation,
-        )),
+        ChangeKind::Unmerged => menu.item(target.run(resolved_label(), operation)),
         ChangeKind::Untracked => {
             menu.item(target.run(tr!("ステージ", "Stage", "스테이지"), operation))
                 .item(target.open(

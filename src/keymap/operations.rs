@@ -22,10 +22,13 @@ use crate::windows::{
     ToggleGit, ToggleProject, ToggleTerminal,
 };
 use crate::workbench::git_actions::{
-    CompareChanges, CopyBranchName, CreateBranch, FetchRemotes, OpenGitPopup, PullBranch,
-    PushBranch, RollBackChanges, ShowBranches, ShowFileHistory, ShowWorktrees, ToggleBlame,
+    CommitFile, CompareChanges, CopyBranchName, CreateBranch, FetchRemotes, OpenGitPopup,
+    PullBranch, PushBranch, RollBackChanges, ShowBranches, ShowFileHistory, ShowWorktrees,
+    ToggleBlame,
 };
-use crate::{file_tree, file_window, git_log, run_tabs, settings, terminal, terminal_tabs};
+use crate::{
+    commit_panel, file_tree, file_window, git_log, run_tabs, settings, terminal, terminal_tabs,
+};
 use crate::{welcome, workbench};
 
 /// すべてのウィンドウの最も外側の文脈（部品のルートのビュー）。文脈のない割り当てはどの文脈よりも
@@ -661,6 +664,7 @@ fn windows() -> Vec<Operation> {
 }
 
 /// Git の操作。VS Code には、どれも公式の既定のキーがない。
+#[expect(clippy::too_many_lines, reason = "操作を並べた表")]
 fn git() -> Vec<Operation> {
     // Linux の Ctrl+V は貼り付けなので、JetBrains の Windows・Linux と同じキーにする。
     let popup = os(&["ctrl-v"], &["alt-`"]);
@@ -677,6 +681,44 @@ fn git() -> Vec<Operation> {
             ),
             // vim の Ctrl+V は、矩形の選択。
             [on(WORKBENCH, OpenGitPopup, popup, popup).vim(os(&["ctrl-shift-v"], &["alt-`"]))],
+        ),
+        // VS Code の ⌘K は、続けて押すキーの 1 つ目。
+        command(
+            "gitCommit",
+            tr!("Git: コミット…", "Git: Commit…", "Git: 커밋…"),
+            [on(
+                WORKBENCH,
+                workbench::OpenCommitPanel,
+                macos(&["cmd-k"]),
+                &[],
+            )],
+        ),
+        command(
+            "gitCommitFile",
+            tr!(
+                "Git: ファイルのコミット…",
+                "Git: Commit file…",
+                "Git: 파일 커밋…"
+            ),
+            [on(WORKBENCH, CommitFile, &[], &[])],
+        ),
+        command(
+            "gitStash",
+            tr!(
+                "Git: 変更のスタッシュ…",
+                "Git: Stash changes…",
+                "Git: 변경 사항 스태시…"
+            ),
+            [on(WORKBENCH, workbench::StashChanges, &[], &[])],
+        ),
+        command(
+            "gitUnstash",
+            tr!(
+                "Git: 変更のスタッシュ解除…",
+                "Git: Unstash changes…",
+                "Git: 변경 사항 스태시 해제…"
+            ),
+            [on(WORKBENCH, workbench::ShowStashes, &[], &[])],
         ),
         command(
             "gitPull",
@@ -706,6 +748,7 @@ fn git() -> Vec<Operation> {
             tr!("Git: 差分を表示", "Git: Show diff", "Git: 차이 보기"),
             [
                 on(git_log::CONTEXT, CompareChanges, diff, diff),
+                on(commit_panel::LIST, CompareChanges, diff, diff),
                 on(WORKBENCH, CompareChanges, &[], &[]),
             ],
         ),
@@ -767,6 +810,7 @@ fn tabs() -> Vec<Operation> {
     let paste = os(&["cmd-v"], &["ctrl-shift-v"]);
     // VS Code の ⌃⇧` は、フォーカスがターミナルの中にあるときの操作なのでシェルに譲る。
     let new = os(&["cmd-t"], &["ctrl-shift-t"]);
+    let commit = os(&["cmd-enter"], &["ctrl-enter"]);
     let find = os(&["cmd-f"], &["ctrl-f"]);
     vec![
         operation(
@@ -838,6 +882,15 @@ fn tabs() -> Vec<Operation> {
                 "Git 로그: 검색란으로 이동"
             ),
             [on(git_log::CONTEXT, git_log::FocusSearch, find, find)],
+        ),
+        operation(
+            "commitChanges",
+            tr!("コミットを実行", "Commit changes", "변경 사항 커밋"),
+            [
+                on(commit_panel::CONTEXT, commit_panel::Commit, commit, commit),
+                // メッセージの欄では、部品の改行の割り当てより優先する。
+                on("CommitPanel > Input", commit_panel::Commit, commit, commit),
+            ],
         ),
     ]
 }
@@ -1014,6 +1067,11 @@ pub fn fixed() -> Vec<Fixed> {
         "Row selection in the Git log",
         "Git 로그의 행 선택"
     );
+    let commit = tr!(
+        "コミットの画面の行の選択",
+        "Row selection in the commit panel",
+        "커밋 패널의 행 선택"
+    );
     let categories = tr!(
         "設定の分類の選択",
         "Settings category selection",
@@ -1038,6 +1096,9 @@ pub fn fixed() -> Vec<Fixed> {
         fixed(log, git_log::CONTEXT, "up", git_log::SelectPrevious),
         fixed(log, git_log::CONTEXT, "down", git_log::SelectNext),
         fixed(log, git_log::CONTEXT, "enter", git_log::Activate),
+        fixed(commit, commit_panel::LIST, "up", git_log::SelectPrevious),
+        fixed(commit, commit_panel::LIST, "down", git_log::SelectNext),
+        fixed(commit, commit_panel::LIST, "enter", git_log::Activate),
         fixed(
             tr!(
                 "変更のステージの切り替え",

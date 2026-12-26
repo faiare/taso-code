@@ -1,5 +1,6 @@
 //! コミットのログと、1 つのコミットの詳細。
 
+use super::compose;
 use crate::localization::{tr, tr_format};
 
 /// `log -z` の書式。コミットを NUL で、項目を US（0x1f）で区切る。
@@ -314,6 +315,15 @@ impl ChangedFile {
         self.old_path.as_deref()
     }
 
+    /// `targets`（リポジトリの最上位からの、ファイルかディレクトリのパス）のどれかか、その中にあるか。
+    pub fn is_in(&self, targets: &[String]) -> bool {
+        let path = compose(&self.path);
+        targets.iter().any(|target| {
+            path.strip_prefix(&*compose(target))
+                .is_some_and(|rest| target.is_empty() || rest.is_empty() || rest.starts_with('/'))
+        })
+    }
+
     /// パスを、親のディレクトリと名前に分けたもの。入れ子のリポジトリは `/` で終わるパスで
     /// 出てくるので、その `/` は名前に含める。
     pub fn dir_and_name(&self) -> (&str, &str) {
@@ -411,6 +421,19 @@ mod tests {
         ChangeKind, ChangedFile, compact_age, parse_details, parse_log, parse_name_status,
         relative_time,
     };
+
+    #[test]
+    fn a_file_is_in_itself_and_its_directories_in_either_unicode_form() {
+        let is_in = |path: &str, target: &str| {
+            ChangedFile::new(ChangeKind::Modified, path, None).is_in(&[target.to_owned()])
+        };
+        assert!(is_in("src/a.txt", "src/a.txt"));
+        assert!(is_in("src/a.txt", "src"));
+        assert!(is_in("src/a.txt", ""));
+        assert!(!is_in("src2/a.txt", "src"));
+        assert!(is_in("\u{304c}/a.txt", "\u{304b}\u{3099}"));
+        assert!(!ChangedFile::new(ChangeKind::Modified, "a.txt", None).is_in(&[]));
+    }
 
     #[test]
     fn parses_log_records() {

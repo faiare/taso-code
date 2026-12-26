@@ -1,23 +1,25 @@
 //! キー・どこでも検索・ポップアップから行う Git の操作。
 //!
-//! 対象のファイルは、フォーカスのあるファイルツリーか Git の変更の一覧で選んでいるもの。ほかの所に
+//! 対象のファイルは、フォーカスのあるファイルツリー・Git・コミットの一覧で選んでいるもの。ほかの所に
 //! フォーカスがあれば、前面のタブのファイル。
 
 use gpui_kit::{App, Window, actions};
 use gpui_kit::{ClipboardItem, Context, Div, Entity, Focusable as _, InteractiveElement as _};
 
-use super::tool_window::ToolWindow;
 use super::{GitIntegration, Workbench};
 use crate::file_tree::history_target;
 use crate::git::{Comparison, HistoryTarget, Operation, Revisions, Rollback, rollback};
+use crate::git_log::change_list::ChangeList;
 use crate::git_state::GitState;
 use crate::localization::tr;
 use crate::notifications::Notice;
-use crate::{git_dialogs, git_menus};
+use crate::{commit_panel, git_dialogs, git_menus};
 
 actions!(
     git_actions,
     [
+        /// 対象のファイルを選んだ状態で、コミットのツールウィンドウを開く。
+        CommitFile,
         /// Git の操作のポップアップを開く。
         OpenGitPopup,
         /// 今のブランチに上流の変更を取り込む。
@@ -48,7 +50,7 @@ actions!(
 impl Workbench {
     /// Git のアクションを `element` で受ける。
     pub(super) fn on_git_actions(element: Div, cx: &Context<Self>) -> Div {
-        element
+        Self::on_commit_actions(element, cx)
             .on_action(cx.listener(Self::open_git_popup))
             .on_action(cx.listener(Self::show_branches))
             .on_action(cx.listener(Self::show_worktrees))
@@ -58,6 +60,7 @@ impl Workbench {
             .on_action(cx.listener(|this, _: &FetchRemotes, window, cx| {
                 this.run_git(git_menus::fetch, no_remote, window, cx);
             }))
+            .on_action(cx.listener(Self::commit_file))
             .on_action(cx.listener(Self::push_branch))
             .on_action(cx.listener(Self::roll_back_changes))
             .on_action(cx.listener(Self::compare_changes))
@@ -103,20 +106,33 @@ impl Workbench {
     fn idle_git(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<GitState>> {
         let state = self.usable_git(window, cx)?;
         if state.read(cx).running().is_some() {
-            let busy = tr!(
-                "ほかの Git の操作が終わってから、やり直してください。",
-                "Another Git operation is running. Try again when it finishes.",
-                "다른 Git 작업이 끝난 후 다시 시도하세요."
-            );
-            self.show_notice(Notice::info(busy), window, cx);
+            self.show_notice(Notice::info(commit_panel::busy()), window, cx);
             return None;
         }
         Some(state)
     }
 
+    /// フォーカスのある、Git かコミットのツールウィンドウの、ファイルの一覧。
+    fn focused_changes<'a>(&'a self, window: &Window, cx: &'a App) -> Option<&'a ChangeList> {
+        let GitIntegration::Repository { log, commit, .. } = &self.git else {
+            return None;
+        };
+        let changes = if self.git_contains_focus(window, cx) {
+            log.read(cx).changes()
+        } else {
+            let (panel, _) = commit.as_ref()?;
+            let panel = panel.read(cx);
+            if !panel.contains_focus(window, cx) {
+                return None;
+            }
+            panel.shown_changes(cx)
+        };
+        Some(changes.read(cx))
+    }
+
     /// 対象のファイルかディレクトリ（リポジトリの最上位からの相対パスと、ディレクトリか）。
     fn git_targets(&self, window: &Window, cx: &App) -> Vec<(String, bool)> {
-        let GitIntegration::Repository { state, log, .. } = &self.git else {
+        let Some(state) = self.git_state() else {
             return Vec::new();
         };
         let repository = state.read(cx).repository();
@@ -125,10 +141,11 @@ impl Workbench {
             if !selected.is_empty() {
                 return selected;
             }
-        } else if self.git_contains_focus(window, cx)
-            && let Some(selected) = log.read(cx).selected_comparison(cx)
+        } else if let Some(selected) = self
+            .focused_changes(window, cx)
+            .and_then(ChangeList::selected_path)
         {
-            return vec![(selected.file().path().to_owned(), false)];
+            return vec![selected];
         }
         self.active_repository_path(cx)
             .map(|path| (path, false))
@@ -142,25 +159,49 @@ impl Workbench {
         repository.repo_path(self.editor.read(cx).active_path()?)
     }
 
+    fn target_paths(&self, window: &Window, cx: &App) -> Vec<String> {
+        let targets = self.git_targets(window, cx).into_iter();
+        targets.map(|(path, _)| path).collect()
+    }
+
     pub(super) fn rollback_plan(&self, window: &Window, cx: &App) -> Option<Rollback> {
         let loaded = self.git_state()?.read(cx).loaded();
-        let targets: Vec<_> = self
-            .git_targets(window, cx)
-            .into_iter()
-            .map(|(path, _)| path)
-            .collect();
-        rollback(loaded.snapshot().changes(), &targets)
+        rollback(loaded.snapshot().changes(), &self.target_paths(window, cx))
+    }
+
+    /// コミットしていない変更のある対象。なければ `None`。
+    pub(super) fn commit_targets(&self, window: &Window, cx: &App) -> Option<Vec<String>> {
+        let targets = self.target_paths(window, cx);
+        let changes = self.git_state()?.read(cx).loaded().snapshot().changes();
+        changes
+            .staged()
+            .iter()
+            .chain(changes.unstaged())
+            .any(|file| file.is_in(&targets))
+            .then_some(targets)
+    }
+
+    fn commit_file(&mut self, _: &CommitFile, window: &mut Window, cx: &mut Context<Self>) {
+        if self.usable_git(window, cx).is_none() {
+            return;
+        }
+        let Some(targets) = self.commit_targets(window, cx) else {
+            self.show_notice(Notice::info(no_changes()), window, cx);
+            return;
+        };
+        if let Some(panel) = self.show_commit_panel(window, cx) {
+            panel.update(cx, |panel, cx| panel.reveal(&targets, window, cx));
+        }
     }
 
     /// 比べるもの。変更の一覧で選んでいるもののほかは、ステージしていない変更を先に選ぶ。
     pub(super) fn target_comparison(&self, window: &Window, cx: &App) -> Option<Comparison> {
-        let GitIntegration::Repository { state, log, .. } = &self.git else {
-            return None;
-        };
-        if self.git_contains_focus(window, cx)
-            && let Some(selected) = log.read(cx).selected_comparison(cx)
+        let state = self.git_state()?;
+        if let Some(selected) = self
+            .focused_changes(window, cx)
+            .and_then(ChangeList::selected_comparison)
         {
-            return Some(selected);
+            return Some(selected.clone());
         }
         let targets = self.git_targets(window, cx);
         let [(path, false)] = targets.as_slice() else {
@@ -269,23 +310,6 @@ impl Workbench {
         match self.target_history(window, cx) {
             Some(target) => self.show_history(target, window, cx),
             None => self.show_notice(Notice::info(never_committed()), window, cx),
-        }
-    }
-
-    /// `target` の履歴を、Git のツールウィンドウに出す。
-    pub(super) fn show_history(
-        &mut self,
-        target: HistoryTarget,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let GitIntegration::Repository { log, .. } = &self.git {
-            log.update(cx, |log, cx| log.show_history(target, cx));
-            log.focus_handle(cx).focus(window, cx);
-            if !self.layout.is_open(ToolWindow::Git) {
-                self.layout.toggle(ToolWindow::Git);
-            }
-            cx.notify();
         }
     }
 

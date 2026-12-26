@@ -13,11 +13,11 @@ use gpui_kit::{
     Styled as _, Subscription, TestSupportExt as _, Window, div, px,
 };
 
-use super::Workbench;
 use super::git_actions::{
-    CompareChanges, CopyBranchName, OpenGitPopup, PushBranch, RollBackChanges, ShowBranches,
-    ShowFileHistory, ShowWorktrees, ToggleBlame,
+    CommitFile, CompareChanges, CopyBranchName, OpenGitPopup, PushBranch, RollBackChanges,
+    ShowBranches, ShowFileHistory, ShowWorktrees, ToggleBlame,
 };
+use super::{OpenCommitPanel, ShowStashes, StashChanges, Workbench};
 use crate::app_data::home_dir;
 use crate::keymap;
 use crate::localization::tr;
@@ -115,6 +115,7 @@ impl Workbench {
     }
 
     /// 並べる操作。いまできないものは薄くする。
+    #[expect(clippy::too_many_lines, reason = "項目を並べた表")]
     fn git_popup_items(&self, window: &Window, cx: &Context<Self>) -> [Vec<Item>; 3] {
         let Some(state) = self.git_state() else {
             return Default::default();
@@ -123,8 +124,28 @@ impl Workbench {
         let snapshot = git.loaded().snapshot();
         let is_idle = git.running().is_none();
         let is_annotated = self.editor.read(cx).is_annotated();
+        let changes = snapshot.changes();
+        let can_stash = snapshot.head().oid().is_some()
+            && !changes.has_conflicts()
+            && !(changes.staged().is_empty() && changes.unstaged().is_empty());
         [
             vec![
+                Item::new(
+                    Some("1"),
+                    "gitCommit",
+                    IconName::GitCommitHorizontal,
+                    tr!("コミット…", "Commit…", "커밋…"),
+                    OpenCommitPanel,
+                    true,
+                ),
+                Item::new(
+                    Some("2"),
+                    "gitCommitFile",
+                    IconName::FileCode,
+                    tr!("ファイルのコミット…", "Commit file…", "파일 커밋…"),
+                    CommitFile,
+                    self.commit_targets(window, cx).is_some(),
+                ),
                 Item::new(
                     Some("3"),
                     "gitRollback",
@@ -186,6 +207,26 @@ impl Workbench {
                     tr!("プッシュ…", "Push…", "푸시…"),
                     PushBranch,
                     is_idle && git_menus::push_head(snapshot).is_some(),
+                ),
+                Item::new(
+                    Some("9"),
+                    "gitStash",
+                    IconName::Inbox,
+                    tr!("変更のスタッシュ…", "Stash changes…", "변경 사항 스태시…"),
+                    StashChanges,
+                    is_idle && can_stash,
+                ),
+                Item::new(
+                    Some("0"),
+                    "gitUnstash",
+                    IconName::Undo2,
+                    tr!(
+                        "変更のスタッシュ解除…",
+                        "Unstash changes…",
+                        "변경 사항 스태시 해제…"
+                    ),
+                    ShowStashes,
+                    true,
                 ),
             ],
             vec![

@@ -1028,6 +1028,7 @@ mod tests {
         cx.update(|cx| crate::workbench::PaneStateStore::init_with_file(None, cx));
         cx.update(|cx| crate::workbench::SessionStore::init_with_file(None, cx));
         cx.update(|cx| crate::exclusions::ExclusionStore::init_with_file(None, cx));
+        cx.update(|cx| crate::commit_panel::CommitPanelStore::init_with_file(None, cx));
         cx.update(|cx| {
             crate::run_configurations::RunConfigurationStore::init_with_file(None, cx);
         });

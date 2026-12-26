@@ -17,13 +17,6 @@ pub struct Rollback {
 /// HEAD にないファイル（追加したものと、名前を変えた先）は、ステージを取り消すだけで残す。競合して
 /// いるファイルと追跡していないファイルには触らない。
 pub fn rollback(changes: &WorkingChanges, targets: &[String]) -> Option<Rollback> {
-    let is_target = |file: &&ChangedFile| {
-        targets.iter().any(|target| {
-            file.path()
-                .strip_prefix(target.as_str())
-                .is_some_and(|rest| target.is_empty() || rest.is_empty() || rest.starts_with('/'))
-        })
-    };
     let is_conflicted = |path: &str| {
         changes
             .unstaged_file(path)
@@ -41,7 +34,7 @@ pub fn rollback(changes: &WorkingChanges, targets: &[String]) -> Option<Rollback
     let unstaged = changes.unstaged().iter().map(|file| (file, false));
     for (file, is_staged) in staged.chain(unstaged) {
         let path = file.path();
-        if !is_target(&file) || file.kind() == ChangeKind::Untracked || is_conflicted(path) {
+        if !file.is_in(targets) || file.kind() == ChangeKind::Untracked || is_conflicted(path) {
             continue;
         }
         push(&mut files, path);
