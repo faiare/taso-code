@@ -623,7 +623,11 @@ fn has_problem(category: Category, cx: &App) -> bool {
         Category::Appearance => {
             unusable_font(cx).is_some() || Settings::color_problem(cx).is_some()
         }
-        Category::Keymap => keymap::problem(cx).is_some(),
+        Category::Keymap => {
+            keymap::problem(cx).is_some()
+                || (Settings::keymap(cx) == KeymapScheme::Vim
+                    && !Mappings::read(Settings::vim_keys(cx)).1.is_empty())
+        }
         Category::General | Category::Formatting | Category::Tools => false,
     }
 }

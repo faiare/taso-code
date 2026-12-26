@@ -14,8 +14,6 @@ use super::text::{line_end, line_start, next_char, on_char};
 pub const TIME_LIMIT: Duration = Duration::from_millis(500);
 /// 1 度に調べる長さ。時間は、この区切りごとに確かめる。
 const CHUNK: usize = 16 * 1024;
-/// 行をまたぐ書き方は途中で止められないので、これより大きな本文では使わない。
-const MAX_SPANNING: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct Search {
@@ -104,10 +102,19 @@ impl<'a> Finder<'a> {
     }
 
     fn check_spanning(&self) -> Result<(), TooSlow> {
-        if self.text.len() > MAX_SPANNING {
+        if self.text.len() > self.pattern.reach {
             Err(TooSlow)
         } else {
             self.check()
+        }
+    }
+
+    /// 区切りは行の途中に置けないので、長い行では、区切りも長くなる。
+    fn check_length(&self, length: usize) -> Result<(), TooSlow> {
+        if length > self.pattern.reach {
+            Err(TooSlow)
+        } else {
+            Ok(())
         }
     }
 
@@ -142,6 +149,7 @@ impl<'a> Finder<'a> {
         loop {
             self.check()?;
             let end = self.chunk_end(start.max(from));
+            self.check_length(end - start)?;
             if let Some(found) = regex.find_at(&self.text[start..end], from - start) {
                 return Ok(Some(start + found.start()..start + found.end()));
             }
@@ -186,6 +194,7 @@ impl<'a> Finder<'a> {
                 start -= 1;
             }
             start = line_start(self.text, start);
+            self.check_length(end - start)?;
             let mut last = None;
             for found in regex.find_iter(&self.text[start..end]) {
                 if start + found.start() >= before {

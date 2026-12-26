@@ -11,6 +11,8 @@ use regex::{Regex, RegexBuilder};
 
 /// 組み立てた正規表現の大きさの上限（バイト）。探す時間は、これと本文の長さの積に比例する。
 const SIZE_LIMIT: usize = 256 * 1024;
+/// 小さいとみなす、組み立てた正規表現の大きさ。
+const SMALL_SIZE: usize = 16 * 1024;
 
 #[derive(Debug)]
 pub struct Pattern {
@@ -18,6 +20,9 @@ pub struct Pattern {
     pub regex: Regex,
     /// 一致が行をまたぎうるか。
     pub spans_lines: bool,
+    /// 途中で止められない 1 度の検索で、調べてよい長さ（バイト）。書き方によっては 1 文字ごとに
+    /// パターンの大きさだけの手間がかかるので、大きいものほど短くする。
+    pub reach: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,24 +45,33 @@ impl Pattern {
             spans_lines: false,
             at_start: true,
             last: None,
+            marks: 0,
         };
         translator.run()?;
         let ignore_case = translator.ignore_case.unwrap_or(!translator.has_uppercase);
-        let regex = RegexBuilder::new(&translator.regex)
-            .multi_line(true)
-            .crlf(true)
-            .case_insensitive(ignore_case)
-            .size_limit(SIZE_LIMIT)
-            .dfa_size_limit(4 * SIZE_LIMIT)
-            .build()
-            .map_err(|error| match error {
-                regex::Error::CompiledTooBig(_) => PatternError::TooComplex,
-                _ => PatternError::Invalid,
-            })?;
+        let build = |size_limit| {
+            RegexBuilder::new(&translator.regex)
+                .multi_line(true)
+                .crlf(true)
+                .case_insensitive(ignore_case)
+                .size_limit(size_limit)
+                .dfa_size_limit(4 * SIZE_LIMIT)
+                .build()
+        };
+        let (regex, reach) = match build(SMALL_SIZE) {
+            Ok(regex) if translator.marks == 0 => (Ok(regex), usize::MAX),
+            Ok(regex) => (Ok(regex), 2 * 1024 * 1024),
+            Err(_) => (build(SIZE_LIMIT), 64 * 1024),
+        };
+        let regex = regex.map_err(|error| match error {
+            regex::Error::CompiledTooBig(_) => PatternError::TooComplex,
+            _ => PatternError::Invalid,
+        })?;
         Ok(Self {
             source: source.to_owned(),
             regex,
             spans_lines: translator.spans_lines,
+            reach,
         })
     }
 
@@ -100,6 +114,8 @@ struct Translator<'a> {
     at_start: bool,
     /// 最後に書いたそのままの文字。
     last: Option<char>,
+    /// そのままの文字でないものの数。
+    marks: usize,
 }
 
 impl Translator<'_> {
@@ -143,6 +159,7 @@ impl Translator<'_> {
 
     fn push(&mut self, regex: &str) {
         self.regex.push_str(regex);
+        self.marks += 1;
         self.at_start = false;
         self.last = None;
     }
