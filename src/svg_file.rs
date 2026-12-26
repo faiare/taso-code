@@ -197,13 +197,14 @@ fn raster_pixels(data: &[u8]) -> Option<u64> {
 mod tests {
     use std::fmt::Write as _;
     use std::fs;
+    use std::thread;
 
     use futures::executor::block_on;
     use gpui_kit::{px, size};
 
     use resvg::usvg::Tree;
 
-    use super::{affordable_scale, options, render};
+    use super::{STACK_BYTES, affordable_scale, options, render};
     use crate::image_file::{ImageError, LoadedImage};
 
     fn draw(text: &str, scale: f32) -> Result<LoadedImage, ImageError> {
@@ -279,9 +280,18 @@ mod tests {
             "</g>".repeat(500)
         );
         let text = svg("width=\"4000\" height=\"4000\"", &nested);
-        let tree = Tree::from_str(&text, &options()).unwrap();
+        // 深い入れ子を読むので、描くときと同じ大きさのスタックを使う。
+        let scale = thread::Builder::new()
+            .stack_size(STACK_BYTES)
+            .spawn(move || {
+                let tree = Tree::from_str(&text, &options()).unwrap();
+                affordable_scale(&tree, 1.)
+            })
+            .unwrap()
+            .join()
+            .unwrap();
         // 描く画像だけなら、等倍で描ける大きさ。
-        assert!(affordable_scale(&tree, 1.) < 0.1);
+        assert!(scale < 0.1);
     }
 
     /// `content` だけを描いたとき、何かが描かれたか。
