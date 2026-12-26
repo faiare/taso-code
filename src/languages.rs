@@ -8,6 +8,9 @@ mod tests;
 use std::ffi::OsStr;
 use std::path::Path;
 
+/// ハイライトしない言語の名前。
+pub const PLAIN_TEXT: &str = "text";
+
 /// ハイライトに使う言語の名前（gpui-component か [`grammars`] で登録した名前）。
 /// 組み込んでいない言語は `"text"`。
 ///

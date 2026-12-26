@@ -1,28 +1,47 @@
 //! プロジェクトと単体のファイルのウィンドウの下端に出すステータスバー。
 //!
 //! 左に vim のモードと、言語サーバーのダウンロードと準備の様子、右に前面のエディタのカーソルの
-//! 位置と選択の大きさを出す。
+//! 位置と選択の大きさ・ファイルの種類を出す。種類は、クリックすると選び直せる。
 
 use std::ops::Range;
 
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::command::{Command, CommandItem, CommandState};
 use gpui_kit::component::input::{EditorState, Position, Rope, RopeExt as _};
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::status_bar::StatusBar as Bar;
+use gpui_kit::component::{ActiveTheme as _, IndexPath, Sizable as _};
 use gpui_kit::{
-    Context, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    Role, SharedString, StatefulInteractiveElement, StyleRefinement, Styled as _, Subscription,
-    TestSupportExt as _, Window, div,
+    Anchor, AppContext as _, Context, ElementId, Entity, Focusable as _, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement,
+    StyleRefinement, Styled as _, Subscription, TestSupportExt as _, WeakEntity, Window, div, px,
+    rems,
 };
 
 use crate::editor_tabs::EditorTabs;
+use crate::file_types;
 use crate::localization::{plural, tr, tr_format};
 use crate::lsp::{Download, DownloadProgress, LanguageServers};
 
 pub struct StatusBar {
+    tabs: Entity<EditorTabs>,
     editor: Option<ObservedEditor>,
     /// vim の組での、エディタのモード。
     vim: Option<SharedString>,
+    /// 前面のエディタのファイルの種類。
+    file_type: Option<FileType>,
+    /// 種類の一覧を開いている間だけある、一覧の検索と選択。
+    choosing_type: Option<Entity<CommandState>>,
     language_servers: Option<ObservedServers>,
     _front_tab: Subscription,
+}
+
+/// ファイルの種類（言語の名前）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileType {
+    language: &'static str,
+    /// ファイルの名前から自動で決まる種類。
+    automatic: &'static str,
 }
 
 /// 前面のタブのエディタと、そのカーソルの動きの見張り。
@@ -46,12 +65,20 @@ impl StatusBar {
                 this.vim = vim;
                 cx.notify();
             }
+            let file_type = tabs.read(cx).active_file_type().map(FileType::from);
+            if this.file_type != file_type {
+                this.file_type = file_type;
+                cx.notify();
+            }
             let state = tabs.read(cx).active_editor().cloned();
             this.follow(state, cx);
         });
         Self {
+            tabs: tabs.clone(),
             editor: None,
             vim: None,
+            file_type: None,
+            choosing_type: None,
             language_servers: None,
             _front_tab: front_tab,
         }
@@ -84,12 +111,64 @@ impl StatusBar {
         if self.editor.as_ref().map(|editor| &editor.state) == state.as_ref() {
             return;
         }
+        // 開いた一覧は、前のファイルのもの。
+        self.choosing_type = None;
         self.editor = state.map(|state| ObservedEditor {
             shown: CursorStatus::of(state.read(cx)),
             _changes: cx.observe(&state, |this, state, cx| this.cursor_changed(&state, cx)),
             state,
         });
         cx.notify();
+    }
+
+    /// 種類の一覧を開くか、閉じる。
+    fn show_types(&mut self, shown: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.choosing_type = shown.then(|| {
+            let state = cx.new(|cx| CommandState::new(window, cx));
+            // 部品がフォーカスを移すのは、一覧を作る前（閉じたら、その前の所に戻る）。
+            state.read(cx).focus_handle(cx).focus(window, cx);
+            state
+        });
+        cx.notify();
+    }
+
+    /// 前面のファイルの種類と、それを選び直す一覧。
+    fn render_file_type(&self, file_type: FileType, cx: &mut Context<Self>) -> impl IntoElement {
+        let this = cx.entity().downgrade();
+        let popover = Popover::new("file-type-popover")
+            .anchor(Anchor::BottomRight)
+            .p_0()
+            .w(px(280.))
+            .open(self.choosing_type.is_some())
+            .on_open_change({
+                let this = this.clone();
+                move |open, window, cx| {
+                    this.update(cx, |this, cx| this.show_types(*open, window, cx))
+                        .ok();
+                }
+            })
+            .trigger(
+                Button::new("file-type")
+                    .ghost()
+                    .xsmall()
+                    .label(file_types::name(file_type.language))
+                    .tooltip(tr!("ファイルの種類", "File type", "파일 유형")),
+            );
+        let Some(state) = self.choosing_type.clone() else {
+            return popover;
+        };
+        popover.content(move |_, _, _| type_list(&state, file_type, this.clone()))
+    }
+
+    fn choose_type(
+        &mut self,
+        language: Option<&'static str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_types(false, window, cx);
+        self.tabs
+            .update(cx, |tabs, cx| tabs.set_file_type(language, cx));
     }
 
     /// 表示が変わるときだけ描き直す。エディタは、カーソルの点滅でも変わったと知らせる。
@@ -147,8 +226,71 @@ impl Render for StatusBar {
                 ),
             ));
         }
+        if let Some(file_type) = self.file_type {
+            bar = bar.right(self.render_file_type(file_type, cx));
+        }
         bar
     }
+}
+
+impl From<(&'static str, &'static str)> for FileType {
+    fn from((language, automatic): (&'static str, &'static str)) -> Self {
+        Self {
+            language,
+            automatic,
+        }
+    }
+}
+
+/// 検索できる、種類の一覧。自動の判定と違うものを選んでいれば、先頭に戻す項目を置く。
+fn type_list(
+    state: &Entity<CommandState>,
+    current: FileType,
+    bar: WeakEntity<StatusBar>,
+) -> Command {
+    let mut choices = Vec::new();
+    let mut items = Vec::new();
+    if current.language != current.automatic {
+        let name = file_types::name(current.automatic);
+        choices.push(None);
+        items.push(CommandItem::new().label(tr_format!(
+            "自動の判定に戻す（{name}）",
+            "Detect automatically ({name})",
+            "자동 감지로 되돌리기({name})"
+        )));
+    }
+    for file_type in file_types::all() {
+        choices.push(Some(file_type.language));
+        items.push(
+            CommandItem::new()
+                .label(file_type.name)
+                .keywords(file_type.keywords.iter().copied())
+                .checked(file_type.language == current.language),
+        );
+    }
+    Command::new(state)
+        .items(items)
+        .placeholder(tr!(
+            "ファイルの種類を検索",
+            "Search file types",
+            "파일 유형 검색"
+        ))
+        .bordered(false)
+        .max_h(rems(20.))
+        .empty(|_, _, cx| {
+            div()
+                .py_4()
+                .text_center()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(tr!("見つかりません", "Nothing found", "찾을 수 없습니다"))
+        })
+        .on_confirm(move |index: IndexPath, window, cx| {
+            if let Some(language) = choices.get(index.row).copied() {
+                bar.update(cx, |bar, cx| bar.choose_type(language, window, cx))
+                    .ok();
+            }
+        })
 }
 
 /// バーに並べる、読むだけの項目。

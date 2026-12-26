@@ -375,7 +375,8 @@ impl Workbench {
             }
             EditorTabsEvent::Saved(editor) => servers.saved(editor),
             EditorTabsEvent::Closed(editor) => servers.close_document(editor, cx),
-            EditorTabsEvent::Renamed { path, editor } => {
+            EditorTabsEvent::Renamed { path, editor }
+            | EditorTabsEvent::TypeChanged { path, editor } => {
                 servers.rename_document(path.clone(), editor, cx);
             }
         });

@@ -4,7 +4,7 @@ use gpui_kit::Hsla;
 use gpui_kit::component::Rope;
 use gpui_kit::component::highlighter::{HighlightTheme, SyntaxHighlighter};
 
-use super::{grammars, indent_width, language_for};
+use super::{PLAIN_TEXT, grammars, indent_width, language_for};
 
 /// (パス, 言語名) の組がすべて成り立つことを確かめる。
 fn assert_languages(cases: &[(&str, &str)]) {
@@ -387,6 +387,15 @@ fn every_language_has_a_grammar_that_colors_something() {
             "{language} に色が付かない"
         );
     }
+    // 利用者は、そのどれでも選べる。
+    let mut colored: Vec<_> = samples.iter().map(|(language, _)| *language).collect();
+    let mut selectable: Vec<_> = crate::file_types::all()
+        .map(|file_type| file_type.language)
+        .filter(|language| *language != PLAIN_TEXT)
+        .collect();
+    colored.sort_unstable();
+    selectable.sort_unstable();
+    assert_eq!(colored, selectable);
 }
 
 #[test]

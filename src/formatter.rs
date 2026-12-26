@@ -23,6 +23,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 
 use crate::child_process::ProcessGroup;
 use crate::editing::reformat::{follow, whole_lines};
+use crate::languages;
 use crate::localization::{tr, tr_format};
 
 /// 終わらないフォーマッタを止めるまでの時間。
@@ -334,11 +335,13 @@ impl Formatter {
             Input::File => {
                 let scratch = Scratch::new()?;
                 // ファイルの名前で決まりを変えるフォーマッタがあるので、名前は揃える。
-                let file = scratch.0.join(path.file_name().context(tr!(
-                    "名前がありません",
-                    "The file has no name",
-                    "파일 이름이 없습니다"
-                ))?);
+                let file = scratch
+                    .0
+                    .join(named_as(path, "php").file_name().context(tr!(
+                        "名前がありません",
+                        "The file has no name",
+                        "파일 이름이 없습니다"
+                    ))?);
                 fs::write(&file, text)?;
                 self.output(
                     {
@@ -529,6 +532,26 @@ fn php_cs_fixer(dir: &Path, needs_config: bool) -> Option<Formatter> {
 /// `dir` の `bin` にある Biome。`needs_config` なら、設定のファイルがあるときだけ使う。
 ///
 /// モノレポでは設定と `node_modules` の階層が違うことがあるので、設定は `bin` と別に探す。
+/// `language` として整形させるときの、`path` の名前。
+///
+/// フォーマッタは拡張子から種類を決めるので、利用者がほかの種類を選んだファイルには、その種類の
+/// 拡張子を足す（設定のファイルを探す場所は変わらない）。
+fn named_as(path: &Path, language: &str) -> PathBuf {
+    let extension = match language {
+        _ if languages::language_for(path) == language => return path.to_path_buf(),
+        "typescript" => "ts",
+        "javascript" => "js",
+        "python" => "py",
+        "markdown" => "md",
+        // ほかは、言語の名前がそのまま拡張子になる。
+        _ => language,
+    };
+    let mut name = path.as_os_str().to_owned();
+    name.push(".");
+    name.push(extension);
+    name.into()
+}
+
 fn biome(
     path: &Path,
     root: &Path,
@@ -552,7 +575,7 @@ fn biome(
         });
     let dir = config_dir.or((!needs_config).then_some(dir))?;
     let mut file = OsString::from("--stdin-file-path=");
-    file.push(path);
+    file.push(named_as(path, language));
     Some(Formatter {
         name: Tool::Biome.name(),
         program,
@@ -568,7 +591,7 @@ fn prettier(path: &Path, dir: &Path, bin: &Path, language: &str) -> Option<Forma
     (Tool::Prettier.supports(language) && program.is_file()).then(|| Formatter {
         name: Tool::Prettier.name(),
         program,
-        args: vec!["--stdin-filepath".into(), path.into()],
+        args: vec!["--stdin-filepath".into(), named_as(path, language).into()],
         // `.prettierignore` は、作業ディレクトリから探される。
         dir: dir.to_path_buf(),
         input: Input::Stdin,

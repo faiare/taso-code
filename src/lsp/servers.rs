@@ -102,8 +102,16 @@ impl ServerKind {
     }
 }
 
-/// LSP の `languageId`。
-pub fn language_id(path: &Path) -> &'static str {
+/// `language` の種類として開いている `path` の、LSP の `languageId`。
+pub fn language_id(path: &Path, language: &'static str) -> &'static str {
+    // 利用者が種類を選んだファイルでは、拡張子は当てにならない。
+    if language != languages::language_for(path) {
+        return match language {
+            "tsx" => "typescriptreact",
+            "blade" => "php",
+            _ => language,
+        };
+    }
     let extension = path
         .extension()
         .and_then(OsStr::to_str)
@@ -119,7 +127,7 @@ pub fn language_id(path: &Path) -> &'static str {
         // PHP のサーバーには、Blade も PHP として見せる（中では拡張子で見分ける）。
         _ if super::laravel::is_blade(path) => "php",
         // ほかは、ハイライトの言語の名前と同じ（`composer.lock` など、名前で決まるものも含む）。
-        _ => languages::language_for(path),
+        _ => language,
     }
 }
 
@@ -434,6 +442,23 @@ mod tests {
         tsc
     }
 
+    /// 自動で決めた種類での `languageId`。
+    fn id(path: &Path) -> &'static str {
+        language_id(path, crate::languages::language_for(path))
+    }
+
+    #[test]
+    fn a_chosen_type_decides_the_language_id_instead_of_the_extension() {
+        for (path, language, id) in [
+            ("a.scss", "typescript", "typescript"),
+            ("a.tsx", "javascript", "javascript"),
+            ("a.txt", "tsx", "typescriptreact"),
+            ("a.txt", "blade", "php"),
+        ] {
+            assert_eq!(language_id(Path::new(path), language), id);
+        }
+    }
+
     #[test]
     fn languages_map_to_servers() {
         assert_eq!(
@@ -449,18 +474,18 @@ mod tests {
         assert_eq!(ServerKind::for_language("css"), Some(ServerKind::Css));
         assert_eq!(ServerKind::for_language("c"), Some(ServerKind::Clangd));
         assert_eq!(ServerKind::for_language("toml"), None);
-        assert_eq!(language_id(Path::new("a.h")), "c");
-        assert_eq!(language_id(Path::new("a.scss")), "scss");
-        assert_eq!(language_id(Path::new("a.phtml")), "php");
+        assert_eq!(id(Path::new("a.h")), "c");
+        assert_eq!(id(Path::new("a.scss")), "scss");
+        assert_eq!(id(Path::new("a.phtml")), "php");
         // Blade はハイライトだけの言語なので、サーバーには PHP として見せる。
-        assert_eq!(language_id(Path::new("home.blade.php")), "php");
-        assert_eq!(language_id(Path::new("a.tsx")), "typescriptreact");
-        assert_eq!(language_id(Path::new("a.mjs")), "javascript");
-        assert_eq!(language_id(Path::new("a.mts")), "typescript");
-        assert_eq!(language_id(Path::new("a.less")), "less");
-        assert_eq!(language_id(Path::new("composer.lock")), "json");
-        assert_eq!(language_id(Path::new(".babelrc")), "jsonc");
-        assert_eq!(language_id(Path::new("artisan")), "php");
+        assert_eq!(id(Path::new("home.blade.php")), "php");
+        assert_eq!(id(Path::new("a.tsx")), "typescriptreact");
+        assert_eq!(id(Path::new("a.mjs")), "javascript");
+        assert_eq!(id(Path::new("a.mts")), "typescript");
+        assert_eq!(id(Path::new("a.less")), "less");
+        assert_eq!(id(Path::new("composer.lock")), "json");
+        assert_eq!(id(Path::new(".babelrc")), "jsonc");
+        assert_eq!(id(Path::new("artisan")), "php");
     }
 
     #[test]

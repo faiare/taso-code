@@ -44,11 +44,14 @@ use crate::file_watcher::FileChanges;
 use crate::git::Comparison;
 use crate::git_state::GitState;
 use crate::image_view::ImageView;
+use crate::languages::PLAIN_TEXT;
 use crate::localization::{tr, tr_format};
 use crate::markdown_preview::{MarkdownPreview, MarkdownPreviewEvent};
 use crate::notifications::Notice;
 use crate::tabs::Tabs;
-use crate::{document, languages, markdown_preview, shutdown, unopenable, unsaved_dialog};
+use crate::{
+    document, file_types, languages, markdown_preview, shutdown, unopenable, unsaved_dialog,
+};
 pub use commands::{
     AcceptCompletion, CompleteStatement, DeleteLine, DuplicateLine, ExpandSelection, FindUsages,
     GoToLine, JoinLines, MoveLineDown, MoveLineUp, ReformatCode, ShrinkSelection, StartNewLine,
@@ -86,9 +89,6 @@ actions!(
 
 pub const CONTEXT: &str = "EditorTabs";
 
-/// ハイライトしない言語の名前。
-const PLAIN_TEXT: &str = "text";
-
 /// 編集が止まってから、自動で保存するまでの時間。
 pub(crate) const AUTO_SAVE_DELAY: Duration = Duration::from_secs(1);
 
@@ -102,6 +102,11 @@ pub enum EditorTabsEvent {
     Closed(Entity<EditorState>),
     /// 開いたまま、ファイルのパスが変わった。
     Renamed {
+        path: PathBuf,
+        editor: Entity<EditorState>,
+    },
+    /// 開いたまま、利用者がファイルの種類を選び直した。
+    TypeChanged {
         path: PathBuf,
         editor: Entity<EditorState>,
     },
@@ -191,6 +196,8 @@ struct OpenFile {
     path: PathBuf,
     name: SharedString,
     state: Entity<EditorState>,
+    /// ファイルの種類（[`file_types::language_of`]）。
+    language: &'static str,
     tab_size: TabSize,
     /// 大きいので、ハイライトと言語サーバーを使わずに開いているか。
     light: bool,
@@ -210,10 +217,26 @@ struct OpenFile {
     /// エディタの代わりに出しているプレビュー。
     preview: Option<Entity<MarkdownPreview>>,
     /// 選択範囲を広げた履歴。本文か選択がほかで変わったら捨てる。
-    expansions: Expansions,
+    expansions: Box<Expansions>,
     vim: Box<VimFile>,
     _changes: Subscription,
     _selections: Subscription,
+}
+
+impl OpenFile {
+    /// ハイライトと字下げの幅を `language` のものにする。
+    fn set_language(&mut self, language: &'static str, cx: &mut App) {
+        self.language = language;
+        self.tab_size.tab_size = languages::indent_width(language);
+        // 言語サーバーと同じく、今の大きさで決め直す。
+        self.light = self.state.read(cx).text().len() > document::LIGHT_BYTES;
+        let highlighted = if self.light { PLAIN_TEXT } else { language };
+        let tab_size = self.tab_size;
+        self.state.update(cx, |state, cx| {
+            state.set_highlighter(highlighted, cx);
+            state.set_tab_size(tab_size, cx);
+        });
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -509,7 +532,7 @@ impl EditorTabs {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> usize {
-        let tab = Self::tab_for(path, content, window, cx);
+        let tab = self.tab_for(path, content, window, cx);
         let ix = self.tabs.insert(tab);
         self.activate(ix, window, cx);
         ix
@@ -517,13 +540,14 @@ impl EditorTabs {
 
     /// 読んだ中身を見せるタブを作る。
     fn tab_for(
+        &self,
         path: PathBuf,
         content: Content,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> OpenTab {
         match content {
-            Content::Text(text) => OpenTab::File(Self::edit(path, text, window, cx)),
+            Content::Text(text) => OpenTab::File(self.edit(path, text, window, cx)),
             Content::Image(image) => OpenTab::Image(ImageFile {
                 name: display_name(&path).into(),
                 path,
@@ -533,8 +557,14 @@ impl EditorTabs {
     }
 
     /// 読んだ中身 `text` を編集するエディタを作る。
-    fn edit(path: PathBuf, text: String, window: &mut Window, cx: &mut Context<Self>) -> OpenFile {
-        let language = languages::language_for(&path);
+    fn edit(
+        &self,
+        path: PathBuf,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> OpenFile {
+        let language = file_types::language_of(self.root.as_deref(), &path, cx);
         let tab_size = TabSize {
             tab_size: languages::indent_width(language),
             hard_tabs: document::uses_hard_tabs(&text),
@@ -585,6 +615,7 @@ impl EditorTabs {
             name: display_name(&path).into(),
             path,
             state,
+            language,
             tab_size,
             light,
             wrapped,
@@ -595,7 +626,7 @@ impl EditorTabs {
             auto_save: None,
             centering: None,
             preview: None,
-            expansions: Expansions::default(),
+            expansions: Box::default(),
             vim: Box::default(),
             _changes: changes,
             _selections: selections,
@@ -648,7 +679,7 @@ impl EditorTabs {
         let focused = self.focus_handle.is_focused(window);
         match loaded {
             Ok(content) => {
-                let loaded = Self::tab_for(path, content, window, cx);
+                let loaded = self.tab_for(path, content, window, cx);
                 if let Some(file) = loaded.file() {
                     file.state.update(cx, |state, cx| {
                         let offset = state.text().position_to_offset(&view.cursor);
@@ -954,6 +985,32 @@ impl EditorTabs {
         Some(self.active_file()?.tab_size)
     }
 
+    /// 前面に見えているエディタのファイルの種類と、名前から自動で決まる種類。
+    pub fn active_file_type(&self) -> Option<(&'static str, &'static str)> {
+        let file = self.active_file().filter(|file| file.preview.is_none())?;
+        Some((file.language, languages::language_for(&file.path)))
+    }
+
+    /// 前面に見えているエディタのファイルの種類を `language` にして、覚える。`None` なら、
+    /// 自動の判定に戻す。
+    pub fn set_file_type(&mut self, language: Option<&'static str>, cx: &mut Context<Self>) {
+        let Some(editor) = self.active_editor().cloned() else {
+            return;
+        };
+        let root = self.root.clone();
+        let Some(file) = self.file_of(&editor) else {
+            return;
+        };
+        let path = file.path.clone();
+        file_types::choose(root.as_deref(), &path, language, cx);
+        file.set_language(
+            language.unwrap_or_else(|| languages::language_for(&path)),
+            cx,
+        );
+        cx.emit(EditorTabsEvent::TypeChanged { path, editor });
+        cx.notify();
+    }
+
     /// 前面に見えているエディタ。まだ読んでいないファイルと、画像・比較のタブなら `None`。
     /// プレビューの間も、見えない本文を操作しないように `None`。
     pub fn active_editor(&self) -> Option<&Entity<EditorState>> {
@@ -1118,6 +1175,8 @@ impl EditorTabs {
         let renamed = |path: &Path| rebase(path, from, to);
         self.history.rename(renamed);
         self.recent.rename(renamed);
+        let root = self.root.clone();
+        file_types::renamed(root.as_deref(), from, to, cx);
         for tab in self.tabs.iter_mut() {
             let Some(path) = tab.path().and_then(renamed) else {
                 continue;
@@ -1147,15 +1206,8 @@ impl EditorTabs {
                 let path = file.path.clone();
                 preview.update(cx, |view, cx| view.set_path(path, cx));
             }
-            // 言語サーバーと同じく、今の大きさで決め直す。
-            file.light = file.state.read(cx).text().len() > document::LIGHT_BYTES;
-            let language = if file.light {
-                PLAIN_TEXT
-            } else {
-                languages::language_for(&file.path)
-            };
-            file.state
-                .update(cx, |state, cx| state.set_highlighter(language, cx));
+            let language = file_types::language_of(root.as_deref(), &file.path, cx);
+            file.set_language(language, cx);
             cx.emit(EditorTabsEvent::Renamed {
                 path: file.path.clone(),
                 editor: file.state.clone(),
@@ -1175,9 +1227,11 @@ impl EditorTabs {
         }
         // 残したタブには、戻れるようにしておく。
         let tabs = &self.tabs;
-        self.history.forget(|place| {
+        let gone = |place: &Path| {
             place.starts_with(path) && tabs.position(|tab| tab.path() == Some(place)).is_none()
-        });
+        };
+        self.history.forget(gone);
+        file_types::forget(self.root.as_deref(), gone, cx);
         cx.notify();
     }
 
@@ -1642,11 +1696,7 @@ impl Render for EditorTabs {
         // プレビューの間と、もともとどちらもない CSV やログでは出さない。
         let light = active
             .file()
-            .filter(|file| {
-                file.light
-                    && file.preview.is_none()
-                    && languages::language_for(&file.path) != PLAIN_TEXT
-            })
+            .filter(|file| file.light && file.preview.is_none() && file.language != PLAIN_TEXT)
             .map(|_| Self::render_light_banner(cx));
         let body = match active {
             OpenTab::File(OpenFile {
@@ -1714,6 +1764,7 @@ pub(crate) mod tests {
     use super::{AUTO_SAVE_DELAY, EditorTabs, EditorView, SavedTab, SavedTabs};
     use crate::document::{LIGHT_BYTES, fingerprint};
     use crate::editor_scroll::tests::assert_centered;
+    use crate::file_types::{self, FileTypeStore};
     use crate::file_watcher::FileChanges;
     use crate::git::test_repo::{git, init};
     use crate::git::{Comparison, Repository, Revisions};
@@ -3664,5 +3715,89 @@ pub(crate) mod tests {
 
         assert_eq!(front(cx, &tabs), (paths[0].clone(), ORIGIN));
         assert_eq!(can_travel(cx, &tabs), (false, false));
+    }
+
+    fn file_type(cx: &TestAppContext, tabs: &Entity<EditorTabs>) -> Option<&'static str> {
+        cx.read(|cx| Some(tabs.read(cx).active_file_type()?.0))
+    }
+
+    fn indent_width(cx: &TestAppContext, tabs: &Entity<EditorTabs>) -> usize {
+        cx.read(|cx| tabs.read(cx).active_tab_size().unwrap().tab_size)
+    }
+
+    fn choose_type(
+        cx: &mut TestAppContext,
+        tabs: &Entity<EditorTabs>,
+        language: Option<&'static str>,
+    ) {
+        cx.update(|cx| tabs.update(cx, |tabs, cx| tabs.set_file_type(language, cx)));
+    }
+
+    #[gpui_kit::test]
+    async fn a_chosen_file_type_changes_the_open_file_and_is_remembered(cx: &mut TestAppContext) {
+        let (dir, paths) = files(&["a.txt", "b.txt"]);
+        let (handle, tabs) = setup(cx).await;
+        cx.update(|cx| FileTypeStore::init_with_file(None, cx));
+        open_file(cx, handle, &tabs, &paths[0]);
+        assert_eq!(file_type(cx, &tabs), Some("text"));
+        assert_eq!(indent_width(cx, &tabs), 2);
+
+        choose_type(cx, &tabs, Some("rust"));
+        assert_eq!(file_type(cx, &tabs), Some("rust"));
+        assert_eq!(indent_width(cx, &tabs), 4);
+        // 部品の側も、新しい種類の字下げになっている。
+        let editor = cx.read(|cx| tabs.read(cx).active_editor().cloned().unwrap());
+        assert_eq!(cx.read(|cx| editor.read(cx).indent_tab_size().tab_size), 4);
+        // コメントの記号も、選んだ種類のもの。
+        cx.update_window(handle, |_, window, cx| {
+            let focus = gpui_kit::Focusable::focus_handle(editor.read(cx), cx);
+            window.focus(&focus, cx);
+            window.dispatch_action(Box::new(super::ToggleLineComment), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(active(cx, &tabs).unwrap().1.starts_with("// "));
+
+        // ほかのファイルは変わらず、開き直しても、移しても、選んだ種類のまま。
+        open_file(cx, handle, &tabs, &paths[1]);
+        assert_eq!(file_type(cx, &tabs), Some("text"));
+        let moved = dir.path().join("moved.log");
+        cx.update(|cx| tabs.update(cx, |tabs, cx| tabs.path_renamed(&paths[0], &moved, cx)));
+        cx.update(|cx| {
+            assert_eq!(file_types::language_of(None, &moved, cx), "rust");
+            assert_eq!(file_types::language_of(None, &paths[0], cx), "text");
+        });
+        fs::rename(&paths[0], &moved).unwrap();
+        let reopened = cx
+            .update(|cx| {
+                gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+                    cx.new(EditorTabs::new)
+                })
+            })
+            .await
+            .unwrap();
+        open_file(cx, reopened.0, &reopened.1, &moved);
+        assert_eq!(file_type(cx, &reopened.1), Some("rust"));
+
+        choose_type(cx, &reopened.1, None);
+        assert_eq!(file_type(cx, &reopened.1), Some("text"));
+        cx.update(|cx| assert_eq!(file_types::language_of(None, &moved, cx), "text"));
+    }
+
+    #[gpui_kit::test]
+    async fn the_chosen_type_of_a_removed_file_is_forgotten(cx: &mut TestAppContext) {
+        let (dir, paths) = files(&["a.txt"]);
+        let (handle, tabs) = setup(cx).await;
+        cx.update(|cx| FileTypeStore::init_with_file(None, cx));
+        open_file(cx, handle, &tabs, &paths[0]);
+        choose_type(cx, &tabs, Some("json"));
+
+        fs::remove_file(&paths[0]).unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            tabs.update(cx, |tabs, cx| tabs.path_removed(dir.path(), window, cx));
+        })
+        .unwrap();
+
+        cx.update(|cx| assert_eq!(file_types::language_of(None, &paths[0], cx), "text"));
     }
 }

@@ -8,6 +8,7 @@ use serde_json::json;
 use super::multi_server_tests::{Fixture, diagnostic, diagnostics, opened, publishing_clangd};
 use super::tests::{logged, open_window, wait_until};
 use super::{LanguageServers, ServerKind};
+use crate::file_types::{self, FileTypeStore};
 
 #[gpui_kit::test]
 async fn sources_and_headers_go_to_clangd_and_rebuilding_clears_its_index(cx: &mut TestAppContext) {
@@ -36,4 +37,34 @@ async fn sources_and_headers_go_to_clangd_and_rebuilding_clears_its_index(cx: &m
 
     assert_eq!(logged(&log, "exit").len(), 1);
     assert!(!index.exists());
+}
+
+#[gpui_kit::test]
+async fn a_chosen_file_type_moves_the_file_to_the_server_of_that_type(cx: &mut TestAppContext) {
+    let fixture = Fixture::empty();
+    let log = publishing_clangd(&fixture, &json!({"publish": [diagnostic(0, "c")]}));
+    let window = open_window(cx).await;
+    cx.update(|cx| FileTypeStore::init_with_file(None, cx));
+    let session = fixture.start(cx);
+    let path = fixture.root.join("a.txt");
+    let editor = session.open(cx, window, &path, "int a\n");
+    assert!(!session.uses(cx, ServerKind::Clangd));
+
+    let choose = |cx: &mut TestAppContext, language| {
+        cx.update(|cx| {
+            file_types::choose(Some(&fixture.root), &path, language, cx);
+            session.servers.update(cx, |servers, cx| {
+                servers.rename_document(path.clone(), &editor, cx);
+            });
+        });
+    };
+    choose(cx, Some("c"));
+    wait_until(cx, |cx| diagnostics(cx, &editor) == [(0, "c".to_owned())]);
+    assert_eq!(opened(&log), ["a.txt"]);
+    let message = &logged(&log, "textDocument/didOpen")[0];
+    assert_eq!(message["params"]["textDocument"]["languageId"], "c");
+
+    choose(cx, None);
+    wait_until(cx, |_| logged(&log, "textDocument/didClose").len() == 1);
+    assert_eq!(diagnostics(cx, &editor), Vec::new());
 }
