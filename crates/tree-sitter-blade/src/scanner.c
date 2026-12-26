@@ -28,9 +28,7 @@ static bool follows(TSLexer *lexer, const char *word) {
 
 // `</` の続きが `script` か `style` か。
 static bool closes_raw(TSLexer *lexer) {
-  if ((lexer->lookahead | 0x20) != 's') return false;
-  next(lexer);
-  return (lexer->lookahead | 0x20) == 'c' ? follows(lexer, "cript") : follows(lexer, "tyle");
+  return follows(lexer, "s") && follows(lexer, (lexer->lookahead | 0x20) == 'c' ? "cript" : "tyle");
 }
 
 // 続きが CSS の `@media` などか。Blade にも `@import` などを足せるが、`<style>` では CSS とみなす。
@@ -52,10 +50,9 @@ static bool is_css_rule(TSLexer *lexer) {
 // 読んだ範囲は `mark_end` までで、その先は先読みになる。
 static bool scan(TSLexer *lexer, int symbol) {
   int32_t quote = symbol == DOUBLE_QUOTED ? '"' : symbol == SINGLE_QUOTED ? '\'' : 0;
-  bool found = false;
   bool after_word = false;
   lexer->result_symbol = (TSSymbol)symbol;
-  for (;;) {
+  for (bool found = false;; found = true) {
     lexer->mark_end(lexer);
     int32_t c = lexer->lookahead;
     if (lexer->eof(lexer) || (quote && c == quote)) return found;
@@ -92,7 +89,6 @@ static bool scan(TSLexer *lexer, int symbol) {
       }
     }
     after_word = is_letter(c) || (c >= '0' && c <= '9') || c == '_';
-    found = true;
   }
 }
 
