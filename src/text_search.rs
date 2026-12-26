@@ -33,7 +33,7 @@ use gpui_kit::{
     px, uniform_list,
 };
 
-use crate::editor_tabs::EditorTabs;
+use crate::editor_tabs::{EditorTabs, Tenure};
 use crate::exclusions::Exclusions;
 use crate::git::{self, GrepCancel, GrepError, GrepLine, GrepQuery, GrepResult, PathFilter};
 use crate::grouped_rows::{self, ROW_HEIGHT, file_row};
@@ -64,6 +64,8 @@ pub struct OpenMatch {
     pub line: u32,
     /// 行の先頭からのバイト数。
     pub column: u32,
+    /// ダブルクリックか Enter で選んだら、タブを残す。
+    pub tenure: Tenure,
 }
 
 impl EventEmitter<OpenMatch> for TextSearch {}
@@ -423,7 +425,7 @@ impl TextSearch {
         }
         cx.stop_propagation();
         match self.selected {
-            Some(ix) if self.running.is_none() => self.open_row(ix, cx),
+            Some(ix) if self.running.is_none() => self.open_row(ix, Tenure::Kept, cx),
             _ => self.search_after(Duration::ZERO, window, cx),
         }
     }
@@ -466,7 +468,7 @@ impl TextSearch {
     }
 
     /// `ix` の行の、最初に一致した所を開くよう頼む。
-    fn open_row(&mut self, ix: usize, cx: &mut Context<Self>) {
+    fn open_row(&mut self, ix: usize, tenure: Tenure, cx: &mut Context<Self>) {
         let Some(Outcome::Found { result, rows, .. }) = &self.outcome else {
             return;
         };
@@ -479,6 +481,7 @@ impl TextSearch {
             path: found.path.clone(),
             line: line.line,
             column: line.column,
+            tenure,
         });
         self.selected = Some(ix);
         cx.notify();
@@ -1033,7 +1036,9 @@ impl TextSearch {
                             .child(reason)
                     })),
             )
-            .on_click(cx.listener(move |this, _, _, cx| this.open_row(ix, cx)))
+            .on_click(cx.listener(move |this, event, _, cx| {
+                this.open_row(ix, Tenure::of_click(event), cx);
+            }))
             .into_any_element()
     }
 }

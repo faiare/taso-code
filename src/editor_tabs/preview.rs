@@ -15,7 +15,8 @@ use gpui_kit::{
 };
 
 use super::{
-    Arrival, CONTEXT, EditorTabs, Layout, OpenFile, OpenTab, TogglePreview, ToggleSplitPreview,
+    Arrival, CONTEXT, EditorTabs, Layout, OpenFile, OpenTab, Tenure, TogglePreview,
+    ToggleSplitPreview,
 };
 use crate::localization::tr;
 use crate::markdown_preview::{self, MarkdownPreview, MarkdownPreviewEvent};
@@ -62,7 +63,8 @@ impl Preview {
                 layout: this.layout_showing(view),
                 anchor: anchor.clone(),
             };
-            this.arrive(path.clone(), arrival, true, window, cx);
+            this.keep_active(cx);
+            this.arrive(path.clone(), arrival, true, Tenure::Tentative, window, cx);
         })
         .detach();
         cx.subscribe(&view, |_, _, notice: &Notice, cx| cx.emit(notice.clone()))

@@ -18,7 +18,7 @@ use gpui_kit::component::input::{
 use gpui_kit::{App, AppContext as _, Context, Entity, Focusable as _, Task, Window};
 use lsp_types::{LocationLink, Range};
 
-use super::{EditorTabs, EditorTabsEvent, OpenFile};
+use super::{Arrival, EditorTabs, EditorTabsEvent, OpenFile, Tenure};
 use crate::app_data::home_dir;
 use crate::docker_paths::{Destination, DockerFile, Reference};
 use crate::localization::{tr, tr_format};
@@ -221,7 +221,8 @@ impl EditorTabs {
                 if let Some(from) = self.current_place(cx) {
                     self.history.record(from);
                 }
-                self.open(path, window, cx);
+                self.keep_active(cx);
+                self.arrive(path, Arrival::Front, true, Tenure::Tentative, window, cx);
                 cx.notify();
             }
             Destination::Show(location) => cx.emit(EditorTabsEvent::ShowPath(location)),

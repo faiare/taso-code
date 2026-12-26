@@ -20,7 +20,7 @@ use gpui_kit::{
 use lsp_types::Position;
 
 use crate::document;
-use crate::editor_tabs::EditorTabs;
+use crate::editor_tabs::{EditorTabs, Tenure};
 use crate::grouped_rows::{self, ROW_HEIGHT, file_row};
 use crate::keymap;
 use crate::localization::{plural, tr, tr_format};
@@ -56,6 +56,8 @@ pub struct OpenUsage {
     pub path: PathBuf,
     pub position: Position,
     pub encoding: Encoding,
+    /// ダブルクリックで選んだら、タブを残す。
+    pub tenure: Tenure,
 }
 
 impl EventEmitter<OpenUsage> for Usages {}
@@ -348,8 +350,9 @@ impl Usages {
                             .child(text),
                     ),
             )
-            .on_click(cx.listener(move |_, _, _, cx| {
+            .on_click(cx.listener(move |_, event, _, cx| {
                 cx.emit(OpenUsage {
+                    tenure: Tenure::of_click(event),
                     path: path.to_path_buf(),
                     position,
                     encoding,

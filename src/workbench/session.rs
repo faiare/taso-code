@@ -35,6 +35,7 @@ impl Session {
         let printable = |path: &Path| path.to_str().is_some();
         self.files.tabs.retain(|tab| printable(&tab.path));
         self.files.active = self.files.active.filter(|path| printable(path));
+        self.files.tentative = self.files.tentative.filter(|path| printable(path));
         self.dirs.retain(|dir| printable(dir));
         self
     }
@@ -281,6 +282,7 @@ mod tests {
                 })
                 .collect(),
             active: active.map(Path::to_path_buf),
+            tentative: None,
         }
     }
 
