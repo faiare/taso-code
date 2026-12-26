@@ -119,7 +119,7 @@ pub struct EditorTabs {
     root: Option<PathBuf>,
     tabs: Tabs<OpenTab>,
     /// 読み込み中のファイル。続けてクリックされても 2 つ開かない。
-    loading: Vec<PathBuf>,
+    loading: Vec<Loading>,
     /// 次に作る `UnloadedFile` の番号。
     next_unloaded: u64,
     history: History,
@@ -127,6 +127,13 @@ pub struct EditorTabs {
     focus_handle: FocusHandle,
     vim: VimShared,
     _vim: [Subscription; 2],
+}
+
+/// 初めて開くので、読んでいるファイル。
+struct Loading {
+    path: PathBuf,
+    /// 読み終えたら、フォーカスを移すか。
+    focus: bool,
 }
 
 enum OpenTab {
@@ -257,6 +264,11 @@ impl EditorTabs {
         self.open_at(path, None, window, cx);
     }
 
+    /// [`Self::open`] と同じだが、ほかの所にあるフォーカスを奪わない。
+    pub fn show(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_with(path, None, false, window, cx);
+    }
+
     /// `path` を開いて前面に出し、`placement` があればそこにカーソルを置く。
     pub fn open_at(
         &mut self,
@@ -265,11 +277,22 @@ impl EditorTabs {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_with(path, placement, true, window, cx);
+    }
+
+    fn open_with(
+        &mut self,
+        path: PathBuf,
+        placement: Option<Placement>,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(ix) = self.tabs.position(|tab| tab.path() == Some(&path)) {
             if let Some(OpenTab::Unloaded(file)) = self.tabs.get_mut(ix) {
                 // カーソルは、読み終えてから置く。
                 file.placement = placement.or(file.placement.take());
-                self.activate(ix, window, cx);
+                self.bring_to_front(ix, focus, window, cx);
             } else {
                 // カーソルの場所は、エディタでしか見せられない。
                 if placement.is_some()
@@ -277,15 +300,20 @@ impl EditorTabs {
                 {
                     file.preview = None;
                 }
-                self.activate(ix, window, cx);
+                self.bring_to_front(ix, focus, window, cx);
                 self.place_cursor(ix, placement, window, cx);
             }
             return;
         }
-        if self.loading.contains(&path) {
+        if let Some(loading) = self.loading.iter_mut().find(|file| file.path == path) {
+            // ダブルクリックの 2 度目は、1 度目で読んでいる間に届く。
+            loading.focus |= focus;
             return;
         }
-        self.loading.push(path.clone());
+        self.loading.push(Loading {
+            path: path.clone(),
+            focus,
+        });
         cx.spawn_in(window, async move |this, cx| {
             let loaded = cx
                 .background_spawn({
@@ -294,19 +322,23 @@ impl EditorTabs {
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {
-                this.loading.retain(|loading| *loading != path);
+                let focus = this
+                    .loading
+                    .iter()
+                    .position(|file| file.path == path)
+                    .is_some_and(|ix| this.loading.remove(ix).focus);
                 // 読んでいる間に、前の状態から戻したタブができていた。
                 if this
                     .tabs
                     .position(|tab| tab.path() == Some(&path))
                     .is_some()
                 {
-                    this.open_at(path, placement, window, cx);
+                    this.open_with(path, placement, focus, window, cx);
                     return;
                 }
                 match loaded {
                     Ok(content) => {
-                        let ix = this.insert(path, content, window, cx);
+                        let ix = this.insert(path, content, focus, window, cx);
                         this.place_cursor(ix, placement, window, cx);
                     }
                     Err(error) => Self::report_failure(&path, error, window, cx),
@@ -506,12 +538,13 @@ impl EditorTabs {
         &mut self,
         path: PathBuf,
         content: Content,
+        focus: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> usize {
         let tab = Self::tab_for(path, content, window, cx);
         let ix = self.tabs.insert(tab);
-        self.activate(ix, window, cx);
+        self.bring_to_front(ix, focus, window, cx);
         ix
     }
 
@@ -675,8 +708,20 @@ impl EditorTabs {
     }
 
     fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.bring_to_front(ix, true, window, cx);
+    }
+
+    /// `ix` のタブを前面に出す。`focus` でなくても、隠れるタブにあったフォーカスは移す。
+    fn bring_to_front(
+        &mut self,
+        ix: usize,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focus = focus || self.focus_handle.contains_focused(window, cx);
         self.tabs.activate(ix);
-        self.show_active(true, window, cx);
+        self.show_active(focus, window, cx);
     }
 
     /// 前面のタブを見せる。まだ読んでいなければ読む。`focus` なら、フォーカスも移す。
@@ -1170,8 +1215,10 @@ impl EditorTabs {
         let removed = |tab: &OpenTab| {
             !tab.is_dirty() && tab.path().is_some_and(|open| open.starts_with(path))
         };
+        // ツリーで消したときに、フォーカスをツリーから奪わない。
+        let focused = self.focus_handle.contains_focused(window, cx);
         if self.remove_where(removed, cx) {
-            self.show_active(true, window, cx);
+            self.show_active(focused, window, cx);
         }
         // 残したタブには、戻れるようにしておく。
         let tabs = &self.tabs;
@@ -3586,7 +3633,7 @@ pub(crate) mod tests {
         cx.update_window(handle, |_, window, cx| {
             tabs.update(cx, |tabs, cx| {
                 tabs.open(slow.clone(), window, cx);
-                assert_eq!(tabs.loading, std::slice::from_ref(&slow));
+                assert!(tabs.loading.iter().map(|file| &file.path).eq([&slow]));
                 tabs.go_back(window, cx);
                 assert_eq!(tabs.active_path(), Some(paths[1].as_path()));
                 assert!(tabs.can_go_back());

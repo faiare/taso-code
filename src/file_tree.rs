@@ -25,8 +25,8 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex};
 use gpui_kit::{
     App, AppContext as _, ClickEvent, Context, ElementId, Entity, EventEmitter, ExternalPaths,
-    FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyDownEvent, Modifiers,
-    MouseButton, MouseDownEvent, ParentElement as _, Render, Role, ScrollStrategy, SharedString,
+    FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, ParentElement as _, Render, Role, ScrollStrategy, SharedString,
     StatefulInteractiveElement, Styled as _, Subscription, UniformListScrollHandle, Window,
     actions, div, prelude::FluentBuilder as _, px, uniform_list,
 };
@@ -38,6 +38,7 @@ use crate::git::{Comparison, HistoryTarget, PathStatus};
 use crate::git_state::GitState;
 use crate::localization::{plural, tr, tr_format};
 use crate::notifications::Notice;
+use crate::selected_row;
 use file_icon::{directory_icon, file_icon};
 use listing::read_listing;
 pub use menu::reveal_label;
@@ -73,8 +74,9 @@ const TYPE_AHEAD: Duration = Duration::from_secs(1);
 const INDENT: f32 = 14.;
 
 pub enum FileTreeEvent {
-    /// ファイルの行をクリックしたか、選んで Enter を押したか、ファイルを作った。
-    Open(PathBuf),
+    /// ファイルを開く。`focus` なら（ダブルクリック・Enter・作ったファイル）、フォーカスもエディタに
+    /// 移す。クリックでは、続けてツリーをキーで操作できるよう、移さない。
+    Open { path: PathBuf, focus: bool },
     /// 名前を変えたか、移した。ディレクトリなら、中のファイルのパスも変わっている。
     Renamed { from: PathBuf, to: PathBuf },
     /// ゴミ箱に移した。
@@ -420,10 +422,11 @@ impl FileTree {
     fn click_row(
         &mut self,
         ix: usize,
-        modifiers: Modifiers,
+        event: &ClickEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let modifiers = event.modifiers();
         self.focus_handle.focus(window, cx);
         if modifiers.shift {
             self.rows.extend_to(ix);
@@ -433,14 +436,17 @@ impl FileTree {
             cx.notify();
         } else {
             self.rows.select(ix);
-            self.toggle_or_open(ix, cx);
+            self.toggle_or_open(ix, event.click_count() > 1, cx);
         }
     }
 
-    /// ディレクトリなら開閉し、ファイルなら開くよう知らせる。
-    fn toggle_or_open(&mut self, ix: usize, cx: &mut Context<Self>) {
+    /// ディレクトリなら開閉し、ファイルなら開くよう知らせる。`focus` は [`FileTreeEvent::Open`] のもの。
+    fn toggle_or_open(&mut self, ix: usize, focus: bool, cx: &mut Context<Self>) {
         if let Some(RowKind::File { path, .. }) = self.rows.row(ix).map(Row::kind) {
-            cx.emit(FileTreeEvent::Open(path.clone()));
+            cx.emit(FileTreeEvent::Open {
+                path: path.clone(),
+                focus,
+            });
         } else {
             let dir = self.rows.toggle(ix);
             self.load(dir, cx);
@@ -483,7 +489,7 @@ impl FileTree {
         if self.rows.has_multiple_selected() {
             self.open_selected_files(cx);
         } else if let Some(ix) = self.rows.selected() {
-            self.toggle_or_open(ix, cx);
+            self.toggle_or_open(ix, true, cx);
         }
     }
 
@@ -505,8 +511,8 @@ impl FileTree {
             )));
             return;
         }
-        for file in files {
-            cx.emit(FileTreeEvent::Open(file));
+        for path in files {
+            cx.emit(FileTreeEvent::Open { path, focus: true });
         }
     }
 
@@ -518,13 +524,19 @@ impl FileTree {
         cx.notify();
     }
 
-    fn render_rows(&self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<ListItem> {
+    fn render_rows(
+        &self,
+        range: Range<usize>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<ListItem> {
+        let focused = self.focus_handle.is_focused(window);
         range
-            .filter_map(|ix| Some(self.render_row(ix, self.rows.row(ix)?, cx)))
+            .filter_map(|ix| Some(self.render_row(ix, self.rows.row(ix)?, focused, cx)))
             .collect()
     }
 
-    fn render_row(&self, ix: usize, row: &Row, cx: &mut Context<Self>) -> ListItem {
+    fn render_row(&self, ix: usize, row: &Row, focused: bool, cx: &mut Context<Self>) -> ListItem {
         let muted = cx.theme().muted_foreground;
         let (id, expanded, icon, label) = describe(row);
         let selected = self.rows.is_selected(ix);
@@ -573,7 +585,7 @@ impl FileTree {
             .text_sm()
             // 選べない行（お知らせ）は、クリックを受けず淡く描かれる。
             .disabled(!row.is_selectable())
-            .selected(selected)
+            .when(selected, |item| selected_row::highlight(item, focused, cx))
             .role(Role::TreeItem)
             .accessibility_label(accessible_label)
             .aria_selected(selected)
@@ -613,7 +625,7 @@ impl FileTree {
                     .children(badge),
             )
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                this.click_row(ix, event.modifiers(), window, cx);
+                this.click_row(ix, event, window, cx);
             }))
             // メニューは押したときに開くので、それより先に（キャプチャで）選んでおく。
             .capture_any_mouse_down(cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -780,7 +792,9 @@ impl Render for FileTree {
                 uniform_list(
                     "file-tree-rows",
                     self.rows.len(),
-                    cx.processor(|this, range: Range<usize>, _, cx| this.render_rows(range, cx)),
+                    cx.processor(|this, range: Range<usize>, window, cx| {
+                        this.render_rows(range, window, cx)
+                    }),
                 )
                 .size_full()
                 .px_1()
@@ -1048,7 +1062,7 @@ mod tests {
         let sink = opened.clone();
         let subscription = cx.update(|cx| {
             cx.subscribe(tree, move |_, event: &FileTreeEvent, _| {
-                if let FileTreeEvent::Open(path) = event {
+                if let FileTreeEvent::Open { path, .. } = event {
                     sink.borrow_mut().push(path.clone());
                 }
             })
@@ -1316,7 +1330,7 @@ mod tests {
         cx.update(|cx| {
             cx.subscribe(tree, move |_, event: &FileTreeEvent, _| {
                 sink.borrow_mut().push(match event {
-                    FileTreeEvent::Open(path) => ("open", path.clone()),
+                    FileTreeEvent::Open { path, .. } => ("open", path.clone()),
                     FileTreeEvent::Renamed { from, to } => {
                         assert_eq!(from.parent(), to.parent());
                         ("renamed", to.clone())

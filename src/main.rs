@@ -41,6 +41,7 @@ mod recent_projects;
 mod rewrite;
 mod run_configurations;
 mod run_tabs;
+mod selected_row;
 mod settings;
 mod shutdown;
 mod status_bar;

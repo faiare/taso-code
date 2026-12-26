@@ -398,9 +398,13 @@ impl Workbench {
             }
         }
         match event {
-            FileTreeEvent::Open(path) => self
-                .editor
-                .update(cx, |editor, cx| editor.open(path.clone(), window, cx)),
+            FileTreeEvent::Open { path, focus } => self.editor.update(cx, |editor, cx| {
+                if *focus {
+                    editor.open(path.clone(), window, cx);
+                } else {
+                    editor.show(path.clone(), window, cx);
+                }
+            }),
             FileTreeEvent::Renamed { from, to } => {
                 self.editor
                     .update(cx, |editor, cx| editor.path_renamed(from, to, cx));
@@ -2299,6 +2303,45 @@ pub(crate) mod tests {
         cx.update_window(handle, |_, window, cx| window.render_frame(cx))
             .unwrap();
         assert_eq!(tab_names(cx, workbench).len(), 2);
+    }
+
+    #[gpui_kit::test]
+    fn removing_an_open_file_in_the_tree_moves_only_the_focus_of_the_editor(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (handle, workbench) = open_project_window(cx, &root);
+        open_two_files(cx, handle, &workbench, &root);
+        let (tree, editor) = cx.update(|cx| {
+            let workbench = workbench.read(cx);
+            (workbench.file_tree.clone(), workbench.editor.clone())
+        });
+        let is_focused = |cx: &mut TestAppContext, focus: gpui_kit::FocusHandle| {
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                focus.contains_focused(window, cx)
+            })
+            .unwrap()
+        };
+        let tree_focus = cx.update(|cx| gpui_kit::Focusable::focus_handle(tree.read(cx), cx));
+        let editor_focus = cx.update(|cx| gpui_kit::Focusable::focus_handle(editor.read(cx), cx));
+        let remove = |cx: &mut TestAppContext, name: &str| {
+            let event = crate::file_tree::FileTreeEvent::Removed(root.join(name));
+            tree.update(cx, |_, cx| cx.emit(event));
+            cx.run_until_parked();
+        };
+
+        assert!(is_focused(cx, editor_focus.clone()));
+        remove(cx, "b.txt");
+        assert!(is_focused(cx, editor_focus));
+
+        cx.update_window(handle, |_, window, cx| tree_focus.focus(window, cx))
+            .unwrap();
+        assert!(is_focused(cx, tree_focus.clone()));
+        remove(cx, "a.txt");
+        assert_eq!(tab_names(cx, &workbench), [] as [String; 0]);
+        assert!(is_focused(cx, tree_focus));
     }
 
     /// 閉じた後に残っているタブの名前（ウィンドウが閉じていたら `None`）。

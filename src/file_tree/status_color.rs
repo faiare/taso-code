@@ -1,7 +1,7 @@
 //! Git の状態を表す文字の色。
 //!
 //! テーマの `success` などは塗りに使う色で、文字にすると明るい背景で読みにくい。
-//! そこで、ライト・ダークのそれぞれで、行の背景（通常・ホバー・選択）とのコントラスト比が
+//! そこで、ライト・ダークのそれぞれで、行の背景（通常・ホバー・選択・フォーカスのない選択）とのコントラスト比が
 //! WCAG AA（4.5:1）を満たす色を決めておく。色だけに頼らないよう、行には記号も出す。
 
 use gpui_kit::{Hsla, rgb};
@@ -38,6 +38,7 @@ mod tests {
 
     use super::{excluded_color, status_color};
     use crate::git::Stage;
+    use crate::selected_row::unfocused_background;
 
     const STAGES: [Stage; 6] = [
         Stage::Staged,
@@ -92,6 +93,7 @@ mod tests {
                     ("normal", base),
                     ("hover", blend(base, theme.list_hover)),
                     ("selected", blend(base, theme.list_active)),
+                    ("unfocused", blend(base, unfocused_background(cx))),
                 ] {
                     let colors = STAGES
                         .map(|stage| (format!("{stage:?}"), status_color(stage, dark)))

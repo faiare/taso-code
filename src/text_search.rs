@@ -16,7 +16,7 @@ use std::time::Duration;
 use futures::channel::oneshot;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Enter, Escape, Input, InputEvent, InputState, MoveDown, MoveUp};
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
@@ -29,7 +29,8 @@ use gpui_kit::{
     Focusable, FontWeight, HighlightStyle, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, Role, ScrollStrategy, SharedString,
     StatefulInteractiveElement as _, StrikethroughStyle, Styled as _, StyledText, Subscription,
-    Task, TestSupportExt as _, UniformListScrollHandle, Window, div, px, uniform_list,
+    Task, TestSupportExt as _, UniformListScrollHandle, Window, div, prelude::FluentBuilder as _,
+    px, uniform_list,
 };
 
 use crate::editor_tabs::EditorTabs;
@@ -38,6 +39,7 @@ use crate::git::{self, GrepCancel, GrepError, GrepLine, GrepQuery, GrepResult, P
 use crate::grouped_rows::{self, ROW_HEIGHT, file_row};
 use crate::localization::{self, plural, tr, tr_format};
 use crate::notifications::Notice;
+use crate::selected_row;
 
 use plan::Totals;
 pub use plan::{Replacement, Target};
@@ -65,6 +67,11 @@ pub struct OpenMatch {
 }
 
 impl EventEmitter<OpenMatch> for TextSearch {}
+
+/// 空の入力欄で Esc を押したので、パネルを閉じる。
+pub struct Dismiss;
+
+impl EventEmitter<Dismiss> for TextSearch {}
 
 /// 利用者の決めた置換を行う。
 impl EventEmitter<Replacement> for TextSearch {}
@@ -199,6 +206,8 @@ pub struct TextSearch {
     trusted: bool,
     running: Option<Running>,
     outcome: Option<Outcome>,
+    /// 上下のキーで選んでいる、一致した行（`rows` の番号）。
+    selected: Option<usize>,
     scroll_handle: UniformListScrollHandle,
     /// 置換後の文の欄を出しているか。
     replacing: bool,
@@ -267,6 +276,7 @@ impl TextSearch {
             trusted,
             running: None,
             outcome: None,
+            selected: None,
             scroll_handle: UniformListScrollHandle::default(),
             replacing: false,
             replacement_input,
@@ -294,7 +304,16 @@ impl TextSearch {
 
     fn set_outcome(&mut self, outcome: Option<Outcome>, cx: &mut Context<Self>) {
         self.outcome = outcome;
+        self.selected = None;
         self.update_replacer(cx);
+    }
+
+    /// 結果の行。結果がなければ空。
+    fn rows(&self) -> &[Row] {
+        match &self.outcome {
+            Some(Outcome::Found { rows, .. }) => rows,
+            _ => &[],
+        }
     }
 
     fn update_replacer(&mut self, cx: &mut Context<Self>) {
@@ -370,7 +389,99 @@ impl TextSearch {
     fn toggle(&mut self, toggle: Toggle, window: &mut Window, cx: &mut Context<Self>) {
         let on = toggle.of(&mut self.query);
         *on = !*on;
+        // 押したボタンから戻して、続けて打つか、候補を選べるようにする。
+        self.input.update(cx, |input, cx| input.focus(window, cx));
         self.search_after(Duration::ZERO, window, cx);
+    }
+
+    /// キーを受ける、フォーカスのある欄。変換中は、キーを変換に使うので `None`。
+    fn field_for_keys(&self, window: &Window, cx: &App) -> Option<Entity<InputState>> {
+        [&self.input, &self.filter_input, &self.replacement_input]
+            .into_iter()
+            .find(|field| field.focus_handle(cx).is_focused(window))
+            .filter(|field| !field.read(cx).is_composing())
+            .cloned()
+    }
+
+    /// フォーカスのある欄の文を消す。空なら、パネルを閉じるよう頼む。
+    fn escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(field) = self.field_for_keys(window, cx) else {
+            return;
+        };
+        cx.stop_propagation();
+        if field.read(cx).value().is_empty() {
+            cx.emit(Dismiss);
+        } else {
+            field.update(cx, |field, cx| field.replace_all("", window, cx));
+        }
+    }
+
+    /// 選んでいる行を開く。結果が欄の文と合っていないか、選べる行がなければ、待たずに探す。
+    fn enter(&mut self, action: &Enter, window: &mut Window, cx: &mut Context<Self>) {
+        if action.secondary || action.shift || self.field_for_keys(window, cx).is_none() {
+            return;
+        }
+        cx.stop_propagation();
+        match self.selected {
+            Some(ix) if self.running.is_none() => self.open_row(ix, cx),
+            _ => self.search_after(Duration::ZERO, window, cx),
+        }
+    }
+
+    fn select_previous(&mut self, _: &MoveUp, window: &mut Window, cx: &mut Context<Self>) {
+        if self.field_for_keys(window, cx).is_none() {
+            return;
+        }
+        cx.stop_propagation();
+        let rows = self.rows();
+        let Some(ix) = self.selected.and_then(|ix| previous_line(rows, ix)) else {
+            return;
+        };
+        // ファイルの最初の行なら、見出しも見せる。
+        let shown = if matches!(rows[ix - 1], Row::File(_)) {
+            ix - 1
+        } else {
+            ix
+        };
+        self.select(ix, shown, cx);
+    }
+
+    fn select_next(&mut self, _: &MoveDown, window: &mut Window, cx: &mut Context<Self>) {
+        if self.field_for_keys(window, cx).is_none() {
+            return;
+        }
+        cx.stop_propagation();
+        let from = self.selected.map_or(0, |ix| ix + 1);
+        if let Some(ix) = next_line(self.rows(), from) {
+            self.select(ix, ix, cx);
+        }
+    }
+
+    /// `ix` の行を選び、`shown` の行が見えるまで一覧を送る。
+    fn select(&mut self, ix: usize, shown: usize, cx: &mut Context<Self>) {
+        self.selected = Some(ix);
+        self.scroll_handle
+            .scroll_to_item(shown, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    /// `ix` の行の、最初に一致した所を開くよう頼む。
+    fn open_row(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(Outcome::Found { result, rows, .. }) = &self.outcome else {
+            return;
+        };
+        let Some(Row::Line { file, line }) = rows.get(ix) else {
+            return;
+        };
+        let found = &result.files[*file];
+        let line = &found.lines[*line];
+        cx.emit(OpenMatch {
+            path: found.path.clone(),
+            line: line.line,
+            column: line.column,
+        });
+        self.selected = Some(ix);
+        cx.notify();
     }
 
     fn search_after(&mut self, delay: Duration, window: &mut Window, cx: &mut Context<Self>) {
@@ -466,7 +577,11 @@ impl TextSearch {
 
     fn finish(&mut self, outcome: Outcome, to_top: bool, cx: &mut Context<Self>) {
         self.running = None;
+        let selected = self.selected.filter(|_| !to_top).unwrap_or(0);
         self.set_outcome(Some(outcome), cx);
+        // 置換で行がなくなっても、近くを選び続ける。
+        let rows = self.rows();
+        self.selected = next_line(rows, selected).or_else(|| previous_line(rows, rows.len()));
         if to_top {
             self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
         }
@@ -795,7 +910,13 @@ impl TextSearch {
             .into_any_element()
     }
 
-    fn render_rows(&self, range: Range<usize>, cx: &Context<Self>) -> Vec<AnyElement> {
+    fn render_rows(
+        &self,
+        range: Range<usize>,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Vec<AnyElement> {
+        let focused = self.focus_handle.contains_focused(window, cx);
         let Some(Outcome::Found { result, rows, .. }) = &self.outcome else {
             return Vec::new();
         };
@@ -815,7 +936,7 @@ impl TextSearch {
                 }
                 Row::Line { file, line } => {
                     let found = &result.files[file];
-                    let row = self.render_line(ix, &found.path, &found.lines[line], cx);
+                    let row = self.render_line(ix, &found.lines[line], focused, cx);
                     let target = Target::Line { file, line };
                     let description = tr!(
                         "この行の一致を置換",
@@ -831,8 +952,8 @@ impl TextSearch {
     fn render_line(
         &self,
         ix: usize,
-        path: &Path,
         line: &GrepLine,
+        focused: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
@@ -842,8 +963,7 @@ impl TextSearch {
             font_weight: Some(FontWeight::BOLD),
             ..HighlightStyle::default()
         };
-        let number = line.line;
-        let (shown_number, line_text) = (number + 1, &line.text);
+        let (shown_number, line_text) = (line.line + 1, &line.text);
         let mut label = tr_format!(
             "{shown_number} 行、{line_text}",
             "Line {shown_number}, {line_text}",
@@ -871,8 +991,7 @@ impl TextSearch {
             StyledText::new(line.text.clone())
                 .with_highlights(line.matches.iter().map(|range| (range.clone(), mark)))
         };
-        let path = path.to_path_buf();
-        let column = line.column;
+        let selected = self.selected == Some(ix);
         ListItem::new(row_id(ix))
             .h(px(ROW_HEIGHT))
             .w_full()
@@ -881,8 +1000,10 @@ impl TextSearch {
             .pr_2()
             .rounded_none()
             .text_sm()
+            .when(selected, |item| selected_row::highlight(item, focused, cx))
             .role(Role::ListItem)
             .accessibility_label(label)
+            .aria_selected(selected)
             .child(
                 h_flex()
                     .flex_1()
@@ -912,13 +1033,7 @@ impl TextSearch {
                             .child(reason)
                     })),
             )
-            .on_click(cx.listener(move |_, _, _, cx| {
-                cx.emit(OpenMatch {
-                    path: path.clone(),
-                    line: number,
-                    column,
-                });
-            }))
+            .on_click(cx.listener(move |this, _, _, cx| this.open_row(ix, cx)))
             .into_any_element()
     }
 }
@@ -1053,6 +1168,18 @@ fn rows(result: &GrepResult) -> Vec<Row> {
     rows
 }
 
+/// `from` か、その後の、最初の一致した行。
+fn next_line(rows: &[Row], from: usize) -> Option<usize> {
+    (from..rows.len()).find(|ix| matches!(rows[*ix], Row::Line { .. }))
+}
+
+/// `before` より前の、最後の一致した行。
+fn previous_line(rows: &[Row], before: usize) -> Option<usize> {
+    (0..before)
+        .rev()
+        .find(|ix| matches!(rows[*ix], Row::Line { .. }))
+}
+
 /// `text` そのものに一致する正規表現。
 fn escape(text: &str) -> String {
     let mut escaped = String::new();
@@ -1110,10 +1237,7 @@ impl Focusable for TextSearch {
 
 impl Render for TextSearch {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let count = match &self.outcome {
-            Some(Outcome::Found { rows, .. }) => rows.len(),
-            _ => 0,
-        };
+        let count = self.rows().len();
         let list = if let Some(text) = self.message() {
             message(text, cx)
         } else {
@@ -1126,8 +1250,8 @@ impl Render for TextSearch {
                     uniform_list(
                         "text-search-rows",
                         count,
-                        cx.processor(|this, range: Range<usize>, _, cx| {
-                            this.render_rows(range, cx)
+                        cx.processor(|this, range: Range<usize>, window, cx| {
+                            this.render_rows(range, window, cx)
                         }),
                     )
                     .size_full()
@@ -1138,6 +1262,11 @@ impl Render for TextSearch {
         };
         v_flex()
             .track_focus(&self.focus_handle)
+            // 入力欄より先に受ける（欄は、上下のキーをカーソルの移動に使う）。
+            .capture_action(cx.listener(Self::escape))
+            .capture_action(cx.listener(Self::enter))
+            .capture_action(cx.listener(Self::select_previous))
+            .capture_action(cx.listener(Self::select_next))
             .size_full()
             .child(self.render_toolbar(cx))
             .children(self.replacing.then(|| self.render_replacement(cx)))

@@ -168,7 +168,7 @@ fn quitting_from_the_system_saves_what_auto_save_was_waiting_for(cx: &mut TestAp
     open_file(cx, window, &project, "note.txt");
     open_file(cx, window, &project, "changed.txt");
     window.input(cx, "two ");
-    window.click(cx, &project.row("note.txt"));
+    window.double_click(cx, &project.row("note.txt"));
     window.wait_editor(cx, "one\n");
     window.input(cx, "two ");
     project.write("changed.txt", "outside\n");

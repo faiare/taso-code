@@ -1,6 +1,9 @@
 //! ファイルの中身を検索し、見つかった行へ移動する流れと、まとめて置き換える流れ。
 
-use gpui_kit::{MouseButton, TestAppContext};
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::input::AnyInputState;
+use gpui_kit::test::TestQueryExt as _;
+use gpui_kit::{EntityInputHandler as _, MouseButton, TestAppContext};
 
 use super::refactoring::wait_notice;
 use super::shortcuts::macos_key;
@@ -66,7 +69,7 @@ fn the_selection_is_searched_and_excluding_a_directory_takes_effect(cx: &mut Tes
     let data = Dir::empty();
     start(cx, &data.path);
     let window = open_trusted(cx, &project.path);
-    window.click(cx, &project.row("a.txt"));
+    window.double_click(cx, &project.row("a.txt"));
     window.wait_editor(cx, "needle\n");
     window.press(
         cx,
@@ -244,7 +247,7 @@ fn all_matches_are_replaced_after_confirming_and_undone_at_once(cx: &mut TestApp
     wait_notice(cx, window, "4 か所（2 ファイル）を置き換えました");
 
     // 開いているファイルにも反映している。
-    window.click(cx, &project.row("a.txt"));
+    window.double_click(cx, &project.row("a.txt"));
     window.wait_editor(cx, "my one pin\r\npin pin");
 
     window.click(cx, &project.row("src"));
@@ -322,4 +325,122 @@ fn cut_results_are_not_replaced_all_at_once(cx: &mut TestAppContext) {
     wait_notice(cx, window, "対象を絞り込んでから置き換えてください");
     assert!(!window.has(cx, "ok"));
     assert_eq!(project.read("a.txt"), text);
+}
+
+#[gpui_kit::test]
+fn results_are_chosen_and_opened_with_keys_from_the_field(cx: &mut TestAppContext) {
+    let many = "needle\n".repeat(60);
+    let project = Dir::with_files(&[("a.txt", "needle 1\n-\nneedle 2\n"), ("b.txt", &many)]);
+    let data = Dir::empty();
+    start(cx, &data.path);
+    let window = open_trusted(cx, &project.path);
+    let selected = |cx: &mut TestAppContext| {
+        window.frame(cx, |window, _| {
+            let rows = window.elements();
+            let row = rows.iter().find(|row| {
+                row.selected() == Some(true) && format!("{:?}", row.path()).contains("match:")
+            });
+            row.and_then(|row| row.label().map(str::to_owned))
+        })
+    };
+    find(cx, window);
+    // 結果が出る前の Enter は、待たずに探すだけで、開かない。
+    window.input(cx, "needle");
+    window.press(cx, "enter");
+    window.wait_label(cx, "text-search-status", "62 行（2 ファイル）");
+    assert!(!window.has(cx, &project.tab("a.txt")));
+    assert_eq!(selected(cx).as_deref(), Some("1 行、needle 1"));
+
+    window.press(cx, "up");
+    assert_eq!(selected(cx).as_deref(), Some("1 行、needle 1"));
+    // 見出しは飛ばし、画面の外の行も見えるまで送る。
+    for _ in 0..40 {
+        window.press(cx, "down");
+    }
+    assert_eq!(selected(cx).as_deref(), Some("39 行、needle"));
+    for _ in 0..39 {
+        window.press(cx, "up");
+    }
+    assert_eq!(selected(cx).as_deref(), Some("3 行、needle 2"));
+    // 欄にフォーカスが残っているので、続けて打てる。
+    window.input(cx, " 2");
+    window.wait_label(cx, "text-search-status", "1 行（1 ファイル）");
+    window.press(cx, "enter");
+    window.wait_editor(cx, "needle 1\n-\nneedle 2\n");
+    window.wait_label(cx, "cursor-position", "3 行、1 列");
+}
+
+#[gpui_kit::test]
+fn escape_clears_the_field_and_then_closes_the_panel(cx: &mut TestAppContext) {
+    let project = Dir::with_files(&[("a.txt", "needle\n")]);
+    let data = Dir::empty();
+    start(cx, &data.path);
+    let window = open_trusted(cx, &project.path);
+    open_file(cx, window, &project, "a.txt");
+    macos_key(cx, window, "cmd-shift-r", ReplaceInFiles);
+    window.input(cx, "needle");
+    window.wait_label(cx, "text-search-status", "1 行（1 ファイル）");
+
+    // 絞り込みと置換の欄でも、その欄だけを消す。
+    window.click(cx, "text-search-filter");
+    window.input(cx, "*.rs");
+    window.wait_label(
+        cx,
+        "text-search-message",
+        "見つかりません（絞り込み: *.rs）",
+    );
+    window.press(cx, "escape");
+    window.wait_label(cx, "text-search-status", "1 行（1 ファイル）");
+    window.click(cx, "text-search-replacement");
+    window.input(cx, "pin");
+    window.wait_label(cx, "match:1", "1 行、needle → pin");
+    window.press(cx, "escape");
+    window.wait_label(cx, "match:1", "1 行、needle → ");
+
+    // 切り替えのボタンを押しても、検索の欄で続けられる。
+    window.click(cx, "search-case");
+    window.wait_label(cx, "text-search-status", "1 行（1 ファイル）");
+    window.press(cx, "escape");
+    window.wait_label(
+        cx,
+        "text-search-message",
+        "プロジェクトのファイルの中から探す文を入れてください",
+    );
+    window.press(cx, "escape");
+    assert!(!window.tool_open(cx, "search"));
+    window.wait_editor(cx, "needle\n");
+    assert_eq!(project.read("a.txt"), "needle\n");
+}
+
+#[gpui_kit::test]
+fn keys_pressed_while_composing_are_left_to_the_input_method(cx: &mut TestAppContext) {
+    let project = Dir::with_files(&[("a.txt", "needle\nneedle 2\n")]);
+    let data = Dir::empty();
+    start(cx, &data.path);
+    let window = open_trusted(cx, &project.path);
+    find(cx, window);
+    window.input(cx, "needle");
+    window.wait_label(cx, "text-search-status", "2 行（1 ファイル）");
+
+    for key in ["down", "enter", "escape"] {
+        window.frame(cx, |window, cx| {
+            let Some(AnyInputState::Input(field)) = window.focused_input(cx) else {
+                panic!("the field has the focus");
+            };
+            field.update(cx, |field, cx| {
+                field.replace_and_mark_text_in_range(None, "に", None, window, cx);
+                assert!(field.is_composing());
+            });
+        });
+        window.press(cx, key);
+        assert!(!window.has(cx, &project.tab("a.txt")), "{key}");
+        assert!(window.tool_open(cx, "search"), "{key}");
+        // Esc は変換を終えるだけで、文は消さない。
+        window.frame(cx, |window, cx| {
+            let Some(AnyInputState::Input(field)) = window.focused_input(cx) else {
+                panic!("the field has the focus");
+            };
+            assert!(field.read(cx).value().starts_with("needle"), "{key}");
+        });
+    }
 }
