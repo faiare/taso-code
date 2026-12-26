@@ -35,7 +35,7 @@ impl Method {
 
 /// 言語ごとに変えられる言語の、ファイルでの名前と画面での名前。フォーマッタか言語サーバーを
 /// 使えるものだけを並べる。
-pub const LANGUAGES: [(&str, &str); 15] = [
+pub const LANGUAGES: [(&str, &str); 16] = [
     ("blade", "Blade"),
     ("c", "C"),
     ("css", "CSS / SCSS / Less"),
@@ -48,6 +48,7 @@ pub const LANGUAGES: [(&str, &str); 15] = [
     ("php", "PHP"),
     ("python", "Python"),
     ("rust", "Rust"),
+    ("toml", "TOML"),
     ("typescript", "TypeScript"),
     ("vue", "Vue"),
     ("yaml", "YAML"),
@@ -73,6 +74,7 @@ fn tool_key(tool: Tool) -> &'static str {
         Tool::Black => "black",
         Tool::Pint => "pint",
         Tool::PhpCsFixer => "phpCsFixer",
+        Tool::Oxfmt => "oxfmt",
         Tool::Biome => "biome",
         Tool::Prettier => "prettier",
     }

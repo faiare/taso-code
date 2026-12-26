@@ -7,6 +7,7 @@
 //! どの関数も子プロセスの終わりを待つので、UI のスレッドではなくバックグラウンドで呼ぶ。
 
 mod comparison;
+mod github;
 pub mod graph;
 mod grep;
 mod log;
@@ -82,6 +83,8 @@ pub struct Snapshot {
     head: Head,
     refs: Vec<Ref>,
     remotes: Vec<String>,
+    /// `remotes` のうち、GitHub にあるもの。
+    github_remotes: Vec<github::GithubRemote>,
     /// `commits` に並べた範囲。
     scope: LogScope,
     commits: Vec<Commit>,
@@ -303,7 +306,7 @@ impl Repository {
             "refs/remotes",
             "refs/tags",
         ])?);
-        let remotes = self.run(["remote"])?.lines().map(str::to_owned).collect();
+        let (remotes, github_remotes) = github::parse_remotes(&self.run(["remote", "-v"])?);
         let scope = if scope.exists_in(&refs) {
             scope.clone()
         } else {
@@ -331,6 +334,7 @@ impl Repository {
             head,
             refs,
             remotes,
+            github_remotes,
             scope,
             commits,
             truncated,
