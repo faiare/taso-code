@@ -844,12 +844,25 @@ fn run(command: &mut Command) -> Result<String> {
 /// 終了を待たせ、長引いたら、`git` が起動したフックや `ssh` ごと SIGTERM で止める。
 fn run_change(command: &mut Command, input: Option<&str>, shutdown: &Shutdown) -> Result<String> {
     command
-        // 端末から起動したアプリでも、`ssh` に端末で尋ねさせない。別のプロセスグループから
-        // 端末を読むと、止まったままになる。
+        // 端末がなければ `ssh` は画面のダイアログで尋ねる。いつもそうさせる。
         .env("SSH_ASKPASS_REQUIRE", "force")
-        // 署名のパスフレーズも同じ。`gpg` は、画面に出す pinentry がなければ失敗する。
-        .env_remove("GPG_TTY")
-        .process_group(0);
+        // `gpg` に、使えない端末を教えない。画面に出す pinentry がなければ失敗する。
+        .env_remove("GPG_TTY");
+    // 新しいセッションの先頭にして、制御端末を持たせない。端末から起動したアプリの別のプロセス
+    // グループのままだと、フックや `ssh` が `/dev/tty` を読んだときに SIGTTIN で止まり続ける。
+    // セッションの先頭はプロセスグループの先頭でもあるので、`Shutdown` はまとめて止められる。
+    #[expect(
+        unsafe_code,
+        reason = "fork と exec の間で、制御端末から切り離す（標準ライブラリに方法がない）"
+    )]
+    // SAFETY: `pre_exec` の中では、async-signal-safe な setsid だけを呼ぶ。メモリの確保も
+    // ロックもしない。
+    unsafe {
+        command.pre_exec(|| {
+            rustix::process::setsid()?;
+            Ok(())
+        });
+    }
     run_with_input(command, input, |child| {
         shutdown.hold_command(Pid::from_child(child))
     })
@@ -981,6 +994,8 @@ mod tests {
         PathHistory, RefKind, Reload, Repository, Revisions, Snapshot, UnmergedBranch,
         repository_name,
     };
+    use rustix::process::{getpgid, getsid};
+
     use crate::child_process::tests::{wait_for_pids, wait_until_gone};
     use crate::shutdown::Shutdown;
 
@@ -2607,6 +2622,26 @@ mod tests {
         });
         result.unwrap();
         assert!(dir.path().join("done").exists());
+    }
+
+    #[test]
+    fn a_hook_has_no_terminal_to_wait_for() {
+        let dir = init();
+        // 端末から動かしたテストでも止まらないよう、読まずに、開けるかだけを試す。
+        let script = "if (: < /dev/tty) 2> /dev/null; then echo opened; else echo refused; fi > tty; \
+                      echo $$ > tmp; mv tmp pids; while [ ! -e go ]; do sleep 0.01; done";
+        let result = quit_during_checkout(dir.path(), script, |_| {
+            let hook = wait_for_pids(&dir.path().join("pids"))[0];
+            let session = getsid(Some(hook)).unwrap();
+            let group = getpgid(Some(hook)).unwrap();
+            std::fs::write(dir.path().join("go"), "").unwrap();
+            // 端末のないところで動かしたテストでも、切り離したことを確かめる。
+            assert_ne!(session, getsid(None).unwrap());
+            assert_eq!(session, group);
+        });
+        result.unwrap();
+        let tty = std::fs::read_to_string(dir.path().join("tty")).unwrap();
+        assert_eq!(tty.trim(), "refused");
     }
 
     #[test]
