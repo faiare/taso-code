@@ -149,7 +149,7 @@ fn branch_label(branch: &Ref) -> String {
 }
 
 /// 今のブランチ。離れているか、まだコミットがなければ `None`。
-fn current_branch(snapshot: &Snapshot) -> Option<&Ref> {
+pub fn current_branch(snapshot: &Snapshot) -> Option<&Ref> {
     snapshot
         .head()
         .branch()
@@ -190,15 +190,13 @@ pub fn sync_buttons(state: &Entity<GitState>, cx: &App) -> impl IntoElement {
             "fetch",
             IconName::CloudDownload,
             tr!("フェッチ", "Fetch", "페치").to_owned(),
-            (!snapshot.remotes().is_empty()).then_some(Operation::Fetch),
+            fetch(snapshot),
         ))
         .child(button(
             "pull",
             IconName::ArrowDown,
             counted(tr!("プル", "Pull", "풀"), branch.map_or(0, Ref::behind)),
-            branch
-                .filter(|branch| branch.upstream().is_some())
-                .map(|_| Operation::Pull),
+            pull(snapshot),
         ))
         .child(button(
             "push",
@@ -207,13 +205,29 @@ pub fn sync_buttons(state: &Entity<GitState>, cx: &App) -> impl IntoElement {
                 tr!("プッシュ", "Push", "푸시"),
                 branch.map_or(0, Ref::ahead),
             ),
-            branch.and_then(|branch| push_operation(branch, snapshot)),
+            push_head(snapshot),
         ))
+}
+
+/// リモートから取ってくる操作。リモートがなければ `None`。
+pub fn fetch(snapshot: &Snapshot) -> Option<Operation> {
+    (!snapshot.remotes().is_empty()).then_some(Operation::Fetch)
+}
+
+/// 今のブランチに上流の変更を取り込む操作。上流がなければ `None`。
+pub fn pull(snapshot: &Snapshot) -> Option<Operation> {
+    current_branch(snapshot)?.upstream()?;
+    Some(Operation::Pull)
+}
+
+/// 今のブランチをプッシュする操作。ブランチを離れているか、リモートがなければ `None`。
+pub fn push_head(snapshot: &Snapshot) -> Option<Operation> {
+    push_operation(current_branch(snapshot)?, snapshot)
 }
 
 /// 今のブランチをプッシュする項目。
 fn push_current(target: &Target, snapshot: &Snapshot) -> PopupMenuItem {
-    match current_branch(snapshot).and_then(|branch| push_operation(branch, snapshot)) {
+    match push_head(snapshot) {
         Some(operation) => target.run(tr!("プッシュ", "Push", "푸시"), operation),
         None => PopupMenuItem::new(tr!("プッシュ", "Push", "푸시")).disabled(true),
     }

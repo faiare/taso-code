@@ -12,6 +12,8 @@ mod dock_sizes;
 mod double_shift;
 mod find_in_files;
 mod formatting;
+pub mod git_actions;
+mod git_popup;
 mod indexes;
 mod layout;
 mod refactoring;
@@ -74,6 +76,7 @@ use crate::windows::{
 };
 use dock_sizes::DockSizes;
 use double_shift::DoubleShift;
+use git_popup::GitPopup;
 use layout::{DockSide, ToolWindowLayout};
 pub use saved_panes::PaneStateStore;
 use saved_panes::SavedPanes;
@@ -115,6 +118,8 @@ pub struct Workbench {
     language_servers: Option<LanguageIntegration>,
     /// 開いているどこでも検索か、最近のファイル。
     search: Option<OpenSearch>,
+    /// 開いている Git の操作のポップアップか、ブランチ・作業ツリーのメニュー。
+    git_popup: Option<GitPopup>,
     double_shift: DoubleShift,
     /// 残っている索引を調べて、消してよいかを確かめるまでの処理。
     index_search: Option<Task<()>>,
@@ -231,6 +236,7 @@ impl Workbench {
             },
             language_servers: None,
             search: None,
+            git_popup: None,
             double_shift: DoubleShift::default(),
             index_search: None,
             rename_check: None,
@@ -483,16 +489,7 @@ impl Workbench {
                 cx.notify();
             }
             FileTreeEvent::FindIn(dir) => self.find_in_directory(dir, window, cx),
-            FileTreeEvent::ShowHistory(target) => {
-                if let GitIntegration::Repository { log, .. } = &self.git {
-                    log.update(cx, |log, cx| log.show_history(target.clone(), cx));
-                    log.focus_handle(cx).focus(window, cx);
-                    if !self.layout.is_open(ToolWindow::Git) {
-                        self.layout.toggle(ToolWindow::Git);
-                    }
-                    cx.notify();
-                }
-            }
+            FileTreeEvent::ShowHistory(target) => self.show_history(target.clone(), window, cx),
             FileTreeEvent::Compare(comparison) => {
                 if let GitIntegration::Repository { state, .. } = &self.git {
                     self.editor.update(cx, |editor, cx| {
@@ -819,8 +816,11 @@ impl Workbench {
         self.git = GitIntegration::Restricted;
         self.leave_branch(window, cx);
         self.file_tree.update(cx, |tree, cx| tree.set_git(None, cx));
-        self.editor
-            .update(cx, |editor, cx| editor.close_diffs(window, cx));
+        self.editor.update(cx, |editor, cx| {
+            editor.close_diffs(window, cx);
+            editor.keep_annotations(None, cx);
+        });
+        self.git_popup = None;
         self.file_tree
             .update(cx, |tree, _| tree.set_updates_references(false));
         // 検索欄は画面から消えるので、フォーカスを残さない。
@@ -941,6 +941,11 @@ impl Workbench {
         // タイトルバーのブランチを描き直し、ブランチごとの状態に替える。
         let redraw = cx.observe_in(&state, window, |this, state, window, cx| {
             this.follow_branch(&state, window, cx);
+            let head = state.read(cx).loaded().snapshot().head().oid();
+            let head = head.map(str::to_owned);
+            this.editor.update(cx, |editor, cx| {
+                editor.keep_annotations(head.as_deref(), cx);
+            });
             cx.notify();
         });
         let notices = Self::show_notices(&state, window, cx);
@@ -1484,7 +1489,7 @@ impl Render for Workbench {
                     .child(self.render_strip("right-strip", &[DockSide::Right], cx)),
             );
 
-        Self::on_run_actions(v_flex(), cx)
+        Self::on_git_actions(Self::on_run_actions(v_flex(), cx), cx)
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::close_focused))
@@ -1543,6 +1548,7 @@ impl Render for Workbench {
             .child(body)
             .child(StatusBar::unless_changed(&self.status_bar))
             .children(self.search.as_ref().map(|open| open.view.clone()))
+            .children(self.render_git_popup(cx))
     }
 }
 
@@ -2820,6 +2826,24 @@ pub(crate) mod tests {
             Some(vec!["a.txt".to_owned()])
         );
         assert!(git_is_open(cx, &workbench));
+    }
+
+    /// ウィンドウのプロジェクトの Git の状態。
+    pub(crate) fn git_state(
+        window: &mut Window,
+        cx: &mut gpui_kit::App,
+    ) -> Entity<super::GitState> {
+        let root = window
+            .root::<gpui_kit::base::Root>()
+            .flatten()
+            .expect("window root");
+        let workbench = root
+            .read(cx)
+            .view()
+            .clone()
+            .downcast::<Workbench>()
+            .expect("workbench");
+        workbench.read(cx).git_state().expect("Git").clone()
     }
 
     /// `handle` のプロジェクトのウィンドウの言語サーバー。E2E がサーバーを偽のものに替える。

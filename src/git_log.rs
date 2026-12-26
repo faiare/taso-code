@@ -268,6 +268,11 @@ impl GitLog {
         }
     }
 
+    /// 右の一覧で選んでいる変更。
+    pub fn selected_comparison(&self, cx: &App) -> Option<Comparison> {
+        self.changes.read(cx).selected_comparison().cloned()
+    }
+
     /// ログの代わりに、`target` を変えたコミットだけを並べる。
     pub fn show_history(&mut self, target: HistoryTarget, cx: &mut Context<Self>) {
         self.history = None;

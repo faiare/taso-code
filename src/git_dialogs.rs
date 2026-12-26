@@ -8,7 +8,7 @@ use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::{App, Entity, ParentElement as _, SharedString, Window};
 
-use crate::git::{Operation, ResetMode, UnmergedBranch, short_rev};
+use crate::git::{Operation, ResetMode, Rollback, UnmergedBranch, short_rev};
 use crate::git_state::GitState;
 use crate::localization::{plural, tr, tr_format};
 use crate::name_dialog::{self, NamePrompt};
@@ -155,6 +155,113 @@ pub fn confirm(
     window: &mut Window,
     cx: &mut App,
 ) {
+    ask(
+        state,
+        text,
+        ButtonVariant::Danger,
+        (operation, None),
+        window,
+        cx,
+    );
+}
+
+/// 変更を最後のコミットに戻すかを確かめる。
+pub fn roll_back(state: Entity<GitState>, plan: Rollback, window: &mut Window, cx: &mut App) {
+    let Rollback { files, first, next } = plan;
+    let text = move || Confirmation {
+        title: if let [path] = files.as_slice() {
+            tr_format!(
+                "「{path}」をロールバックしますか？",
+                "Roll back “{path}”?",
+                "‘{path}’을(를) 롤백하시겠습니까?"
+            )
+        } else {
+            let count = files.len();
+            tr_format!(
+                "{count} 個のファイルをロールバックしますか？",
+                "Roll back {count} files?",
+                "파일 {count}개를 롤백하시겠습니까?"
+            )
+        },
+        description: tr!(
+            "ステージ済みのものも含めて、最後のコミットより後の変更は失われ、元に戻せません。\
+             コミットしたことのないファイルは、ステージを取り消すだけで残します。",
+            "All changes since the last commit, including staged ones, will be lost and can't be \
+             recovered. Files that were never committed are only unstaged and are kept.",
+            "스테이지된 변경 사항을 포함하여 마지막 커밋 이후의 변경 사항은 사라지며 복구할 수 \
+             없습니다. 커밋한 적이 없는 파일은 스테이지만 해제하고 유지합니다."
+        )
+        .to_owned(),
+        ok_label: tr!("ロールバック", "Roll back", "롤백"),
+    };
+    ask(
+        state,
+        text,
+        ButtonVariant::Danger,
+        (first, next),
+        window,
+        cx,
+    );
+}
+
+/// `ahead` 件のコミットをプッシュするかを確かめる。`push` は [`Operation::Push`]。
+pub fn push(
+    state: Entity<GitState>,
+    push: Operation,
+    ahead: usize,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Operation::Push {
+        branch,
+        remote,
+        set_upstream,
+    } = push.clone()
+    else {
+        return;
+    };
+    let text = move || Confirmation {
+        title: tr_format!(
+            "「{branch}」を {remote} にプッシュしますか？",
+            "Push “{branch}” to {remote}?",
+            "‘{branch}’을(를) {remote}에 푸시하시겠습니까?"
+        ),
+        description: if set_upstream {
+            tr!(
+                "リモートにブランチを作り、上流にします。",
+                "The branch will be created on the remote and set as upstream.",
+                "원격에 브랜치를 만들고 업스트림으로 설정합니다."
+            )
+            .to_owned()
+        } else {
+            let commits = plural(ahead, "commit", "commits");
+            tr_format!(
+                "プッシュするコミット: {ahead} 件",
+                "To push: {ahead} {commits}",
+                "푸시할 커밋: {ahead}개"
+            )
+        },
+        ok_label: tr!("プッシュ", "Push", "푸시"),
+    };
+    ask(
+        state,
+        text,
+        ButtonVariant::Primary,
+        (push, None),
+        window,
+        cx,
+    );
+}
+
+/// 確かめてから操作を行う。`operations` の 2 つ目は、1 つ目が成功したときだけ続ける。
+fn ask(
+    state: Entity<GitState>,
+    text: impl Fn() -> Confirmation + 'static,
+    variant: ButtonVariant,
+    operations: (Operation, Option<Operation>),
+    window: &mut Window,
+    cx: &mut App,
+) {
     window.open_alert_dialog(cx, move |alert, _, _| {
         let Confirmation {
             title,
@@ -162,17 +269,17 @@ pub fn confirm(
             ok_label,
         } = text();
         let state = state.clone();
-        let operation = operation.clone();
+        let operations = operations.clone();
         alert
             .title(title)
             .description(description)
             .confirm()
             .ok_text(ok_label)
-            .ok_variant(ButtonVariant::Danger)
+            .ok_variant(variant)
             .cancel_text(tr!("キャンセル", "Cancel", "취소"))
             .on_ok(move |_, _, cx| {
-                let operation = operation.clone();
-                state.update(cx, |state, cx| state.run(operation, cx));
+                let (operation, next) = operations.clone();
+                state.update(cx, |state, cx| state.run_then(operation, next, cx));
                 true
             })
     });

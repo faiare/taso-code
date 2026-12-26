@@ -14,6 +14,7 @@ mod editing;
 mod excluding;
 mod file_types;
 mod files;
+mod git_actions;
 mod idle;
 mod indexes;
 mod markdown;

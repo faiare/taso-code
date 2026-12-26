@@ -6,6 +6,7 @@
 //!
 //! どの関数も子プロセスの終わりを待つので、UI のスレッドではなくバックグラウンドで呼ぶ。
 
+mod blame;
 mod comparison;
 mod github;
 pub mod graph;
@@ -14,8 +15,10 @@ mod log;
 mod operation;
 mod path_filter;
 mod refs;
+mod rollback;
 mod status;
 mod tree_status;
+mod worktree;
 
 use std::ffi::OsStr;
 use std::fmt;
@@ -29,6 +32,7 @@ use rustix::process::Pid;
 use crate::localization::{tr, tr_format};
 use crate::shutdown::Shutdown;
 
+pub use blame::Blame;
 pub use comparison::{Comparison, Revisions};
 pub use grep::{
     GrepCancel, GrepError, GrepFile, GrepLine, GrepQuery, GrepResult, GrepSource, grep,
@@ -40,8 +44,10 @@ pub use log::{
 pub use operation::{Operation, ResetMode, short_rev};
 pub use path_filter::PathFilter;
 pub use refs::{Head, LogScope, Ref, RefKind};
+pub use rollback::{Rollback, rollback};
 pub use status::WorkingChanges;
 pub use tree_status::{PathStatus, Stage, TreeStatus, compose};
+pub use worktree::Worktree;
 
 /// 一覧に出す日時の書式。利用者の地域の時刻で出す。
 const DATE_FORMAT: &str = "--date=format-local:%Y/%m/%d %H:%M";
@@ -436,6 +442,24 @@ impl Repository {
         }
         args.extend(["HEAD", "--", target.path()]);
         Ok(PathHistory::parse(&self.run(args)?, limit))
+    }
+
+    /// 作業ツリーの `path` の各行を、最後に変えたコミット。
+    pub fn blame(&self, path: &str) -> Result<Blame> {
+        // 中身を変換する設定（`textconv`）が効くと、行がずれる。
+        let args = ["blame", "--no-textconv", "--porcelain", "--", path];
+        Ok(Blame::parse(&self.run(args)?))
+    }
+
+    /// このリポジトリの作業ツリー。
+    pub fn worktrees(&self) -> Result<Vec<Worktree>> {
+        let args = ["worktree", "list", "--porcelain", "-z"];
+        Ok(worktree::parse(&self.run(args)?))
+    }
+
+    /// 作業ツリーの最上位。
+    pub fn workdir(&self) -> &Path {
+        &self.workdir
     }
 
     /// `comparison` のパッチ。違いがなければ空。

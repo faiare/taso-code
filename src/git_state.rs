@@ -11,8 +11,8 @@ use gpui_kit::{AppContext as _, Context, EventEmitter, Task};
 use crate::file_watcher::FileChanges;
 use crate::git::graph::{self, GraphRow};
 use crate::git::{
-    CommitDetails, Comparison, GitError, HistoryTarget, LogScope, Operation, PathHistory, Ref,
-    Reload, Repository, Snapshot, TreeStatus, UnmergedBranch, WorkingChanges,
+    Blame, CommitDetails, Comparison, GitError, HistoryTarget, LogScope, Operation, PathHistory,
+    Ref, Reload, Repository, Snapshot, TreeStatus, UnmergedBranch, WorkingChanges, Worktree,
 };
 use crate::localization::tr;
 use crate::notifications::Notice;
@@ -337,6 +337,18 @@ impl GitState {
     ) -> Task<crate::git::Result<PathHistory>> {
         let repository = self.repository.clone();
         cx.background_spawn(async move { repository.path_history(&target, limit) })
+    }
+
+    /// `path` の各行を最後に変えたコミットを、バックグラウンドで読む。
+    pub fn blame(&self, path: String, cx: &mut Context<Self>) -> Task<crate::git::Result<Blame>> {
+        let repository = self.repository.clone();
+        cx.background_spawn(async move { repository.blame(&path) })
+    }
+
+    /// 作業ツリーの一覧をバックグラウンドで読む。
+    pub fn worktrees(&self, cx: &mut Context<Self>) -> Task<crate::git::Result<Vec<Worktree>>> {
+        let repository = self.repository.clone();
+        cx.background_spawn(async move { repository.worktrees() })
     }
 
     /// `comparison` のパッチをバックグラウンドで読む。

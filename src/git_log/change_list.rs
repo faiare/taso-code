@@ -242,7 +242,7 @@ impl ChangeList {
         Some((*section, ix))
     }
 
-    fn selected_comparison(&self) -> Option<&Comparison> {
+    pub fn selected_comparison(&self) -> Option<&Comparison> {
         self.file_at(self.selected_row()?)
             .map(|(_, comparison)| comparison)
     }

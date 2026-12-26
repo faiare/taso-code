@@ -7,6 +7,9 @@ paths:
   - "src/git_dialogs.rs"
   - "src/git_log.rs"
   - "src/git_log/**"
+  - "src/workbench/git_actions.rs"
+  - "src/workbench/git_popup.rs"
+  - "src/editor_tabs/annotations.rs"
   - "src/diff_view.rs"
 ---
 
@@ -32,3 +35,9 @@ paths:
 - 「GitHub で開く」の URL は `git/github.rs` が作る。リモートの URL は `insteadOf` の効く `git remote -v` で読み、認証情報が残らないよう `所有者/リポジトリ` だけを取り出して持つ。GitHub にあるかは確かめない。
 - ブランチの削除は、最初から強制しない。マージされていなくて失敗したら、`GitState` が `UnmergedBranch` を発行し、`Workbench` が強制的に削除するかを確かめる。`git` の文は利用者の言語で変わるので、失敗の理由は文から読み取らず、リポジトリを調べて決める（`Repository::unmerged_branch`）。
 - 前の操作が成功したときだけ続ける操作（リモートに続けてローカルのブランチを削除する、など）は、`GitState::run_then` で実行する。
+
+## キーとポップアップ
+
+- キー・どこでも検索・ポップアップ（`workbench/git_popup.rs`）から行う操作は、`workbench/git_actions.rs` のアクションとして `Workbench` が受ける。できないときは理由を知らせる。ポップアップは、元の所にフォーカスを戻してからアクションを送る（対象のファイルをフォーカスで決めるため）。
+- プッシュとロールバックは、キーで誤って始めないよう必ず確かめる。ロールバックの手順（`git/rollback.rs`）は、HEAD にないファイルを消さず、競合しているファイルに触らない。
+- Blame の注釈（`editor_tabs/annotations.rs`）は、保存してから調べ、本文を編集するか HEAD が動いたら消す。

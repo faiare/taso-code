@@ -293,9 +293,10 @@ fn contexts(
     components: &[KeyBinding],
 ) -> Vec<String> {
     const OF_TERMINALS: [&str; 3] = [terminal_tabs::CONTEXT, run_tabs::CONTEXT, terminal::CONTEXT];
-    const AROUND_INPUTS: [&str; 4] = [
+    const AROUND_INPUTS: [&str; 5] = [
         ROOT,
         workbench::CONTEXT,
+        operations::OUTSIDE_TERMINALS,
         file_window::CONTEXT,
         editor_tabs::CONTEXT,
     ];
@@ -343,9 +344,10 @@ pub fn yields_to_shell(operation: &Operation, keys: &Keys, cx: &App) -> bool {
     let not_in_terminals = format!("!{}", terminal::CONTEXT);
     cx.try_global::<Keymap>().is_some_and(|keymap| {
         operation.targets.iter().any(|target| {
-            contexts(operation, target, keys, &keymap.components)
-                .iter()
-                .any(|context| context.ends_with(&not_in_terminals))
+            (target.context == operations::OUTSIDE_TERMINALS && keys.belongs_to_shell())
+                || contexts(operation, target, keys, &keymap.components)
+                    .iter()
+                    .any(|context| context.ends_with(&not_in_terminals))
         })
     })
 }

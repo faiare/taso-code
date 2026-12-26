@@ -42,7 +42,7 @@ use crate::selected_row;
 use file_icon::{directory_icon, file_icon};
 pub use listing::is_hidden_name;
 use listing::read_listing;
-pub use menu::reveal_label;
+pub use menu::{history_target, reveal_label};
 use rows::{DirState, Row, RowKind, VisibleRows};
 use status_color::{excluded_color, status_color};
 use undo::UndoHistory;
