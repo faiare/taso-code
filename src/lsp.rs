@@ -82,6 +82,7 @@ use lsp_types::{
 
 use serde_json::{Value, json};
 
+use crate::dependencies::{DependencyVersions, VersionCompletions, WarningsChanged};
 use crate::editor_scroll::center_cursor;
 use crate::file_watcher::FileChanges;
 use crate::localization::{self, tr, tr_format};
@@ -178,6 +179,8 @@ pub struct LanguageServers {
     /// 準備が進むのを待っている、定義の問い合わせ。捨てると知らせになる。
     waiting: Vec<oneshot::Sender<()>>,
     offers: Offers,
+    /// 依存の版。その警告と補完を、サーバーのものと一緒に出す。
+    dependencies: Option<(Entity<DependencyVersions>, Subscription)>,
     /// `pause` で止めている数。0 でなければ、サーバーを起動しない。
     pauses: usize,
     /// `pause` のたびに増やす。前の世代で始めた起動は、続きをしない。
@@ -258,6 +261,8 @@ struct Document {
     editor: Entity<EditorState>,
     /// このファイルを見せるサーバー。答えを並べるときは、この順にする。
     views: Vec<ServerView>,
+    /// 依存の脆弱性の警告。位置はエディタの単位。
+    warnings: Vec<Rc<Diagnostic>>,
     _edits: Subscription,
 }
 
@@ -322,12 +327,13 @@ impl Document {
             .map(|diagnostics| (EDITOR_ENCODING, diagnostics.as_slice()))
     }
 
-    /// すべてのサーバーの診断を、まとめてエディタに出す。
+    /// すべての診断を、まとめてエディタに出す。
     fn show_diagnostics(&self, cx: &mut App) {
         // エディタは、位置の順に並んでいるものとして探す。
-        let diagnostics = problems::merged(self.diagnostics())
-            .into_iter()
-            .map(|problem| (*problem.diagnostic).clone());
+        let diagnostics =
+            problems::with_warnings(problems::merged(self.diagnostics()), &self.warnings)
+                .into_iter()
+                .map(|problem| (*problem.diagnostic).clone());
         self.editor.update(cx, |editor, cx| {
             let text = editor.text().clone();
             if let Some(set) = editor.diagnostics_mut() {
@@ -398,6 +404,7 @@ impl LanguageServers {
             pulls: HashMap::new(),
             waiting: Vec::new(),
             offers: Offers::default(),
+            dependencies: None,
             pauses: 0,
             generation: 0,
         }
@@ -414,6 +421,26 @@ impl LanguageServers {
             }
         }
         dirs
+    }
+
+    /// 依存を書くファイルの警告と補完を、`dependencies` から出す。ファイルを見せる前に呼ぶ。
+    pub fn set_dependencies(
+        &mut self,
+        dependencies: Entity<DependencyVersions>,
+        cx: &mut Context<Self>,
+    ) {
+        let changes = cx.subscribe(
+            &dependencies,
+            |this, dependencies, WarningsChanged(path), cx| {
+                let warnings = dependencies.read(cx).warnings(path);
+                for document in this.documents.iter_mut().filter(|it| it.path == *path) {
+                    document.warnings.clone_from(&warnings);
+                    document.show_diagnostics(cx);
+                    cx.emit(DiagnosticsChanged(path.clone()));
+                }
+            },
+        );
+        self.dependencies = Some((dependencies, changes));
     }
 
     /// エディタで開いたファイルを、その言語のサーバーに見せる。サーバーがなければ何もしない。
@@ -482,6 +509,10 @@ impl LanguageServers {
             this.sync_edits(&editor, event, cx);
         });
         let synced = editor.read(cx).text().clone();
+        let warnings = match &self.dependencies {
+            Some((dependencies, _)) => dependencies.read(cx).warnings(&path),
+            None => Vec::new(),
+        };
         self.documents.push(Document {
             uri,
             path,
@@ -497,6 +528,7 @@ impl LanguageServers {
                     pulled: Vec::new(),
                 })
                 .collect(),
+            warnings,
             _edits: edits,
         });
         let ix = self.documents.len() - 1;
@@ -506,7 +538,12 @@ impl LanguageServers {
                 None => missing.push(*kind),
                 Some(Server::Running(_)) => self.open_on_server(ix, *kind, cx),
                 Some(Server::Downloading | Server::Starting) => self.connect_editor(ix, cx),
-                Some(Server::Offered(_) | Server::Unavailable) => {}
+                Some(Server::Offered(_) | Server::Unavailable) => {
+                    // サーバーがなくても、依存の版は出せる。
+                    if self.versions_in(ix, cx).is_some() {
+                        self.connect_editor(ix, cx);
+                    }
+                }
             }
         }
         if !missing.is_empty() {
@@ -549,7 +586,8 @@ impl LanguageServers {
         };
         let document = self.documents.remove(ix);
         // rust-analyzer は、閉じた後も成り立つもの（`cargo check` の診断）を送り直してくる。
-        if document.diagnostics().any(|(_, list)| !list.is_empty()) {
+        if !document.warnings.is_empty() || document.diagnostics().any(|(_, list)| !list.is_empty())
+        {
             cx.emit(DiagnosticsChanged(document.path.clone()));
         }
         for kind in document.opened() {
@@ -1145,6 +1183,13 @@ impl LanguageServers {
         self.pull_diagnostics(kind, cx);
     }
 
+    /// `ix` のファイルが依存を書くものなら、版の補完。
+    fn versions_in(&self, ix: usize, cx: &mut Context<Self>) -> Option<VersionCompletions> {
+        let (dependencies, _) = self.dependencies.as_ref()?;
+        let path = &self.documents[ix].path;
+        dependencies.update(cx, |_, cx| DependencyVersions::completions(path, cx))
+    }
+
     /// `ix` のファイルのエディタの補完などの受け口を、いま見せているサーバーにつなぎ直す。
     fn connect_editor(&self, ix: usize, cx: &mut Context<Self>) {
         let document = &self.documents[ix];
@@ -1158,15 +1203,23 @@ impl LanguageServers {
                 .get(&view.kind)
                 .is_some_and(Server::is_preparing)
         });
+        let versions = self.versions_in(ix, cx);
         if providers.is_empty() && !preparing {
+            let completions = versions
+                .map(|versions| Rc::new(CombinedProvider::new(Vec::new(), Some(versions))) as _);
             document.editor.update(cx, |editor, cx| {
                 clear_language_features(editor);
+                editor.lsp_mut().completion_provider = completions;
                 cx.notify();
             });
+            if !document.warnings.is_empty() {
+                document.show_diagnostics(cx);
+            }
             return;
         }
         let answers = !providers.is_empty();
-        let provider = Rc::new(CombinedProvider::new(providers));
+        let completes = answers || versions.is_some();
+        let provider = Rc::new(CombinedProvider::new(providers, versions));
         let actions = ActionSource {
             servers: cx.weak_entity(),
         };
@@ -1229,7 +1282,7 @@ impl LanguageServers {
             lsp.set_completion_highlighter(Rc::new(completion_items::highlight));
             // 補完とホバーの受け口は、答えるサーバーがあれば付ける。定義は準備ができるまで待ち、
             // コードアクションは準備していることを知らせるので、先に付ける。
-            lsp.completion_provider = answers.then(|| provider.clone() as _);
+            lsp.completion_provider = completes.then(|| provider.clone() as _);
             lsp.hover_provider = answers.then_some(provider as _);
             lsp.definition_provider = Some(Rc::new(definitions));
             lsp.code_action_providers = vec![Rc::new(actions)];

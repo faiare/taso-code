@@ -8,6 +8,7 @@
 
 mod code_actions;
 mod completion;
+mod dependencies;
 mod docker;
 mod editing;
 mod excluding;
@@ -30,6 +31,7 @@ mod vim;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::WindowExt as _;
@@ -40,6 +42,7 @@ use gpui_kit::{
     Window,
 };
 
+use crate::dependencies::registry;
 use crate::terminal::Program;
 use crate::test_wait::TIMEOUT;
 use crate::{app, windows};
@@ -71,6 +74,8 @@ fn start(cx: &mut TestAppContext, data_dir: &Path) {
     };
     cx.update(|cx| {
         app::init(Some(data_dir), shell, cx);
+        // 依存の版を、本物のレジストリに尋ねない。
+        registry::init(Arc::new(|requests| vec![None; requests.len()]), cx);
         // ダイアログなどの動きは実時間で進むので、止めて位置を固定する。
         cx.set_reduce_motion(true);
     });

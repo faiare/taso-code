@@ -14,7 +14,8 @@ use crate::trust::TrustStore;
 use crate::window_state::{FileWindowStateStore, WindowStateStore};
 use crate::workbench::{PaneStateStore, SessionStore};
 use crate::{
-    app_data, appearance, file_watcher, keymap, languages, localization, shutdown, windows,
+    app_data, appearance, dependencies, file_watcher, keymap, languages, localization, shutdown,
+    windows,
 };
 
 /// ウィンドウを開く前に、部品・キーの割り当て・保存した状態を用意する。
@@ -31,6 +32,7 @@ pub fn init(data_dir: Option<PathBuf>, shell: Program, cx: &mut App) {
     appearance::init(cx);
     languages::grammars::init();
     file_watcher::init(cx);
+    dependencies::registry::init(dependencies::registry::curl(), cx);
     RecentProjectsStore::init(cx);
     TrustStore::init(cx);
     WindowStateStore::init(cx);

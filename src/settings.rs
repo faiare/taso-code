@@ -31,6 +31,8 @@ pub const MAX_FONT_SIZE: f32 = 72.;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Item {
     Language,
+    /// 依存の版を出すか。
+    DependencyVersions,
     Theme,
     LightColors,
     DarkColors,
@@ -48,8 +50,9 @@ pub enum Item {
 }
 
 impl Item {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::Language,
+        Self::DependencyVersions,
         Self::Theme,
         Self::LightColors,
         Self::DarkColors,
@@ -67,6 +70,7 @@ impl Item {
     fn key(self) -> &'static str {
         match self {
             Self::Language => "language",
+            Self::DependencyVersions => "dependencyVersions",
             Self::Theme => "theme",
             Self::LightColors => "lightColors",
             Self::DarkColors => "darkColors",
@@ -224,6 +228,13 @@ impl Settings {
             .and_then(Language::parse)
     }
 
+    /// `package.json` と `composer.json` に、依存の版を出すか（レジストリに尋ねるか）。
+    pub fn shows_dependency_versions(cx: &App) -> bool {
+        Self::value(Item::DependencyVersions, cx)
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+    }
+
     pub fn theme(cx: &App) -> ThemeChoice {
         Self::value(Item::Theme, cx)
             .and_then(Value::as_str)
@@ -324,6 +335,11 @@ impl Settings {
     pub fn set_language(language: Option<Language>, cx: &mut App) {
         let value = language.map(|language| language.code().into());
         Self::set(Item::Language, value, cx);
+    }
+
+    pub fn set_shows_dependency_versions(shows: bool, cx: &mut App) {
+        let value = (!shows).then_some(Value::Bool(false));
+        Self::set(Item::DependencyVersions, value, cx);
     }
 
     pub fn set_theme(theme: ThemeChoice, cx: &mut App) {
