@@ -547,12 +547,11 @@ impl FileTree {
             .filter(|_| row.depth() > 0)
             .and_then(|path| self.git_status(path, cx));
         let exclusion = row.path().and_then(|path| self.exclusion(path, cx));
-        let dark = cx.theme().is_dark();
         // 除外は中身も含めて見分けられるよう、Git の状態の色より優先する（状態は記号でも出る）。
         let color = if exclusion.is_some() {
-            Some(excluded_color(dark))
+            Some(excluded_color(cx.theme()))
         } else {
-            status.map(|status| status_color(status.stage(), dark))
+            status.map(|status| status_color(status.stage(), cx.theme()))
         };
         let accessible_label = accessible_label(&label, exclusion, status);
         let badge = status

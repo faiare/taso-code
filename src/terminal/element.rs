@@ -13,7 +13,8 @@ use gpui_kit::{
 use libghostty_vt::color::Rgb;
 
 use super::TerminalView;
-use super::emulator::{CellSize, CursorShape, Frame, Look, Run, Span};
+use super::colors::ansi_colors;
+use super::emulator::{CellSize, Colors, CursorShape, Frame, Look, Run, Span};
 
 /// 行の高さ。フォントの大きさに対する比。
 const LINE_HEIGHT: f32 = 1.3;
@@ -127,12 +128,15 @@ impl gpui_kit::Element for TerminalElement {
         let metrics = Metrics::measure(window, cx);
         let (cols, rows) = metrics.grid_size(bounds.size);
         let theme = cx.theme();
-        let foreground = to_rgb(theme.foreground);
-        let background = to_rgb(theme.background);
         let dark = theme.is_dark();
+        let colors = Colors {
+            foreground: to_rgb(theme.foreground),
+            background: to_rgb(theme.background),
+            ansi: ansi_colors(theme, dark).map(to_rgb),
+        };
         let (frame, marked, link) = self.view.update(cx, |view, _| {
             view.layout(bounds.origin, &metrics, cols, rows);
-            view.set_theme(foreground, background, dark);
+            view.set_theme(&colors, dark);
             (
                 view.frame(),
                 view.marked_text().map(ToOwned::to_owned),

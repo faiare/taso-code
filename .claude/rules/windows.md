@@ -52,5 +52,5 @@ paths:
 
 ## 外観
 
-- テーマとフォントは設定（`settings.md`）で決まり、`src/appearance.rs` が当てる。テーマが「システムに合わせる」の間は、起動中の OS の切り替えにも追従する（`follow_system` をウィンドウを開くときに呼ぶ）。
+- テーマ・配色・フォントは設定（`settings.md`）で決まり、`src/appearance.rs` が当てる。テーマが「システムに合わせる」の間は、起動中の OS の切り替えにも追従する（`follow_system` をウィンドウを開くときに呼ぶ）。
 - プロジェクトのウィンドウは gpui-kit の `TitleBar` を使い、タイトルバーは `Workbench` が描く（`windows::open_project` で `TitleBar::title_bar_options()` を渡す）。

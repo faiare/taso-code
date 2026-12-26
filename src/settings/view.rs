@@ -1,30 +1,34 @@
 //! 設定の画面。変えた項目は、その場で効かせて保存する。
 
+mod categories;
 pub mod choices;
+mod colors;
 mod formatting;
 
 use std::path::{Path, PathBuf};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{InputEvent, InputState, NumberInput};
+use gpui_kit::component::input::{Input, InputEvent, InputState, NumberInput};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{
-    ActiveTheme as _, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
+    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _,
     IntoElement, ParentElement as _, PathPromptOptions, Render, Role, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
-    div, prelude::FluentBuilder as _,
+    actions, div, prelude::FluentBuilder as _, px,
 };
 
+use self::categories::{Category, title};
+use self::colors::ColorsView;
 use super::keymap_view::KeymapView;
 use super::{Item, KeymapScheme, MAX_FONT_SIZE, MIN_FONT_SIZE, Settings, fonts};
 use crate::app_data::home_dir;
 use crate::appearance::default_font_family;
 use crate::keymap;
-use crate::localization::{tr, tr_format};
+use crate::localization::{self, tr, tr_format};
 use crate::lsp::LanguageServers;
 use crate::notifications::Notice;
 use crate::welcome::display_path;
@@ -32,10 +36,24 @@ use crate::windows::{self, CloseWindow};
 
 /// 設定の画面のキーの文脈。
 pub const CONTEXT: &str = "Settings";
+/// 分類の一覧のキーの文脈。
+pub const CATEGORIES: &str = "SettingsCategories";
+
+/// 分類の一覧の幅。
+const SIDEBAR_WIDTH: f32 = 176.;
+/// 中身の最大の幅。広いウィンドウで、名前と操作が離れすぎないようにする。
+const CONTENT_WIDTH: f32 = 720.;
+
+actions!(settings, [SelectPrevious, SelectNext]);
 
 pub struct SettingsView {
     focus_handle: FocusHandle,
+    /// 選んだ分類。検索している間は、一致するものだけを見せる（[`shown`](Self::shown)）。
+    category: Category,
+    categories_focus: FocusHandle,
+    search: Entity<InputState>,
     font_size: Entity<InputState>,
+    colors: Entity<ColorsView>,
     keymap: Entity<KeymapView>,
     /// 選べるフォント。調べ終わるまでは `None`。
     families: Option<Vec<SharedString>>,
@@ -43,14 +61,28 @@ pub struct SettingsView {
     /// 整形の設定を直している言語。`None` なら、すべての言語の既定。
     formatting_language: Option<&'static str>,
     _loading_families: Task<()>,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 impl SettingsView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         // ウィンドウを閉じるアクションは、フォーカスがこのビューの中にあるときに届く。
         let focus_handle = cx.focus_handle();
-        focus_handle.focus(window, cx);
+        let categories_focus = cx.focus_handle().tab_stop(true);
+        categories_focus.focus(window, cx);
+        let search = cx.new(|cx| {
+            let mut input = InputState::new(window, cx);
+            localization::set_placeholder(&mut input, search_label, window, cx);
+            input
+        });
+        let searched = cx.subscribe_in(&search, window, |this, _, event, window, cx| match event {
+            InputEvent::Change => {
+                this.stop_waiting_for_keys(cx);
+                cx.notify();
+            }
+            InputEvent::PressEnter { .. } => this.categories_focus.focus(window, cx),
+            _ => {}
+        });
         let font_size = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(Settings::font_size(cx).to_string())
@@ -77,14 +109,56 @@ impl SettingsView {
             .ok();
         });
         Self {
+            colors: cx.new(|cx| ColorsView::new(focus_handle.clone(), window, cx)),
             focus_handle,
+            category: Category::General,
+            categories_focus,
+            search,
             font_size,
             keymap: cx.new(|cx| KeymapView::new(window, cx)),
             families: None,
             home: home_dir(),
             formatting_language: None,
             _loading_families: loading_families,
-            _subscriptions: [typed, changed],
+            _subscriptions: [typed, changed, searched],
+        }
+    }
+
+    /// 検索に一致する分類と項目。
+    fn found(&self, cx: &App) -> Vec<(Category, Vec<&'static str>)> {
+        categories::search(&self.search.read(cx).value())
+    }
+
+    /// 中身を見せる分類。選んだものが検索に一致しなければ、一致する最初のもの。
+    fn shown(&self, found: &[(Category, Vec<&'static str>)]) -> Category {
+        let is_found = found.iter().any(|(category, _)| *category == self.category);
+        match found.first() {
+            Some((first, _)) if !is_found => *first,
+            _ => self.category,
+        }
+    }
+
+    fn show(&mut self, category: Category, cx: &mut Context<Self>) {
+        self.category = category;
+        self.stop_waiting_for_keys(cx);
+        cx.notify();
+    }
+
+    /// 割り当てるキーを待ったまま一覧が隠れると、次に打つキーを取られる。
+    fn stop_waiting_for_keys(&self, cx: &mut Context<Self>) {
+        self.keymap.update(cx, KeymapView::stop);
+    }
+
+    /// 一覧で `step` だけ隣の分類を選ぶ。端では動かない。
+    fn move_selection(&mut self, step: isize, cx: &mut Context<Self>) {
+        let found = self.found(cx);
+        let shown = self.shown(&found);
+        let next = found
+            .iter()
+            .position(|(category, _)| *category == shown)
+            .and_then(|ix| found.get(ix.checked_add_signed(step)?));
+        if let Some((category, _)) = next {
+            self.show(*category, cx);
         }
     }
 
@@ -162,7 +236,8 @@ impl SettingsView {
     }
 
     /// `item` を既定に戻すボタン。既定のままなら出さない。
-    fn reset_button(item: Item, title: &str, cx: &mut Context<Self>) -> Option<Button> {
+    fn reset_button(item: Item, cx: &mut Context<Self>) -> Option<Button> {
+        let title = title(item);
         let label = tr_format!(
             "{title}を既定に戻す",
             "Reset to default: {title}",
@@ -183,34 +258,50 @@ impl SettingsView {
         })
     }
 
-    /// 題と操作を 1 行に並べる。
-    fn row(
-        item: Item,
-        title: &'static str,
-        control: impl IntoElement,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        h_flex()
-            .gap_4()
-            .justify_between()
-            .child(div().flex_none().text_sm().child(title))
-            .child(
-                h_flex()
-                    .min_w_0()
-                    .gap_1()
-                    .children(Self::reset_button(item, title, cx))
-                    .child(control),
-            )
+    /// 名前と操作を 1 行に並べる。
+    fn row(item: Item, control: impl IntoElement, cx: &mut Context<Self>) -> impl IntoElement {
+        labeled(
+            title(item),
+            h_flex()
+                .min_w_0()
+                .gap_1()
+                .children(Self::reset_button(item, cx))
+                .child(control),
+        )
     }
 
     fn render_display_language(cx: &mut Context<Self>) -> impl IntoElement {
         let control = choices::language(cx);
-        Self::row(Item::Language, tr!("言語", "Language", "언어"), control, cx)
+        Self::row(Item::Language, control, cx)
     }
 
     fn render_theme(cx: &mut Context<Self>) -> impl IntoElement {
         let control = choices::theme(cx);
-        Self::row(Item::Theme, tr!("テーマ", "Theme", "테마"), control, cx)
+        Self::row(Item::Theme, control, cx)
+    }
+
+    fn render_scheme(dark: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let item = if dark {
+            Item::DarkColors
+        } else {
+            Item::LightColors
+        };
+        let (menu, sample) = colors::scheme(dark, cx);
+        v_flex()
+            .gap_2()
+            .child(Self::row(item, menu, cx))
+            .child(sample)
+    }
+
+    fn render_colors(cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .gap_3()
+            .children(
+                Settings::color_problem(cx)
+                    .map(|problem| message("colors-problem", problem, cx.theme().warning)),
+            )
+            .child(Self::render_scheme(false, cx))
+            .child(Self::render_scheme(true, cx))
     }
 
     fn render_keymap(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -219,7 +310,6 @@ impl SettingsView {
             .gap_3()
             .child(Self::row(
                 Item::Keymap,
-                tr!("キーの組", "Keymap preset", "키맵 프리셋"),
                 control,
                 cx,
             ))
@@ -258,20 +348,15 @@ impl SettingsView {
             .dropdown_menu(move |menu, _, _| {
                 font_menu(menu, families.as_deref(), current.as_ref())
             });
-        Self::row(
-            Item::FontFamily,
-            tr!("フォント", "Font", "글꼴"),
-            control,
-            cx,
-        )
+        Self::row(Item::FontFamily, control, cx)
     }
 
     fn render_font(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let unusable = Settings::font_family(cx).filter(|family| !fonts::is_usable(family, cx));
+        let unusable = unusable_font(cx);
         let size = NumberInput::new(&self.font_size)
             .small()
             .w_32()
-            .accessibility_label(tr!("フォントの大きさ", "Font size", "글꼴 크기"));
+            .accessibility_label(title(Item::FontSize));
         v_flex()
             .gap_3()
             .child(self.render_font_family(cx))
@@ -290,12 +375,7 @@ impl SettingsView {
                     cx.theme().warning,
                 ))
             })
-            .child(Self::row(
-                Item::FontSize,
-                tr!("大きさ", "Size", "크기"),
-                size,
-                cx,
-            ))
+            .child(Self::row(Item::FontSize, size, cx))
     }
 
     fn render_directory(&self, ix: usize, dir: PathBuf, cx: &mut Context<Self>) -> AnyElement {
@@ -348,12 +428,7 @@ impl SettingsView {
             .on_click(cx.listener(|_, _, window, cx| Self::add_directories(window, cx)));
         v_flex()
             .gap_3()
-            .child(Self::row(
-                Item::ToolDirectories,
-                tr!("探すディレクトリ", "Search directories", "검색할 디렉터리"),
-                add,
-                cx,
-            ))
+            .child(Self::row(Item::ToolDirectories, add, cx))
             .child(div().text_sm().text_color(muted).child(tr!(
                 "PHP や Node.js などの、言語サーバーとフォーマッタが使うプログラムを、\
                  PATH より先に、上から順に探します。",
@@ -373,7 +448,9 @@ impl SettingsView {
             })
             .child(
                 h_flex()
-                    .gap_4()
+                    .flex_wrap()
+                    .gap_x_4()
+                    .gap_y_2()
                     .justify_between()
                     .child(div().min_w_0().text_sm().text_color(muted).child(tr!(
                         "動いている言語サーバーには、起動し直すと効きます。",
@@ -464,64 +541,253 @@ fn message(id: &'static str, text: SharedString, color: gpui_kit::Hsla) -> impl 
         .child(text)
 }
 
-fn section(title: &'static str, content: impl IntoElement) -> AnyElement {
+/// 名前と操作を 1 行に並べる。幅が足りなければ、操作を次の行に送る。
+fn labeled(name: &'static str, control: impl IntoElement) -> impl IntoElement {
+    h_flex()
+        .flex_wrap()
+        .gap_x_4()
+        .gap_y_1()
+        .justify_between()
+        .child(div().min_w_0().text_sm().child(name))
+        .child(control)
+}
+
+fn section(title: &'static str, content: impl IntoElement) -> impl IntoElement {
     v_flex()
         .gap_3()
-        .child(div().font_semibold().child(title))
+        .child(div().text_sm().font_semibold().child(title))
         .child(content)
-        .into_any_element()
+}
+
+fn search_label() -> &'static str {
+    tr!("設定を検索", "Search settings", "설정 검색")
+}
+
+/// `category` に、直さないと使われない設定があるか。
+fn has_problem(category: Category, cx: &App) -> bool {
+    match category {
+        Category::Appearance => {
+            unusable_font(cx).is_some() || Settings::color_problem(cx).is_some()
+        }
+        Category::Keymap => keymap::problem(cx).is_some(),
+        Category::General | Category::Formatting | Category::Tools => false,
+    }
+}
+
+/// 選んであるのに使えないフォント。
+fn unusable_font(cx: &App) -> Option<SharedString> {
+    Settings::font_family(cx).filter(|family| !fonts::is_usable(family, cx))
+}
+
+impl SettingsView {
+    fn render_category(
+        category: Category,
+        items: &[&'static str],
+        selected: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let name = category.name();
+        let problem = has_problem(category, cx);
+        let label = if problem {
+            tr_format!(
+                "{name}（問題があります）",
+                "{name} (needs attention)",
+                "{name}(문제 있음)"
+            )
+        } else {
+            name.to_owned()
+        };
+        v_flex()
+            .id(category.id())
+            .role(Role::ListBoxOption)
+            .test_support()
+            .aria_label(label)
+            .aria_selected(selected)
+            .px_2()
+            .py_1()
+            .rounded(theme.radius)
+            .text_sm()
+            .map(|this| {
+                if selected {
+                    this.bg(theme.sidebar_accent)
+                        .text_color(theme.sidebar_accent_foreground)
+                } else {
+                    this.hover(|this| this.bg(theme.list_hover))
+                }
+            })
+            .child(
+                h_flex()
+                    .gap_1()
+                    .justify_between()
+                    .child(div().min_w_0().child(name))
+                    .when(problem, |this| {
+                        this.child(
+                            Icon::new(IconName::TriangleAlert)
+                                .small()
+                                .text_color(theme.warning),
+                        )
+                    }),
+            )
+            .children(items.iter().map(|item| {
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(*item)
+            }))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.categories_focus.focus(window, cx);
+                this.show(category, cx);
+            }))
+    }
+
+    fn render_sidebar(
+        &self,
+        found: &[(Category, Vec<&'static str>)],
+        shown: Category,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let rows: Vec<_> = found
+            .iter()
+            .map(|(category, items)| {
+                Self::render_category(*category, items, *category == shown, cx)
+            })
+            .collect();
+        let theme = cx.theme();
+        let is_focused = self.categories_focus.is_focused(window);
+        v_flex()
+            .flex_none()
+            .w(px(SIDEBAR_WIDTH))
+            .h_full()
+            .p_2()
+            .gap_2()
+            .bg(theme.sidebar)
+            .text_color(theme.sidebar_foreground)
+            .border_r_1()
+            .border_color(theme.sidebar_border)
+            .child(
+                Input::new(&self.search)
+                    .small()
+                    .prefix(
+                        Icon::new(IconName::Search)
+                            .small()
+                            .text_color(theme.muted_foreground),
+                    )
+                    .cleanable(true)
+                    .aria_label(search_label()),
+            )
+            .child(
+                v_flex()
+                    .id("settings-categories")
+                    .key_context(CATEGORIES)
+                    .role(Role::ListBox)
+                    .test_support()
+                    .aria_label(tr!("設定の分類", "Settings categories", "설정 분류"))
+                    .track_focus(&self.categories_focus)
+                    .on_action(cx.listener(|this, _: &SelectPrevious, _, cx| {
+                        this.move_selection(-1, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &SelectNext, _, cx| {
+                        this.move_selection(1, cx);
+                    }))
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .gap_px()
+                    .p_px()
+                    .border_1()
+                    .rounded(theme.radius)
+                    .border_color(if is_focused {
+                        theme.ring
+                    } else {
+                        theme.transparent
+                    })
+                    .children(rows)
+                    .when(found.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .id("no-settings-found")
+                                .test_support()
+                                .px_2()
+                                .py_1()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child(tr!(
+                                    "一致する設定はありません",
+                                    "No matching settings",
+                                    "일치하는 설정이 없습니다"
+                                )),
+                        )
+                    }),
+            )
+    }
+
+    fn render_category_content(&self, category: Category, cx: &mut Context<Self>) -> AnyElement {
+        match category {
+            Category::General => Self::render_display_language(cx).into_any_element(),
+            Category::Appearance => v_flex()
+                .gap_6()
+                .child(Self::render_theme(cx))
+                .child(section(
+                    tr!("配色", "Color schemes", "색 구성표"),
+                    Self::render_colors(cx),
+                ))
+                .child(section(
+                    tr!(
+                        "エディタとターミナルのフォント",
+                        "Editor and terminal font",
+                        "편집기 및 터미널 글꼴"
+                    ),
+                    self.render_font(cx),
+                ))
+                .child(section(title(Item::Colors), self.colors.clone()))
+                .into_any_element(),
+            Category::Formatting => self.render_formatting(cx).into_any_element(),
+            Category::Tools => self.render_tools(cx).into_any_element(),
+            Category::Keymap => self.render_keymap(cx).into_any_element(),
+        }
+    }
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let problem = Settings::problem(cx);
-        div()
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let found = self.found(cx);
+        let category = self.shown(&found);
+        let sidebar = self.render_sidebar(&found, category, window, cx);
+        let content = self.render_category_content(category, cx);
+        h_flex()
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
             .on_action(|_: &CloseWindow, window, _| window.remove_window())
             .size_full()
+            .items_start()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
+            .child(sidebar)
             .child(
-                div()
-                    .id("settings")
-                    .size_full()
-                    .overflow_y_scrollbar()
-                    .child(
-                        v_flex()
-                            .p_6()
-                            .gap_8()
-                            .when_some(problem, |this, problem| {
-                                this.child(message("settings-problem", problem, cx.theme().warning))
-                            })
-                            .child(section(
-                                tr!("外観", "Appearance", "모양"),
-                                v_flex()
-                                    .gap_3()
-                                    .child(Self::render_display_language(cx))
-                                    .child(Self::render_theme(cx)),
-                            ))
-                            .child(section(
-                                tr!(
-                                    "エディタとターミナルのフォント",
-                                    "Editor and terminal font",
-                                    "편집기 및 터미널 글꼴"
-                                ),
-                                self.render_font(cx),
-                            ))
-                            .child(section(
-                                tr!("ツールの場所", "Tool locations", "도구 위치"),
-                                self.render_tools(cx),
-                            ))
-                            .child(section(
-                                tr!("コードの整形", "Code formatting", "코드 서식"),
-                                self.render_formatting(cx),
-                            ))
-                            .child(section(
-                                tr!("キーマップ", "Keymap", "키맵"),
-                                self.render_keymap(cx),
-                            )),
-                    ),
+                div().flex_1().min_w_0().h_full().child(
+                    // スクロールの位置は、分類ごとに持つ。
+                    div()
+                        .id(SharedString::from(format!("content-of-{}", category.id())))
+                        .size_full()
+                        .overflow_y_scrollbar()
+                        .child(
+                            v_flex()
+                                .max_w(px(CONTENT_WIDTH))
+                                .p_5()
+                                .gap_4()
+                                .when_some(Settings::problem(cx), |this, problem| {
+                                    this.child(message(
+                                        "settings-problem",
+                                        problem,
+                                        cx.theme().warning,
+                                    ))
+                                })
+                                .child(div().text_lg().font_semibold().child(category.name()))
+                                .child(content),
+                        ),
+                ),
             )
     }
 }

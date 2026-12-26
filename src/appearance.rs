@@ -1,35 +1,102 @@
-//! 設定（`settings`）のテーマとフォントを、すべてのウィンドウの見た目に当てる。
+//! 設定（`settings`）のテーマ・配色・フォントを、すべてのウィンドウの見た目に当てる。
 
-use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode, TypographyTokens};
-use gpui_kit::{App, Global, SharedString, Window, WindowAppearance, px};
+pub mod contrast;
+mod palette;
+mod theme;
 
+use std::rc::Rc;
+
+use gpui_kit::component::{
+    ActiveTheme as _, Theme, ThemeConfig, ThemeMode, ThemeRegistry, TypographyTokens,
+};
+use gpui_kit::{App, Global, Hsla, Rgba, SharedString, Window, WindowAppearance, px};
+
+use crate::settings::colors::{ColorRole, ColorScheme, Overrides};
 use crate::settings::{DEFAULT_FONT_SIZE, Settings, ThemeChoice, fonts};
 
 /// いま当てている設定。変わったものだけを当て直すのに使う。
 #[derive(Clone, Debug, PartialEq)]
 struct Applied {
     theme: ThemeChoice,
+    light: Colors,
+    dark: Colors,
     font_family: Option<SharedString>,
     font_size: f32,
 }
 
 impl Global for Applied {}
 
+/// ライトかダークの一方の色。
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Colors {
+    scheme: ColorScheme,
+    overrides: Overrides,
+}
+
+impl Colors {
+    fn chosen(dark: bool, cx: &App) -> Self {
+        Self {
+            scheme: Settings::color_scheme(dark, cx),
+            overrides: Settings::color_overrides(dark, cx),
+        }
+    }
+
+    /// 部品のテーマ。既定のままなら、部品のものをそのまま使う。
+    fn config(&self, dark: bool, cx: &App) -> Rc<ThemeConfig> {
+        let registry = ThemeRegistry::global(cx);
+        let base = if dark {
+            registry.default_dark_theme()
+        } else {
+            registry.default_light_theme()
+        };
+        if *self == Self::default() {
+            return base.clone();
+        }
+        match theme::config(self.scheme, dark, &self.overrides, base) {
+            Ok(config) => Rc::new(config),
+            Err(error) => {
+                eprintln!("配色を組み立てられません: {error}");
+                base.clone()
+            }
+        }
+    }
+}
+
+/// 起動時に使えなかった色の設定を、まだ知らせていないか。
+struct Untold(bool);
+
+impl Global for Untold {}
+
 /// 設定を当て、以後の変更にも合わせる。`Settings::init` の後に呼ぶ。
 pub fn init(cx: &mut App) {
     // 部品の既定。設定を変えていなければ、起動時には何もしない。
     cx.set_global(Applied {
         theme: ThemeChoice::System,
+        light: Colors::default(),
+        dark: Colors::default(),
         font_family: None,
         font_size: DEFAULT_FONT_SIZE,
     });
     apply(cx);
+    let untold = Settings::color_problem(cx).is_some();
+    cx.set_global(Untold(untold));
     cx.observe_global::<Settings>(apply).detach();
+}
+
+/// 起動時に使えなかった色の設定を、まだ知らせていなければ返す。
+pub fn take_untold_problem(cx: &mut App) -> Option<SharedString> {
+    if !cx.try_global::<Untold>()?.0 {
+        return None;
+    }
+    cx.set_global(Untold(false));
+    Settings::color_problem(cx)
 }
 
 fn apply(cx: &mut App) {
     let wanted = Applied {
         theme: Settings::theme(cx),
+        light: Colors::chosen(false, cx),
+        dark: Colors::chosen(true, cx),
         font_family: Settings::font_family(cx),
         font_size: Settings::font_size(cx),
     };
@@ -37,8 +104,24 @@ fn apply(cx: &mut App) {
     if wanted == applied {
         return;
     }
+    let is_recolored = (&wanted.light, &wanted.dark) != (&applied.light, &applied.dark);
+    if is_recolored {
+        // 両方を登録しておくと、OS の明暗の切り替えでも、部品がこの配色を使う。
+        let light = (wanted.light != applied.light).then(|| wanted.light.config(false, cx));
+        let dark = (wanted.dark != applied.dark).then(|| wanted.dark.config(true, cx));
+        Theme::update(cx, |theme| {
+            if let Some(light) = light {
+                theme.light_theme = light;
+            }
+            if let Some(dark) = dark {
+                theme.dark_theme = dark;
+            }
+        });
+    }
     if wanted.theme != applied.theme {
         apply_theme(wanted.theme, cx);
+    } else if is_recolored {
+        Theme::change(cx.theme().mode, None, cx);
     }
     if (&wanted.font_family, wanted.font_size) != (&applied.font_family, applied.font_size) {
         // 入っていないフォントでは、代わりに等幅でないものが使われるので、既定に戻す。
@@ -58,6 +141,36 @@ fn apply(cx: &mut App) {
 /// 部品の既定の等幅フォント。
 pub fn default_font_family() -> SharedString {
     TypographyTokens::default().mono
+}
+
+/// いまの画面で `role` に使っている色。
+pub fn shown_color(role: ColorRole, theme: &Theme) -> Hsla {
+    let color = match role {
+        ColorRole::Background => theme.background,
+        ColorRole::Foreground => theme.foreground,
+        ColorRole::Accent => theme.primary,
+        ColorRole::Selection => theme.selection,
+        _ => theme
+            .highlight_theme
+            .style
+            .syntax
+            .style(role.key())
+            .and_then(|style| style.color)
+            .unwrap_or(theme.foreground),
+    };
+    contrast::blend(theme.background, color)
+}
+
+/// 色を `0xRRGGBB` にする。透け具合は落とす。GPUI の変換は端数を切り捨て、選んだ色とずれるので、丸める。
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "0〜255 に収まる"
+)]
+pub fn to_u32(color: Hsla) -> u32 {
+    let color = Rgba::from(color);
+    let byte = |channel: f32| (channel.clamp(0., 1.) * 255.).round() as u32;
+    byte(color.r) << 16 | byte(color.g) << 8 | byte(color.b)
 }
 
 fn apply_theme(theme: ThemeChoice, cx: &mut App) {
@@ -91,12 +204,36 @@ fn sync(window: &mut Window, cx: &mut App) {
     }
 }
 
+/// 組み込みの配色を、ライトとダークの両方で 1 つずつ当てて `check` に渡す。
+#[cfg(test)]
+pub fn each_scheme(cx: &mut gpui_kit::TestAppContext, mut check: impl FnMut(String, &Theme)) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        Settings::init_with_file(None, cx);
+        init(cx);
+    });
+    for (choice, dark) in [(ThemeChoice::Light, false), (ThemeChoice::Dark, true)] {
+        for scheme in ColorScheme::ALL {
+            cx.update(|cx| {
+                Settings::set_theme(choice, cx);
+                Settings::set_color_scheme(dark, scheme, cx);
+            });
+            cx.read(|cx| {
+                assert_eq!(cx.theme().is_dark(), dark);
+                check(format!("{scheme:?} {choice:?}"), cx.theme());
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use gpui_kit::component::{ActiveTheme as _, ThemeMode};
     use gpui_kit::{TestAppContext, px};
 
-    use super::{default_font_family, init};
+    use super::contrast::{EDGE, TEXT, blend, contrast};
+    use super::{default_font_family, each_scheme, init, shown_color, to_u32};
+    use crate::settings::colors::{ColorRole, ColorScheme};
     use crate::settings::{DEFAULT_FONT_SIZE, Item, Settings, ThemeChoice};
 
     fn setup(cx: &mut TestAppContext) {
@@ -139,5 +276,113 @@ mod tests {
         cx.update(|cx| Settings::set_font_family(Some("存在しないフォント".into()), cx));
         assert_eq!(cx.read(|cx| cx.theme().mono_font_family.clone()), before);
         assert!(!default_font_family().is_empty());
+    }
+
+    /// 既定の配色は部品のもの。色を選ばない限り変えないので、下の目安は、選べる配色だけで確かめる。
+    #[gpui_kit::test]
+    fn every_scheme_is_readable(cx: &mut TestAppContext) {
+        let mut failures = Vec::new();
+        each_scheme(cx, |scheme, theme| {
+            let mut check = |name: &str, color, background, least: f32| {
+                let ratio = contrast(blend(background, color), background);
+                if ratio < least {
+                    failures.push(format!("{scheme} {name}: {ratio:.2}"));
+                }
+            };
+            let base = theme.background;
+            check("foreground", theme.foreground, base, TEXT);
+            check(
+                "text on selection",
+                theme.foreground,
+                blend(base, theme.selection),
+                TEXT,
+            );
+            if scheme.starts_with("Default") {
+                return;
+            }
+            let panels = [
+                base,
+                theme.sidebar,
+                theme.title_bar,
+                blend(base, theme.list_hover),
+                blend(base, theme.list_active),
+            ];
+            for panel in panels {
+                check("foreground on panel", theme.foreground, panel, TEXT);
+                check("muted", theme.muted_foreground, panel, TEXT);
+                check("link", theme.link, panel, TEXT);
+            }
+            check("accent", theme.primary, base, EDGE);
+            check("active row", theme.list_active_border, base, EDGE);
+            check("focus ring", theme.ring, base, EDGE);
+            check("caret", theme.caret, base, EDGE);
+            check("on accent", theme.primary_foreground, theme.primary, TEXT);
+            // 差分の部品は、これらを文字に使い、行に 0.12 の濃さで重ねる。
+            let added = blend(base, theme.success.opacity(0.12));
+            let removed = blend(base, theme.danger.opacity(0.12));
+            check("added", theme.success, base, TEXT);
+            check("removed", theme.danger, base, TEXT);
+            check("warning", theme.warning, base, TEXT);
+            for color in [
+                theme.red,
+                theme.green,
+                theme.yellow,
+                theme.blue,
+                theme.magenta,
+                theme.cyan,
+            ] {
+                check("graph", color, base, EDGE);
+            }
+            for role in ColorRole::ALL {
+                if matches!(
+                    role,
+                    ColorRole::Background | ColorRole::Accent | ColorRole::Selection
+                ) {
+                    continue;
+                }
+                let color = shown_color(role, theme);
+                for background in [base, added, removed] {
+                    check(role.key(), color, background, TEXT);
+                }
+            }
+        });
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[gpui_kit::test]
+    fn chosen_colors_are_used_as_they_are_and_can_be_taken_back(cx: &mut TestAppContext) {
+        setup(cx);
+        for scheme in [ColorScheme::Default, ColorScheme::Gruvbox] {
+            cx.update(|cx| Settings::set_color_scheme(false, scheme, cx));
+            let shown = |cx: &gpui_kit::App| {
+                ColorRole::ALL.map(|role| to_u32(shown_color(role, cx.theme())))
+            };
+            let before = cx.read(shown);
+            for role in ColorRole::ALL {
+                cx.update(|cx| Settings::set_color(false, role, Some(0x0012_3456), cx));
+                assert_eq!(
+                    cx.read(|cx| to_u32(shown_color(role, cx.theme()))),
+                    0x0012_3456,
+                    "{scheme:?} {role:?}"
+                );
+                cx.update(|cx| Settings::set_color(false, role, None, cx));
+                assert_eq!(cx.read(shown), before, "{scheme:?} {role:?}");
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn each_side_keeps_its_own_scheme(cx: &mut TestAppContext) {
+        setup(cx);
+        cx.update(|cx| Settings::set_font_size(20., cx));
+        let light = cx.read(|cx| cx.theme().background);
+        cx.update(|cx| Settings::set_color_scheme(true, ColorScheme::HighContrast, cx));
+        // 見えていない側を変えても、いまの画面は変わらない。
+        assert_eq!(cx.read(|cx| cx.theme().background), light);
+        cx.update(|cx| Settings::set_theme(ThemeChoice::Dark, cx));
+        assert_eq!(cx.read(|cx| to_u32(cx.theme().background)), 0);
+        assert_eq!(cx.read(|cx| cx.theme().mono_font_size), px(20.));
+        cx.update(|cx| Settings::set_theme(ThemeChoice::Light, cx));
+        assert_eq!(cx.read(|cx| cx.theme().background), light);
     }
 }

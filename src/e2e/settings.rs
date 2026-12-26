@@ -2,8 +2,8 @@
 
 use futures::channel::mpsc;
 use gpui_kit::component::{ActiveTheme as _, ThemeMode};
-use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{MouseButton, ScrollDelta, TestAppContext, point, px};
+use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+use gpui_kit::{MouseButton, TestAppContext, px, size};
 use serde_json::{Value, json};
 
 use super::shortcuts::{
@@ -11,17 +11,22 @@ use super::shortcuts::{
 };
 use super::tools::press_label;
 use super::{
-    Dir, Win, open_file, open_trusted, open_welcome, secondary, start, wait_for, welcome_window,
+    Dir, Win, element_id, open_file, open_trusted, open_welcome, secondary, start, wait_for,
+    welcome_window,
 };
+use crate::appearance::to_u32;
+use crate::localization::Language;
 use crate::lsp::tests::{logged, project as typescript_project};
+use crate::settings::Settings;
+use crate::settings::colors::ColorRole;
 use crate::windows;
 
-/// 設定のウィンドウ（ツールの場所を足すボタンがある）。
+/// 設定のウィンドウ（分類の一覧がある）。
 fn settings_window(cx: &mut TestAppContext) -> Option<Win> {
     cx.windows()
         .into_iter()
         .map(Win)
-        .find(|window| window.has(cx, "add-tool-directory"))
+        .find(|window| window.has(cx, "settings-categories"))
 }
 
 /// `from` のウィンドウから、キーで設定を開く。
@@ -41,17 +46,27 @@ fn choose(cx: &mut TestAppContext, window: Win, button: &str, label: &str) {
     press_label(cx, window, label, MouseButton::Left);
 }
 
-/// 設定の画面を、`id` の行が見えるまで送る。
-fn show(cx: &mut TestAppContext, settings: Win, id: &'static str) {
-    settings.frame(cx, |window, cx| {
-        let top = window.find(id).bounds().origin.y;
-        window.scroll(
-            "theme",
-            ScrollDelta::Pixels(point(px(0.), px(60.) - top)),
-            cx,
-        );
-    });
-    cx.run_until_parked();
+/// 設定の画面の分類。
+const CATEGORIES: [&str; 5] = ["general", "appearance", "formatting", "tools", "keymap"];
+
+/// 左の一覧で分類を選ぶ。
+#[track_caller]
+fn show(cx: &mut TestAppContext, settings: Win, category: &str) {
+    settings.click(cx, &format!("category:{category}"));
+}
+
+/// 一覧で選ばれている分類。
+fn shown_category(cx: &mut TestAppContext, settings: Win) -> Vec<&'static str> {
+    settings.frame(cx, |window, _| {
+        CATEGORIES
+            .into_iter()
+            .filter(|category| {
+                window
+                    .try_find(element_id(&format!("category:{category}")))
+                    .is_some_and(|row| row.selected() == Some(true))
+            })
+            .collect()
+    })
 }
 
 /// 操作の一覧を `text` で絞り込む。
@@ -74,6 +89,7 @@ fn settings_open_once_from_any_window_and_are_remembered(cx: &mut TestAppContext
 
     let welcome = open_welcome(cx);
     let settings = open_settings(cx, welcome);
+    show(cx, settings, "appearance");
     choose(cx, settings, "theme", "ダーク");
     assert_eq!(cx.read(|cx| cx.theme().mode), ThemeMode::Dark);
     // メニューを使った後も、⌘W は設定だけを閉じる。
@@ -85,6 +101,7 @@ fn settings_open_once_from_any_window_and_are_remembered(cx: &mut TestAppContext
     let window = open_trusted(cx, &project.path);
     assert_eq!(cx.read(|cx| cx.theme().mode), ThemeMode::Dark);
     let settings = open_settings(cx, window);
+    show(cx, settings, "appearance");
     assert_eq!(
         settings.label(cx, "theme").as_deref(),
         Some("テーマ: ダーク")
@@ -118,6 +135,89 @@ fn settings_open_once_from_any_window_and_are_remembered(cx: &mut TestAppContext
 }
 
 #[gpui_kit::test]
+fn categories_are_reached_by_keys_and_by_searching(cx: &mut TestAppContext) {
+    let data = Dir::empty();
+    start(cx, &data.path);
+    let welcome = open_welcome(cx);
+    let settings = open_settings(cx, welcome);
+    assert_eq!(shown_category(cx, settings), ["general"]);
+    // 開いたらすぐ、上下のキーで動ける。端では止まる。
+    settings.press(cx, "up");
+    assert_eq!(shown_category(cx, settings), ["general"]);
+    settings.press(cx, "down");
+    assert_eq!(shown_category(cx, settings), ["appearance"]);
+    assert!(settings.has(cx, "theme"));
+    assert!(!settings.has(cx, "language"));
+
+    // Tab で中身へ移り、操作できる。
+    settings.press(cx, "tab");
+    settings.press(cx, "enter");
+    settings.wait_for_label(cx, "ダーク");
+    settings.press(cx, "escape");
+
+    press_label(cx, settings, "設定を検索", MouseButton::Left);
+    settings.input(cx, "整形");
+    assert_eq!(shown_category(cx, settings), ["formatting"]);
+    assert!(!settings.has(cx, "category:general"));
+    assert!(settings.has(cx, "formatting-language"));
+    // Enter で一覧へ移る。
+    settings.press(cx, "enter");
+    settings.press(cx, "down");
+    assert_eq!(shown_category(cx, settings), ["formatting"]);
+
+    press_label(cx, settings, "設定を検索", MouseButton::Left);
+    settings.press(cx, &secondary("a"));
+    settings.input(cx, "存在しない");
+    settings.wait(cx, "no-settings-found");
+    settings.press(cx, &secondary("a"));
+    settings.press(cx, "backspace");
+    assert!(settings.has(cx, "category:general"));
+    settings.press(cx, &secondary("w"));
+    assert!(!settings.is_open(cx));
+}
+
+#[gpui_kit::test]
+fn leaving_the_keymap_stops_waiting_for_a_key(cx: &mut TestAppContext) {
+    let data = Dir::empty();
+    start(cx, &data.path);
+    let welcome = open_welcome(cx);
+    let settings = open_settings(cx, welcome);
+    show(cx, settings, "keymap");
+    filter_operations(cx, settings, "行へ");
+    settings.click(cx, "keys:goToLine");
+    show(cx, settings, "tools");
+    settings.press(cx, "down");
+    assert_eq!(shown_category(cx, settings), ["keymap"]);
+    settings.press(cx, &secondary("w"));
+    assert!(!settings.is_open(cx));
+}
+
+#[gpui_kit::test]
+fn nothing_sticks_out_of_the_smallest_window(cx: &mut TestAppContext) {
+    let data = Dir::empty();
+    start(cx, &data.path);
+    let welcome = open_welcome(cx);
+    let settings = open_settings(cx, welcome);
+    let smallest = size(px(560.), px(360.));
+    cx.simulate_window_resize(settings.0, smallest);
+    for language in Language::ALL {
+        cx.update(|cx| Settings::set_language(Some(language), cx));
+        for category in CATEGORIES {
+            show(cx, settings, category);
+            let outside = settings.frame(cx, |window, _| {
+                window
+                    .elements()
+                    .iter()
+                    .filter(|element| element.bounds().right() > smallest.width)
+                    .map(|element| format!("{:?} {:?}", element.label(), element.bounds()))
+                    .collect::<Vec<_>>()
+            });
+            assert!(outside.is_empty(), "{language:?} {category}: {outside:#?}");
+        }
+    }
+}
+
+#[gpui_kit::test]
 fn the_font_size_follows_what_is_typed(cx: &mut TestAppContext) {
     let data = Dir::with_files(&[("settings.json", r#"{"fontSize": 15}"#)]);
     start(cx, &data.path);
@@ -126,6 +226,7 @@ fn the_font_size_follows_what_is_typed(cx: &mut TestAppContext) {
     let welcome = open_welcome(cx);
     let settings = open_settings(cx, welcome);
 
+    show(cx, settings, "appearance");
     press_label(cx, settings, "フォントの大きさ", MouseButton::Left);
     settings.press(cx, &secondary("a"));
     // 打っている途中の「1」は、小さすぎるので使わない。
@@ -143,6 +244,34 @@ fn the_font_size_follows_what_is_typed(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn colors_are_chosen_and_adjusted_from_the_settings(cx: &mut TestAppContext) {
+    let project = Dir::with_files(&[("a.txt", "one\n")]);
+    let contents = json!({"colors": {"light": {"string": "red"}}}).to_string();
+    let data = Dir::with_files(&[("settings.json", &contents)]);
+    start(cx, &data.path);
+    let window = open_trusted(cx, &project.path);
+    wait_notice(cx, window, "light.string");
+
+    let settings = open_settings(cx, window);
+    show(cx, settings, "appearance");
+    settings.wait(cx, "colors-problem");
+    choose(cx, settings, "light-colors", "Gruvbox");
+    let background = |cx: &mut TestAppContext| cx.read(|cx| to_u32(cx.theme().background));
+    assert_eq!(background(cx), 0x00fb_f1c7);
+
+    cx.update(|cx| Settings::set_color(false, ColorRole::Background, Some(0x00ff_ffff), cx));
+    assert_eq!(background(cx), 0x00ff_ffff);
+    settings.click(cx, "reset-color:background");
+    assert_eq!(background(cx), 0x00fb_f1c7);
+    // 読めない値も、まとめて戻すと消える。
+    settings.click(cx, "reset-colors");
+    assert!(!settings.has(cx, "colors-problem"));
+    wait_for(cx, "設定の保存", |_| {
+        saved(&data) == json!({"lightColors": "gruvbox"})
+    });
+}
+
+#[gpui_kit::test]
 fn a_broken_settings_file_is_told_where_the_app_opens(cx: &mut TestAppContext) {
     let project = Dir::with_files(&[("a.txt", "one\n")]);
     let data = Dir::with_files(&[("settings.json", "{")]);
@@ -152,6 +281,7 @@ fn a_broken_settings_file_is_told_where_the_app_opens(cx: &mut TestAppContext) {
 
     let settings = open_settings(cx, window);
     settings.wait(cx, "settings-problem");
+    show(cx, settings, "appearance");
     choose(cx, settings, "theme", "ライト");
     wait_for(cx, "設定の保存", |_| {
         saved(&data) == json!({"theme": "light"})
@@ -181,6 +311,7 @@ fn an_added_directory_is_searched_before_the_path(cx: &mut TestAppContext) {
     let window = open_trusted(cx, &project.path);
     let settings = open_settings(cx, window);
 
+    show(cx, settings, "tools");
     settings.click(cx, "add-tool-directory");
     let chosen = vec![tools.path.clone()];
     cx.simulate_path_prompt_response(move |options| {
@@ -215,6 +346,7 @@ fn language_servers_restart_from_the_settings(cx: &mut TestAppContext) {
     wait_for(cx, "言語サーバーの起動", opened(1));
 
     let settings = open_settings(cx, window);
+    show(cx, settings, "tools");
     settings.click(cx, "restart-language-servers");
     wait_for(cx, "言語サーバーの起動し直し", opened(2));
     assert_eq!(logged(&project.log, "exit").len(), 1);
@@ -229,7 +361,7 @@ fn the_chosen_formatter_and_order_are_used_from_the_next_reformat(cx: &mut TestA
     start(cx, &data.path);
     let window = open_trusted(cx, &project.path);
     let settings = open_settings(cx, window);
-    show(cx, settings, "formatting-language");
+    show(cx, settings, "formatting");
     choose(cx, settings, "formatting-language", "GraphQL");
     choose(cx, settings, "formatting-tool", "Prettier");
     wait_for(cx, "設定の保存", |_| {
@@ -298,7 +430,7 @@ fn turning_off_every_method_is_told_instead_of_formatting(cx: &mut TestAppContex
     start(cx, &data.path);
     let window = open_trusted(cx, &project.path);
     let settings = open_settings(cx, window);
-    show(cx, settings, "formatting-language");
+    show(cx, settings, "formatting");
     // フォーマッタを外すと、言語サーバーのない YAML では、空白だけが整う。
     settings.click(cx, "formatting-formatter");
     open_file(cx, window, &project, "a.yaml");
@@ -381,6 +513,9 @@ fn unusable_keys_in_the_file_are_told_where_the_app_opens(cx: &mut TestAppContex
     let window = open_trusted(cx, &project.path);
     wait_notice(cx, window, "cmd-hoge");
     let settings = open_settings(cx, window);
+    // 開く前から、どの分類を見ればよいか分かる。
+    settings.wait_label(cx, "category:keymap", "キーマップ（問題があります）");
+    show(cx, settings, "keymap");
     settings.wait(cx, "keymap-problem");
 }
 

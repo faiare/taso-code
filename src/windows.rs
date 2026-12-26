@@ -913,8 +913,9 @@ fn show_error(error: SharedString, cx: &mut App) {
 
 /// 設定ファイルを読めなかったことを、まだ知らせていなければ、開いたウィンドウで知らせる。
 fn tell_settings_problem(cx: &mut App) {
-    if let Some(problem) =
-        Settings::take_untold_problem(cx).or_else(|| keymap::take_untold_problem(cx))
+    if let Some(problem) = Settings::take_untold_problem(cx)
+        .or_else(|| keymap::take_untold_problem(cx))
+        .or_else(|| appearance::take_untold_problem(cx))
     {
         // ウィンドウを開いている最中なので、開いてから出す。
         cx.defer(move |cx| show_error(problem, cx));
@@ -1163,6 +1164,11 @@ mod tests {
         let welcome = windows(cx)[0];
         cx.update(super::settings_window::open);
         let settings = windows(cx).into_iter().find(|it| *it != welcome).unwrap();
+        cx.update_window(settings, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("category:keymap", cx);
+        })
+        .unwrap();
         // 題と、操作の一覧の行。
         let shown = |cx: &mut TestAppContext| {
             let titles = [welcome, settings]

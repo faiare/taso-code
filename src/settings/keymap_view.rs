@@ -60,7 +60,8 @@ impl KeymapView {
         }
     }
 
-    fn stop(&mut self, cx: &mut Context<Self>) {
+    /// キーを待つのをやめる。
+    pub fn stop(&mut self, cx: &mut Context<Self>) {
         self.waiting = None;
         cx.notify();
     }
@@ -184,7 +185,9 @@ impl KeymapView {
             .waiting
             .as_ref()
             .filter(|waiting| waiting.operation == id);
-        let shown = shown_keys(waiting, &keys);
+        let shown = shown_keys(waiting.is_some(), &keys);
+        let refused = waiting.and_then(|waiting| waiting.refused.as_ref());
+        let label = refused.map_or_else(|| shown.clone(), refusal);
         let is_changed = keymap::is_changed(operation, cx);
         let yields = is_changed
             && keys
@@ -227,9 +230,9 @@ impl KeymapView {
                     .small()
                     .label(shown.clone())
                     .accessibility_label(tr_format!(
-                        "「{name}」のキー: {shown}",
-                        "Shortcut for “{name}”: {shown}",
-                        "‘{name}’ 단축키: {shown}"
+                        "「{name}」のキー: {label}",
+                        "Shortcut for “{name}”: {label}",
+                        "‘{name}’ 단축키: {label}"
                     ))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.toggle_waiting(id, window, cx);
@@ -248,11 +251,21 @@ impl KeymapView {
             })
             .child(
                 h_flex()
-                    .gap_2()
+                    .flex_wrap()
+                    .gap_x_2()
+                    .gap_y_1()
                     .justify_between()
                     .child(div().min_w_0().text_sm().child(name))
                     .child(buttons),
             )
+            .when_some(refused, |this, keys| {
+                this.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().warning)
+                        .child(refusal(keys)),
+                )
+            })
             .when(yields, |this| {
                 this.child(
                     div()
@@ -300,29 +313,30 @@ fn filter_label() -> &'static str {
     )
 }
 
-/// キーのボタンに出す文。`waiting` は、押されるのを待っているとき。
-fn shown_keys(waiting: Option<&Waiting>, keys: &[Keys]) -> String {
-    match waiting {
-        Some(Waiting {
-            refused: Some(keys),
-            ..
-        }) => {
-            let keys = keys.label();
-            tr_format!(
-                "{keys} は使えません。ほかのキーを押してください（Esc で中止）",
-                "{keys} can't be used. Press other keys (Esc to cancel)",
-                "{keys}은(는) 사용할 수 없습니다. 다른 키를 누르세요(Esc로 취소)"
-            )
-        }
-        Some(_) => tr!(
+/// キーのボタンに出す文。
+fn shown_keys(waiting: bool, keys: &[Keys]) -> String {
+    if waiting {
+        tr!(
             "キーを押してください（Esc で中止）",
             "Press the keys (Esc to cancel)",
             "키를 누르세요(Esc로 취소)"
         )
-        .to_owned(),
-        None if keys.is_empty() => tr!("なし", "None", "없음").to_owned(),
-        None => labels(keys),
+        .to_owned()
+    } else if keys.is_empty() {
+        tr!("なし", "None", "없음").to_owned()
+    } else {
+        labels(keys)
     }
+}
+
+/// 押されたが、割り当てられないキーについて出す文。
+fn refusal(keys: &Keys) -> String {
+    let keys = keys.label();
+    tr_format!(
+        "{keys} は使えません。ほかのキーを押してください。",
+        "{keys} can't be used. Press other keys.",
+        "{keys}은(는) 사용할 수 없습니다. 다른 키를 누르세요."
+    )
 }
 
 fn labels(keys: &[Keys]) -> String {

@@ -4,6 +4,7 @@
 //! 格子（`element`）に描く。キーは、特殊キーと Ctrl を押したものだけをここでエンコードし
 //! （`keys`）、文字は IME から受け取る（日本語の変換を通すため）。
 
+mod colors;
 mod element;
 mod emulator;
 mod keys;
@@ -27,7 +28,6 @@ use gpui_kit::{
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, UTF16Selection,
     Window, actions, div,
 };
-use libghostty_vt::color::Rgb;
 use libghostty_vt::key::Mods;
 
 use element::{Metrics, TerminalElement};
@@ -296,8 +296,8 @@ impl TerminalView {
         }
     }
 
-    fn set_theme(&mut self, foreground: Rgb, background: Rgb, dark: bool) {
-        self.emulator.set_theme(foreground, background, dark).ok();
+    fn set_theme(&mut self, colors: &emulator::Colors, dark: bool) {
+        self.emulator.set_theme(colors, dark).ok();
     }
 
     fn frame(&mut self) -> Option<emulator::Frame> {
