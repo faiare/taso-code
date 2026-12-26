@@ -24,7 +24,7 @@ use crate::notifications::Notice;
 use crate::status_bar::StatusBar;
 use crate::welcome::display_path;
 use crate::window_closing;
-use crate::windows::{APP_NAME, CloseWindow};
+use crate::windows::{self, APP_NAME, CloseWindow};
 
 /// 単体のファイルのウィンドウのキーの文脈。
 pub const CONTEXT: &str = "FileWindow";
@@ -63,6 +63,7 @@ impl FileWindow {
         let status_bar = cx.new(|cx| StatusBar::new(&editor, cx));
         editor.update(cx, |editor, cx| editor.open(path, window, cx));
         let lost_focus = lost_focus::return_to_editor(&editor, &focus_handle, window, cx);
+        windows::uncover_dialogs(&focus_handle, window, cx);
         Self {
             focus_handle,
             editor,

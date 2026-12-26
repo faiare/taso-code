@@ -340,10 +340,23 @@ impl RunTabs {
         }
     }
 
-    fn focus_active(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(tab) = self.tabs.active_item() {
-            tab.view.focus_handle(cx).focus(window, cx);
+    /// 前面のタブを閉じる。タブがなければ、パネルを閉じるよう知らせる。
+    pub fn close_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.tabs.active() {
+            Some(ix) => self.close(ix, window, cx),
+            None => cx.emit(RunTabsEvent::Emptied),
         }
+    }
+
+    /// 前面の出力にフォーカスを移す。タブがなければ、パネル自身に移す。
+    pub fn focus_active(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tabs
+            .active_item()
+            .map_or_else(
+                || self.focus_handle.clone(),
+                |tab| tab.view.focus_handle(cx),
+            )
+            .focus(window, cx);
     }
 
     fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -449,7 +462,7 @@ impl Render for RunTabs {
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
-                this.on_active(Self::close, window, cx);
+                this.close_active(window, cx);
             }))
             .on_action(cx.listener(|this, _: &NextTab, window, cx| this.cycle(1, window, cx)))
             .on_action(cx.listener(|this, _: &PreviousTab, window, cx| {

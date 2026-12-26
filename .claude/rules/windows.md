@@ -25,6 +25,8 @@ paths:
   - 最後のプロジェクトかファイルのウィンドウが閉じたらウェルカム画面を出す。何も開かずにウェルカム画面が閉じたらアプリを終える。
   - 終了（メニュー・ショートカット・Dock）が決まった後は、ウィンドウが閉じても何もしない。
   - 設定のウィンドウは 1 つだけで、台帳に載せない（開いていても、上の判断では数えない）。
+- 設定のウィンドウは、アプリのほかのウィンドウより手前に保つ（`windows/settings_window.rs`。OS の呼び出しは `windows/stacking.rs` だけに置く）。アプリが背面に回っている間は、OS が隠す。
+  - ほかのウィンドウのダイアログとファイルを選ぶ画面は、覆わないよう、出ている間だけ設定を後ろに置く。そのため、ルートのビューは開くときに `windows::uncover_dialogs` を呼び、ファイルやディレクトリは `cx.prompt_for_paths` でなく `windows::choose_paths` で選ばせる。
 - ウィンドウを閉じるアクション（`CloseWindow`・`CloseProject`）は、アプリ全体ではなく各ウィンドウのルートのビュー（`Welcome`・`Workbench`・`FileWindow`・`SettingsView`）が受ける。そのためビューは開いたときに自分にフォーカスを置く。`cx.active_window()` で閉じる先を探さない（driver で操作するとウィンドウが前面に出ず、取れない）。
 - エディタのあるウィンドウ（`Workbench`・`FileWindow`）は、`windows.rs` の `views` に載せ（終了の前の保存と確認に使う）、閉じる処理は `src/window_closing.rs` に任せる。
 - パスから開くもの（「ファイルを開く…」・起動の引数・Finder と `taso` から届く URL）は、`windows::open_paths` に渡す（`windows/open_paths.rs`。前のものが開くのを待って 1 つずつ開く。ウィンドウは頼んでから開くまでに間があり、並行して開くと同じウィンドウが 2 つできる）。

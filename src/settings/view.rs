@@ -195,12 +195,15 @@ impl SettingsView {
 
     /// ディレクトリを選ばせて、探す場所に足す。
     fn add_directories(window: &mut Window, cx: &mut Context<Self>) {
-        let selection = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: true,
-            prompt: Some(tr!("追加", "Add", "추가").into()),
-        });
+        let selection = windows::choose_paths(
+            PathPromptOptions {
+                files: false,
+                directories: true,
+                multiple: true,
+                prompt: Some(tr!("追加", "Add", "추가").into()),
+            },
+            cx,
+        );
         cx.spawn_in(window, async move |this, cx| {
             let Ok(selection) = selection.await else {
                 return;
