@@ -375,7 +375,7 @@ fn back_and_forward_buttons_retrace_a_definition_jump_and_keep_the_tab(cx: &mut 
 }
 
 /// フォーカスのあるエディタの `range` の文字を、⌘（macOS 以外は Ctrl）を押しながらクリックする。
-fn secondary_click(cx: &mut TestAppContext, window: Win, range: Range<usize>) {
+pub(super) fn secondary_click(cx: &mut TestAppContext, window: Win, range: Range<usize>) {
     let modifiers = cx.update(|cx| Modifiers::secondary_key(cx));
     VisualTestContext::from_window(window.0, cx).simulate_modifiers_change(modifiers);
     cx.run_until_parked();
@@ -405,7 +405,7 @@ fn secondary_click(cx: &mut TestAppContext, window: Win, range: Range<usize>) {
     cx.run_until_parked();
 }
 
-fn focused_editor(window: &mut Window, cx: &mut App) -> Entity<EditorState> {
+pub(super) fn focused_editor(window: &mut Window, cx: &mut App) -> Entity<EditorState> {
     match window.focused_input(cx) {
         Some(AnyInputState::Editor(editor)) => editor,
         _ => panic!("エディタにフォーカスがない"),

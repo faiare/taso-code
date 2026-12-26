@@ -4,6 +4,7 @@
 
 mod commands;
 mod content;
+mod file_links;
 mod go_to_line;
 mod history;
 mod preview;
@@ -14,6 +15,7 @@ mod vim_input;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -48,6 +50,7 @@ use crate::image_view::ImageView;
 use crate::languages::PLAIN_TEXT;
 use crate::localization::{tr, tr_format};
 use crate::notifications::Notice;
+use crate::path_location::PathLocation;
 use crate::tabs::Tabs;
 use crate::{document, file_types, languages, shutdown, unopenable, unsaved_dialog};
 pub use commands::{
@@ -56,6 +59,7 @@ pub use commands::{
     StartNewLineBefore, ToggleBlockComment, ToggleCase, ToggleLineComment, parse_position,
 };
 use content::{Content, OpenError};
+use file_links::FileLinks;
 pub use go_to_line::prompt_for_line;
 use history::{History, Place};
 use preview::Shown;
@@ -111,6 +115,8 @@ pub enum EditorTabsEvent {
         path: PathBuf,
         editor: Entity<EditorState>,
     },
+    /// ファイルの中のパスから、エディタで開かないもの（ディレクトリなど）へ移動する。
+    ShowPath(PathLocation),
 }
 
 impl EventEmitter<EditorTabsEvent> for EditorTabs {}
@@ -145,6 +151,8 @@ pub struct EditorTabs {
     recent: RecentFiles,
     /// 次にエディタとプレビューを並べるときの、エディタの幅の割合。
     split_ratio: f32,
+    /// ファイルの中のパスの、指す先を調べている移動。
+    following: Option<Task<()>>,
     focus_handle: FocusHandle,
     vim: VimShared,
     _vim: [Subscription; 2],
@@ -253,6 +261,8 @@ struct OpenFile {
     /// 選択範囲を広げた履歴。本文か選択がほかで変わったら捨てる。
     expansions: Box<Expansions>,
     vim: Box<VimFile>,
+    /// Compose のファイルか Dockerfile の、パスを指す所。
+    links: Option<Rc<FileLinks>>,
     _changes: Subscription,
     _selections: Subscription,
 }
@@ -299,6 +309,7 @@ impl EditorTabs {
             history: History::default(),
             recent: RecentFiles::default(),
             split_ratio: 0.5,
+            following: None,
             focus_handle: cx.focus_handle(),
             vim: VimShared::default(),
             _vim: Self::watch_vim(cx),
@@ -688,6 +699,7 @@ impl EditorTabs {
             path: path.clone(),
             editor: state.clone(),
         });
+        Self::connect_links(state.clone(), cx);
         OpenFile {
             name: display_name(&path).into(),
             path,
@@ -705,6 +717,7 @@ impl EditorTabs {
             preview: None,
             expansions: Box::default(),
             vim: Box::default(),
+            links: None,
             _changes: changes,
             _selections: selections,
         }
@@ -1100,7 +1113,11 @@ impl EditorTabs {
             language.unwrap_or_else(|| languages::language_for(&path)),
             cx,
         );
-        cx.emit(EditorTabsEvent::TypeChanged { path, editor });
+        cx.emit(EditorTabsEvent::TypeChanged {
+            path,
+            editor: editor.clone(),
+        });
+        self.refresh_links(&editor, cx);
         cx.notify();
     }
 
@@ -1120,6 +1137,7 @@ impl EditorTabs {
         div()
             .relative()
             .size_full()
+            .capture_action(cx.listener(Self::follow_link))
             .capture_any_mouse_down({
                 let state = file.state.clone();
                 move |event, window, cx| go_to_clicked_definition(&state, event, window, cx)
@@ -1180,6 +1198,7 @@ impl EditorTabs {
         self.recent.rename(renamed);
         let root = self.root.clone();
         file_types::renamed(root.as_deref(), from, to, cx);
+        let mut moved = Vec::new();
         for tab in self.tabs.iter_mut() {
             let Some(path) = tab.path().and_then(renamed) else {
                 continue;
@@ -1214,6 +1233,10 @@ impl EditorTabs {
                 path: file.path.clone(),
                 editor: file.state.clone(),
             });
+            moved.push(file.state.clone());
+        }
+        for editor in moved {
+            self.refresh_links(&editor, cx);
         }
         cx.notify();
     }

@@ -61,6 +61,9 @@ tree-sitter-nginx = "1"
 tree-sitter-properties = "0.3"
 tree-sitter-vue-next = "0.1"
 tree-sitter-xml = "0.7"
+# Compose のファイルと Dockerfile の中のパスを読む（どちらもハイライトですでに使っているもの）。
+tree-sitter = "0.27"
+tree-sitter-yaml = "0.7"
 
 # ターミナルのエミュレーション。Ghostty の libghostty-vt（1.1.0）を Zig でビルドし、静的に組み込む。
 # crates.io の版は古い Zig（0.15）を求めるので、Zig 0.17 で通る上流のコミットに固定する。
