@@ -20,7 +20,9 @@ use anyhow::{Result, anyhow};
 use futures::channel::{mpsc as async_mpsc, oneshot};
 use futures::{FutureExt as _, StreamExt as _};
 use lsp_types::notification::{Cancel, Exit, Notification};
-use lsp_types::request::{ApplyWorkspaceEdit, Request, Shutdown};
+use lsp_types::request::{
+    ApplyWorkspaceEdit, RegisterCapability, Request, Shutdown, UnregisterCapability,
+};
 use lsp_types::{ApplyWorkspaceEditParams, WorkspaceEdit};
 use serde::Deserialize as _;
 use serde_json::{Value, json};
@@ -562,7 +564,13 @@ fn dispatch(
         }
         // サーバーからの要求。応えないと待ち続けるサーバーがあるので、必ず応える。
         (Some(method), Some(id)) => {
-            if matches!(method, DIAGNOSTIC_REFRESH | SHOW_MESSAGE_REQUEST) {
+            if matches!(
+                method,
+                DIAGNOSTIC_REFRESH
+                    | SHOW_MESSAGE_REQUEST
+                    | RegisterCapability::METHOD
+                    | UnregisterCapability::METHOD
+            ) {
                 incoming
                     .unbounded_send(ServerMessage::Notification {
                         method: method.to_owned(),

@@ -8,7 +8,7 @@ paths:
   - "src/editor_tabs.rs"
   - "src/git_state.rs"
   - "src/lsp.rs"
-  - "src/lsp/rust_files.rs"
+  - "src/lsp/watched_files.rs"
 ---
 
 # ファイルの見張り

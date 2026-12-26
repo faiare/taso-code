@@ -1080,7 +1080,7 @@ async fn php_taso_lsp_is_told_about_changed_files_that_concern_its_index(cx: &mu
     }
     let window = open_window(cx).await;
     let session = fixture.start(cx);
-    let editor = session.open(cx, window, &root.join("routes/web.php"), "<?php\n");
+    session.open(cx, window, &root.join("routes/web.php"), "<?php\n");
     wait_until(cx, |_| {
         !opened(&fixture.php_log).is_empty() && !opened(&fixture.laravel_log).is_empty()
     });
@@ -1101,10 +1101,7 @@ async fn php_taso_lsp_is_told_about_changed_files_that_concern_its_index(cx: &mu
             .map(|path| root.join(path)),
         ),
     );
-    session.saved(cx, &editor);
-    wait_until(cx, |_| {
-        !logged(&fixture.php_log, "textDocument/didSave").is_empty()
-    });
+    wait_until(cx, |_| !logged(&fixture.php_log, CHANGED).is_empty());
 
     let sent = logged(&fixture.php_log, CHANGED);
     assert_eq!(sent.len(), 1, "{sent:?}");
@@ -1219,7 +1216,7 @@ async fn files_the_app_changed_are_told_to_php_taso_lsp_only(cx: &mut TestAppCon
     );
     session.saved(cx, &editor);
     wait_until(cx, |_| {
-        !logged(&fixture.php_log, "textDocument/didSave").is_empty()
+        !logged(&fixture.php_log, CHANGED).is_empty()
             && !logged(&fixture.laravel_log, "textDocument/didSave").is_empty()
     });
 
@@ -1229,12 +1226,92 @@ async fn files_the_app_changed_are_told_to_php_taso_lsp_only(cx: &mut TestAppCon
     assert_eq!(
         sent[0]["params"]["changes"],
         json!([
-            change("app/User.php", 2),
             change("app/Gone.php", 3),
+            change("app/User.php", 2),
             change("lib", 1)
         ])
     );
     assert_eq!(logged(&fixture.laravel_log, CHANGED), [] as [Value; 0]);
+}
+
+/// `client/registerCapability`（`removed` なら外すほう）で、見張りを頼む要求。
+fn watch_request(id: &str, removed: bool, watchers: &Value) -> Value {
+    let watching = json!({
+        "id": id,
+        "method": "workspace/didChangeWatchedFiles",
+        "registerOptions": {"watchers": watchers},
+    });
+    if removed {
+        json!({
+            "id": format!("{id}-removed"),
+            "method": "client/unregisterCapability",
+            "params": {"unregisterations": [watching]}
+        })
+    } else {
+        json!({
+            "id": id,
+            "method": "client/registerCapability",
+            "params": {"registrations": [watching]}
+        })
+    }
+}
+
+#[gpui_kit::test]
+async fn php_taso_lsp_is_told_about_the_files_it_registered(cx: &mut TestAppContext) {
+    const CHANGED: &str = "workspace/didChangeWatchedFiles";
+    let fixture = Fixture::empty();
+    let root = fixture.root.clone();
+    let php = json!([{"globPattern": "**/*.php"}, {"globPattern": "**", "kind": 4}]);
+    let text = json!([{"globPattern": "*.txt"}]);
+    fixture.install_php_server(&json!({"send": {
+        "initialized": [[watch_request("php", false, &php)]],
+        // 保存するたびに、登録を変える。
+        "textDocument/didSave": [
+            [watch_request("text", false, &text), watch_request("php", true, &php)],
+        ],
+    }}));
+    for file in ["app/User.php", "storage/framework/v.php", "a.txt"] {
+        fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+        fs::write(root.join(file), "").unwrap();
+    }
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    let editor = session.open(cx, window, &root.join("index.php"), "<?php\n");
+    let answered = |count: usize| logged(&fixture.php_log, "$response").len() == count;
+    wait_until(cx, |_| answered(1));
+    assert_eq!(
+        logged(&fixture.php_log, "initialize")[0]["params"]["capabilities"]["workspace"]["didChangeWatchedFiles"],
+        json!({"dynamicRegistration": true, "relativePatternSupport": true})
+    );
+    let told = |nth: usize| logged(&fixture.php_log, CHANGED)[nth]["params"]["changes"].clone();
+    let change = |path: &str, kind: u8| json!({"uri": uri::from_path(&root.join(path)).unwrap().as_str(), "type": kind});
+    let all = FileChanges::of(
+        [
+            "app",
+            "storage/framework/v.php",
+            "a.txt",
+            "gone",
+            ".git/index.lock",
+        ]
+        .map(|path| root.join(path)),
+    );
+
+    session.files_changed(cx, &all);
+    wait_until(cx, |_| logged(&fixture.php_log, CHANGED).len() == 1);
+    assert_eq!(
+        told(0),
+        json!([
+            change("app/User.php", 2),
+            change("gone", 3),
+            change("storage/framework/v.php", 2),
+        ])
+    );
+
+    session.saved(cx, &editor);
+    wait_until(cx, |_| answered(3));
+    session.files_changed(cx, &all);
+    wait_until(cx, |_| logged(&fixture.php_log, CHANGED).len() == 2);
+    assert_eq!(told(1), json!([change("a.txt", 2)]));
 }
 
 /// 多すぎて、どこが変わったかを言えない変更。

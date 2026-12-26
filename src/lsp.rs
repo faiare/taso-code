@@ -35,12 +35,13 @@ mod refactoring_tests;
 mod references;
 #[cfg(test)]
 mod references_tests;
-mod rust_files;
 mod servers;
 mod snippet;
 mod symbols;
 mod transport;
 pub mod uri;
+mod watch_registrations;
+mod watched_files;
 mod workspace_edit;
 
 use std::collections::HashMap;
@@ -58,7 +59,9 @@ use lsp_types::notification::{
     DidChangeTextDocument, DidChangeWatchedFiles, DidCloseTextDocument, DidOpenTextDocument,
     DidSaveTextDocument, Initialized, Notification as _, Progress, PublishDiagnostics, ShowMessage,
 };
-use lsp_types::request::{DocumentDiagnosticRequest, Request};
+use lsp_types::request::{
+    DocumentDiagnosticRequest, RegisterCapability, Request, UnregisterCapability,
+};
 use lsp_types::{
     ClientCapabilities, ClientInfo, CompletionClientCapabilities, CompletionItemCapability,
     Diagnostic, DidChangeTextDocumentParams, DidChangeWatchedFilesClientCapabilities,
@@ -99,10 +102,10 @@ use problems::{EDITOR_ENCODING, Unopened};
 use providers::DocumentProvider;
 pub use refactoring::Symbol;
 pub use references::Reference;
-use rust_files::RustFiles;
 use servers::Located;
 pub use servers::ServerKind;
 pub use symbols::SymbolLocation;
+use watched_files::WatchedFiles;
 pub use workspace_edit::{Move, ProjectEdit};
 
 /// 言語サーバーからウィンドウに頼むこと。
@@ -234,9 +237,19 @@ struct Running {
     /// 使用箇所を探せる（`textDocument/references`）。
     finds_references: bool,
     actions: ActionSupport,
-    /// ファイルの変更の渡し先（`report_rust_files`）。rust-analyzer だけ。
-    rust_changes: Option<async_mpsc::UnboundedSender<FileChanges>>,
+    /// ファイルの変更の渡し先（`report_files`）。`ServerKind::registers_watchers` のものだけ。
+    watching: Option<async_mpsc::UnboundedSender<Watching>>,
     _messages: Task<()>,
+}
+
+/// ファイルの見張りについて、サーバーに知らせる処理（`report_files`）に順に渡すこと。
+enum Watching {
+    Changed(FileChanges),
+    /// サーバーが見張りを頼んできた（`client/registerCapability`）。
+    Registered(Value),
+    Unregistered(Value),
+    /// ここまでを知らせ終えたら、捨てて知らせる。
+    Told(oneshot::Sender<()>),
 }
 
 struct Document {
@@ -880,7 +893,7 @@ impl LanguageServers {
                     kind,
                     Server::Running(running(kind, server, &result, receive)),
                 );
-                this.report_rust_files(kind, cx);
+                this.report_files(kind, cx);
                 this.await_loading(kind, cx);
                 for ix in 0..this.documents.len() {
                     this.open_on_server(ix, kind, cx);
@@ -908,40 +921,64 @@ impl LanguageServers {
         .detach();
     }
 
-    /// rust-analyzer に、渡された変更を順に知らせ続ける。サーバーを外すと終わる。
-    fn report_rust_files(&mut self, kind: ServerKind, cx: &mut Context<Self>) {
-        if kind != ServerKind::RustAnalyzer {
+    /// 見張りを登録するサーバーに、渡された変更を順に知らせ続ける。サーバーを外すと終わる。
+    fn report_files(&mut self, kind: ServerKind, cx: &mut Context<Self>) {
+        if !kind.registers_watchers() {
             return;
         }
         let root = self.root.clone();
         let Some(Server::Running(running)) = self.servers.get_mut(&kind) else {
             return;
         };
-        let (sender, mut received) = async_mpsc::unbounded::<FileChanges>();
-        running.rust_changes = Some(sender);
+        let (sender, mut received) = async_mpsc::unbounded();
+        running.watching = Some(sender);
         let server = Rc::downgrade(&running.server);
         cx.spawn(async move |_, cx| {
             let mut files = cx
-                .background_spawn(async move { RustFiles::scan(root) })
+                .background_spawn(async move { WatchedFiles::new(kind, root) })
                 .await;
-            while let Some(batch) = received.next().await {
+            while let Some(watching) = received.next().await {
                 let changes;
                 (files, changes) = cx
                     .background_spawn(async move {
-                        let changes = files.update(&batch);
+                        let changes = apply_watching(&mut files, watching);
                         (files, changes)
                     })
                     .await;
                 let Some(server) = server.upgrade() else {
                     break;
                 };
-                if !changes.is_empty() {
-                    server
-                        .notify::<DidChangeWatchedFiles>(&DidChangeWatchedFilesParams { changes });
+                match changes {
+                    Told::Changes(changes) if !changes.is_empty() => {
+                        server.notify::<DidChangeWatchedFiles>(&DidChangeWatchedFilesParams {
+                            changes,
+                        });
+                    }
+                    Told::Changes(_) => {}
+                    Told::All(told) => drop(told),
                 }
             }
         })
         .detach();
+    }
+
+    /// `kind` のサーバーの `report_files` に渡す。
+    fn pass_watching(&self, kind: ServerKind, watching: Watching) {
+        if let Some(Server::Running(running)) = self.servers.get(&kind)
+            && let Some(sender) = &running.watching
+        {
+            sender.unbounded_send(watching).ok();
+        }
+    }
+
+    /// これまでに渡した変更を `kind` のサーバーに知らせ終えると、閉じる。渡していなければ `None`。
+    fn changes_told(&self, kind: ServerKind) -> Option<oneshot::Receiver<()>> {
+        if !kind.registers_watchers() {
+            return None;
+        }
+        let (sender, told) = oneshot::channel();
+        self.pass_watching(kind, Watching::Told(sender));
+        Some(told)
     }
 
     /// プロジェクトのファイルが変わった。自分で見張らないサーバー（rust-analyzer・php-taso-lsp・
@@ -950,44 +987,44 @@ impl LanguageServers {
         for path in self.unopened.forget_missing(changes) {
             cx.emit(DiagnosticsChanged(path));
         }
-        if let Some(Server::Running(running)) = self.servers.get(&ServerKind::RustAnalyzer)
-            && let Some(sender) = &running.rust_changes
-        {
-            sender.unbounded_send(changes.clone()).ok();
-        }
-        for kind in [ServerKind::Php, ServerKind::Laravel] {
-            let Some(Server::Running(running)) = self.servers.get(&kind) else {
-                continue;
-            };
-            if changes.needs_rescan() {
-                // どこが変わったか分からないので、起動し直して集め直させる。ビルドなどで続く間は
-                // 待つ。
+        self.pass_watching(ServerKind::RustAnalyzer, Watching::Changed(changes.clone()));
+        if changes.needs_rescan() {
+            // どこが変わったか分からないので、PHP のサーバーは起動し直して集め直させる。
+            // ビルドなどで続く間は待つ。
+            for kind in [ServerKind::Php, ServerKind::Laravel] {
+                if !matches!(self.servers.get(&kind), Some(Server::Running(_))) {
+                    continue;
+                }
                 let settled = cx.background_executor().timer(RESTART_DELAY);
                 let restart = cx.spawn(async move |this, cx| {
                     settled.await;
                     this.update(cx, |this, cx| this.restart(kind, cx)).ok();
                 });
                 self.restarts.insert(kind, restart);
-                continue;
             }
-            let root = self.root_for(kind);
-            let changes: Vec<FileEvent> = changes
-                .paths()
-                .iter()
-                .filter_map(|path| match kind {
-                    ServerKind::Php => php_files::file_event(path, root),
-                    // Laravel LSP はパスしか見ないので、作成・削除を調べて分けることはしない。
-                    _ => laravel::is_relevant(path, root)
-                        .then(|| uri::from_path(path))
-                        .flatten()
-                        .map(|uri| FileEvent::new(uri, FileChangeType::CHANGED)),
-                })
-                .collect();
-            if !changes.is_empty() {
-                running
-                    .server
-                    .notify::<DidChangeWatchedFiles>(&DidChangeWatchedFilesParams { changes });
-            }
+            return;
+        }
+        self.pass_watching(ServerKind::Php, Watching::Changed(changes.clone()));
+        self.tell_laravel(changes);
+    }
+
+    fn tell_laravel(&self, changes: &FileChanges) {
+        let Some(Server::Running(running)) = self.servers.get(&ServerKind::Laravel) else {
+            return;
+        };
+        let root = self.root_for(ServerKind::Laravel);
+        // Laravel LSP はパスしか見ないので、作成・削除を調べて分けることはしない。
+        let changes: Vec<FileEvent> = changes
+            .paths()
+            .iter()
+            .filter(|path| laravel::is_relevant(path, root))
+            .filter_map(|path| uri::from_path(path))
+            .map(|uri| FileEvent::new(uri, FileChangeType::CHANGED))
+            .collect();
+        if !changes.is_empty() {
+            running
+                .server
+                .notify::<DidChangeWatchedFiles>(&DidChangeWatchedFilesParams { changes });
         }
     }
 
@@ -995,18 +1032,8 @@ impl LanguageServers {
     /// 知らせる。見張りはまとめて遅れて届くので、待つと、続けて移したときに古い索引から参照を
     /// 探す。後で同じ知らせが重なっても、中身が同じなら何も変わらない。
     pub fn files_operated<'a>(&self, paths: impl IntoIterator<Item = &'a PathBuf>) {
-        let Some(Server::Running(running)) = self.servers.get(&ServerKind::Php) else {
-            return;
-        };
-        let changes: Vec<FileEvent> = paths
-            .into_iter()
-            .filter_map(|path| php_files::file_event(path, &self.root))
-            .collect();
-        if !changes.is_empty() {
-            running
-                .server
-                .notify::<DidChangeWatchedFiles>(&DidChangeWatchedFilesParams { changes });
-        }
+        let changes = FileChanges::of(paths.into_iter().cloned());
+        self.pass_watching(ServerKind::Php, Watching::Changed(changes));
     }
 
     fn restart(&mut self, kind: ServerKind, cx: &mut Context<Self>) {
@@ -1273,6 +1300,12 @@ impl LanguageServers {
                 client::DIAGNOSTIC_REFRESH => self.pull_diagnostics(kind, cx),
                 ShowMessage::METHOD | client::SHOW_MESSAGE_REQUEST => {
                     show_message(kind, params, cx);
+                }
+                RegisterCapability::METHOD => {
+                    self.pass_watching(kind, Watching::Registered(params));
+                }
+                UnregisterCapability::METHOD => {
+                    self.pass_watching(kind, Watching::Unregistered(params));
                 }
                 _ => {}
             },
@@ -1610,9 +1643,35 @@ fn running(
             .as_ref()
             .is_some_and(|provider| !matches!(provider, OneOf::Left(false))),
         actions: ActionSupport::declared(capabilities),
-        rust_changes: None,
+        watching: None,
         _messages: receive,
     }
+}
+
+/// `report_files` が、渡されたことを済ませて次にすること。
+enum Told {
+    Changes(Vec<FileEvent>),
+    /// 先に渡されたものは、すべて知らせた。
+    All(oneshot::Sender<()>),
+}
+
+/// `watching` を `files` に反映する。ディスクを読むので、バックグラウンドで呼ぶ。
+fn apply_watching(files: &mut WatchedFiles, watching: Watching) -> Told {
+    match watching {
+        Watching::Changed(changes) => return Told::Changes(files.update(&changes)),
+        Watching::Registered(params) => {
+            if let Ok(params) = serde_json::from_value(params) {
+                files.register(params);
+            }
+        }
+        Watching::Unregistered(params) => {
+            if let Ok(params) = serde_json::from_value(params) {
+                files.unregister(params);
+            }
+        }
+        Watching::Told(told) => return Told::All(told),
+    }
+    Told::Changes(Vec::new())
 }
 
 /// サーバーが利用者に見せるよう求めた文を知らせる。
@@ -1722,8 +1781,8 @@ fn typed_initialize_params(
                     will_rename: Some(true),
                     ..Default::default()
                 }),
-                // 引き受けると、rust-analyzer は自分で見張らない（`rust_files`）。
-                did_change_watched_files: (kind == ServerKind::RustAnalyzer).then_some(
+                // 引き受けると、rust-analyzer は自分で見張らない（`watched_files`）。
+                did_change_watched_files: kind.registers_watchers().then_some(
                     DidChangeWatchedFilesClientCapabilities {
                         dynamic_registration: Some(true),
                         relative_pattern_support: Some(true),
