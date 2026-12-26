@@ -17,6 +17,7 @@ mod files;
 mod idle;
 mod indexes;
 mod markdown;
+mod nesting;
 mod preview_tabs;
 mod projects;
 mod refactoring;

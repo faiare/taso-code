@@ -1661,6 +1661,7 @@ pub(crate) mod tests {
         cx.update(|cx| PaneStateStore::init_with_file(None, cx));
         cx.update(|cx| SessionStore::init_with_file(None, cx));
         cx.update(|cx| ExclusionStore::init_with_file(None, cx));
+        cx.update(|cx| crate::file_tree::SplitDirsStore::init_with_file(None, cx));
         cx.update(|cx| RunConfigurationStore::init_with_file(None, cx));
         if trusted {
             cx.update(|cx| TrustStore::trust(root.clone(), cx));
@@ -2367,6 +2368,7 @@ pub(crate) mod tests {
         cx.update(|cx| PaneStateStore::init_with_file(None, cx));
         cx.update(|cx| SessionStore::init_with_file(None, cx));
         cx.update(|cx| ExclusionStore::init_with_file(None, cx));
+        cx.update(|cx| crate::file_tree::SplitDirsStore::init_with_file(None, cx));
         cx.update(|cx| RunConfigurationStore::init_with_file(None, cx));
         cx.update(|cx| crate::windows::init(Program::login_shell(), cx));
         // 信頼の確認ダイアログが開いていると、キーはダイアログが受ける。

@@ -8,11 +8,12 @@ pub mod actions;
 pub mod file_icon;
 mod listing;
 mod menu;
+mod nesting;
 mod rows;
 mod status_color;
 mod undo;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -32,7 +33,7 @@ use gpui_kit::{
 };
 
 use crate::exclusions::Exclusions;
-use crate::file_ops::{FileOperation, describe_paths};
+use crate::file_ops::{FileOperation, describe_paths, display_name};
 use crate::file_watcher::FileChanges;
 use crate::git::{Comparison, HistoryTarget, PathStatus};
 use crate::git_state::GitState;
@@ -41,9 +42,11 @@ use crate::notifications::Notice;
 use crate::selected_row;
 use file_icon::{directory_icon, file_icon};
 pub use listing::is_hidden_name;
-use listing::read_listing;
+use listing::{Listing, read_listing};
 pub use menu::reveal_label;
-use rows::{DirState, Row, RowKind, VisibleRows};
+pub use nesting::SplitDirsStore;
+use nesting::{SIBLING_LIMIT, SplitDirs, deepest, nest};
+use rows::{DirState, Row, RowKind, TouchedRow, VisibleRows};
 use status_color::{excluded_color, status_color};
 use undo::UndoHistory;
 
@@ -112,6 +115,8 @@ pub struct FileTree {
     git: Option<GitLink>,
     /// 検索などの対象から外したディレクトリ。色を変える。
     exclusions: Option<ExclusionLink>,
+    /// 子と 1 行にまとめず、分けて出すディレクトリ。
+    split: SplitDirs,
     undo: UndoHistory,
     /// 名前の変更と移動を、自分で行わずに `FileTreeEvent::Move` で頼む。
     updates_references: bool,
@@ -143,6 +148,12 @@ impl FileTree {
     ) -> ListItem {
         let Some(path) = row.path().map(Path::to_path_buf) else {
             return item;
+        };
+        // まとめた行で動くのは、最も深い階層だけ。
+        let name = if row.is_merged() {
+            display_name(&path).into()
+        } else {
+            name
         };
         let into = if row.dir_state().is_some() {
             Some(path.clone())
@@ -180,6 +191,7 @@ impl FileTree {
         let mut rows = VisibleRows::new(root.clone());
         let root_dir = rows.expand(0);
         let mut this = Self {
+            split: SplitDirs::load(&root, cx),
             root,
             rows,
             loading: HashMap::new(),
@@ -230,6 +242,28 @@ impl FileTree {
         self.updates_references = updates;
     }
 
+    /// 行に出す、除外の状態。まとめた行は、どの階層を除外していても、中のものとしない。
+    fn row_exclusion(&self, row: &Row, cx: &App) -> Option<Exclusion> {
+        self.excluded_level(row, cx)
+            .map(|_| Exclusion::Directory)
+            .or_else(|| self.exclusion(row.path()?, cx))
+    }
+
+    /// ディレクトリの行にまとめた階層のうち、除外しているもの。
+    fn excluded_level<'a>(&self, row: &'a Row, cx: &App) -> Option<&'a Path> {
+        let excluded = self.exclusions.as_ref()?.exclusions.read(cx).excluded();
+        row.levels().find(|level| excluded.is_excluded_dir(level))
+    }
+
+    /// 行に出す Git の状態。まとめた行では、途中の階層で消したファイルなども分かるよう、
+    /// 最も浅い階層のものにする。無視しているかは、深い階層にだけ付くことがある。
+    fn row_status(&self, row: &Row, cx: &App) -> Option<PathStatus> {
+        let path = row.path()?;
+        row.head()
+            .and_then(|head| self.git_status(head, cx))
+            .or_else(|| self.git_status(path, cx))
+    }
+
     fn git_status(&self, path: &Path, cx: &App) -> Option<PathStatus> {
         let state = self.git.as_ref()?.state.read(cx);
         let path = state.repository().repo_path(path)?;
@@ -247,20 +281,29 @@ impl FileTree {
             return;
         }
         self.loading.insert(dir.clone(), false);
+        let split = self.split.clone();
         cx.spawn(async move |this, cx| {
             let listing = cx
                 .background_spawn({
                     let dir = dir.clone();
-                    async move { read_listing(&dir, ENTRY_LIMIT) }
+                    async move { Ok(nest(read_listing(&dir, ENTRY_LIMIT)?, &dir, &split)) }
                 })
                 .await;
             // ビューが閉じていれば結果は要らない。
             this.update(cx, |this, cx| {
                 let again = this.loading.remove(&dir).unwrap_or(false);
+                // 子が 1 つのディレクトリだけになったので、この行にまとめ直す。
+                let merges = dir != this.root
+                    && !this.split.contains(&dir)
+                    && listing.as_ref().is_ok_and(Listing::is_only_a_dir)
+                    && this.rows.exact_position(&dir).is_some();
                 if this.rows.apply_listing(&dir, listing) {
                     cx.notify();
                 }
                 this.load_reopenable(cx);
+                if merges {
+                    this.reload_around(&dir, cx);
+                }
                 if again {
                     this.load(Some(dir), cx);
                 }
@@ -298,16 +341,47 @@ impl FileTree {
             return;
         }
         // パスの追加・削除は親の一覧に現れる。ディレクトリ自身のパスで届くこともある。
-        let touched: BTreeSet<&Path> = changes
+        let touched: HashSet<&Path> = changes
             .paths()
             .iter()
             .flat_map(|path| [Some(path.as_path()), path.parent()])
             .flatten()
             .collect();
         let dirs = self.open_dirs(|dir| touched.contains(dir));
+        let mut rows = self.rows.touched_rows(&touched);
+        // 親の一覧を読み直すなら、まとめ方もそこで決まる。
+        rows.retain(|row| !dirs.contains(&row.listed_in));
         for dir in dirs {
             self.load(Some(dir), cx);
         }
+        self.check_merged(rows, cx);
+    }
+
+    /// `rows` のまとめ方が変わっていれば、その行のある一覧を読み直す。
+    fn check_merged(&mut self, rows: Vec<TouchedRow>, cx: &mut Context<Self>) {
+        if rows.is_empty() {
+            return;
+        }
+        let split = self.split.clone();
+        cx.spawn(async move |this, cx| {
+            let stale = cx
+                .background_spawn(async move {
+                    // 多ければ、1 つずつ確かめるより一覧を読み直すほうが軽い。
+                    let many = rows.len() > SIBLING_LIMIT;
+                    rows.into_iter()
+                        .filter(|row| many || deepest(&row.head, &split) != row.path)
+                        .map(|row| row.listed_in)
+                        .collect::<BTreeSet<_>>()
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                for dir in this.open_dirs(|dir| stale.contains(dir)) {
+                    this.load(Some(dir), cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// `path` を行に出し、選んで見せる。途中のディレクトリは開く。プロジェクトの外なら何もしない。
@@ -336,7 +410,16 @@ impl FileTree {
             self.revealing = None;
             return;
         };
-        if self.rows.row(ix).and_then(Row::dir_state) == Some(DirState::Collapsed) {
+        if self.rows.row(ix).and_then(Row::path) != Some(dir) {
+            // まとめた途中の階層にできたものは、行が分かれてから出る。
+            let listed_in = self
+                .rows
+                .parent(ix)
+                .and_then(|ix| self.rows.row(ix)?.path());
+            if !listed_in.is_some_and(|dir| self.loading.contains_key(dir)) {
+                self.revealing = None;
+            }
+        } else if self.rows.row(ix).and_then(Row::dir_state) == Some(DirState::Collapsed) {
             let dir = self.rows.expand(ix);
             self.load(dir, cx);
             cx.notify();
@@ -542,11 +625,10 @@ impl FileTree {
         let (id, expanded, icon, label) = describe(row);
         let selected = self.rows.is_selected(ix);
         // プロジェクト全体の状態は、ルートの行に付けても情報にならない。
-        let status = row
-            .path()
-            .filter(|_| row.depth() > 0)
-            .and_then(|path| self.git_status(path, cx));
-        let exclusion = row.path().and_then(|path| self.exclusion(path, cx));
+        let status = (row.depth() > 0)
+            .then(|| self.row_status(row, cx))
+            .flatten();
+        let exclusion = self.row_exclusion(row, cx);
         // 除外は中身も含めて見分けられるよう、Git の状態の色より優先する（状態は記号でも出る）。
         let color = if exclusion.is_some() {
             Some(excluded_color(cx.theme()))
@@ -614,6 +696,8 @@ impl FileTree {
                             .flex_1()
                             .min_w_0()
                             .truncate()
+                            // 操作の効く、最も深い階層の名前を残す。
+                            .when(row.is_merged(), gpui_kit::Styled::text_ellipsis_start)
                             .child(label.clone()),
                     )
                     .children((exclusion == Some(Exclusion::Directory)).then(|| {
@@ -668,7 +752,9 @@ fn accessible_label(
 /// 行の ID・開閉の状態（ディレクトリだけが持つ）・アイコン・表示する文。
 fn describe(row: &Row) -> (SharedString, Option<bool>, Option<AssetIcon>, SharedString) {
     match row.kind() {
-        RowKind::Directory { path, name, state } => {
+        RowKind::Directory {
+            path, name, state, ..
+        } => {
             let expanded = *state != DirState::Collapsed;
             (
                 path.to_string_lossy().into_owned().into(),
@@ -776,6 +862,8 @@ impl Render for FileTree {
             .on_action(cx.listener(Self::find_in_directory))
             .on_action(cx.listener(Self::reload_action))
             .on_action(cx.listener(Self::collapse_all_action))
+            .on_action(cx.listener(Self::split_row))
+            .on_action(cx.listener(Self::merge_row))
             .on_action(cx.listener(Self::exclude))
             .on_action(cx.listener(Self::include))
             .on_key_down(cx.listener(Self::key_down))
@@ -843,6 +931,9 @@ mod tests {
         cx.update(|cx| {
             gpui_kit::init(cx);
             crate::keymap::init(cx);
+            if !cx.has_global::<super::SplitDirsStore>() {
+                super::SplitDirsStore::init_with_file(None, cx);
+            }
         });
         let root = root.to_path_buf();
         let (handle, tree) = cx
@@ -1949,6 +2040,8 @@ mod tests {
             fs::create_dir_all(dir.path().join(path)).unwrap();
         }
         fs::write(dir.path().join("file.txt"), "").unwrap();
+        // 子が 1 つだけだと、1 行にまとまる。
+        fs::write(dir.path().join("__pycache__/a.pyc"), "").unwrap();
         let (handle, tree) = open_loaded(cx, dir.path()).await;
         let exclusions = cx.new(|cx| Exclusions::new(dir.path().to_path_buf(), cx));
         cx.update(|cx| {
@@ -2029,5 +2122,312 @@ mod tests {
         let find = menu_item(cx, handle, "この中を検索").unwrap();
         click(cx, handle, find);
         assert_eq!(*events.borrow(), [("find", nested)]);
+    }
+
+    // ---- 1 行にまとめた並び ----
+
+    /// ```text
+    /// root
+    ///   java/
+    ///     jp/co/taso/
+    ///       app/
+    ///         x.kt
+    ///       Main.kt
+    ///     other.txt
+    /// ```
+    fn nested() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("java/jp/co/taso/app")).unwrap();
+        for file in ["jp/co/taso/app/x.kt", "jp/co/taso/Main.kt", "other.txt"] {
+            fs::write(dir.path().join("java").join(file), "").unwrap();
+        }
+        dir
+    }
+
+    /// `java` と、その中のまとめた行を開いたツリー。
+    async fn open_nested(
+        cx: &mut TestAppContext,
+        root: &Path,
+    ) -> (AnyWindowHandle, Entity<FileTree>) {
+        let (handle, tree) = open_loaded(cx, root).await;
+        click(cx, handle, row_id(&root.join("java")));
+        click(cx, handle, row_id(&root.join("java/jp/co/taso")));
+        assert_eq!(entries(cx, &tree), MERGED);
+        (handle, tree)
+    }
+
+    const MERGED: [&str; 5] = ["java", "jp/co/taso", "app", "Main.kt", "other.txt"];
+
+    /// 右クリックして、サブメニュー `menu` の `label` を選ぶ。
+    fn choose_nested(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        path: &Path,
+        menu: &str,
+        label: &str,
+    ) {
+        right_click(cx, handle, path);
+        let parent = menu_item(cx, handle, menu).unwrap_or_else(|| panic!("no menu {menu}"));
+        click(cx, handle, parent);
+        cx.update_window(handle, |_, window, cx| {
+            use gpui_kit::test::{TestEventExt as _, TestQueryExt as _};
+            window.render_frame(cx);
+            let at = window.find_by_label(label).bounds().center();
+            window.pointer_move(at, None, cx);
+            window.pointer_down(at, MouseButton::Left, cx);
+            window.pointer_up(at, MouseButton::Left, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        render(cx, handle);
+    }
+
+    #[gpui_kit::test]
+    async fn operations_on_a_merged_row_apply_to_the_deepest_directory(cx: &mut TestAppContext) {
+        let dir = nested();
+        let (handle, tree) = open_nested(cx, dir.path()).await;
+        let taso = dir.path().join("java/jp/co/taso");
+        let created = taso.join("new.txt");
+
+        choose(cx, handle, &taso, "新しいファイル…");
+        enter_name(cx, handle, "new.txt");
+        wait_for(cx, handle, |cx| {
+            selected_path(cx, &tree).as_ref() == Some(&created)
+        });
+        choose(cx, handle, &taso, "相対パスをコピー");
+        let copied = cx.update(|cx| cx.read_from_clipboard()?.text());
+        assert_eq!(copied.as_deref(), Some("java/jp/co/taso"));
+        cx.read(|cx| {
+            let tree = tree.read(cx);
+            let only = std::slice::from_ref(&taso);
+            assert_eq!(tree.selected_entries(), only);
+            assert_eq!(tree.merged_above(only).as_deref(), Some("jp/co"));
+            assert_eq!(tree.dragged_entries(&taso), only);
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn a_level_in_the_middle_is_renamed_from_the_menu(cx: &mut TestAppContext) {
+        let dir = nested();
+        let (handle, tree) = open_nested(cx, dir.path()).await;
+        let java = dir.path().join("java");
+
+        choose_nested(cx, handle, &java.join("jp/co/taso"), "名前を変更", "co…");
+        enter_name(cx, handle, "com");
+        wait_for_operation(cx, handle, &tree, || java.join("jp/com/taso").exists());
+
+        wait_for(cx, handle, |cx| {
+            entries(cx, &tree) == ["java", "jp/com/taso", "other.txt"]
+        });
+        assert_eq!(selected_path(cx, &tree), Some(java.join("jp/com/taso")));
+        assert!(!java.join("jp/co").exists());
+    }
+
+    #[gpui_kit::test]
+    async fn a_row_is_split_and_merged_from_the_menu_and_the_choice_is_kept(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = nested();
+        let taso = dir.path().join("java/jp/co/taso");
+        let split = ["java", "jp", "co", "taso", "app", "Main.kt", "other.txt"];
+        let (handle, tree) = open_nested(cx, dir.path()).await;
+
+        choose_nested(cx, handle, &taso, "ツリー", "階層ごとの行に分ける");
+        assert_eq!(entries(cx, &tree), split);
+        assert_eq!(selected_path(cx, &tree), Some(taso.clone()));
+
+        // 開き直しても、分けたまま出す。
+        let wanted = cx.read(|cx| tree.read(cx).wanted_dirs());
+        let (handle, tree) = open_loaded(cx, dir.path()).await;
+        cx.update(|cx| tree.update(cx, |tree, cx| tree.restore_dirs(wanted, cx)));
+        cx.run_until_parked();
+        assert_eq!(entries(cx, &tree), split);
+
+        // 分けたどの行からでも、まとめ直せる。
+        let co = dir.path().join("java/jp/co");
+        choose_nested(cx, handle, &co, "ツリー", "1 行にまとめる");
+        assert_eq!(entries(cx, &tree), MERGED);
+        assert_eq!(selected_path(cx, &tree), Some(taso));
+        cx.read(|cx| assert_eq!(tree.read(cx).mergeable_dirs(), [] as [PathBuf; 0]));
+    }
+
+    #[gpui_kit::test]
+    async fn the_split_follows_a_renamed_directory(cx: &mut TestAppContext) {
+        let dir = nested();
+        let java = dir.path().join("java");
+        let (handle, tree) = open_nested(cx, dir.path()).await;
+        choose_nested(
+            cx,
+            handle,
+            &java.join("jp/co/taso"),
+            "ツリー",
+            "階層ごとの行に分ける",
+        );
+
+        choose(cx, handle, &java.join("jp"), "名前を変更…");
+        enter_name(cx, handle, "com");
+        wait_for_operation(cx, handle, &tree, || java.join("com").exists());
+
+        wait_for(cx, handle, |cx| {
+            entries(cx, &tree) == ["java", "com", "other.txt"]
+        });
+        cx.read(|cx| {
+            let split = &tree.read(cx).split;
+            assert!(split.contains(&java.join("com")) && split.contains(&java.join("com/co")));
+            assert!(!split.contains(&java.join("jp")));
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn changes_outside_split_and_merge_rows_without_moving_the_selection(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = nested();
+        let (handle, tree) = open_nested(cx, dir.path()).await;
+        let jp = dir.path().join("java/jp");
+        let main = jp.join("co/taso/Main.kt");
+        click(cx, handle, row_id(&main));
+
+        let added = jp.join("notes.txt");
+        fs::write(&added, "").unwrap();
+        files_changed(cx, &tree, std::slice::from_ref(&added));
+        assert_eq!(
+            entries(cx, &tree),
+            [
+                "java",
+                "jp",
+                "co/taso",
+                "app",
+                "Main.kt",
+                "notes.txt",
+                "other.txt"
+            ]
+        );
+        assert_eq!(selected_path(cx, &tree), Some(main.clone()));
+
+        fs::remove_file(&added).unwrap();
+        files_changed(cx, &tree, &[added]);
+        assert_eq!(entries(cx, &tree), MERGED);
+        assert_eq!(selected_path(cx, &tree), Some(main));
+    }
+
+    #[gpui_kit::test]
+    async fn a_closed_row_follows_the_changes_below_it(cx: &mut TestAppContext) {
+        let dir = project();
+        let (_handle, tree) = open_loaded(cx, dir.path()).await;
+        let alpha = dir.path().join("alpha");
+        fs::create_dir_all(alpha.join("one/two")).unwrap();
+        fs::remove_file(alpha.join("inner.txt")).unwrap();
+        files_changed(cx, &tree, &[alpha.join("one"), alpha.join("inner.txt")]);
+        assert_eq!(entries(cx, &tree), ["alpha/one/two", "beta.txt"]);
+
+        fs::write(alpha.join("one/file.txt"), "").unwrap();
+        files_changed(cx, &tree, &[alpha.join("one/file.txt")]);
+        assert_eq!(entries(cx, &tree), ["alpha/one", "beta.txt"]);
+    }
+
+    #[gpui_kit::test]
+    async fn reveal_reaches_what_is_in_and_beside_a_merged_row(cx: &mut TestAppContext) {
+        let dir = nested();
+        let (handle, tree) = open_loaded(cx, dir.path()).await;
+        let java = dir.path().join("java");
+        let file = java.join("jp/co/taso/app/x.kt");
+        reveal(cx, handle, &tree, &file);
+        assert_eq!(selected_path(cx, &tree), Some(file));
+
+        // 途中の階層は、それを含む行を選ぶ。
+        reveal(cx, handle, &tree, &java.join("jp"));
+        assert_eq!(selected_path(cx, &tree), Some(java.join("jp/co/taso")));
+
+        // 途中の階層に作ったばかりのものは、行が分かれるのを待って選ぶ。
+        let added = java.join("jp/notes.txt");
+        fs::write(&added, "").unwrap();
+        cx.update(|cx| {
+            tree.update(cx, |tree, cx| {
+                tree.reload_around(&added, cx);
+                tree.reveal(added.clone(), cx);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(selected_path(cx, &tree), Some(added));
+        cx.read(|cx| assert!(tree.read(cx).revealing.is_none()));
+    }
+
+    #[gpui_kit::test]
+    async fn arrow_keys_treat_a_merged_row_as_one_directory(cx: &mut TestAppContext) {
+        let dir = nested();
+        let (handle, tree) = open_nested(cx, dir.path()).await;
+        let java = dir.path().join("java");
+        click(cx, handle, row_id(&java.join("jp/co/taso/Main.kt")));
+
+        press(cx, handle, "left");
+        assert_eq!(selected_path(cx, &tree), Some(java.join("jp/co/taso")));
+        press(cx, handle, "left");
+        assert_eq!(entries(cx, &tree), ["java", "jp/co/taso", "other.txt"]);
+        press(cx, handle, "left");
+        assert_eq!(selected_path(cx, &tree), Some(java));
+        press(cx, handle, "right");
+        press(cx, handle, "right");
+        assert_eq!(entries(cx, &tree), MERGED);
+    }
+
+    #[gpui_kit::test]
+    async fn an_excluded_level_in_the_middle_is_shown_and_included_again(cx: &mut TestAppContext) {
+        use crate::exclusions::{ExclusionStore, Exclusions};
+        cx.update(|cx| ExclusionStore::init_with_file(None, cx));
+        let dir = nested();
+        let (handle, tree) = open_nested(cx, dir.path()).await;
+        let (co, taso) = (
+            dir.path().join("java/jp/co"),
+            dir.path().join("java/jp/co/taso"),
+        );
+        let exclusions = cx.new(|cx| Exclusions::new(dir.path().to_path_buf(), cx));
+        cx.update(|cx| {
+            exclusions.update(cx, |exclusions, cx| {
+                exclusions.set_excluded(std::slice::from_ref(&co), true, cx);
+            });
+            tree.update(cx, |tree, cx| tree.set_exclusions(exclusions, cx));
+        });
+        cx.run_until_parked();
+        right_click(cx, handle, &taso);
+        let targets = |cx: &TestAppContext| cx.read(|cx| tree.read(cx).exclusion_targets(cx));
+        assert_eq!(targets(cx), (vec![], vec![co]));
+
+        let include = menu_item(cx, handle, "除外を解除").unwrap();
+        click(cx, handle, include);
+        // 除外するのは、最も深い階層。
+        assert_eq!(targets(cx), (vec![taso], vec![]));
+    }
+
+    #[gpui_kit::test]
+    async fn a_merged_row_shows_the_git_status_of_every_level(cx: &mut TestAppContext) {
+        use crate::git::Repository;
+        use crate::git::test_repo::{commit, init};
+        use crate::git_state::GitState;
+        let dir = init();
+        fs::create_dir_all(dir.path().join("jp/co")).unwrap();
+        fs::create_dir_all(dir.path().join("build/out")).unwrap();
+        commit(dir.path(), "jp/gone.txt", "Add gone");
+        commit(dir.path(), "jp/co/a.txt", "Add a");
+        fs::write(dir.path().join(".gitignore"), "build/out/\n").unwrap();
+        fs::write(dir.path().join("build/out/x"), "").unwrap();
+        fs::remove_file(dir.path().join("jp/gone.txt")).unwrap();
+        let (_handle, tree) = open_loaded(cx, dir.path()).await;
+        let repository = Repository::discover(dir.path()).unwrap();
+        let state = cx.new(|cx| GitState::new(repository, cx));
+        cx.update(|cx| tree.update(cx, |tree, cx| tree.set_git(Some(state), cx)));
+        cx.run_until_parked();
+
+        cx.read(|cx| {
+            let tree = tree.read(cx);
+            let stage_of = |path: &str| {
+                let ix = tree.rows.exact_position(&dir.path().join(path)).unwrap();
+                let row = tree.rows.row(ix).unwrap();
+                tree.row_status(row, cx).map(crate::git::PathStatus::stage)
+            };
+            // 消したファイルは jp の直下にあり、co の中には変更がない。
+            assert_eq!(stage_of("jp/co"), Some(crate::git::Stage::Unstaged));
+            assert_eq!(stage_of("build/out"), Some(crate::git::Stage::Ignored));
+        });
     }
 }
