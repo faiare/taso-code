@@ -96,6 +96,9 @@ fn toggling_twice_restores_the_text() {
         ("python", "if x:\n    y = 'あ'\n"),
         ("css", ".a {\n  color: red;\n}\n"),
         ("html", "<div>\n  <p>日本語</p>\n</div>"),
+        ("sql", "select 1\n  from t;\n"),
+        ("kotlin", "fun f() {\n    g()\n}\n"),
+        ("swift", "func f() {\n    g()\n}\n"),
         ("blade", "<div>\n  {{ $a }}\n</div>"),
     ];
     for (language, original) in cases {
@@ -121,6 +124,8 @@ fn a_language_without_comments_is_left_alone() {
 fn a_block_comment_wraps_the_selection_and_is_removed_by_toggling_again() {
     assert_eq!(block("rust", "a |b| c").as_deref(), Some("a |/* b */| c"));
     assert_eq!(block("rust", "a |/* b */| c").as_deref(), Some("a |b| c"));
+    assert_eq!(lines("sql", "a|").as_deref(), Some("-- a|"));
+    assert_eq!(block("sql", "a |b| c").as_deref(), Some("a |/* b */| c"));
     assert_eq!(
         block("html", "|あ\nい|").as_deref(),
         Some("|<!-- あ\nい -->|")

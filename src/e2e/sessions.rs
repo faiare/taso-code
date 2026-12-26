@@ -5,12 +5,13 @@ use std::fs;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::{AnyWindowHandle, TestAppContext};
 
+use super::shortcuts::{macos_key, results};
 use super::{
     Dir, Win, keep_restricted, open_file, open_trusted, open_welcome, start, wait_for,
     wait_for_project_window, wait_for_watcher, welcome_window,
 };
 use crate::git::test_repo::git;
-use crate::windows::{self, CloseProject};
+use crate::windows::{self, CloseProject, RecentFiles};
 
 const LINES: &str = "one\ntwo\nthree\n";
 
@@ -210,4 +211,52 @@ fn restricted_mode_restores_files_and_directories_without_a_branch(cx: &mut Test
     window.wait(cx, &project.tab("src/x.txt"));
     assert_cursor_restored(cx, window, &project, "src/x.txt");
     assert!(window.has(cx, "trust"));
+}
+
+/// 最近のファイルの一覧を開いて名前を読み、閉じる。
+#[track_caller]
+fn recent_files(cx: &mut TestAppContext, window: Win) -> Vec<String> {
+    macos_key(cx, window, "cmd-e", RecentFiles);
+    window.wait(cx, "command");
+    let names = results(cx, window);
+    window.press(cx, "escape");
+    window.wait_gone(cx, "command");
+    names
+}
+
+#[gpui_kit::test]
+fn restarting_keeps_the_order_of_recent_files(
+    first: &mut TestAppContext,
+    second: &mut TestAppContext,
+) {
+    let names = ["a.txt", "b.txt", "c.txt", "d.txt"];
+    let project = Dir::with_files(&names.map(|name| (name, LINES)));
+    let data = Dir::empty();
+    start(first, &data.path);
+    let window = open_trusted(first, &project.path);
+    for name in ["c.txt", "a.txt", "d.txt", "b.txt"] {
+        open_file(first, window, &project, name);
+    }
+    for name in ["a.txt", "c.txt"] {
+        window.click(first, &project.tab(name));
+        window.wait_gone(first, &project.tab(name));
+    }
+    open_file(first, window, &project, "b.txt");
+    let expected = recent_files(first, window);
+    assert_eq!(expected.len(), 3);
+    first.quit();
+
+    // 消えている間は出さないが、忘れない。
+    fs::remove_file(project.join("d.txt")).expect("remove file");
+    start(second, &data.path);
+    let window = reopen(second, &project);
+    window.wait(second, &project.tab("b.txt"));
+    let without_missing: Vec<_> = expected
+        .iter()
+        .filter(|name| *name != "d.txt")
+        .cloned()
+        .collect();
+    assert_eq!(recent_files(second, window), without_missing);
+    project.write("d.txt", LINES);
+    assert_eq!(recent_files(second, window), expected);
 }

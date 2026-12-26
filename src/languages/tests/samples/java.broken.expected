@@ -1,0 +1,31 @@
+1:1 keyword class
+1:7 type Broken
+2:5 type String
+2:12 variable open
+2:19 string "not closed
+3:5 type int
+3:9 variable after
+3:17 number 1
+4:5 type char
+4:10 variable c
+4:14 string 'x
+5:5 type void
+5:10 function next
+5:19 keyword return
+6:5 type String
+6:12 variable s
+6:16 string "
+6:17 string.escape \
+7:5 variable foo
+8:5 type int
+8:9 variable value
+8:17 variable list
+8:22 function get
+9:5 keyword if
+9:9 variable a
+9:13 variable b
+10:5 type String
+10:12 variable text
+10:19 string """
+11:1 string         never closed "
+12:1 string     int inside = 1;

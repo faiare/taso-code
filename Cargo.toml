@@ -60,6 +60,7 @@ tree-sitter-ini = "1"
 tree-sitter-language = "0.1"
 tree-sitter-nginx = "1"
 tree-sitter-properties = "0.3"
+tree-sitter-tokens = { path = "crates/tree-sitter-tokens" }
 tree-sitter-vue-next = "0.1"
 tree-sitter-xml = "0.7"
 # Compose のファイルと Dockerfile の中のパスを読む（どちらもハイライトですでに使っているもの）。
@@ -79,6 +80,10 @@ libc = "0.2"
 core-text = "21"
 # ゴミ箱への移動（GPUI がすでに使っている）。
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSError", "NSFileManager", "NSString", "NSURL"] }
+# 設定のウィンドウを手前に保つ（GPUI がすでに使っている）。
+objc2 = { version = "0.6", default-features = false, features = ["std"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSGraphics", "NSResponder", "NSView", "NSWindow"] }
+raw-window-handle = "0.6"
 
 [dev-dependencies]
 gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-pre", "component", "assets", "test-support", "tree-sitter-rust", "tree-sitter-typescript", "tree-sitter-tsx", "tree-sitter-javascript", "tree-sitter-html", "tree-sitter-css", "tree-sitter-php", "tree-sitter-toml", "tree-sitter-markdown", "tree-sitter-yaml", "tree-sitter-bash", "tree-sitter-c", "tree-sitter-python", "tree-sitter-go", "tree-sitter-make", "tree-sitter-diff", "tree-sitter-graphql"] }

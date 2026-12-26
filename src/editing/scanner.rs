@@ -15,6 +15,11 @@ pub enum Family {
     Css,
     Json,
     C,
+    Cpp,
+    /// Java・C#・Dart。
+    Java,
+    /// 文の終わりに `;` を書かない、Kotlin と Swift。
+    Kotlin,
 }
 
 impl Family {
@@ -26,6 +31,9 @@ impl Family {
             "css" => Self::Css,
             "json" => Self::Json,
             "c" => Self::C,
+            "cpp" => Self::Cpp,
+            "java" | "csharp" | "dart" => Self::Java,
+            "kotlin" | "swift" => Self::Kotlin,
             _ => return None,
         })
     }
@@ -34,7 +42,9 @@ impl Family {
         match self {
             Self::Rust | Self::Json => ch == '"',
             Self::Script => matches!(ch, '"' | '\'' | '`'),
-            Self::Php | Self::Css | Self::C => matches!(ch, '"' | '\''),
+            Self::Php | Self::Css | Self::C | Self::Cpp | Self::Java | Self::Kotlin => {
+                matches!(ch, '"' | '\'')
+            }
         }
     }
 
@@ -43,8 +53,13 @@ impl Family {
         match self {
             Self::Rust | Self::Php => true,
             Self::Script => quote == '`',
-            Self::Css | Self::Json | Self::C => false,
+            Self::Css | Self::Json | Self::C | Self::Cpp | Self::Java | Self::Kotlin => false,
         }
+    }
+
+    /// `"""` で囲む、行をまたぐ文字列があるか。
+    fn has_text_blocks(self) -> bool {
+        matches!(self, Self::Java | Self::Kotlin)
     }
 }
 
@@ -56,6 +71,10 @@ pub enum State {
         quote: char,
         start: usize,
         raw: Option<usize>,
+    },
+    /// 引用符 3 つで囲む文字列。
+    TextBlock {
+        quote: char,
     },
     LineComment {
         start: usize,
@@ -136,6 +155,15 @@ impl Scanner {
                 if rest.starts_with("*/") {
                     self.state = State::Code;
                     return 2;
+                }
+            }
+            State::TextBlock { quote } => {
+                if ch == '\\' {
+                    return 1 + rest[1..].chars().next().map_or(0, char::len_utf8);
+                }
+                if starts_with_three(rest, quote) {
+                    self.state = State::Code;
+                    return 3;
                 }
             }
             State::String {
@@ -219,6 +247,12 @@ impl Scanner {
                 raw: Some(hashes),
             };
             return 2 + hashes;
+        } else if family.has_text_blocks()
+            && matches!(ch, '"' | '\'')
+            && starts_with_three(rest, ch)
+        {
+            self.state = State::TextBlock { quote: ch };
+            return 3;
         } else if family.is_quote(ch) {
             self.state = State::String {
                 quote: ch,
@@ -248,6 +282,10 @@ impl Scanner {
         }
         ch.len_utf8()
     }
+}
+
+fn starts_with_three(rest: &str, quote: char) -> bool {
+    rest.chars().take(3).filter(|ch| *ch == quote).count() == 3
 }
 
 /// `'` で始まる Rust の文字の長さ。ライフタイムなら 1。

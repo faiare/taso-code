@@ -1,0 +1,40 @@
+1:1 keyword class
+1:7 type Broken
+2:5 type string
+2:12 variable a
+2:16 string "not closed;
+3:5 type int
+3:9 variable after
+3:17 number 1
+4:5 type string
+4:12 variable b
+4:16 string $"open 
+4:24 variable name
+5:5 type int
+5:9 variable c
+5:13 number 1
+6:5 type string
+6:12 variable d
+6:16 string $"
+6:19 function Foo
+7:5 type int
+7:9 variable e
+7:13 number 2
+8:5 type char
+8:10 variable f
+8:14 string 'x
+9:5 type string
+9:12 variable g
+9:16 string $"
+9:19 string "inner
+10:5 variable user
+11:5 type int
+11:9 variable h
+11:13 number 3
+12:1 keyword #if
+13:5 keyword #error
+13:12 string it's wrong
+14:5 type string
+14:12 variable i
+14:16 string @"never closed \
+15:1 string     int inside = 1;

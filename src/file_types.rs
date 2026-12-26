@@ -25,13 +25,16 @@ const NO_PROJECT: &str = "/";
 const LIMIT: usize = 200;
 
 /// 選べる種類の、言語の名前・画面での名前・検索で探せるほかの名前。
-const FILE_TYPES: [(&str, &str, &[&str]); 29] = [
+const FILE_TYPES: [(&str, &str, &[&str]); 36] = [
     ("dotenv", ".env", &["dotenv"]),
     ("gitattributes", ".gitattributes", &["codeowners"]),
     ("gitignore", ".gitignore", &["dockerignore"]),
     ("blade", "Blade", &["php", "laravel"]),
     ("c", "C", &["h", "header"]),
+    ("csharp", "C#", &["cs", "csharp"]),
+    ("cpp", "C++", &["cpp", "cc", "hpp"]),
     ("css", "CSS / SCSS / Less", &[]),
+    ("dart", "Dart", &["flutter"]),
     ("diff", "Diff", &["patch"]),
     ("containerfile", "Dockerfile", &["containerfile"]),
     ("go", "Go", &["golang"]),
@@ -39,8 +42,10 @@ const FILE_TYPES: [(&str, &str, &[&str]); 29] = [
     ("hcl", "HCL / Terraform", &["tf"]),
     ("html", "HTML", &["htm"]),
     ("ini", "INI", &["cfg", "conf"]),
+    ("java", "Java", &[]),
     ("javascript", "JavaScript", &["js", "jsx"]),
     ("json", "JSON", &["jsonc"]),
+    ("kotlin", "Kotlin", &["kt", "kts"]),
     ("make", "Makefile", &["mk"]),
     ("markdown", "Markdown", &["md"]),
     ("nginx", "nginx", &["conf"]),
@@ -49,6 +54,8 @@ const FILE_TYPES: [(&str, &str, &[&str]); 29] = [
     ("python", "Python", &["py"]),
     ("rust", "Rust", &["rs"]),
     ("bash", "Shell", &["bash", "sh", "zsh"]),
+    ("sql", "SQL", &["mysql", "postgresql", "sqlite"]),
+    ("swift", "Swift", &[]),
     ("toml", "TOML", &[]),
     ("tsx", "TSX", &["typescript", "react"]),
     ("typescript", "TypeScript", &["ts"]),

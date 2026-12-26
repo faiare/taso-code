@@ -250,3 +250,142 @@ fn c_ends_statements_and_opens_blocks() {
         check("c", before, after);
     }
 }
+
+#[test]
+fn java_csharp_and_dart_open_blocks_and_end_statements() {
+    for (language, before, after) in [
+        ("java", "foo(\"a|", "foo(\"a\");\n|"),
+        ("java", "if (a|", "if (a) {\n    |\n}"),
+        ("java", "@Override|", "@Override\n|"),
+        ("java", "public class A|", "public class A {\n    |\n}"),
+        (
+            "java",
+            "class A {\n    void f() throws E|\n}",
+            "class A {\n    void f() throws E {\n        |\n    }\n}",
+        ),
+        (
+            "java",
+            "class A {\n    abstract void f()|\n}",
+            "class A {\n    abstract void f();\n    |\n}",
+        ),
+        (
+            "java",
+            "interface A {\n    void f()|\n}",
+            "interface A {\n    void f();\n    |\n}",
+        ),
+        (
+            "java",
+            "enum A {\n    RED|\n}",
+            "enum A {\n    RED,\n    |\n}",
+        ),
+        (
+            "java",
+            "enum A {\n    RED;\n    int x|\n}",
+            "enum A {\n    RED;\n    int x;\n    |\n}",
+        ),
+        (
+            "java",
+            "Runnable r = () ->|",
+            "Runnable r = () -> {\n    |\n};",
+        ),
+        (
+            "java",
+            "switch (a) {\n    case 1 -> f()|\n}",
+            "switch (a) {\n    case 1 -> f();\n    |\n}",
+        ),
+        (
+            "java",
+            "String a = \"\"\"\n    if (x \"y\n    \"\"\";\nfoo(|",
+            "String a = \"\"\"\n    if (x \"y\n    \"\"\";\nfoo();\n|",
+        ),
+        ("csharp", "using System|", "using System;\n|"),
+        (
+            "csharp",
+            "using (var a = b|",
+            "using (var a = b) {\n    |\n}",
+        ),
+        (
+            "csharp",
+            "foreach (var a in b|",
+            "foreach (var a in b) {\n    |\n}",
+        ),
+        ("csharp", "[Serializable]|", "[Serializable]\n|"),
+        ("csharp", "Console.WriteLine(a|", "Console.WriteLine(a);\n|"),
+        ("csharp", "namespace A|", "namespace A {\n    |\n}"),
+        ("dart", "void main()|", "void main() {\n    |\n}"),
+        ("dart", "await load(a|", "await load(a);\n|"),
+        ("dart", "final a = 'b|", "final a = 'b';\n|"),
+    ] {
+        check(language, before, after);
+    }
+}
+
+#[test]
+fn kotlin_and_swift_get_no_semicolons() {
+    for (language, before, after) in [
+        ("kotlin", "val a = f(\"b|", "val a = f(\"b\")\n|"),
+        (
+            "kotlin",
+            "fun f(a: Int = 1): Int|",
+            "fun f(a: Int = 1): Int {\n    |\n}",
+        ),
+        ("kotlin", "fun f(a: Int) = a|", "fun f(a: Int) = a\n|"),
+        (
+            "kotlin",
+            "data class A(val b: Int|",
+            "data class A(val b: Int)\n|",
+        ),
+        ("kotlin", "class A : B()|", "class A : B() {\n    |\n}"),
+        ("kotlin", "val a = when (b|", "val a = when (b) {\n    |\n}"),
+        (
+            "kotlin",
+            "interface A {\n    fun f()|\n}",
+            "interface A {\n    fun f()\n    |\n}",
+        ),
+        (
+            "kotlin",
+            "enum class A {\n    RED|\n}",
+            "enum class A {\n    RED,\n    |\n}",
+        ),
+        (
+            "swift",
+            "func f(a: Int) -> Int|",
+            "func f(a: Int) -> Int {\n    |\n}",
+        ),
+        ("swift", "if let a = b|", "if let a = b {\n    |\n}"),
+        ("swift", "guard let a else|", "guard let a else {\n    |\n}"),
+        ("swift", "let a = [1, 2|", "let a = [1, 2]\n|"),
+        (
+            "swift",
+            "switch a {\n    case .b|\n}",
+            "switch a {\n    case .b:\n        |\n}",
+        ),
+        (
+            "swift",
+            "enum A {\n    case b|\n}",
+            "enum A {\n    case b\n    |\n}",
+        ),
+    ] {
+        check(language, before, after);
+    }
+}
+
+#[test]
+fn cpp_ends_types_with_a_semicolon() {
+    for (before, after) in [
+        ("class A : public B|", "class A : public B {\n    |\n};"),
+        ("enum class A|", "enum class A {\n    |\n};"),
+        ("namespace a::b|", "namespace a::b {\n    |\n}"),
+        ("template <typename T>|", "template <typename T>\n|"),
+        ("int A::f() const|", "int A::f() const {\n    |\n}"),
+        ("A::A(int x|", "A::A(int x) {\n    |\n}"),
+        ("std::cout << a|", "std::cout << a;\n|"),
+        ("try|", "try {\n    |\n}"),
+        (
+            "class A {\n    int f() const|\n};",
+            "class A {\n    int f() const;\n    |\n};",
+        ),
+    ] {
+        check("cpp", before, after);
+    }
+}

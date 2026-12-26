@@ -29,7 +29,7 @@ impl Category {
     /// `item` を置く分類。
     fn of(item: Item) -> Self {
         match item {
-            Item::Language | Item::DependencyVersions => Self::General,
+            Item::Language | Item::PreviewTabs | Item::DependencyVersions => Self::General,
             Item::Theme
             | Item::LightColors
             | Item::DarkColors
@@ -69,6 +69,11 @@ impl Category {
 pub fn title(item: Item) -> &'static str {
     match item {
         Item::Language => tr!("言語", "Language", "언어"),
+        Item::PreviewTabs => tr!(
+            "仮のタブで開く",
+            "Open files in a preview tab",
+            "임시 탭으로 열기"
+        ),
         Item::DependencyVersions => tr!(
             "依存パッケージの版",
             "Dependency versions",

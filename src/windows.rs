@@ -11,6 +11,7 @@ mod open_paths;
 mod placement;
 mod registry;
 mod settings_window;
+mod stacking;
 
 use std::collections::HashMap;
 use std::io;
@@ -49,6 +50,7 @@ use crate::workbench::Workbench;
 pub use open_paths::{launch, open_paths};
 use placement::{OpenWindow, WindowSizes};
 use registry::{AfterClose, WindowRegistry};
+pub use settings_window::{choose_paths, uncover_dialogs};
 
 actions!(
     taso_code,
@@ -125,6 +127,8 @@ struct Windows {
     welcome: Option<WeakEntity<Welcome>>,
     /// 設定のウィンドウ。
     settings: settings_window::State,
+    /// 設定のウィンドウで覆ってはいけないもの。
+    uncovered: settings_window::Uncovered,
     /// プロジェクトのターミナルで動かすシェル。
     shell: Program,
 }
@@ -168,6 +172,7 @@ pub fn init(shell: Program, cx: &mut App) {
         views: HashMap::new(),
         welcome: None,
         settings: settings_window::State::Closed,
+        uncovered: settings_window::Uncovered::default(),
         shell,
     });
     open_paths::init(cx);
@@ -814,12 +819,15 @@ fn open_editor_windows(cx: &mut App) -> Vec<OpenWindow> {
 
 /// ディレクトリを選ぶダイアログを出し、選ばれたらプロジェクトとして開く。
 pub fn prompt_for_project(cx: &mut App) {
-    let selection = cx.prompt_for_paths(PathPromptOptions {
-        files: false,
-        directories: true,
-        multiple: false,
-        prompt: Some(tr!("開く", "Open", "열기").into()),
-    });
+    let selection = choose_paths(
+        PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(tr!("開く", "Open", "열기").into()),
+        },
+        cx,
+    );
     cx.spawn(async move |cx| {
         let Ok(selection) = selection.await else {
             return;
@@ -844,12 +852,15 @@ pub fn prompt_for_project(cx: &mut App) {
 
 /// ファイルを選ぶダイアログを出し、選ばれたものを開く。
 pub fn prompt_for_files(cx: &mut App) {
-    let selection = cx.prompt_for_paths(PathPromptOptions {
-        files: true,
-        directories: false,
-        multiple: true,
-        prompt: Some(tr!("開く", "Open", "열기").into()),
-    });
+    let selection = choose_paths(
+        PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some(tr!("開く", "Open", "열기").into()),
+        },
+        cx,
+    );
     cx.spawn(async move |cx| {
         let Ok(selection) = selection.await else {
             return;
@@ -1010,7 +1021,7 @@ mod tests {
         size,
     };
 
-    use super::{CloseProject, CloseWindow, open_project, open_welcome};
+    use super::{CloseProject, CloseWindow, EditRunConfigurations, open_project, open_welcome};
     use crate::localization::{self, Language};
     use crate::recent_projects::RecentProjectsStore;
     use crate::settings::Settings;
@@ -1028,6 +1039,7 @@ mod tests {
         cx.update(|cx| crate::workbench::PaneStateStore::init_with_file(None, cx));
         cx.update(|cx| crate::workbench::SessionStore::init_with_file(None, cx));
         cx.update(|cx| crate::exclusions::ExclusionStore::init_with_file(None, cx));
+        cx.update(|cx| crate::file_tree::SplitDirsStore::init_with_file(None, cx));
         cx.update(|cx| {
             crate::run_configurations::RunConfigurationStore::init_with_file(None, cx);
         });
@@ -1201,6 +1213,84 @@ mod tests {
             ["Welcome to Taso Code", "Settings"]
         );
         assert_eq!(row, "Go to line…");
+    }
+
+    /// 開いた設定が手前に保たれているか。
+    fn settings_float(cx: &mut TestAppContext, others: &[AnyWindowHandle]) -> bool {
+        // フォーカスの移動は、描いたときに知らされる。
+        for window in others {
+            cx.update_window(*window, |_, window, cx| window.render_frame(cx))
+                .unwrap();
+        }
+        cx.run_until_parked();
+        cx.read(super::settings_window::floats)
+    }
+
+    #[gpui_kit::test]
+    fn settings_stay_in_front_except_over_dialogs(cx: &mut TestAppContext) {
+        setup(cx);
+        cx.update(|cx| Settings::init_with_file(None, cx));
+        let temp = tempfile::tempdir().unwrap();
+        let dir = project_dir(temp.path(), "app");
+        cx.update(|cx| crate::trust::TrustStore::trust(dir.clone(), cx));
+        cx.update(|cx| open_project(&dir, cx)).unwrap();
+        let project = windows(cx)[0];
+        cx.update(super::settings_window::open);
+        let settings = windows(cx).into_iter().find(|it| *it != project).unwrap();
+        cx.update_window(project, |_, window, _| window.activate_window())
+            .unwrap();
+        assert!(settings_float(cx, &[project]));
+
+        // プロジェクトのダイアログが開いている間だけ、後ろに置く。
+        cx.dispatch_action(project, EditRunConfigurations);
+        assert!(!settings_float(cx, &[project]));
+        cx.update_window(project, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("cancel", cx);
+        })
+        .unwrap();
+        crate::test_wait::wait_until(cx, |cx| settings_float(cx, &[project]));
+
+        // ダイアログを出したままウィンドウが閉じても、手前に戻る。
+        cx.dispatch_action(project, EditRunConfigurations);
+        assert!(!settings_float(cx, &[project]));
+        cx.update_window(project, |_, window, _| window.remove_window())
+            .unwrap();
+        assert!(settings_float(cx, &[settings]));
+    }
+
+    #[gpui_kit::test]
+    fn settings_do_not_cover_the_trust_dialog_of_a_new_project(cx: &mut TestAppContext) {
+        setup(cx);
+        cx.update(|cx| Settings::init_with_file(None, cx));
+        let temp = tempfile::tempdir().unwrap();
+        let dir = project_dir(temp.path(), "app");
+        cx.update(open_welcome);
+        cx.update(super::settings_window::open);
+        assert_eq!(windows(cx).len(), 2);
+        assert!(settings_float(cx, &[]));
+
+        cx.update(|cx| open_project(&dir, cx)).unwrap();
+
+        cx.run_until_parked();
+        assert!(!settings_float(cx, &[]));
+    }
+
+    #[gpui_kit::test]
+    fn settings_stay_behind_the_file_chooser(cx: &mut TestAppContext) {
+        setup(cx);
+        cx.update(|cx| Settings::init_with_file(None, cx));
+        cx.update(open_welcome);
+        cx.update(super::settings_window::open);
+        assert_eq!(windows(cx).len(), 2);
+        assert!(settings_float(cx, &[]));
+
+        cx.update(super::prompt_for_project);
+        cx.run_until_parked();
+        assert!(!settings_float(cx, &[]));
+
+        cx.simulate_path_prompt_response(|_| None);
+        assert!(settings_float(cx, &[]));
     }
 
     #[gpui_kit::test]

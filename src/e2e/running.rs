@@ -293,6 +293,43 @@ fn a_found_command_runs_from_the_title_bar_menu(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_close_key_closes_the_run_tab_then_the_panel_and_returns_to_the_editor(
+    cx: &mut TestAppContext,
+) {
+    let project = Dir::with_files(&[("a.txt", "abc")]);
+    let data = Dir::empty();
+    let window = open(cx, &project, &data);
+    open_file(cx, window, &project, "a.txt");
+    add_first(cx, window, "build", "true");
+    window.click(cx, "run-selected");
+    window.wait_label(cx, "run-status", "終了コード 0");
+    // 出力でなく、終了の状態の行をクリックする。
+    window.click(cx, "run-status");
+    let close = if cfg!(target_os = "macos") {
+        "cmd-w"
+    } else {
+        "ctrl-w"
+    };
+
+    window.press(cx, close);
+
+    assert!(!window.tool_open(cx, "run"));
+    window.wait_editor(cx, "abc");
+
+    // タブのないパネルも、クリックして閉じられる。
+    window.toggle_tool(cx, "run");
+    window.frame(cx, |window, cx| {
+        let at = window.find("resize-bottom").bounds().center() + point(px(0.), px(100.));
+        window.pointer_down(at, MouseButton::Left, cx);
+        window.pointer_up(at, MouseButton::Left, cx);
+    });
+    assert!(window.editor_text(cx).is_none());
+    window.press(cx, close);
+    assert!(!window.tool_open(cx, "run"));
+    window.wait_editor(cx, "abc");
+}
+
+#[gpui_kit::test]
 fn restricted_mode_tells_why_it_does_not_run(cx: &mut TestAppContext) {
     let project = Dir::with_files(&[("a.txt", "")]);
     let data = Dir::empty();

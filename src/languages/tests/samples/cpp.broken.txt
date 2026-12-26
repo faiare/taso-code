@@ -1,0 +1,14 @@
+int broken() {
+    auto a = "not closed;
+    int b = 1;
+    char c = 'x
+    int d = 2;
+    std::
+    foo->
+    int e = 3;
+    std::vector<int
+    call(a, b
+#include <never
+    int f = 4;
+    auto g = R"x(never closed )"
+    int inside = 1;

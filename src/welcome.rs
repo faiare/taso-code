@@ -36,6 +36,7 @@ impl Welcome {
         // ウィンドウのアクション（閉じるなど）は、フォーカスがこのビューの中にあるときに届く。
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
+        windows::uncover_dialogs(&focus_handle, window, cx);
         Self {
             focus_handle,
             error,

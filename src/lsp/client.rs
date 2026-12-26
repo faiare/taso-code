@@ -191,11 +191,17 @@ pub fn exited() -> anyhow::Error {
     ))
 }
 
-pub struct LanguageServer {
+/// 要求の送り先。サーバーを持たずに、別のスレッドからも送れる。
+#[derive(Clone)]
+pub struct Requester {
     outgoing: mpsc::Sender<Vec<u8>>,
     pending: Pending,
+    next_id: Arc<AtomicI64>,
+}
+
+pub struct LanguageServer {
+    requester: Requester,
     edits: EditSink,
-    next_id: AtomicI64,
     /// 知らせを送った回数。
     notified: AtomicU64,
     /// サーバーと、サーバーが起動したプロセス。止めるときに取り出す。
@@ -228,20 +234,22 @@ impl LanguageServer {
     /// 返す受け口は、止まり終えると（何も届かずに）閉じる。
     pub fn stop(&self) -> Option<oneshot::Receiver<()>> {
         let processes = self.processes.take()?;
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = self.requester.next_id.fetch_add(1, Ordering::Relaxed);
         let (sender, answer) = oneshot::channel();
-        self.pending
+        self.requester
+            .pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(id, sender);
-        self.outgoing
+        self.requester
+            .outgoing
             .send(
                 json!({"jsonrpc": "2.0", "id": id, "method": Shutdown::METHOD})
                     .to_string()
                     .into_bytes(),
             )
             .ok();
-        let outgoing = self.outgoing.clone();
+        let outgoing = self.requester.outgoing.clone();
         let hold = self.shutdown.hold();
         let (stopping, stopped) = oneshot::channel::<()>();
         // スレッドを作れなければ、`processes` がここで落ちて、待たずに止まる。
@@ -306,6 +314,40 @@ impl Drop for InFlight {
             }))
         {
             self.outgoing.send(body).ok();
+        }
+    }
+}
+
+impl Requester {
+    /// [`LanguageServer::request`] と同じ。
+    pub fn request<R: Request>(
+        &self,
+        params: &R::Params,
+    ) -> impl Future<Output = Result<R::Result>> + use<R> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (sender, receiver) = oneshot::channel();
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, sender);
+        let sent = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": R::METHOD,
+            "params": without_nulls(params),
+        }))
+        .map_err(anyhow::Error::from)
+        .and_then(|body| self.outgoing.send(body).map_err(|_| exited()));
+        let in_flight = InFlight {
+            id,
+            pending: self.pending.clone(),
+            outgoing: self.outgoing.clone(),
+        };
+        async move {
+            let _in_flight = in_flight;
+            sent?;
+            let value = receiver.await.map_err(|_| exited())??;
+            Ok(serde_json::from_value(value)?)
         }
     }
 }
@@ -416,10 +458,12 @@ impl LanguageServer {
         })?;
 
         Ok(Self {
-            outgoing,
-            pending,
+            requester: Requester {
+                outgoing,
+                pending,
+                next_id: Arc::new(AtomicI64::new(1)),
+            },
             edits,
-            next_id: AtomicI64::new(1),
             notified: AtomicU64::new(0),
             processes: Cell::new(Some(processes)),
             shutdown,
@@ -431,31 +475,11 @@ impl LanguageServer {
         &self,
         params: &R::Params,
     ) -> impl Future<Output = Result<R::Result>> + use<R> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (sender, receiver) = oneshot::channel();
-        self.pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id, sender);
-        let sent = serde_json::to_vec(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": R::METHOD,
-            "params": without_nulls(params),
-        }))
-        .map_err(anyhow::Error::from)
-        .and_then(|body| self.outgoing.send(body).map_err(|_| exited()));
-        let in_flight = InFlight {
-            id,
-            pending: self.pending.clone(),
-            outgoing: self.outgoing.clone(),
-        };
-        async move {
-            let _in_flight = in_flight;
-            sent?;
-            let value = receiver.await.map_err(|_| exited())??;
-            Ok(serde_json::from_value(value)?)
-        }
+        self.requester.request::<R>(params)
+    }
+
+    pub fn requester(&self) -> Requester {
+        self.requester.clone()
     }
 
     /// サーバーの求める編集を受け入れ始める。すでに受け入れていれば `None`。
@@ -483,7 +507,7 @@ impl LanguageServer {
             "method": N::METHOD,
             "params": without_nulls(params),
         })) {
-            self.outgoing.send(body).ok();
+            self.requester.outgoing.send(body).ok();
         }
     }
 

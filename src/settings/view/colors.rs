@@ -22,12 +22,18 @@ use crate::settings::colors::{ColorRole, ColorScheme};
 use crate::settings::{Item, Settings};
 
 /// 見本のコードと、その構文の名前。
-const SAMPLE: [(&str, &str); 10] = [
+const SAMPLE: [(&str, &str); 16] = [
     ("fn ", "keyword"),
     ("total", "function"),
-    ("() -> ", ""),
+    ("(", ""),
+    ("item", "variable"),
+    (") -> ", ""),
     ("Price", "type"),
     (" { ", ""),
+    ("item", "variable"),
+    (".", ""),
+    ("cost", "property"),
+    (" + ", ""),
     ("sum", "function"),
     ("(", ""),
     ("\"tax\"", "string"),

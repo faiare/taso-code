@@ -18,6 +18,9 @@ pub fn is_hidden_name(name: &OsStr) -> bool {
 pub struct ListedEntry {
     name: OsString,
     is_dir: bool,
+    is_link: bool,
+    /// 1 行にまとめて出す、下のディレクトリの名前（[`nest`](super::nesting::nest)）。
+    nested: Vec<OsString>,
 }
 
 impl ListedEntry {
@@ -25,6 +28,8 @@ impl ListedEntry {
         Self {
             name: name.into(),
             is_dir,
+            is_link: false,
+            nested: Vec::new(),
         }
     }
 
@@ -34,6 +39,19 @@ impl ListedEntry {
 
     pub fn is_dir(&self) -> bool {
         self.is_dir
+    }
+
+    /// シンボリックリンクか。`is_dir` は行き先の種類を表す。
+    pub fn is_link(&self) -> bool {
+        self.is_link
+    }
+
+    pub fn nested(&self) -> &[OsString] {
+        &self.nested
+    }
+
+    pub fn set_nested(&mut self, nested: Vec<OsString>) {
+        self.nested = nested;
     }
 }
 
@@ -53,6 +71,15 @@ impl Listing {
             (!entry.is_dir, name.to_lowercase(), name.into_owned())
         });
         Self { entries, omitted }
+    }
+
+    pub fn entries_mut(&mut self) -> impl Iterator<Item = &mut ListedEntry> {
+        self.entries.iter_mut()
+    }
+
+    /// 直下にあるのが（リンクでない）ディレクトリ 1 つだけか。
+    pub fn is_only_a_dir(&self) -> bool {
+        self.omitted == 0 && matches!(&self.entries[..], [only] if only.is_dir && !only.is_link)
     }
 
     pub fn into_parts(self) -> (Vec<ListedEntry>, usize) {
@@ -87,7 +114,10 @@ pub fn read_listing(dir: &Path, limit: usize) -> io::Result<Listing> {
         } else {
             file_type.is_dir()
         };
-        entries.push(ListedEntry::new(name, is_dir));
+        entries.push(ListedEntry {
+            is_link: file_type.is_symlink(),
+            ..ListedEntry::new(name, is_dir)
+        });
     }
     Ok(Listing::new(entries, omitted))
 }

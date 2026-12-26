@@ -1,7 +1,9 @@
 //! プロジェクトのディレクトリごとに覚える状態と、その保存。
 //!
 //! ウィンドウの状態（`window_state`）・ペインの状態（`workbench::saved_panes`）・開いていたファイル
-//! （`workbench::session`）・除外するディレクトリ（`exclusions`）・選んだファイルの種類（`file_types`）・実行の構成（`run_configurations`）が使う。
+//! （`workbench::session`）・除外するディレクトリ（`exclusions`）・ツリーで分けて出すディレクトリ
+//! （`file_tree`）・選んだファイルの種類（`file_types`）・最近のファイル（`editor_tabs::recent`）・
+//! 実行の構成（`run_configurations`）が使う。
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;

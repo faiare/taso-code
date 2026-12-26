@@ -3,6 +3,7 @@
 //! 画像（`ImageView`）と、ファイルの新旧の比較（`DiffView`）も、同じ並びのタブに出す。
 
 mod commands;
+mod completed_call;
 mod content;
 mod file_links;
 mod go_to_line;
@@ -11,6 +12,7 @@ mod preview;
 mod recent;
 mod revision;
 mod saved_tabs;
+mod tentative;
 mod vim_actions;
 mod vim_bar;
 mod vim_input;
@@ -56,6 +58,7 @@ use crate::languages::PLAIN_TEXT;
 use crate::localization::{tr, tr_format};
 use crate::notifications::Notice;
 use crate::path_location::PathLocation;
+use crate::settings::Settings;
 use crate::tabs::Tabs;
 use crate::{document, file_types, languages, shutdown, unopenable, unsaved_dialog};
 pub use commands::{
@@ -69,8 +72,10 @@ pub use go_to_line::prompt_for_line;
 use history::{History, Place};
 use preview::Shown;
 use recent::RecentFiles;
+pub use recent::RecentFilesStore;
 use revision::Revision;
 pub use saved_tabs::{EditorView, Layout, SavedTab, SavedTabs};
+pub use tentative::Tenure;
 use vim_input::{VimFile, VimWindow};
 
 actions!(
@@ -153,6 +158,9 @@ pub struct EditorTabs {
     /// プロジェクトのない単体のファイルのウィンドウでは `None`。
     root: Option<PathBuf>,
     tabs: Tabs<OpenTab>,
+    /// 仮のタブのファイル。閉じたら `None` に戻す。
+    tentative: Option<PathBuf>,
+    _preview_setting: Subscription,
     /// 読み込み中のファイル。続けてクリックされても 2 つ開かない。
     loading: Vec<Loading>,
     /// 次に作る `UnloadedFile` の番号。
@@ -173,8 +181,10 @@ pub struct EditorTabs {
 /// 初めて開くので、読んでいるファイル。
 struct Loading {
     path: PathBuf,
+    arrival: Arrival,
     /// 読み終えたら、フォーカスを移すか。
     focus: bool,
+    tenure: Tenure,
 }
 
 enum OpenTab {
@@ -272,6 +282,8 @@ struct OpenFile {
     preview: Option<Box<Shown>>,
     /// 選択範囲を広げた履歴。本文か選択がほかで変わったら捨てる。
     expansions: Box<Expansions>,
+    /// 補完で `()` まで入れた直後の、カーソルの位置。次の編集かキーで捨てる。
+    completed_call: Option<usize>,
     vim: Box<VimFile>,
     /// Compose のファイルか Dockerfile の、パスを指す所。
     links: Option<Rc<FileLinks>>,
@@ -317,6 +329,8 @@ impl EditorTabs {
         Self {
             root: None,
             tabs: Tabs::new(),
+            tentative: None,
+            _preview_setting: Self::watch_preview_setting(cx),
             loading: Vec::new(),
             next_unloaded: 0,
             history: History::default(),
@@ -330,7 +344,9 @@ impl EditorTabs {
         }
     }
 
-    pub fn with_root(mut self, root: PathBuf) -> Self {
+    /// `root` のプロジェクトのタブにする。最近のファイルは、前に開いたときの続きになる。
+    pub fn with_root(mut self, root: PathBuf, cx: &App) -> Self {
+        self.recent = RecentFiles::load(&root, cx);
         self.root = Some(root);
         self
     }
@@ -346,9 +362,9 @@ impl EditorTabs {
         self.open_at(path, None, window, cx);
     }
 
-    /// [`Self::open`] と同じだが、ほかの所にあるフォーカスを奪わない。
+    /// `path` を仮に開く。[`Self::open`] と違い、ほかの所にあるフォーカスを奪わない。
     pub fn show(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        self.arrive(path, Arrival::Front, false, window, cx);
+        self.arrive(path, Arrival::Front, false, Tenure::Tentative, window, cx);
     }
 
     /// `path` を開いて前面に出し、`placement` があればそこにカーソルを置く。
@@ -360,18 +376,23 @@ impl EditorTabs {
         cx: &mut Context<Self>,
     ) {
         let arrival = placement.map_or(Arrival::Front, Arrival::At);
-        self.arrive(path, arrival, true, window, cx);
+        self.arrive(path, arrival, true, Tenure::Kept, window, cx);
     }
 
     /// `path` を開いて前面に出し、`arrival` に合わせて見せる。`focus` なら、フォーカスも移す。
+    /// すでに開いているタブは、`tenure` で残すことはあっても、仮には戻さない。
     fn arrive(
         &mut self,
         path: PathBuf,
         arrival: Arrival,
         focus: bool,
+        tenure: Tenure,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if tenure == Tenure::Kept {
+            self.keep(&path, cx);
+        }
         if let Some(ix) = self.tabs.position(|tab| tab.path() == Some(&path)) {
             if let Some(OpenTab::Unloaded(file)) = self.tabs.get_mut(ix) {
                 // 読み終えてから見せる。
@@ -387,11 +408,21 @@ impl EditorTabs {
         if let Some(loading) = self.loading.iter_mut().find(|file| file.path == path) {
             // ダブルクリックの 2 度目は、1 度目で読んでいる間に届く。
             loading.focus |= focus;
+            if tenure == Tenure::Kept {
+                loading.tenure = tenure;
+            }
             return;
+        }
+        if tenure.is_tentative(cx) {
+            // 読んでいる途中の仮のファイルは、もう見せない（後から読み終えて、これを置き換える）。
+            self.loading
+                .retain(|loading| !loading.tenure.is_tentative(cx));
         }
         self.loading.push(Loading {
             path: path.clone(),
+            arrival,
             focus,
+            tenure,
         });
         cx.spawn_in(window, async move |this, cx| {
             let loaded = cx
@@ -401,25 +432,33 @@ impl EditorTabs {
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {
-                let focus = this
-                    .loading
-                    .iter()
-                    .position(|file| file.path == path)
-                    .is_some_and(|ix| this.loading.remove(ix).focus);
+                let Some(ix) = this.loading.iter().position(|file| file.path == path) else {
+                    return;
+                };
+                let Loading {
+                    arrival,
+                    focus,
+                    tenure,
+                    ..
+                } = this.loading.remove(ix);
                 // 読んでいる間に、前の状態から戻したタブができていた。
                 if this
                     .tabs
                     .position(|tab| tab.path() == Some(&path))
                     .is_some()
                 {
-                    this.arrive(path, arrival, focus, window, cx);
+                    this.arrive(path, arrival, focus, tenure, window, cx);
                     return;
                 }
                 match loaded {
                     Ok(content) => {
-                        let tab = this.tab_for(path, content, window, cx);
+                        let tab = this.tab_for(path.clone(), content, window, cx);
                         let ix = this.tabs.insert(tab);
                         this.present(ix, arrival, focus, window, cx);
+                        // 前の仮のタブにあったフォーカスを移してから、それを閉じる。
+                        if tenure.is_tentative(cx) {
+                            this.replace_tentative(path, cx);
+                        }
                     }
                     Err(error) => Self::report_failure(&path, error, window, cx),
                 }
@@ -446,18 +485,19 @@ impl EditorTabs {
         }
     }
 
-    /// 定義へ移動する。`open_at` と同じく開き、いまの場所を戻る先として覚える。
+    /// 定義などへ移動する。`open_at` と同じく開き、いまの場所を戻る先として覚える。
     pub fn jump_to(
         &mut self,
         path: PathBuf,
         placement: Placement,
+        tenure: Tenure,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(from) = self.current_place(cx) {
             self.history.record(from);
         }
-        self.open_at(path, Some(placement), window, cx);
+        self.arrive(path, Arrival::At(placement), true, tenure, window, cx);
         cx.notify();
     }
 
@@ -494,7 +534,7 @@ impl EditorTabs {
         self.history.can_go_forward()
     }
 
-    /// 定義へ移動する前の場所に戻る。離れるファイルのタブは開いたままにする。
+    /// 定義へ移動する前の場所に戻る。離れるファイルのタブは、仮のものでなければ開いたままにする。
     pub fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.travel(History::go_back, window, cx);
     }
@@ -518,7 +558,8 @@ impl EditorTabs {
         }
         let current = self.current_place(cx);
         if let Some(Place { path, cursor }) = step(&mut self.history, current) {
-            self.open_at(path, Some(Box::new(move |_| cursor)), window, cx);
+            let arrival = Arrival::At(Box::new(move |_| cursor));
+            self.arrive(path, arrival, true, Tenure::Tentative, window, cx);
         }
         cx.notify();
     }
@@ -703,12 +744,14 @@ impl EditorTabs {
                     if !was_dirty {
                         cx.notify();
                     }
+                    this.keep_if_edited(state, cx);
                 }
             },
         );
         let edits = cx.subscribe(&state, |this, state, event: &InputEditsEvent, cx| {
             if let Some(file) = this.file_of(&state) {
                 file.vim_text_edited(event, cx);
+                file.note_completed_call(event, cx);
             }
         });
         let selections = cx.observe(&state, |this, state, cx| {
@@ -741,6 +784,7 @@ impl EditorTabs {
             centering: None,
             preview: None,
             expansions: Box::default(),
+            completed_call: None,
             vim: Box::default(),
             links: None,
             _changes: changes,
@@ -864,6 +908,7 @@ impl EditorTabs {
         }
         if let Some(path) = self.active_path().map(Path::to_path_buf) {
             self.recent.used(path);
+            self.remember_recent(cx);
         }
         if let Some(ix) = self.tabs.active() {
             self.load_unloaded(ix, window, cx);
@@ -889,6 +934,13 @@ impl EditorTabs {
         files
     }
 
+    /// 最近のファイルを覚える。単体のファイルのウィンドウには出すところがないので、覚えない。
+    fn remember_recent(&self, cx: &mut App) {
+        if let Some(root) = &self.root {
+            self.recent.remember(root, cx);
+        }
+    }
+
     /// 開いているファイルのタブを、後で `restore` で戻せる形にしたもの。
     pub fn saved_tabs(&self, cx: &App) -> SavedTabs {
         let tabs = self
@@ -910,6 +962,7 @@ impl EditorTabs {
         SavedTabs {
             tabs,
             active: self.active_path().map(Path::to_path_buf),
+            tentative: self.tentative.clone(),
         }
     }
 
@@ -938,6 +991,13 @@ impl EditorTabs {
             .enumerate()
             .map(|(ix, tab)| (active == Some(ix), tab))
             .collect();
+        // 残るタブとして覚えていたものは、残す。
+        if let Some(path) = &self.tentative
+            && saved.tentative.as_ref() != Some(path)
+            && saved.tabs.iter().any(|tab| tab.path == *path)
+        {
+            self.tentative = None;
+        }
         let mut tabs = Vec::with_capacity(rest.len() + saved.tabs.len());
         for SavedTab { path, view } in saved.tabs {
             let open = rest
@@ -945,6 +1005,13 @@ impl EditorTabs {
                 .position(|(_, tab)| tab.path() == Some(path.as_path()));
             tabs.push(open.map_or_else(
                 || {
+                    // 仮のタブは 1 つだけなので、いまのものがあれば、戻すほうを残るタブにする。
+                    if self.tentative.is_none()
+                        && saved.tentative.as_ref() == Some(&path)
+                        && Settings::opens_preview_tabs(cx)
+                    {
+                        self.tentative = Some(path.clone());
+                    }
                     self.next_unloaded += 1;
                     let file = UnloadedFile {
                         id: self.next_unloaded,
@@ -1029,6 +1096,9 @@ impl EditorTabs {
         };
         let state = file.state.clone();
         let disk = file.disk.clone();
+        if mode == SaveMode::Explicit {
+            self.keep_at(ix, cx);
+        }
         cx.spawn_in(window, async move |this, cx| {
             let _turn = disk.lock().await;
             // 順番を待つ間に、編集・名前の変更・ほかの保存がありうるので、ここで中身とパスを決める。
@@ -1228,7 +1298,11 @@ impl EditorTabs {
     pub fn path_renamed(&mut self, from: &Path, to: &Path, cx: &mut Context<Self>) {
         let renamed = |path: &Path| rebase(path, from, to);
         self.history.rename(renamed);
-        self.recent.rename(renamed);
+        self.recent.rename(from, to);
+        if let Some(path) = self.tentative.as_deref().and_then(renamed) {
+            self.tentative = Some(path);
+        }
+        self.remember_recent(cx);
         let root = self.root.clone();
         file_types::renamed(root.as_deref(), from, to, cx);
         let mut moved = Vec::new();
@@ -1291,7 +1365,9 @@ impl EditorTabs {
             place.starts_with(path) && tabs.position(|tab| tab.path() == Some(place)).is_none()
         };
         self.history.forget(gone);
+        self.recent.forget(gone);
         file_types::forget(self.root.as_deref(), gone, cx);
+        self.remember_recent(cx);
         cx.notify();
     }
 
@@ -1606,7 +1682,11 @@ impl EditorTabs {
 
     /// `ix` のタブを外す。続けて `show_active` を呼ぶこと。
     fn remove(&mut self, ix: usize, cx: &mut Context<Self>) {
-        if let Some(OpenTab::File(file)) = self.tabs.remove(ix) {
+        let removed = self.tabs.remove(ix);
+        if removed.as_ref().is_some_and(|tab| self.is_tentative(tab)) {
+            self.tentative = None;
+        }
+        if let Some(OpenTab::File(file)) = removed {
             cx.emit(EditorTabsEvent::Closed(file.state));
         }
     }
@@ -1626,7 +1706,7 @@ impl EditorTabs {
         removed
     }
 
-    fn render_tab(ix: usize, tab: &OpenTab, cx: &Context<Self>) -> Tab {
+    fn render_tab(&self, ix: usize, tab: &OpenTab, cx: &Context<Self>) -> Tab {
         let dirty = tab.is_dirty();
         let (label, key) = match tab {
             OpenTab::File(file) => (file.name.clone(), file.path.display().to_string()),
@@ -1651,19 +1731,40 @@ impl EditorTabs {
                 cx.stop_propagation();
                 this.request_close(ix, window, cx);
             }));
-        Tab::new().label(label).suffix(
-            h_flex()
-                .gap_1()
-                .when(dirty, |this| {
-                    this.child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("●"),
+        let tentative = self.is_tentative(tab).then(|| {
+            tr_format!(
+                "{label}、仮のタブ",
+                "{label}, preview tab",
+                "{label}, 임시 탭"
+            )
+        });
+        Tab::new()
+            .label(label)
+            .when_some(tentative, |this, description| {
+                this.italic()
+                    .aria_label(description)
+                    .capture_any_mouse_down(
+                        // 部品のタブは押したことをそこで止めるので、先に受ける。
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            if event.button == MouseButton::Left && event.click_count > 1 {
+                                this.keep_at(ix, cx);
+                            }
+                        }),
                     )
-                })
-                .child(close),
-        )
+            })
+            .suffix(
+                h_flex()
+                    .gap_1()
+                    .when(dirty, |this| {
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("●"),
+                        )
+                    })
+                    .child(close),
+            )
     }
 }
 
@@ -1730,6 +1831,7 @@ impl Render for EditorTabs {
             Self::on_vim_clipboard(Self::on_edit_actions(v_flex().id("editor-tabs"), cx), cx)
                 .key_context(CONTEXT)
                 .track_focus(&self.focus_handle)
+                .capture_key_down(cx.listener(Self::skip_typed_parenthesis))
                 .on_action(cx.listener(Self::save))
                 .on_action(cx.listener(Self::close_tab))
                 .on_action(cx.listener(Self::toggle_preview))
@@ -1778,6 +1880,7 @@ impl Render for EditorTabs {
                         let this = cx.entity().downgrade();
                         move |from, to, _, cx| {
                             this.update(cx, |this, cx| {
+                                this.keep_at(from, cx);
                                 this.tabs.reorder(from, to);
                                 cx.notify();
                             })
@@ -1788,7 +1891,7 @@ impl Render for EditorTabs {
                         self.tabs
                             .iter()
                             .enumerate()
-                            .map(|(ix, tab)| Self::render_tab(ix, tab, cx)),
+                            .map(|(ix, tab)| self.render_tab(ix, tab, cx)),
                     ),
             )
             .children(switch)
@@ -1819,7 +1922,7 @@ pub(crate) mod tests {
     use image::ImageFormat;
     use lsp_types::LocationLink;
 
-    use super::{AUTO_SAVE_DELAY, EditorTabs, EditorView, SavedTab, SavedTabs};
+    use super::{AUTO_SAVE_DELAY, EditorTabs, EditorView, SavedTab, SavedTabs, Tenure};
     use crate::document::{LIGHT_BYTES, fingerprint};
     use crate::editor_scroll::tests::assert_centered;
     use crate::file_types::{self, FileTypeStore};
@@ -3092,6 +3195,7 @@ pub(crate) mod tests {
                 })
                 .collect(),
             active: active.cloned(),
+            tentative: None,
         }
     }
 
@@ -3592,7 +3696,7 @@ pub(crate) mod tests {
         cx.update_window(handle, |_, window, cx| {
             tabs.update(cx, |tabs, cx| {
                 let placement = Box::new(move |_: &Rope| position);
-                tabs.jump_to(path.to_path_buf(), placement, window, cx);
+                tabs.jump_to(path.to_path_buf(), placement, Tenure::Tentative, window, cx);
             });
         })
         .unwrap();

@@ -195,12 +195,15 @@ impl SettingsView {
 
     /// ディレクトリを選ばせて、探す場所に足す。
     fn add_directories(window: &mut Window, cx: &mut Context<Self>) {
-        let selection = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: true,
-            prompt: Some(tr!("追加", "Add", "추가").into()),
-        });
+        let selection = windows::choose_paths(
+            PathPromptOptions {
+                files: false,
+                directories: true,
+                multiple: true,
+                prompt: Some(tr!("追加", "Add", "추가").into()),
+            },
+            cx,
+        );
         cx.spawn_in(window, async move |this, cx| {
             let Ok(selection) = selection.await else {
                 return;
@@ -276,6 +279,29 @@ impl SettingsView {
     fn render_display_language(cx: &mut Context<Self>) -> impl IntoElement {
         let control = choices::language(cx);
         Self::row(Item::Language, control, cx)
+    }
+
+    fn render_preview_tabs(cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let control = Switch::new("preview-tabs")
+            .small()
+            .checked(Settings::opens_preview_tabs(cx))
+            .accessibility_label(title(Item::PreviewTabs))
+            .on_click(|opens, _, cx| Settings::set_opens_preview_tabs(*opens, cx));
+        v_flex()
+            .gap_2()
+            .child(Self::row(Item::PreviewTabs, control, cx))
+            .child(div().text_sm().text_color(muted).child(tr!(
+                "ファイルツリーや検索の結果などをクリックして開いたファイルを、名前が斜体の仮の\
+                 タブに出し、次に開いたファイルで置き換えます。ファイルかタブをダブルクリック\
+                 するか、編集すると、残るタブになります。",
+                "Files you click in the file tree, search results, and similar lists open in a \
+                 single tab with an italic name, which the next file replaces. Double-click \
+                 the file or its tab, or edit the file, to keep the tab.",
+                "파일 트리나 검색 결과 등에서 클릭한 파일을 이름이 기울임꼴인 임시 탭 하나에 \
+                 열고, 다음에 여는 파일로 바꿉니다. 파일이나 탭을 두 번 클릭하거나 파일을 \
+                 편집하면 탭이 유지됩니다."
+            )))
     }
 
     fn render_dependency_versions(cx: &mut Context<Self>) -> impl IntoElement {
@@ -810,6 +836,7 @@ impl SettingsView {
             Category::General => v_flex()
                 .gap_6()
                 .child(Self::render_display_language(cx))
+                .child(Self::render_preview_tabs(cx))
                 .child(Self::render_dependency_versions(cx))
                 .into_any_element(),
             Category::Appearance => v_flex()

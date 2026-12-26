@@ -1,0 +1,12 @@
+fun broken() {
+    val a = "not closed $name ${foo
+    val b = 1
+    val c = "${foo(
+    val d = 2
+    val e = "$
+    val f = "${"inner
+    val g = 'x
+    user.
+    val h = list.map { it
+    val i = """never closed ${name} "
+    val inside = 1

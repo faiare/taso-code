@@ -153,9 +153,11 @@ impl TerminalTabs {
         self.new_tab(&self.cwd.clone(), window, cx);
     }
 
-    fn close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(ix) = self.tabs.active() {
-            self.close(ix, window, cx);
+    /// 前面のタブを閉じる。タブがなければ、パネルを閉じるよう知らせる。
+    pub fn close_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.tabs.active() {
+            Some(ix) => self.close(ix, window, cx),
+            None => cx.emit(TerminalTabsEvent::Emptied),
         }
     }
 
@@ -205,7 +207,9 @@ impl Render for TerminalTabs {
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::new_tab_action))
-            .on_action(cx.listener(Self::close_tab))
+            .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
+                this.close_active(window, cx);
+            }))
             .on_action(cx.listener(Self::next_tab))
             .on_action(cx.listener(Self::previous_tab))
             .size_full();

@@ -1,0 +1,40 @@
+1:1 keyword fun
+1:5 function broken
+2:5 keyword val
+2:9 variable a
+2:13 string "not closed 
+2:25 variable $name
+2:30 string  
+2:33 variable foo
+3:5 keyword val
+3:9 variable b
+3:13 number 1
+4:5 keyword val
+4:9 variable c
+4:13 string "
+4:16 function foo
+5:5 keyword val
+5:9 variable d
+5:13 number 2
+6:5 keyword val
+6:9 variable e
+6:13 string "$
+7:5 keyword val
+7:9 variable f
+7:13 string "
+7:16 string "inner
+8:5 keyword val
+8:9 variable g
+8:13 string 'x
+9:5 variable user
+10:5 keyword val
+10:9 variable h
+10:13 variable list
+10:18 function map
+10:24 variable it
+11:5 keyword val
+11:9 variable i
+11:13 string """never closed 
+11:31 variable name
+11:36 string  "
+12:1 string     val inside = 1

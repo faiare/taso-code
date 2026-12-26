@@ -40,6 +40,18 @@ pub fn config(
     serde_json::from_value(config)
 }
 
+/// 部品の既定のテーマに、本文の文字と見分けられない色の代わりを入れたもの。起動のたびに使うので、
+/// 色の全体は組み立てない。
+pub fn default_config(dark: bool, base: &ThemeConfig) -> serde_json::Result<ThemeConfig> {
+    let palette = palette(ColorScheme::Default, dark);
+    let style = |value| serde_json::from_value(json!({"color": hex(color(value))}));
+    let mut config = base.clone();
+    let syntax = &mut config.highlight.get_or_insert_default().syntax;
+    syntax.property = style(palette.property)?;
+    syntax.variable = style(palette.variable)?;
+    Ok(config)
+}
+
 fn color(value: u32) -> Hsla {
     rgb(value).into()
 }
@@ -111,6 +123,13 @@ impl Source<'_> {
                 syntax.insert((*name).to_owned(), json!({"color": hex(color)}));
             }
         }
+        if self.is_whole || changes_surfaces {
+            // 文字列の中に埋め込んだ式の地の色。
+            syntax.insert(
+                "embedded".to_owned(),
+                json!({"color": hex(surfaces.foreground)}),
+            );
+        }
         if self.is_whole {
             write_styles(&mut syntax);
         }
@@ -120,7 +139,7 @@ impl Source<'_> {
     }
 
     /// 構文の色と、それを使う部分の名前。
-    fn syntax(&self) -> [(ColorRole, u32, &'static [&'static str]); 9] {
+    fn syntax(&self) -> [(ColorRole, u32, &'static [&'static str]); 10] {
         let palette = self.palette;
         [
             (ColorRole::Keyword, palette.keyword, &["keyword", "title"]),
@@ -151,6 +170,7 @@ impl Source<'_> {
             ),
             (ColorRole::Type, palette.type_, &["type", "constructor"]),
             (ColorRole::Property, palette.property, &["property"]),
+            (ColorRole::Variable, palette.variable, &["variable"]),
             (ColorRole::Tag, palette.tag, &["tag"]),
             (ColorRole::Attribute, palette.attribute, &["attribute"]),
         ]

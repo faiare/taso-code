@@ -17,7 +17,7 @@ use gpui_kit::{
 };
 use lsp_types::{DiagnosticSeverity, Position};
 
-use crate::editor_tabs::EditorTabs;
+use crate::editor_tabs::{EditorTabs, Tenure};
 use crate::grouped_rows::{self, ROW_HEIGHT, file_row};
 use crate::localization::{tr, tr_format};
 use crate::lsp::{DiagnosticsChanged, Encoding, LanguageServers, Problem};
@@ -27,6 +27,8 @@ pub struct OpenProblem {
     pub path: PathBuf,
     pub position: Position,
     pub encoding: Encoding,
+    /// ダブルクリックで選んだら、タブを残す。
+    pub tenure: Tenure,
 }
 
 impl EventEmitter<OpenProblem> for Problems {}
@@ -231,8 +233,9 @@ impl Problems {
                     .child(div().flex_none().text_xs().text_color(muted).child(line)),
             )
             .tooltip(move |window, cx| Tooltip::new(message.clone()).build(window, cx))
-            .on_click(cx.listener(move |_, _, _, cx| {
+            .on_click(cx.listener(move |_, event, _, cx| {
                 cx.emit(OpenProblem {
+                    tenure: Tenure::of_click(event),
                     path: path.to_path_buf(),
                     position: clicked.diagnostic.range.start,
                     encoding: clicked.encoding,

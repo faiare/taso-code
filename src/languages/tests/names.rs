@@ -1,0 +1,608 @@
+//! 変数・型・関数などの名前が、本文の文字の色のまま残らないことを、言語ごとの代表的なコードで確かめる。
+
+use super::{THEME, assert_highlights, assert_uncolored, highlighted};
+
+/// `code` の、数字で始まらない語のすべてに色が付くことを確かめる。`plain` は、色の要らない語。
+fn assert_every_name_is_colored(language: &str, code: &str, plain: &[&str]) {
+    let highlighter = highlighted(language, code);
+    let styles = highlighter.styles(&(0..code.len()), &*THEME);
+    let mut uncolored = Vec::new();
+    let mut at = 0;
+    let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
+    while let Some(start) = code[at..].find(is_word).map(|ix| at + ix) {
+        let end = code[start..]
+            .find(|ch| !is_word(ch))
+            .map_or(code.len(), |ix| start + ix);
+        at = end;
+        let word = &code[start..end];
+        let is_colored = styles
+            .iter()
+            .filter(|(range, _)| range.start < end && start < range.end)
+            .all(|(_, style)| style.color.is_some());
+        if !is_colored && !plain.contains(&word) {
+            let line = code[..start].matches('\n').count() + 1;
+            uncolored.push(format!("{line}: {word}"));
+        }
+    }
+    assert!(uncolored.is_empty(), "{language}: {uncolored:#?}");
+}
+
+#[test]
+fn rust() {
+    let code = r#"//! doc
+use std::collections::{HashMap, hash_map::Entry};
+use std::{fmt, io::*};
+use crate::settings as config;
+
+#[derive(Debug, Clone)]
+#[cfg(all(test, feature = "x"))]
+pub struct Point<'a, T: Display> {
+    pub x: f32,
+    label: &'a str,
+    items: Vec<T>,
+}
+
+pub trait Shape {
+    const SIDES: usize;
+    type Output;
+    fn area(&self, scale: f32) -> Self::Output;
+}
+
+enum Kind { Circle(f32), Square { side: f32 }, Empty }
+
+static LIMIT: u32 = 10;
+
+impl<'a, T> Shape for Point<'a, T> where T: Copy {
+    fn area(&self, scale: f32) -> f32 {
+        let total = self.x * scale;
+        let Kind::Square { side } = kind else { return 0.0 };
+        let point = Point { x: total, label, items: Vec::new() };
+        'outer: loop { break 'outer; }
+        let double = |value| value * 2;
+        point.items.iter().map(|item| item.size).sum::<f32>();
+        println!("{} {}", total, point.label);
+        fmt::format(Some(side));
+        match kind { Kind::Circle(radius) => radius, Kind::Empty | _ => LIMIT as f32 }
+    }
+}
+
+macro_rules! twice { ($e:expr) => { $e + $e }; }
+mod shapes;
+async fn load(path: &Path) -> io::Result<()> { path.read().await? }
+"#;
+    assert_every_name_is_colored("rust", code, &["_"]);
+    assert_highlights(
+        "rust",
+        code,
+        &[
+            ("use std::collections", "std", "type"),
+            ("struct Point", "Point", "type"),
+            ("pub x: f32", "x", "property"),
+            ("label: &'a str", "'a", "attribute"),
+            ("trait Shape", "Shape", "type"),
+            ("const SIDES", "SIDES", "constant"),
+            ("fn area", "area", "function"),
+            ("&self", "self", "keyword"),
+            ("scale: f32", "scale", "variable"),
+            ("let total = self.x", "total", "variable"),
+            ("let total = self.x", "x", "property"),
+            ("Vec::new()", "new", "function"),
+            ("Some(side)", "Some", "type"),
+            ("|value| value", "value", "variable"),
+            ("println!(", "println", "function"),
+            ("total, point.label", "total", "variable"),
+            ("#[derive(Debug", "derive", "attribute"),
+        ],
+    );
+    assert_uncolored(
+        "rust",
+        code,
+        &[("self.x * scale", " * "), ("x: f32,", ": ")],
+    );
+}
+
+const SCRIPT: &str = r#"import React, { useState as state } from "react";
+import * as path from "node:path";
+
+const LIMIT = 10;
+let count = 1, undefinedValue = undefined;
+const add = (left, right) => left + right;
+const { name, size: width, ...rest } = props;
+const [first, second] = list;
+
+export default class Counter extends React.Component {
+  #secret = 1;
+  static total = 0;
+  constructor(options) { super(options); this.options = options; }
+  get value() { return this.#secret; }
+  handle = async (event) => { event.target.focus(); };
+}
+
+function* walk(items) {
+  outer: for (const item of items) { if (item.done) continue outer; yield item; }
+}
+const settings = { name, limit: LIMIT, run() {}, stop: () => null, [count]: true };
+console.log(`total ${count + rest.size} yen`, settings?.name, new Map(), /ab+/g);
+module.exports = function named(error) { throw new Error(error); };
+"#;
+
+#[test]
+fn javascript() {
+    let code = format!(
+        "{SCRIPT}const view = <Panel.Item title=\"a\" onClick={{add}}><b>{{count}}</b></Panel.Item>;\n"
+    );
+    assert_every_name_is_colored("javascript", &code, &[]);
+    script_roles("javascript");
+}
+
+fn script_roles(language: &str) {
+    assert_highlights(
+        language,
+        SCRIPT,
+        &[
+            ("import React", "React", "type"),
+            ("{ useState", "useState", "variable"),
+            ("const LIMIT", "LIMIT", "constant"),
+            ("let count", "count", "variable"),
+            ("const add", "add", "function"),
+            ("(left, right)", "left", "variable"),
+            ("class Counter", "Counter", "type"),
+            ("handle = async", "handle", "function"),
+            ("event.target", "target", "property"),
+            ("limit: LIMIT", "limit", "property"),
+            ("stop: () =>", "stop", "function"),
+            ("console.log", "log", "function"),
+            ("`total ${", "`total ", "string"),
+            ("${count +", "count", "variable"),
+            ("rest.size}", "size", "property"),
+            (" yen`", " yen`", "string"),
+            ("new Map()", "Map", "type"),
+        ],
+    );
+    assert_uncolored(
+        language,
+        SCRIPT,
+        &[("left + right", " + "), ("props;", ";")],
+    );
+}
+
+const TYPES: &str = r#"
+interface User<Key extends string = "id"> extends Base {
+  readonly id: number;
+  name?: string;
+  greet(other: User): void;
+  onChange: (next: Key) => void;
+}
+type Pair<A, B> = { left: A; right: B } | null;
+type Keys = keyof typeof settings;
+enum Color { Red, Green = 2 }
+namespace Shapes { export const side = 1; }
+abstract class Repository implements Store<User> {
+  private readonly users: Map<string, User> = new Map();
+  constructor(private api: Api.Client) { super(); }
+  abstract find(id: number): Promise<User | undefined>;
+  @memo() load = (key: string): Color => Color.Red;
+}
+declare function parse(text: string): text is Json;
+function isUser(value: unknown, extra?: any): value is User { return value as User; }
+"#;
+
+#[test]
+fn typescript() {
+    let code = format!("{SCRIPT}{TYPES}");
+    assert_every_name_is_colored("typescript", &code, &[]);
+    script_roles("typescript");
+    assert_highlights(
+        "typescript",
+        TYPES,
+        &[
+            ("interface User", "User", "type"),
+            ("readonly id", "id", "property"),
+            ("greet(other", "greet", "function"),
+            ("greet(other", "other", "variable"),
+            ("type Pair", "Pair", "type"),
+            ("enum Color", "Color", "type"),
+            ("{ Red", "Red", "constant"),
+            ("namespace Shapes", "Shapes", "type"),
+            ("implements Store", "Store", "type"),
+            ("users: Map", "users", "property"),
+            ("Api.Client", "Api", "type"),
+            ("abstract find", "find", "function"),
+            ("load = (", "load", "function"),
+            ("@memo", "memo", "attribute"),
+            ("(value: unknown", "value", "variable"),
+        ],
+    );
+}
+
+#[test]
+fn tsx() {
+    let view = r#"
+export default function Hello({ title }: Props) {
+  const label: string = title;
+  return (
+    <Layout.Main className="box" {...rest}>
+      <HelloWorld<string> label={label} onClick={() => run(label)} />
+      <p>text &nbsp;</p>
+      <></>
+    </Layout.Main>
+  );
+}
+"#;
+    let code = format!("{SCRIPT}{TYPES}{view}");
+    assert_every_name_is_colored("tsx", &code, &["text"]);
+    script_roles("tsx");
+    assert_highlights(
+        "tsx",
+        view,
+        &[
+            ("function Hello", "Hello", "function"),
+            ("{ title }", "title", "variable"),
+            ("const label", "label", "variable"),
+            ("<HelloWorld", "HelloWorld", "type"),
+            ("Layout.Main", "Main", "type"),
+            ("</Layout.Main", "Layout", "type"),
+            ("className=", "className", "attribute"),
+            ("<p>", "p", "tag"),
+            ("</p>", "p", "tag"),
+        ],
+    );
+    assert_uncolored("tsx", view, &[("<p>text", "text"), ("<HelloWorld", "<")]);
+    // issue の例。
+    assert_every_name_is_colored(
+        "tsx",
+        "export default function Hello() {\n  return <HelloWorld />;\n}\n",
+        &[],
+    );
+}
+
+#[test]
+fn php() {
+    let code = r#"<?php
+declare(strict_types=1);
+namespace App\Models;
+
+use App\Contracts\{Shape, Named as HasName};
+use function App\helper;
+use const App\LIMIT;
+
+#[Attribute(flags: 1)]
+interface Shape extends Countable { public function area(float $scale): ?float; }
+trait Loud { abstract protected static function shout(); }
+enum Suit: string { case Hearts = 'h'; const Wild = self::Hearts; }
+
+final class User extends Model implements Shape, HasName {
+    use Loud;
+    const TABLE = 'users';
+    private ?string $name = null;
+    public static int $count = 0;
+    public function __construct(private readonly Api $api, array|string ...$rest) {
+        parent::__construct();
+        $this->name = "Hi {$rest[0]} $name\n";
+        self::$count += static::TABLE;
+        $user?->profile?->load(depth: 2);
+        $hello = "world";
+        foreach ($list as $key => $value) { echo $value->title, PHP_EOL; }
+        $f = fn (int $x): int => $x * strlen($hello);
+        try { throw new \RuntimeException(User::class); } catch (Foo | Bar $e) {}
+        if ($e instanceof Shape && $_SERVER['a']) { return App\Models\Post::find(1); }
+        return match (true) { default => Suit::Hearts };
+    }
+}
+"#;
+    assert_every_name_is_colored("php", code, &["strict_types"]);
+    assert_highlights(
+        "php",
+        code,
+        &[
+            ("namespace App\\Models", "App", "type"),
+            ("interface Shape", "Shape", "type"),
+            ("extends Countable", "Countable", "type"),
+            ("function area", "area", "function"),
+            ("float $scale", "$scale", "variable"),
+            ("case Hearts", "Hearts", "constant"),
+            ("implements Shape", "Shape", "type"),
+            ("const TABLE", "TABLE", "constant"),
+            ("private ?string $name", "$name", "property"),
+            ("Api $api", "$api", "property"),
+            ("$this->name", "$this", "keyword"),
+            ("$this->name", "name", "property"),
+            ("{$rest[0]", "$rest", "variable"),
+            ("self::$count", "$count", "property"),
+            ("profile?->load", "profile", "property"),
+            ("profile?->load", "load", "function"),
+            ("load(depth", "depth", "attribute"),
+            ("$hello =", "$hello", "variable"),
+            ("PHP_EOL", "PHP_EOL", "constant"),
+            ("User::class", "class", "keyword"),
+            ("strlen(", "strlen", "function"),
+        ],
+    );
+    assert_uncolored(
+        "php",
+        code,
+        &[("$x * strlen", " * "), ("$this->name", "->")],
+    );
+    assert_every_name_is_colored("php", "<?php\n$hello = \"world\";\n", &[]);
+}
+
+#[test]
+fn python() {
+    let code = r#"import os.path, numpy as np
+from .models import User, load as load_user
+from typing import Optional
+
+LIMIT = 10
+
+@app.route("/", methods=["GET"])
+@cache
+class Point(Base, metaclass=Meta):
+    """doc"""
+    x: int = 0
+    names: list[str] | None = None
+
+    @property
+    def size(self, scale: float = 1.0, *args, **kwargs) -> Optional[os.Path]:
+        total = self.x * scale
+        text = f"size {total + self.x:.2f} px\n"
+        for index, (key, value) in enumerate(kwargs.items()):
+            print(index, key, sep=text)
+        with open(os.path) as handle:
+            result = [item.name for item in handle if item not in args]
+        try:
+            raise ValueError(result)
+        except (KeyError, np.Error) as error:
+            pass
+        return lambda left, right: left + right
+
+async def main():
+    global counter
+    counter = await User.load(True)
+    del counter
+"#;
+    assert_every_name_is_colored("python", code, &["f"]);
+    assert_highlights(
+        "python",
+        code,
+        &[
+            ("import os", "os", "type"),
+            ("LIMIT =", "LIMIT", "constant"),
+            ("@cache", "@cache", "attribute"),
+            ("class Point", "Point", "type"),
+            ("list[str]", "str", "type"),
+            ("def size", "size", "function"),
+            ("(self, scale", "self", "keyword"),
+            ("(self, scale", "scale", "variable"),
+            ("total = self.x", "total", "variable"),
+            ("total = self.x", "x", "property"),
+            ("\"size {", "size", "string"),
+            ("{total +", "total", "variable"),
+            (" px", " px", "string"),
+            ("sep=text", "sep", "attribute"),
+            ("raise ValueError", "ValueError", "type"),
+        ],
+    );
+    assert_uncolored("python", code, &[("self.x * scale", " * ")]);
+}
+
+#[test]
+fn go() {
+    let code = r#"package main
+
+import (
+	"fmt"
+	str "strings"
+)
+
+const Limit, other = 10, iota
+
+type Shape interface {
+	Area(scale float64) float64
+	fmt.Stringer
+}
+
+type Point[T any] struct {
+	X, Y  int
+	items map[string]T
+}
+
+func (p *Point[T]) Area(scale float64) (total float64) {
+	result := p.X * int(scale)
+	point := &Point[int]{X: result, items: nil}
+	var handler func(int) error = func(value int) error { return nil }
+outer:
+	for index, item := range point.items {
+		if _, ok := item.(string); !ok {
+			continue outer
+		}
+		fmt.Println(index, str.ToUpper("a\n"))
+	}
+	defer close(channel)
+	go handler(1)
+	switch value := shape.(type) {
+	case http.Handler:
+		return value
+	}
+	return
+}
+"#;
+    assert_every_name_is_colored("go", code, &[]);
+    assert_highlights(
+        "go",
+        code,
+        &[
+            ("const Limit", "Limit", "constant"),
+            ("type Shape", "Shape", "type"),
+            ("Area(scale", "Area", "function"),
+            ("Area(scale", "scale", "variable"),
+            ("X, Y", "X", "property"),
+            ("result :=", "result", "variable"),
+            ("p.X", "p", "variable"),
+            ("p.X", "X", "property"),
+            ("{X: result", "X", "property"),
+            ("fmt.Println", "Println", "function"),
+            ("http.Handler", "http", "type"),
+        ],
+    );
+    assert_uncolored("go", code, &[("result := p", ":="), ("X * int", " * ")]);
+}
+
+#[test]
+fn c() {
+    let code = "#ifdef DEBUG\n#endif\n#define MAX(a, b) ((a) > (b) ? (a) : (b))\n\
+        typedef struct node { struct node *next; int value; } node_t;\n\
+        enum color { Red, Green };\n\
+        static int counter = 0, table[MAX_SIZE];\n\
+        int sum(const node_t *list, int limit, void (*visit)(int)) {\n    \
+        unsigned long total = 0;\n    \
+        for (node_t *item = list; item != NULL; item = item->next) {\n        \
+        total += item->value * limit;\n        if (total) goto done;\n    }\n\
+        done:\n    visit((int)sizeof(total));\n    \
+        node_t other = { .value = counter };\n    return total;\n}\n";
+    assert_every_name_is_colored("c", code, &[]);
+    assert_highlights(
+        "c",
+        code,
+        &[
+            ("int counter", "counter", "variable"),
+            ("int limit", "limit", "variable"),
+            ("total = 0", "total", "variable"),
+            ("item->value", "item", "variable"),
+            ("item->value", "value", "property"),
+            ("int sum(", "sum", "function"),
+        ],
+    );
+}
+
+#[test]
+fn bash() {
+    let code = "#!/bin/bash\nset -eu\nname=\"world\"\nexport PATH=\"$HOME/bin:$PATH\"\n\
+        greet() {\n  local who=$1 other\n  if [[ -n \"$who\" && $name == a* ]]; then\n    \
+        printf 'hi %s\\n' \"${who:-$name} $(date)\" >&2\n  fi\n}\n\
+        for item in \"${list[@]}\"; do greet \"$item\"; done\ncase $# in *) unset name ;; esac\n";
+    assert_every_name_is_colored("bash", code, &["bin", "a"]);
+    assert_highlights(
+        "bash",
+        code,
+        &[
+            ("name=\"world\"", "name", "variable"),
+            ("$HOME", "$HOME", "variable"),
+            ("$1", "$1", "variable"),
+            ("greet()", "greet", "function"),
+            ("for item", "item", "variable"),
+            ("(date)", "date", "function"),
+            ("set -eu", "-eu", "constant"),
+        ],
+    );
+}
+
+#[test]
+fn css() {
+    let code = ":root { --main-color: #fff; }\n@import url(\"a.css\");\n\
+        @media screen and (min-width: 600px) { a.link:hover, #menu > li::before { color: red; } }\n\
+        @keyframes spin { from { opacity: 0; } to { transform: rotate(360deg) scale(1.5); } }\n\
+        input[type=\"text\"] { margin: 0 auto !important; color: var(--main-color); animation: spin 2s; }\n";
+    assert_every_name_is_colored("css", code, &[]);
+    assert_highlights(
+        "css",
+        code,
+        &[
+            ("--main-color: #fff", "--main-color", "variable"),
+            ("color: red", "color", "property"),
+            ("color: red", "red", "constant"),
+            ("a.link", "a", "tag"),
+            ("600px", "600px", "number"),
+            ("#menu", "menu", "property"),
+        ],
+    );
+}
+
+#[test]
+fn data_languages() {
+    let toml = "title = \"a\"\n[package]\nname = \"b\"\n[[bin.x]]\npath.inner = { a = 1, b = true }\n\"q\" = 2020-01-01\n";
+    assert_every_name_is_colored("toml", toml, &[]);
+    assert_highlights(
+        "toml",
+        toml,
+        &[
+            ("[package]", "package", "type"),
+            ("name =", "name", "property"),
+        ],
+    );
+    assert_uncolored("toml", toml, &[("name = ", "=")]);
+    let yaml = "# note\nname: value\nlist: &anchor\n  - item\n  - key: 'a'\n    on: true\nref: *anchor\nempty: null\n";
+    assert_every_name_is_colored("yaml", yaml, &[]);
+    assert_every_name_is_colored("json", "{\"a\": [1, true, null, \"b\\n\"]}\n", &[]);
+    let hcl = "resource \"aws_instance\" \"web\" {\n  ami = var.image\n  tags = { Name = local.name }\n  \
+        count = length(var.items)\n  text = \"a ${each.value.id} b\"\n  ids = [for item in var.items : item.id if item.on]\n}\n";
+    assert_every_name_is_colored("hcl", hcl, &[]);
+    assert_highlights(
+        "hcl",
+        hcl,
+        &[
+            ("var.image", "var", "variable"),
+            ("var.image", "image", "property"),
+        ],
+    );
+    let graphql = "query Find($id: ID!) { user(id: $id) @include(if: true) { ...Parts name: title } }\n\
+        fragment Parts on User { id }\ndirective @auth(role: Role = ADMIN) on OBJECT\n\
+        enum Role { ADMIN }\nunion Any = A | B\n";
+    assert_every_name_is_colored("graphql", graphql, &[]);
+    let make = "NAME := app\nifeq ($(NAME),app)\nendif\nbuild: $(OBJECTS) main.o\n\t@echo $(NAME) $@\n.PHONY: build\n";
+    assert_every_name_is_colored("make", make, &["app", "main", "o", "build"]);
+}
+
+#[test]
+fn blade() {
+    let code = "@foreach ($users as $user)\n{{ $user->name }} {{ $this->total($user, limit: LIMIT) }}\n\
+        {{ App\\Models\\User::find(1)?->name }}\n@endforeach\n";
+    assert_every_name_is_colored("blade", code, &[]);
+    assert_highlights(
+        "blade",
+        code,
+        &[
+            ("$users as", "$users", "variable"),
+            ("$user->name", "name", "property"),
+            ("$this->total", "$this", "keyword"),
+            ("$this->total", "total", "function"),
+            ("LIMIT", "LIMIT", "constant"),
+        ],
+    );
+}
+
+/// ほかの言語に埋め込んだコードでも、同じ。
+#[test]
+fn embedded_code() {
+    let code = "<template>\n  <HelloWorld :label=\"title\" @click=\"run(title)\">{{ count + 1 }}</HelloWorld>\n</template>\n\
+        <script setup lang=\"ts\">\nconst count = ref<number>(1);\nconst text = `a ${count} b`;\n</script>\n\
+        <style>\n.box { color: red; }\n</style>\n";
+    assert_every_name_is_colored("vue", code, &[]);
+    assert_highlights(
+        "vue",
+        code,
+        &[
+            ("count + 1", "count", "variable"),
+            ("const count", "count", "variable"),
+            ("${count}", "count", "variable"),
+            (" b`", "b", "string"),
+        ],
+    );
+    let html = "<script>\nconst total = items.length;\n</script>\n";
+    assert_every_name_is_colored("html", html, &[]);
+    let markdown = "```rust\nlet total = point.x;\n```\n\n```ts\nconst user: User = load();\n```\n";
+    assert_highlights(
+        "markdown",
+        markdown,
+        &[
+            ("total", "total", "variable"),
+            ("point.x", "x", "property"),
+            ("user: User", "User", "type"),
+        ],
+    );
+    let containerfile = "ARG NAME=a\nRUN export TOTAL=1 && echo \"$TOTAL\"\n";
+    assert_highlights(
+        "containerfile",
+        containerfile,
+        &[("echo \"$TOTAL\"", "$TOTAL", "variable")],
+    );
+}

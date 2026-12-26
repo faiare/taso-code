@@ -3,7 +3,9 @@
 use std::ops::Range as ByteRange;
 
 use gpui_kit::component::input::Rope;
-use lsp_types::{CompletionItem, CompletionTextEdit, InsertTextFormat, Position, Range, TextEdit};
+use lsp_types::{
+    CompletionItem, CompletionTextEdit, InsertTextFormat, InsertTextMode, Position, Range, TextEdit,
+};
 
 use super::{arrange, highlight, in_server_order, with_edit, without_snippet};
 
@@ -171,6 +173,14 @@ fn matches_of_the_same_kind_keep_their_order() {
     assert_eq!(
         arranged("fo", &["Fox", "fz", "foz", "FOO", "foa"]),
         ["foz", "foa", "Fox", "FOO"]
+    );
+}
+
+#[test]
+fn names_that_need_an_import_come_after_the_ones_in_scope() {
+    assert_eq!(
+        arranged("ve", &["vector(use a::vector)", "vec!", "a_ve", "Vec"]),
+        ["vec!", "vector(use a::vector)", "Vec", "a_ve"]
     );
 }
 
@@ -382,4 +392,22 @@ fn the_whole_text_is_inserted_at_the_start_of_the_file() {
     assert_eq!(given.text_edit, Some(edit(0, 0, 0, "var()")));
     assert_eq!(given.additional_text_edits, None);
     assert_eq!(given.insert_text_format, None);
+}
+
+#[test]
+fn the_later_lines_of_a_snippet_follow_the_indent_of_the_line() {
+    let text = Rope::from("  ov");
+    let given = without_snippet(snippet_item(2, 4, "over() {\n    $0\n}"), &text);
+    assert_eq!(given.text_edit, Some(edit(0, 2, 4, "over() {\n      ")));
+    assert_eq!(
+        given.additional_text_edits,
+        Some(vec![insertion(4, "\n  }")])
+    );
+
+    let as_is = CompletionItem {
+        insert_text_mode: Some(InsertTextMode::AS_IS),
+        ..snippet_item(2, 4, "a\nb")
+    };
+    let given = without_snippet(as_is, &text);
+    assert_eq!(given.text_edit, Some(edit(0, 2, 4, "a\nb")));
 }

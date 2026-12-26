@@ -5,11 +5,11 @@ use gpui_kit::{Action, App, Context, Entity, Window};
 
 use super::actions::{
     CollapseAll, Copy, CopyPath, CopyRelativePath, Cut, Duplicate, Exclude, FindInDirectory,
-    Include, MoveToTrash, NewDirectory, NewFile, OpenInTerminal, OpenWithSystem, Paste, Reload,
-    Rename, RevealInFileManager, Undo, can_paste,
+    Include, MergeRow, MoveToTrash, NewDirectory, NewFile, OpenInTerminal, OpenWithSystem, Paste,
+    Reload, Rename, RevealInFileManager, SplitRow, Undo, can_paste,
 };
 use super::{FileTree, FileTreeEvent, ToggleSelected};
-use crate::file_ops::OperationLabel;
+use crate::file_ops::{OperationLabel, display_name};
 use crate::git::{ChangedFile, HistoryTarget, PathStatus, Stage};
 use crate::git_menus;
 use crate::git_state::GitState;
@@ -69,16 +69,14 @@ pub fn build(
     }
     menu = menu.item(item(tr!("貼り付け", "Paste", "붙여넣기"), Paste).disabled(!can_paste(cx)));
     if !is_root {
-        menu = menu
-            .item(item(tr!("複製", "Duplicate", "복제"), Duplicate))
-            .item(item(tr!("名前を変更…", "Rename…", "이름 바꾸기…"), Rename))
-            .item(
-                item(
-                    tr!("ゴミ箱に移す…", "Move to Trash…", "휴지통으로 이동…"),
-                    MoveToTrash,
-                )
-                .danger(),
-            );
+        menu = menu.item(item(tr!("複製", "Duplicate", "복제"), Duplicate));
+        menu = rename_item(menu, tree, window, cx).item(
+            item(
+                tr!("ゴミ箱に移す…", "Move to Trash…", "휴지통으로 이동…"),
+                MoveToTrash,
+            )
+            .danger(),
+        );
     }
     menu = undo_item(menu, undo);
     menu = menu.separator().item(item(
@@ -114,27 +112,90 @@ pub fn build(
             tr!("この中を検索", "Find in directory", "디렉터리에서 찾기"),
             FindInDirectory,
         ));
-        menu = exclusion_items(menu, tree, cx).submenu(
-            tr!("ツリー", "Tree", "트리"),
-            window,
-            cx,
-            |menu, _, _| {
-                menu.item(item(
-                    tr!("すべて折りたたむ", "Collapse all", "모두 접기"),
-                    CollapseAll,
-                ))
-                .item(item(
-                    tr!(
-                        "ディスクから読み直す",
-                        "Reload from disk",
-                        "디스크에서 다시 불러오기"
-                    ),
-                    Reload,
-                ))
-            },
-        );
+        menu = exclusion_items(menu, tree, cx);
+        menu = tree_submenu(menu, tree, window, cx);
     }
     menu
+}
+
+/// ツリーの出し方を変えるサブメニュー。
+fn tree_submenu(
+    menu: PopupMenu,
+    tree: &Entity<FileTree>,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let tree_state = tree.read(cx);
+    let can_split = !tree_state.merged_levels().is_empty();
+    let can_merge = !tree_state.mergeable_dirs().is_empty();
+    menu.submenu(
+        tr!("ツリー", "Tree", "트리"),
+        window,
+        cx,
+        move |menu, _, _| {
+            let mut menu = menu;
+            if can_split {
+                menu = menu.item(item(
+                    tr!(
+                        "階層ごとの行に分ける",
+                        "Split into one row per directory",
+                        "디렉터리별 행으로 나누기"
+                    ),
+                    SplitRow,
+                ));
+            }
+            if can_merge {
+                menu = menu.item(item(
+                    tr!("1 行にまとめる", "Merge into one row", "한 행으로 합치기"),
+                    MergeRow,
+                ));
+            }
+            menu.item(item(
+                tr!("すべて折りたたむ", "Collapse all", "모두 접기"),
+                CollapseAll,
+            ))
+            .item(item(
+                tr!(
+                    "ディスクから読み直す",
+                    "Reload from disk",
+                    "디스크에서 다시 불러오기"
+                ),
+                Reload,
+            ))
+        },
+    )
+}
+
+/// 名前を変える項目。まとめた行では、どの階層の名前を変えるかをサブメニューで選ぶ。
+fn rename_item(
+    menu: PopupMenu,
+    tree: &Entity<FileTree>,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let mut levels = tree.read(cx).merged_levels();
+    if levels.is_empty() {
+        return menu.item(item(tr!("名前を変更…", "Rename…", "이름 바꾸기…"), Rename));
+    }
+    levels.reverse();
+    let tree = tree.downgrade();
+    menu.submenu(
+        tr!("名前を変更", "Rename", "이름 바꾸기"),
+        window,
+        cx,
+        move |menu, _, _| {
+            levels.iter().fold(menu, |menu, level| {
+                let (tree, level) = (tree.clone(), level.clone());
+                let name = display_name(&level);
+                let label = format!("{name}…");
+                menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                    let level = level.clone();
+                    tree.update(cx, |tree, cx| tree.rename_entry(level, window, cx))
+                        .ok();
+                }))
+            })
+        },
+    )
 }
 
 /// 選んでいるディレクトリを、検索などの対象から外すか、戻す項目。
