@@ -69,7 +69,7 @@ fn import_history(project: &Path) {
     let mut stream = String::new();
     for ix in 0..COMMITS {
         let message = format!("Commit number {ix}");
-        let contents = if ix == 0 { manifest() } else { String::new() };
+        let contents = if ix == 0 { sections() } else { String::new() };
         let _ = write!(
             stream,
             "commit refs/heads/main\ncommitter Tester <tester@example.com> {} +0900\n\
@@ -79,9 +79,9 @@ fn import_history(project: &Path) {
         );
         if ix == 0 {
             for (name, contents) in [
-                ("large.toml", contents.as_str()),
+                ("large.ini", contents.as_str()),
                 (".gitignore", "many/\n"),
-                ("small.toml", "[package]\nname = \"small\"\n"),
+                ("small.ini", "[package]\nname = \"small\"\n"),
             ] {
                 let _ = write!(
                     stream,
@@ -105,8 +105,8 @@ fn import_history(project: &Path) {
     run(&["reset", "-q", "--hard"]);
 }
 
-/// 約 1 MB の TOML。ハイライトはするが、言語サーバーは使わない。
-fn manifest() -> String {
+/// 約 1 MB の INI。ハイライトはするが、言語サーバーは使わない。
+fn sections() -> String {
     let mut text = String::new();
     for ix in 0..8_000 {
         let _ = write!(

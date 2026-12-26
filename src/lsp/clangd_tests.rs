@@ -3,7 +3,7 @@
 use std::fs;
 
 use gpui_kit::TestAppContext;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::multi_server_tests::{Fixture, diagnostic, diagnostics, opened, publishing_clangd};
 use super::tests::{logged, open_window, wait_until};
@@ -67,4 +67,49 @@ async fn a_chosen_file_type_moves_the_file_to_the_server_of_that_type(cx: &mut T
     choose(cx, None);
     wait_until(cx, |_| logged(&log, "textDocument/didClose").len() == 1);
     assert_eq!(diagnostics(cx, &editor), Vec::new());
+}
+
+#[gpui_kit::test]
+async fn clangd_is_told_how_to_read_a_file_before_it_is_opened(cx: &mut TestAppContext) {
+    let fixture = Fixture::empty();
+    let log = publishing_clangd(&fixture, &json!({}));
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    let header = fixture.root.join("a.h");
+    let source = fixture.root.join("b.cpp");
+    session.open(cx, window, &header, "int a;\n");
+    session.open(cx, window, &source, "int b;\n");
+    wait_until(cx, |_| opened(&log).len() == 2);
+
+    let messages: Vec<Value> = fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    for (path, language, read_as) in [(&header, "c", "-xc"), (&source, "cpp", "-xc++")] {
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let told = messages
+            .iter()
+            .position(|message| {
+                message["method"] == "workspace/didChangeConfiguration"
+                    && message["params"]["settings"]["compilationDatabaseChanges"]
+                        [path.to_str().unwrap()]["compilationCommand"]
+                        == json!(["clang", read_as, path])
+            })
+            .expect(name);
+        let shown = messages
+            .iter()
+            .position(|message| {
+                message["method"] == "textDocument/didOpen"
+                    && message["params"]["textDocument"]["uri"]
+                        .as_str()
+                        .is_some_and(|uri| uri.ends_with(name))
+            })
+            .expect(name);
+        assert!(told < shown, "{name}");
+        assert_eq!(
+            messages[shown]["params"]["textDocument"]["languageId"],
+            language
+        );
+    }
 }

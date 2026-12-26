@@ -8,16 +8,16 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use super::clangd;
 use super::download::{self, Package};
 use super::position::Encoding;
+use super::{clangd, dart, developer_tools, swift};
 use crate::languages;
 
 /// 言語ごとのサーバーの枠。1 つのプロジェクトで、枠ごとに 1 つのサーバーを起動する。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ServerKind {
     RustAnalyzer,
-    /// C とそのヘッダー。利用者の clangd だけを使う。
+    /// C と C++。利用者の clangd だけを使う。
     Clangd,
     /// TypeScript・JavaScript。プロジェクトの TypeScript が 7 以降なら、その `tsc --lsp`。
     /// 6 以前なら vtsls。入っていなければ、ダウンロードした TypeScript 7 の `tsc --lsp`。
@@ -30,6 +30,24 @@ pub enum ServerKind {
     /// Laravel のルート・設定・ビューなど（Laravel LSP）。Laravel のアプリでだけ、
     /// php-taso-lsp と並べて使う。
     Laravel,
+    /// yaml-language-server。スキーマを schemastore.org などから取る。
+    Yaml,
+    /// Dockerfile（dockerfile-language-server-nodejs）。
+    Dockerfile,
+    /// シェルスクリプト（bash-language-server）。診断は、利用者の `shellcheck` があるときだけ。
+    Bash,
+    /// Python（ty）。
+    Ty,
+    /// TOML（tombi）。スキーマを外から取る。
+    Tombi,
+    /// Terraform（terraform-ls）。
+    Terraform,
+    /// Go。利用者の gopls だけを使う。
+    Gopls,
+    /// Swift。開発ツールに入っている sourcekit-lsp だけを使う。
+    SourceKit,
+    /// Dart。利用者の SDK に入っているものだけを使う。
+    Dart,
 }
 
 /// サーバーを起動するコマンド。
@@ -53,7 +71,7 @@ pub enum Located {
     Update(Package),
     /// 動かすのに要るもの（Node.js・PHP）が見つからない。
     NeedsRuntime(&'static str),
-    /// 利用者が入れるもの（clangd）が見つからない。
+    /// 利用者が入れるもの（clangd・gopls・sourcekit-lsp・Dart の SDK）が見つからない。
     NotInstalled,
     /// この OS・CPU では使えない。
     Unavailable,
@@ -64,13 +82,43 @@ impl ServerKind {
     pub fn for_language(language: &str) -> Option<Self> {
         match language {
             "rust" => Some(Self::RustAnalyzer),
-            "c" => Some(Self::Clangd),
+            "c" | "cpp" => Some(Self::Clangd),
             "typescript" | "tsx" | "javascript" => Some(Self::TypeScript),
             "html" => Some(Self::Html),
             "css" => Some(Self::Css),
             "json" => Some(Self::Json),
             "php" | "blade" => Some(Self::Php),
+            "yaml" => Some(Self::Yaml),
+            "containerfile" => Some(Self::Dockerfile),
+            "bash" => Some(Self::Bash),
+            "python" => Some(Self::Ty),
+            "toml" => Some(Self::Tombi),
+            "hcl" => Some(Self::Terraform),
+            "go" => Some(Self::Gopls),
+            "swift" => Some(Self::SourceKit),
+            "dart" => Some(Self::Dart),
             _ => None,
+        }
+    }
+
+    /// ハイライトの言語が同じでも、このサーバーの扱えない `path` を除く。
+    pub fn accepts(self, path: &Path, root: &Path) -> bool {
+        let has_extension = |wanted: &str| {
+            path.extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case(wanted))
+        };
+        match self {
+            // ShellCheck は zsh を読めない。
+            Self::Bash => {
+                !has_extension("zsh")
+                    && ![".zshrc", ".zprofile", ".zshenv"]
+                        .iter()
+                        .any(|name| path.file_name() == Some(OsStr::new(name)))
+            }
+            // Packer や Nomad などの設定で、Terraform の構文ではない。
+            Self::Terraform => !has_extension("hcl"),
+            Self::SourceKit => swift::has_build_settings(path, root),
+            _ => true,
         }
     }
 
@@ -84,6 +132,15 @@ impl ServerKind {
             Self::Json => "JSON",
             Self::Php => "php-taso-lsp",
             Self::Laravel => "Laravel LSP",
+            Self::Yaml => "yaml-language-server",
+            Self::Dockerfile => "Dockerfile",
+            Self::Bash => "bash-language-server",
+            Self::Ty => "ty",
+            Self::Tombi => "Tombi",
+            Self::Terraform => "terraform-ls",
+            Self::Gopls => "gopls",
+            Self::SourceKit => "sourcekit-lsp",
+            Self::Dart => "Dart",
         }
     }
 
@@ -99,13 +156,59 @@ impl ServerKind {
     /// ファイルの見張りをこちらに登録させるか。登録に従って、変わったファイルを知らせる
     /// （`watched_files`）。
     pub fn registers_watchers(self) -> bool {
-        matches!(self, Self::RustAnalyzer | Self::Php)
+        // yaml-language-server は、作業フォルダーの変更も受けると宣言せずに引き受けると、初期化の
+        // 途中で止まり、設定を尋ねてこない（スキーマの診断も補完も出さない）。
+        matches!(
+            self,
+            Self::RustAnalyzer
+                | Self::Php
+                | Self::Ty
+                | Self::Terraform
+                | Self::Gopls
+                | Self::SourceKit
+        )
     }
 
-    /// 補完の候補を、スニペットで求めるか。求めると、rust-analyzer と clangd は関数に `()` を、
-    /// TypeScript は JSX の属性に `=""` を付ける。ほかは、求めても変わらない。
+    /// プロジェクトの中に索引を残すなら、パッケージなどのディレクトリから見た場所。
+    pub fn project_index(self) -> Option<&'static str> {
+        match self {
+            Self::Clangd => Some(clangd::INDEX),
+            Self::SourceKit => Some(swift::INDEX),
+            _ => None,
+        }
+    }
+
+    /// 整形に使うか。
+    pub fn is_formatter(self) -> bool {
+        // ty は整形しない。Tombi は、`Cargo.toml` などの表とキーの順番まで変える。
+        !matches!(self, Self::Ty | Self::Tombi)
+    }
+
+    /// 整形できると宣言していても、実際に動かすのに要るプログラム。
+    fn formatting_program(self) -> Option<&'static str> {
+        match self {
+            Self::Bash => Some("shfmt"),
+            Self::Terraform => Some("terraform"),
+            _ => None,
+        }
+    }
+
+    /// `search_path` にあるもので、整形できるか。
+    pub fn can_format(self, search_path: &[PathBuf]) -> bool {
+        self.is_formatter()
+            && self
+                .formatting_program()
+                .is_none_or(|program| find_executable(program, search_path).is_some())
+    }
+
+    /// 補完の候補を、スニペットで求めるか。求めると、rust-analyzer・clangd・gopls・Dart は
+    /// 関数に `()` を、TypeScript は JSX の属性に `=""` を付ける。sourcekit-lsp は、求めると
+    /// 引数に型の名前を入れるので求めない。ほかは、求めても変わらない。
     pub fn wants_snippets(self) -> bool {
-        matches!(self, Self::RustAnalyzer | Self::Clangd | Self::TypeScript)
+        matches!(
+            self,
+            Self::RustAnalyzer | Self::Clangd | Self::TypeScript | Self::Gopls | Self::Dart
+        )
     }
 
     /// 進み具合の題 `title` が、プロジェクトの索引を作り始めた知らせか。
@@ -120,8 +223,7 @@ pub fn language_id(path: &Path, language: &'static str) -> &'static str {
     if language != languages::language_for(path) {
         return match language {
             "tsx" => "typescriptreact",
-            "blade" => "php",
-            _ => language,
+            _ => plain_id(language),
         };
     }
     let extension = path
@@ -136,9 +238,20 @@ pub fn language_id(path: &Path, language: &'static str) -> &'static str {
         // コメントを書ける JSON。
         Some("jsonc" | "code-workspace") => "jsonc",
         _ if path.file_name() == Some(OsStr::new(".babelrc")) => "jsonc",
+        Some("tfvars") => "terraform-vars",
+        // ほかは、拡張子によらない（`composer.lock` など、名前で決まるものも含む）。
+        _ => plain_id(language),
+    }
+}
+
+/// ハイライトの言語の名前 `language` の、`languageId`。
+fn plain_id(language: &'static str) -> &'static str {
+    match language {
         // PHP のサーバーには、Blade も PHP として見せる（中では拡張子で見分ける）。
-        _ if super::laravel::is_blade(path) => "php",
-        // ほかは、ハイライトの言語の名前と同じ（`composer.lock` など、名前で決まるものも含む）。
+        "blade" => "php",
+        "bash" => "shellscript",
+        "containerfile" => "dockerfile",
+        "hcl" => "terraform",
         _ => language,
     }
 }
@@ -162,9 +275,23 @@ pub fn locate(
             Package::RustAnalyzer
         }
         ServerKind::Clangd => {
-            return clangd::find(search_path).map_or(Located::NotInstalled, |program| {
-                Located::Ready(clangd::launch(program))
-            });
+            return installed_by_user(developer_tools::find("clangd", search_path), clangd::launch);
+        }
+        ServerKind::Gopls => {
+            return installed_by_user(find_executable("gopls", search_path), gopls);
+        }
+        ServerKind::SourceKit => {
+            return installed_by_user(
+                developer_tools::find("sourcekit-lsp", search_path),
+                |program| plain(program, &[]),
+            );
+        }
+        ServerKind::Dart => {
+            let home = crate::app_data::home_dir();
+            return installed_by_user(
+                dart::find(file, root, search_path, home.as_deref()),
+                dart::launch,
+            );
         }
         ServerKind::TypeScript => match project_typescript(file, root) {
             Some(ProjectTypeScript::Native(program)) => {
@@ -176,6 +303,27 @@ pub fn locate(
         ServerKind::Html | ServerKind::Css | ServerKind::Json => Package::WebServers,
         ServerKind::Php => Package::PhpTasoLsp,
         ServerKind::Laravel => Package::LaravelLsp,
+        ServerKind::Yaml => Package::YamlServer,
+        ServerKind::Dockerfile => Package::DockerfileServer,
+        ServerKind::Bash => Package::BashServer,
+        ServerKind::Ty => {
+            if let Some(program) = find_executable("ty", search_path) {
+                return Located::Ready(plain(program, &["server"]));
+            }
+            Package::Ty
+        }
+        ServerKind::Tombi => {
+            if let Some(program) = find_executable("tombi", search_path) {
+                return Located::Ready(plain(program, &["lsp"]));
+            }
+            Package::Tombi
+        }
+        ServerKind::Terraform => {
+            if let Some(program) = find_executable("terraform-ls", search_path) {
+                return Located::Ready(plain(program, &["serve"]));
+            }
+            Package::TerraformLs
+        }
     };
     let runtime = match find_runtime(package, search_path) {
         Ok(runtime) => runtime,
@@ -194,11 +342,27 @@ pub fn locate(
     }
 }
 
+/// 利用者が入れるサーバーを探した結果。
+fn installed_by_user(program: Option<PathBuf>, launch: impl FnOnce(PathBuf) -> Launch) -> Located {
+    program.map_or(Located::NotInstalled, |program| {
+        Located::Ready(launch(program))
+    })
+}
+
 /// `package` を動かすのに要るもの（実行ファイルの名前と、知らせるときの名前）。
 fn runtime(package: Package) -> Option<(&'static str, &'static str)> {
     match package {
-        Package::RustAnalyzer | Package::Tsc | Package::PhpTasoLsp => None,
-        Package::Vtsls | Package::WebServers => Some(("node", "Node.js")),
+        Package::RustAnalyzer
+        | Package::Tsc
+        | Package::PhpTasoLsp
+        | Package::Ty
+        | Package::Tombi
+        | Package::TerraformLs => None,
+        Package::Vtsls
+        | Package::WebServers
+        | Package::YamlServer
+        | Package::DockerfileServer
+        | Package::BashServer => Some(("node", "Node.js")),
         // Laravel LSP の本体は PHP なしで動くが、アプリの情報を集めるのに PHP を使う。
         Package::LaravelLsp => Some(("php", "PHP")),
     }
@@ -262,6 +426,21 @@ pub fn installed_launch(
             initialization_options: json!({"pestGenerateDocBlocks": false}),
             ..plain(dir.join("laravel-lsp"), &[])
         },
+        Package::YamlServer => Launch {
+            settings: yaml_settings(),
+            ..script(
+                "node_modules/yaml-language-server/bin/yaml-language-server",
+                &["--stdio"],
+            )
+        },
+        Package::DockerfileServer => script(
+            "node_modules/dockerfile-language-server-nodejs/bin/docker-langserver",
+            &["--stdio"],
+        ),
+        Package::BashServer => script("node_modules/bash-language-server/out/cli.js", &["start"]),
+        Package::Ty => plain(dir.join("ty"), &["server"]),
+        Package::Tombi => plain(dir.join("tombi"), &["lsp"]),
+        Package::TerraformLs => plain(dir.join("terraform-ls"), &["serve"]),
     }
 }
 
@@ -288,6 +467,58 @@ fn rust_analyzer(program: PathBuf) -> Launch {
     }
 }
 
+fn gopls(program: PathBuf) -> Launch {
+    Launch {
+        // スニペットを求めると、`.` の後に式を包む候補（`x.print!` など）を加える。
+        initialization_options: json!({"experimentalPostfixCompletions": false}),
+        ..plain(program, &[])
+    }
+}
+
+/// yaml-language-server の設定。渡さないと、検証も整形もしない。
+fn yaml_settings() -> Value {
+    /// 渡さないと誤りにする、よく使われるファイルの独自のタグ。名前と、付ける値の種類。
+    const TAGS: [(&str, &[&str]); 22] = [
+        // CloudFormation。
+        ("!And", &["sequence"]),
+        ("!Base64", &["scalar", "mapping"]),
+        ("!Cidr", &["sequence"]),
+        ("!Condition", &["scalar"]),
+        ("!Equals", &["sequence"]),
+        ("!FindInMap", &["sequence"]),
+        ("!GetAtt", &["scalar", "sequence"]),
+        ("!GetAZs", &["scalar", "mapping"]),
+        ("!If", &["sequence"]),
+        ("!ImportValue", &["scalar", "mapping"]),
+        ("!Join", &["sequence"]),
+        ("!Not", &["sequence"]),
+        ("!Or", &["sequence"]),
+        ("!Ref", &["scalar"]),
+        ("!Select", &["sequence"]),
+        ("!Split", &["sequence"]),
+        ("!Sub", &["scalar", "sequence"]),
+        ("!Transform", &["mapping"]),
+        // GitLab CI。
+        ("!reference", &["sequence"]),
+        // Compose。
+        ("!override", &["sequence", "mapping"]),
+        ("!reset", &["scalar", "sequence", "mapping"]),
+        // MkDocs など。
+        ("!ENV", &["scalar", "sequence"]),
+    ];
+    let tags: Vec<String> = TAGS
+        .iter()
+        .flat_map(|(tag, kinds)| kinds.iter().map(move |kind| format!("{tag} {kind}")))
+        .collect();
+    json!({"yaml": {
+        "validate": true,
+        "completion": true,
+        "hover": true,
+        "format": {"enable": true},
+        "customTags": tags,
+    }})
+}
+
 /// TypeScript 7 以降の `tsc`。
 fn native_typescript(program: PathBuf) -> Launch {
     // 渡さないと、JSX の属性の候補に `=""` や `={}` を付けない。
@@ -307,15 +538,18 @@ pub(super) fn plain(program: PathBuf, args: &[&str]) -> Launch {
     }
 }
 
-/// 実行ファイルを探すディレクトリ。`PATH` の後に、よく使われる場所（rustup・Volta・
-/// Homebrew）を足す。
+/// 実行ファイルを探すディレクトリ。`PATH` の後に、よく使われる場所（rustup・Volta・Go・
+/// Homebrew・Flutter）を足す。
 pub fn search_path(path_var: Option<&OsStr>, home: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> =
         path_var.map_or_else(Vec::new, |path| std::env::split_paths(path).collect());
-    let extra = home
-        .into_iter()
-        .flat_map(|home| [home.join(".cargo/bin"), home.join(".volta/bin")])
-        .chain(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
+    let extra =
+        home.into_iter()
+            .flat_map(|home| [".cargo/bin", ".volta/bin", "go/bin"].map(|dir| home.join(dir)))
+            .chain(["/opt/homebrew/bin", "/usr/local/bin", "/usr/local/go/bin"].map(PathBuf::from))
+            .chain(home.into_iter().flat_map(|home| {
+                ["develop/flutter/bin", "fvm/default/bin"].map(|dir| home.join(dir))
+            }));
     for dir in extra {
         if !dirs.contains(&dir) {
             dirs.push(dir);
@@ -337,7 +571,7 @@ pub(super) fn find_executable(name: &str, search_path: &[PathBuf]) -> Option<Pat
         .find(|path| is_executable(path))
 }
 
-fn is_executable(path: &Path) -> bool {
+pub(super) fn is_executable(path: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -506,7 +740,7 @@ mod tests {
         assert_eq!(ServerKind::for_language("blade"), Some(ServerKind::Php));
         assert_eq!(ServerKind::for_language("css"), Some(ServerKind::Css));
         assert_eq!(ServerKind::for_language("c"), Some(ServerKind::Clangd));
-        assert_eq!(ServerKind::for_language("toml"), None);
+        assert_eq!(ServerKind::for_language("nginx"), None);
         assert_eq!(id(Path::new("a.h")), "c");
         assert_eq!(id(Path::new("a.scss")), "scss");
         assert_eq!(id(Path::new("a.phtml")), "php");
@@ -809,5 +1043,271 @@ mod tests {
                 PathBuf::from("/home/u/.cargo/bin")
             ]
         );
+    }
+
+    #[test]
+    fn the_added_languages_map_to_their_servers() {
+        for (language, kind) in [
+            ("yaml", ServerKind::Yaml),
+            ("containerfile", ServerKind::Dockerfile),
+            ("bash", ServerKind::Bash),
+            ("python", ServerKind::Ty),
+            ("toml", ServerKind::Tombi),
+            ("hcl", ServerKind::Terraform),
+            ("go", ServerKind::Gopls),
+            ("swift", ServerKind::SourceKit),
+            ("c", ServerKind::Clangd),
+            ("cpp", ServerKind::Clangd),
+        ] {
+            assert_eq!(ServerKind::for_language(language), Some(kind), "{language}");
+        }
+    }
+
+    #[test]
+    fn zsh_files_and_other_hcl_files_are_left_out() {
+        let root = Path::new("/project");
+        for (kind, file, accepted) in [
+            (ServerKind::Bash, "a.sh", true),
+            (ServerKind::Bash, ".bashrc", true),
+            (ServerKind::Bash, "a.zsh", false),
+            (ServerKind::Bash, ".zshrc", false),
+            (ServerKind::Bash, ".zprofile", false),
+            (ServerKind::Bash, ".zshenv", false),
+            (ServerKind::Terraform, "main.tf", true),
+            (ServerKind::Terraform, "x.tfvars", true),
+            (ServerKind::Terraform, "a.hcl", false),
+        ] {
+            assert_eq!(kind.accepts(&root.join(file), root), accepted, "{file}");
+        }
+    }
+
+    #[test]
+    fn swift_files_are_accepted_only_under_build_settings_in_the_project() {
+        for settings in ["Package.swift", "buildServer.json", "compile_commands.json"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("project");
+            fs::create_dir_all(root.join("app/Sources")).unwrap();
+            fs::create_dir_all(root.join("other")).unwrap();
+            let accepts =
+                |file: &str| ServerKind::SourceKit.accepts(&root.join(file), root.as_path());
+            // プロジェクトの外の設定は数えない。
+            fs::write(dir.path().join(settings), "").unwrap();
+            assert!(!accepts("app/Sources/main.swift"), "{settings}");
+
+            fs::write(root.join("app").join(settings), "").unwrap();
+            assert!(accepts("app/Sources/main.swift"), "{settings}");
+            assert!(accepts("app/main.swift"), "{settings}");
+            assert!(!accepts("other/main.swift"), "{settings}");
+
+            fs::write(root.join(settings), "").unwrap();
+            assert!(accepts("other/main.swift"), "{settings}");
+        }
+    }
+
+    #[test]
+    fn the_added_languages_have_their_own_language_ids() {
+        for (path, expected) in [
+            ("a.sh", "shellscript"),
+            ("Dockerfile", "dockerfile"),
+            ("main.tf", "terraform"),
+            ("x.tfvars", "terraform-vars"),
+            ("a.cpp", "cpp"),
+            ("a.py", "python"),
+            ("a.go", "go"),
+        ] {
+            assert_eq!(id(Path::new(path)), expected, "{path}");
+        }
+        // 利用者が種類を選び直したファイル。
+        for (language, expected) in [
+            ("bash", "shellscript"),
+            ("containerfile", "dockerfile"),
+            ("hcl", "terraform"),
+        ] {
+            assert_eq!(language_id(Path::new("a.txt"), language), expected);
+        }
+    }
+
+    /// `name` を置いた `root` の下の探すディレクトリで、`kind` のサーバーを探す。
+    fn located_with(kind: ServerKind, root: &Path, names: &[&str]) -> Located {
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        for name in names {
+            make_executable(&bin.join(name));
+        }
+        locate(kind, &root.join("file"), root, &[bin], None)
+    }
+
+    #[test]
+    fn dart_is_used_only_from_the_users_sdk() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        assert_eq!(ServerKind::for_language("dart"), Some(ServerKind::Dart));
+        assert_eq!(id(Path::new("main.dart")), "dart");
+        assert_eq!(
+            located_with(ServerKind::Dart, &root, &[]),
+            Located::NotInstalled
+        );
+        let Located::Ready(launch) = located_with(ServerKind::Dart, &root, &["dart"]) else {
+            panic!("利用者の dart を使わない");
+        };
+        assert_eq!(launch.program, root.join("bin/dart"));
+        assert_eq!(
+            launch.args,
+            [
+                "--suppress-analytics",
+                "language-server",
+                "--client-id=taso-code",
+                "--protocol=lsp"
+            ]
+        );
+        assert_eq!(launch.settings["dart"]["completeFunctionCalls"], true);
+        assert_eq!(launch.settings["dart"]["enableSnippets"], false);
+        assert!(!ServerKind::Dart.registers_watchers());
+        assert!(ServerKind::Dart.can_format(&[]));
+        assert!(ServerKind::Dart.wants_snippets());
+    }
+
+    #[test]
+    fn the_search_path_ends_with_the_usual_places_of_flutter() {
+        let dirs = search_path(Some("/a".as_ref()), Some(Path::new("/home/u")));
+        assert!(dirs.ends_with(&[
+            PathBuf::from("/home/u/develop/flutter/bin"),
+            PathBuf::from("/home/u/fvm/default/bin"),
+        ]));
+    }
+
+    #[test]
+    fn gopls_is_used_only_when_the_user_has_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        assert_eq!(
+            located_with(ServerKind::Gopls, &root, &[]),
+            Located::NotInstalled
+        );
+        let Located::Ready(launch) = located_with(ServerKind::Gopls, &root, &["gopls"]) else {
+            panic!("利用者の gopls を使わない");
+        };
+        assert_eq!(launch.program, root.join("bin/gopls"));
+    }
+
+    #[test]
+    fn the_users_ty_tombi_and_terraform_ls_are_used_before_downloading() {
+        for (kind, package, name, argument) in [
+            (ServerKind::Ty, Package::Ty, "ty", "server"),
+            (ServerKind::Tombi, Package::Tombi, "tombi", "lsp"),
+            (
+                ServerKind::Terraform,
+                Package::TerraformLs,
+                "terraform-ls",
+                "serve",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            assert_eq!(
+                located_with(kind, &root, &[]),
+                Located::Download(package),
+                "{name}"
+            );
+            let Located::Ready(launch) = located_with(kind, &root, &[name]) else {
+                panic!("利用者の {name} を使わない");
+            };
+            assert_eq!(launch.program, root.join("bin").join(name));
+            assert_eq!(launch.args, [argument]);
+        }
+    }
+
+    #[test]
+    fn yaml_dockerfile_and_bash_servers_need_node() {
+        for (kind, package) in [
+            (ServerKind::Yaml, Package::YamlServer),
+            (ServerKind::Dockerfile, Package::DockerfileServer),
+            (ServerKind::Bash, Package::BashServer),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            assert_eq!(
+                located_with(kind, &root, &[]),
+                Located::NeedsRuntime("Node.js")
+            );
+            assert_eq!(
+                located_with(kind, &root, &["node"]),
+                Located::Download(package)
+            );
+        }
+    }
+
+    #[test]
+    fn ty_and_tombi_never_format_and_some_need_another_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let search_path = std::slice::from_ref(&bin);
+        for kind in [ServerKind::Bash, ServerKind::Terraform] {
+            assert!(!kind.can_format(search_path), "{kind:?}");
+        }
+        make_executable(&bin.join("shfmt"));
+        assert!(ServerKind::Bash.can_format(search_path));
+        assert!(!ServerKind::Terraform.can_format(search_path));
+        make_executable(&bin.join("terraform"));
+        assert!(ServerKind::Terraform.can_format(search_path));
+
+        // 同じ名前のプログラムがあっても整形しない。
+        make_executable(&bin.join("ty"));
+        make_executable(&bin.join("tombi"));
+        assert!(!ServerKind::Ty.can_format(search_path));
+        assert!(!ServerKind::Tombi.can_format(search_path));
+
+        for kind in [
+            ServerKind::Yaml,
+            ServerKind::Dockerfile,
+            ServerKind::Gopls,
+            ServerKind::SourceKit,
+            ServerKind::Clangd,
+            ServerKind::RustAnalyzer,
+        ] {
+            assert!(kind.can_format(&[]), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn yaml_language_server_is_not_given_the_watching() {
+        // 引き受けると、設定を尋ねてこなくなる。
+        assert!(!ServerKind::Yaml.registers_watchers());
+        for kind in [
+            ServerKind::Ty,
+            ServerKind::Terraform,
+            ServerKind::Gopls,
+            ServerKind::SourceKit,
+        ] {
+            assert!(kind.registers_watchers(), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn installed_yaml_language_server_validates_and_knows_custom_tags() {
+        let dir = Path::new("/servers/yaml");
+        let launch = installed_launch(
+            ServerKind::Yaml,
+            Package::YamlServer,
+            dir,
+            Some(Path::new("/bin/node")),
+        );
+        let yaml = &launch.settings["yaml"];
+        assert_eq!(yaml["validate"], true);
+        assert_eq!(yaml["completion"], true);
+        assert_eq!(yaml["hover"], true);
+        assert_eq!(yaml["format"]["enable"], true);
+        let tags = yaml["customTags"].as_array().unwrap();
+        for tag in ["!Ref scalar", "!reference sequence"] {
+            assert!(tags.contains(&json!(tag)), "{tag}");
+        }
+    }
+
+    #[test]
+    fn the_search_path_adds_the_go_directories() {
+        let dirs = search_path(None, Some(Path::new("/home/u")));
+        for dir in ["/home/u/go/bin", "/usr/local/go/bin"] {
+            assert!(dirs.contains(&PathBuf::from(dir)), "{dir}");
+        }
     }
 }

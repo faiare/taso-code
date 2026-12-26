@@ -35,10 +35,13 @@ impl Method {
 
 /// 言語ごとに変えられる言語の、ファイルでの名前と画面での名前。フォーマッタか言語サーバーを
 /// 使えるものだけを並べる。
-pub const LANGUAGES: [(&str, &str); 16] = [
+pub const LANGUAGES: [(&str, &str); 22] = [
     ("blade", "Blade"),
     ("c", "C"),
+    ("cpp", "C++"),
     ("css", "CSS / SCSS / Less"),
+    ("dart", "Dart"),
+    ("containerfile", "Dockerfile"),
     ("go", "Go"),
     ("graphql", "GraphQL"),
     ("html", "HTML"),
@@ -48,6 +51,9 @@ pub const LANGUAGES: [(&str, &str); 16] = [
     ("php", "PHP"),
     ("python", "Python"),
     ("rust", "Rust"),
+    ("bash", "Shell"),
+    ("swift", "Swift"),
+    ("hcl", "Terraform / HCL"),
     ("toml", "TOML"),
     ("typescript", "TypeScript"),
     ("vue", "Vue"),
@@ -337,7 +343,7 @@ mod tests {
         for (language, _) in LANGUAGES {
             assert!(
                 !Tool::for_language(language).is_empty()
-                    || ServerKind::for_language(language).is_some(),
+                    || ServerKind::for_language(language).is_some_and(ServerKind::is_formatter),
                 "{language}"
             );
         }

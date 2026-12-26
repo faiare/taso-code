@@ -559,8 +559,18 @@ fn renames_symbols(kind: ServerKind) -> bool {
         | ServerKind::TypeScript
         | ServerKind::Html
         | ServerKind::Css
-        | ServerKind::Php => true,
-        ServerKind::Json | ServerKind::Laravel => false,
+        | ServerKind::Php
+        | ServerKind::Bash
+        | ServerKind::Ty
+        | ServerKind::Gopls
+        | ServerKind::SourceKit
+        | ServerKind::Dart => true,
+        ServerKind::Json
+        | ServerKind::Laravel
+        | ServerKind::Yaml
+        | ServerKind::Dockerfile
+        | ServerKind::Tombi
+        | ServerKind::Terraform => false,
     }
 }
 

@@ -306,15 +306,17 @@ fn description(method: Method, language: Option<&str>) -> SharedString {
              제한 모드에서는 사용하지 않습니다."
         )
         .into(),
-        (Method::LanguageServer, Some(language)) => match ServerKind::for_language(language) {
-            Some(server) => not_when_restricted(server.name()),
-            None => tr!(
-                "この言語で使える言語サーバーはありません。",
-                "No language server is available for this language.",
-                "이 언어에 사용할 수 있는 언어 서버가 없습니다."
-            )
-            .into(),
-        },
+        (Method::LanguageServer, Some(language)) => {
+            match ServerKind::for_language(language).filter(|server| server.is_formatter()) {
+                Some(server) => not_when_restricted(server.name()),
+                None => tr!(
+                    "この言語を整形できる言語サーバーはありません。",
+                    "No language server can reformat this language.",
+                    "이 언어의 서식을 지정할 수 있는 언어 서버가 없습니다."
+                )
+                .into(),
+            }
+        }
         (Method::Whitespace, _) => tr!(
             "字下げの文字・行末の空白・最後の改行だけを揃えます。\
              いつでも使えるので、最後に試します。",

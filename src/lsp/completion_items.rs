@@ -129,9 +129,9 @@ fn replaced_from(line: &str, new_text: &str) -> usize {
         .unwrap_or(word)
 }
 
-/// 確定すると `use` を足す候補か。rust-analyzer は、すぐに使える名前より先に勧めることがある。
+/// 確定すると `use` や `import` を足す候補か。rust-analyzer と ty は、すぐに使える名前より先に勧めることがある。
 fn is_imported(item: &CompletionItem) -> bool {
-    item.label.contains("(use ")
+    item.label.contains("(use ") || item.label.contains("(import ")
 }
 
 /// 打ちかけの語に合う候補だけを、合い方のよい順に並べる。同じ合い方なら、`use` の要らないものを

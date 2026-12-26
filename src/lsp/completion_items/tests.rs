@@ -185,6 +185,14 @@ fn names_that_need_an_import_come_after_the_ones_in_scope() {
 }
 
 #[test]
+fn names_that_ty_would_import_come_after_the_ones_in_scope() {
+    assert_eq!(
+        arranged("arg", &["argparse (import argparse)", "argv"]),
+        ["argv", "argparse (import argparse)"]
+    );
+}
+
+#[test]
 fn scattered_characters_may_start_at_any_word_of_the_name() {
     // 先頭、英数字でない文字の後、`fooBar` の `B`。
     assert_eq!(arranged("gnm", &["getName"]), ["getName"]);

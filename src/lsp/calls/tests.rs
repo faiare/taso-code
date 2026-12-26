@@ -424,3 +424,131 @@ fn the_active_parameter_may_be_given_as_a_range_of_the_signature() {
         active_parameter: None,
     }));
 }
+
+// ---- Go ----
+
+#[test]
+fn go_calls_are_inserted_without_the_names_of_the_arguments() {
+    let print = snippet(Kind::FUNCTION, "Print(${1:})");
+    assert_eq!(accept("go", "  Pri‸", print.clone()), "  Print(‸)");
+    assert_eq!(accept("go", "  Pri‸(a)", print), "  Print‸(a)");
+    let zero = snippet(Kind::METHOD, "zero()");
+    assert_eq!(accept("go", "k.ze‸", zero.clone()), "k.zero()‸");
+    assert_eq!(accept("go", "k.ze‸()", zero), "k.zero‸()");
+}
+
+// ---- Dart ----
+
+#[test]
+fn dart_calls_are_inserted_without_the_names_of_the_arguments() {
+    let add = snippet(Kind::FUNCTION, "add(${0:a})");
+    assert_eq!(accept("dart", "  ad‸;", add.clone()), "  add(‸);");
+    assert_eq!(accept("dart", "  ad‸(1);", add), "  add‸(1);");
+    let zero = snippet(Kind::METHOD, "zero()");
+    assert_eq!(accept("dart", "k.ze‸", zero), "k.zero()‸");
+    let named = snippet(
+        Kind::CONSTRUCTOR,
+        "ErrorText(errors: ${1:errors}, name: ${2:name})",
+    );
+    assert_eq!(accept("dart", "Err‸", named), "ErrorText(‸)");
+    // 値として渡す所では、サーバーがスニペットにしない。
+    let passed = item(Kind::FUNCTION, "add");
+    assert_eq!(accept("dart", "apply(ad‸)", passed), "apply(add‸)");
+}
+
+// ---- C++ ----
+
+#[test]
+fn cpp_calls_are_made_in_the_same_way_as_c_calls() {
+    let call = |source| accept("cpp", source, snippet(Kind::FUNCTION, C_CALL));
+    assert_eq!(call("  ad‸;"), "  add(‸);");
+    assert_eq!(call("  x = y & ad‸;"), "  x = y & add(‸);");
+    assert_eq!(call("g = &ad‸;"), "g = &add‸;");
+    assert_eq!(call("ad‸(1, 0);"), "add‸(1, 0);");
+    let passed = snippet(Kind::FUNCTION, C_CALL);
+    assert_eq!(
+        accept_with("cpp", "apply(ad‸)", passed, None, true),
+        "apply(add‸)"
+    );
+}
+
+// ---- Python ----
+
+fn greet(detail: &str) -> CompletionItem {
+    detailed(Kind::FUNCTION, "greet", detail)
+}
+
+#[test]
+fn python_calls_place_the_cursor_by_the_arguments() {
+    let none = || greet("def greet() -> str");
+    let one = || greet("def greet(name: str) -> str");
+    for source in ["gre‸", "x = gre‸", "print(gre‸)", "    gre‸"] {
+        assert_eq!(
+            accept("python", source, none()),
+            source.replace("gre‸", "greet()‸"),
+            "{source}"
+        );
+        assert_eq!(
+            accept("python", source, one()),
+            source.replace("gre‸", "greet(‸)"),
+            "{source}"
+        );
+    }
+    let method = detailed(Kind::METHOD, "greet", "def greet() -> str");
+    assert_eq!(accept("python", "k.gre‸", method), "k.greet()‸");
+}
+
+#[test]
+fn python_functions_used_as_names_or_values_are_not_called() {
+    for source in [
+        "from x import gre‸",
+        "from x import a, gre‸",
+        "import gre‸",
+        "def gre‸",
+        "    def gre‸",
+        "@gre‸",
+        "    @gre‸",
+        "sorted(names, key=gre‸",
+        "gre‸(1)",
+    ] {
+        assert_eq!(
+            accept("python", source, greet("def greet(name: str) -> str")),
+            source.replace("gre‸", "greet‸"),
+            "{source}"
+        );
+    }
+    let passed = greet("def greet(name: str) -> str");
+    assert_eq!(
+        accept_with("python", "map(gre‸, names)", passed, None, true),
+        "map(greet‸, names)"
+    );
+}
+
+#[test]
+fn python_names_in_a_parenthesized_import_are_not_called() {
+    let source = "from x import (\n    a,\n    gre‸\n)";
+    assert_eq!(
+        accept("python", source, greet("def greet() -> str")),
+        source.replace("gre‸", "greet‸")
+    );
+}
+
+#[test]
+fn python_classes_are_not_called() {
+    let class = item(Kind::CLASS, "Greeter");
+    assert_eq!(accept("python", "x = Gre‸", class), "x = Greeter‸");
+}
+
+#[test]
+fn a_parameter_of_a_python_callable_type_is_recognized() {
+    for (label, expected) in [
+        ("func: (_T1, /) -> _S", true),
+        ("iterable: Iterable[_T1]", false),
+    ] {
+        let help = help(json!({
+            "signatures": [{"label": format!("map({label})"), "parameters": [{"label": label}]}],
+            "activeSignature": 0, "activeParameter": 0
+        }));
+        assert_eq!(takes_function(&help), expected, "{label}");
+    }
+}
