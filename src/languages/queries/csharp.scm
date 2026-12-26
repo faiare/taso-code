@@ -21,9 +21,8 @@
 ; 名前にも使える語は、後ろに語が続くときだけキーワード。
 ((leading) @keyword
   (#any-of? @keyword
-    "and" "by" "equals" "extension" "file" "from" "global" "group" "into" "join" "let" "not" "on"
-    "or" "orderby" "partial" "record" "required" "scoped" "select" "unmanaged" "var" "when" "where"
-    "yield"))
+    "by" "equals" "extension" "file" "from" "global" "group" "into" "join" "let" "on" "orderby"
+    "partial" "record" "required" "scoped" "select" "unmanaged" "var" "when" "where" "yield"))
 
 ([
   (name)
@@ -34,10 +33,7 @@
     "bool" "byte" "char" "decimal" "double" "dynamic" "float" "int" "long" "nint" "nuint" "object"
     "sbyte" "short" "string" "uint" "ulong" "ushort" "void"))
 
-([
-  (name)
-  (leading)
-] @boolean
+((leading) @boolean
   (#any-of? @boolean "false" "true"))
 
 ([
@@ -51,16 +47,12 @@
   (call) @type
   (#eq? @keyword "new"))
 
-; 定数。`Name` のように、型の後にある大文字で始まる名前は、プロパティなどの宣言。
+; 型の後にある大文字で始まる名前は、プロパティなどの宣言。型の名前は前方一致で見るので、それに当たる
+; キーワードを除く。
 ((leading) @type
   .
   (name) @property
-  (#not-any-of? @type
-    "and" "as" "await" "case" "class" "enum" "equals" "event" "extension" "in" "interface" "into"
-    "is" "namespace" "new" "not" "on" "or" "out" "record" "ref" "return" "struct" "throw" "using"
-    "where" "abstract" "async" "const" "extern" "file" "global" "internal" "override" "params"
-    "partial" "private" "protected" "public" "readonly" "required" "scoped" "sealed" "static"
-    "unsafe" "virtual" "volatile" "from" "by" "join" "select" "yield" "else" "do" "goto")
+  (#not-any-of? @type "interface" "internal" "into")
   (#match? @type "^([A-Z]|bool|byte|char|decimal|double|dynamic|float|int|long|nint|nuint|object|sbyte|short|string|uint|ulong|ushort)")
   (#match? @property "^[A-Z]([A-Za-z0-9_]*[a-z][A-Za-z0-9_]*)?$"))
 

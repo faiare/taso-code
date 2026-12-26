@@ -80,43 +80,19 @@ fn replaced_highlights() -> [(&'static str, String); 12] {
 /// 字句だけの文法（`crates/tree-sitter-tokens`）で読む言語。公開されている文法は、多くが 1 つで
 /// 3〜26 MB ある。
 fn token_languages() -> [(&'static str, LanguageFn, String); 7] {
-    let common = include_str!("queries/tokens.scm");
+    use tree_sitter_tokens::{CPP, CSHARP, DART, JAVA, KOTLIN, SQL, SWIFT};
+    let shared = |name, grammar, highlights: &str| {
+        let highlights = [highlights, include_str!("queries/tokens.scm")].concat();
+        (name, grammar, highlights)
+    };
     [
-        (
-            "java",
-            tree_sitter_tokens::JAVA,
-            [include_str!("queries/java.scm"), common].concat(),
-        ),
-        (
-            "kotlin",
-            tree_sitter_tokens::KOTLIN,
-            [include_str!("queries/kotlin.scm"), common].concat(),
-        ),
-        (
-            "swift",
-            tree_sitter_tokens::SWIFT,
-            [include_str!("queries/swift.scm"), common].concat(),
-        ),
-        (
-            "csharp",
-            tree_sitter_tokens::CSHARP,
-            [include_str!("queries/csharp.scm"), common].concat(),
-        ),
-        (
-            "cpp",
-            tree_sitter_tokens::CPP,
-            [include_str!("queries/cpp.scm"), common].concat(),
-        ),
-        (
-            "dart",
-            tree_sitter_tokens::DART,
-            [include_str!("queries/dart.scm"), common].concat(),
-        ),
-        (
-            "sql",
-            tree_sitter_tokens::SQL,
-            include_str!("queries/sql.scm").into(),
-        ),
+        shared("java", JAVA, include_str!("queries/java.scm")),
+        shared("kotlin", KOTLIN, include_str!("queries/kotlin.scm")),
+        shared("swift", SWIFT, include_str!("queries/swift.scm")),
+        shared("csharp", CSHARP, include_str!("queries/csharp.scm")),
+        shared("cpp", CPP, include_str!("queries/cpp.scm")),
+        shared("dart", DART, include_str!("queries/dart.scm")),
+        ("sql", SQL, include_str!("queries/sql.scm").into()),
     ]
 }
 

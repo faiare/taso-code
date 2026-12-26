@@ -16,9 +16,6 @@
 ] @keyword
   (#any-of? @keyword "catch" "constructor" "finally" "init"))
 
-((call) @keyword
-  (#any-of? @keyword "get" "set"))
-
 ; 名前にも使える語は、後ろに語が続くときだけキーワード。
 ((leading) @keyword
   (#any-of? @keyword
@@ -27,15 +24,12 @@
     "operator" "out" "override" "private" "protected" "public" "reified" "sealed" "suspend"
     "tailrec" "vararg" "where"))
 
-; `private constructor(` と `override val` のほか、後ろに語が続かない所でも使う修飾子。
+; `get()`・`suspend () -> Unit` のように、後ろに `(` が続くときも。
 ((call) @keyword
-  (#any-of? @keyword "private" "protected" "internal" "public" "suspend"))
+  (#any-of? @keyword "get" "internal" "private" "protected" "public" "set" "suspend"))
 
 ((member) @keyword
   (#eq? @keyword "class"))
-
-((name) @boolean
-  (#any-of? @boolean "false" "true"))
 
 ([
   (name)
