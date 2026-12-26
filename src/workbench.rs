@@ -69,7 +69,7 @@ use crate::trust::TrustStore;
 use crate::usages::{self, OpenUsage, Usages};
 use crate::window_closing;
 use crate::windows::{
-    CloseProject, CloseWindow, RevokeTrust, SearchEverywhere, SelectOpenFile, ToggleGit,
+    self, CloseProject, CloseWindow, RevokeTrust, SearchEverywhere, SelectOpenFile, ToggleGit,
     ToggleProject, ToggleTerminal,
 };
 use dock_sizes::DockSizes;
@@ -205,6 +205,7 @@ impl Workbench {
         let session = CurrentSession::new(&editor, &file_tree, cx);
         window_closing::save_before_closing(&editor, window, cx);
         let lost_focus = lost_focus::return_to_editor(&editor, &focus_handle, window, cx);
+        windows::uncover_dialogs(&focus_handle, window, cx);
         Self {
             focus_handle,
             root,
