@@ -2060,7 +2060,8 @@ pub(crate) mod tests {
     /// 偽のサーバーが受け取ったメッセージを、ログに 1 行足す。
     fn record(log: &Path, message: &Value) {
         if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(log) {
-            writeln!(file, "{message}").unwrap();
+            // 起動し直すときは、止まる途中のサーバーも同じログに書く。分けて書くと行が混ざる。
+            file.write_all(format!("{message}\n").as_bytes()).unwrap();
         }
     }
 
