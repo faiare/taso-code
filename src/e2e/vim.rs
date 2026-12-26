@@ -2,7 +2,7 @@
 
 use gpui_kit::TestAppContext;
 
-use super::{Dir, Win, open_file, open_trusted, secondary, start};
+use super::{Dir, Win, open_file, open_trusted, secondary, start, wait_for};
 use crate::settings::{KeymapScheme, Settings};
 
 fn project(cx: &mut TestAppContext, text: &str) -> (Dir, Dir, Win) {
@@ -223,4 +223,75 @@ fn keys_can_be_mapped_in_each_mode(cx: &mut TestAppContext) {
     // `f` の後の文字は、割り当てにしない。
     window.input(cx, "f x");
     window.wait_editor(cx, "jne\nthree\n");
+}
+
+#[gpui_kit::test]
+fn commands_save_open_and_close_files(cx: &mut TestAppContext) {
+    let (project, _data, window) = project(cx, "one\ntwo\n");
+    window.input(cx, "x:w");
+    window.press(cx, "enter");
+    let path = project.path.join("a.txt");
+    wait_for(cx, "保存", |_| {
+        std::fs::read_to_string(&path).unwrap() == "ne\ntwo\n"
+    });
+    window.input(cx, "mA:e b.txt");
+    window.press(cx, "enter");
+    window.wait_editor(cx, "other\n");
+    // 大文字のマークは、ファイルをまたぐ。
+    window.input(cx, "'A");
+    window.wait_editor(cx, "ne\ntwo\n");
+    window.press(cx, "ctrl-o");
+    window.wait_editor(cx, "other\n");
+    window.press(cx, "ctrl-i");
+    window.wait_editor(cx, "ne\ntwo\n");
+
+    window.input(cx, ":%s/\\w\\+/<&>/");
+    window.press(cx, "enter");
+    window.wait_editor(cx, "<ne>\n<two>\n");
+    window.input(cx, "u");
+    window.wait_editor(cx, "ne\ntwo\n");
+    window.input(cx, "x:wq");
+    window.press(cx, "enter");
+    window.wait_editor(cx, "other\n");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "e\ntwo\n");
+
+    // `!` を付ければ、変更を捨てて閉じる。
+    window.input(cx, "x:q!");
+    window.press(cx, "enter");
+    wait_for(cx, "閉じるの", |cx| window.editor_text(cx).is_none());
+    let other = std::fs::read_to_string(project.path.join("b.txt")).unwrap();
+    assert_eq!(other, "other\n");
+}
+
+#[gpui_kit::test]
+fn a_change_is_repeated_and_undone_at_once(cx: &mut TestAppContext) {
+    let (_project, _data, window) = project(cx, "a b\na b\na b\n");
+    window.input(cx, "cw(x");
+    window.press(cx, "escape");
+    let first = text(cx, window);
+    let changed = first.lines().next().unwrap().to_owned();
+    window.input(cx, "j0.");
+    window.wait_editor(cx, &format!("{changed}\n{changed}\na b\n"));
+    window.input(cx, "u");
+    window.wait_editor(cx, &first);
+    // 矩形に打った文字も、1 度で取り消せる。
+    window.input(cx, "G0");
+    window.press(cx, "ctrl-v");
+    mode(cx, window, "VISUAL BLOCK");
+    window.input(cx, "kI- ");
+    window.press(cx, "escape");
+    window.wait_editor(cx, &format!("{changed}\n- a b\n- a b\n"));
+    window.input(cx, "u");
+    window.wait_editor(cx, &first);
+}
+
+#[gpui_kit::test]
+fn lines_are_reformatted_with_the_equal_key(cx: &mut TestAppContext) {
+    let settings = r#"{"keymap": "vim", "formattingOrder": ["whitespace"]}"#;
+    let (_project, _data, window) = project_with(cx, "a  \nb  \nc  \n", settings);
+    window.input(cx, "j==");
+    window.wait_editor(cx, "a  \nb\nc  \n");
+    mode(cx, window, "NORMAL");
+    window.input(cx, ">>");
+    window.wait_editor(cx, "a  \n  b\nc  \n");
 }

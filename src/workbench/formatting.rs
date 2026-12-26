@@ -34,6 +34,20 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let editor = self.editor.read(cx).active_editor();
+        let selections = editor.map(|editor| editor.read(cx).selections());
+        let selections = selections.unwrap_or_default().into_iter();
+        let selections: Vec<_> = selections.map(|(range, _)| range).collect();
+        self.reformat(&selections, window, cx);
+    }
+
+    /// 前面のファイルの `selections` を整形する。どれも空なら、ファイルの全体。
+    pub(super) fn reformat(
+        &mut self,
+        selections: &[Range<usize>],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let tabs = self.editor.read(cx);
         let (Some(editor), Some(path), Some(tab_size), Some((language, _))) = (
             tabs.active_editor().cloned(),
@@ -44,14 +58,8 @@ impl Workbench {
             return;
         };
         let before = editor.read(cx).value().to_string();
-        let selections: Vec<_> = editor
-            .read(cx)
-            .selections()
-            .into_iter()
-            .map(|(range, _)| range)
-            .collect();
         let has_selection = selections.iter().any(|range| !range.is_empty());
-        let parts = targets(&before, &selections);
+        let parts = targets(&before, selections);
         if has_selection && parts.is_empty() {
             // 空白だけを選んでいる。
             return;

@@ -14,6 +14,8 @@ pub enum Kind {
     Char,
     /// 行ごと。文字は改行で終わる。
     Line,
+    /// 矩形。文字は、行を改行で区切ったもの。
+    Block,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

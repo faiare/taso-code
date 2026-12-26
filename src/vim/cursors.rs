@@ -1,7 +1,8 @@
 //! 複数のカーソル。1 つのカーソルについて書いた命令をそれぞれに行い、結果を 1 つにまとめる。
 
+use super::registers::{Kind, Register};
 use super::text::prev_char;
-use super::{Column, Mode, Outcome, Register, Selection, Shared, View, Vim};
+use super::{Column, Mode, Outcome, Selection, Shared, View, Vim};
 use crate::editing::{Edit, TextChange};
 
 /// カーソルごとに違う状態。
@@ -32,7 +33,7 @@ impl Picked {
         Mode::Visual {
             anchor,
             head,
-            linewise: false,
+            kind: Kind::Char,
         }
     }
 }
@@ -96,7 +97,7 @@ impl Vim {
     fn caret_of(&self, text: &str, selection: &Selection) -> Caret {
         let (range, reversed) = selection;
         let mode = match self.mode {
-            Mode::Visual { linewise, .. } => {
+            Mode::Visual { kind, .. } => {
                 let last = if range.is_empty() {
                     range.start
                 } else {
@@ -107,11 +108,7 @@ impl Vim {
                 } else {
                     (range.start, last)
                 };
-                Mode::Visual {
-                    anchor,
-                    head,
-                    linewise,
-                }
+                Mode::Visual { anchor, head, kind }
             }
             mode => mode,
         };
@@ -125,8 +122,19 @@ impl Vim {
         shared: &mut Shared,
         run: impl Fn(&mut Self, &View, &mut Shared) -> Outcome,
     ) -> Outcome {
-        let count = view.selections.len();
         let mut others = std::mem::take(&mut self.others);
+        // 矩形は行ごとの選択で見せているが、カーソルは 1 つ。
+        let head = self.block_head().map(|head| head.min(view.text.len()));
+        let single = head.map(|head| [(head..head, false)]);
+        let view = &match &single {
+            Some(single) => View {
+                selections: single,
+                cursor: single[0].0.start,
+                ..*view
+            },
+            None => *view,
+        };
+        let count = view.selections.len();
         if count <= 1 {
             let outcome = run(self, view, shared);
             if let Some((register, origin)) = self.taken.take() {

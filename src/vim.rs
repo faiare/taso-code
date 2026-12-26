@@ -4,23 +4,33 @@
 //!
 //! 命令はどれも 1 つのカーソルについて書き、複数のカーソルには `cursors.rs` が 1 つずつ行う。
 
+mod block;
 mod brackets;
 pub mod column;
+mod command;
 mod cursors;
 mod history;
+mod indent;
 pub mod mappings;
+mod marks;
 mod message;
 mod motion;
 mod object;
 mod pattern;
 mod registers;
+mod repeat;
 mod search;
+mod sentence;
+mod substitute;
+mod tags;
 #[cfg(test)]
 mod tests;
 mod text;
 pub mod typing;
 
+use std::collections::HashMap;
 use std::ops::Range;
+use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -28,15 +38,22 @@ use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::editing::{Edit, TextChange, lines};
 use column::Widths;
+pub use command::Command;
 use cursors::Caret;
 pub use cursors::Picked;
 pub use history::History;
+use indent::{Indent, shift};
+pub use marks::FileMark;
+use marks::{Chosen, Marks};
 pub use message::Message;
 use motion::{Find, Motion, Shape};
 pub use pattern::Pattern;
 pub use registers::Registers;
 use registers::{Kind, Origin, Register};
+use repeat::LastChange;
+pub use repeat::{Insertion, Step};
 pub use search::Search;
+use substitute::Substitution;
 use text::{
     after_char, edited, first_non_blank, floor_boundary, line_end, line_start,
     line_start_after_removal, next_char, on_char, prev_char, with_line_break, without_last_break,
@@ -74,7 +91,7 @@ pub enum Mode {
         anchor: usize,
         /// カーソルのある文字。選択に含まれる。
         head: usize,
-        linewise: bool,
+        kind: Kind,
     },
 }
 
@@ -87,6 +104,13 @@ pub struct Shared {
     pub highlights: bool,
     /// `/` と `?` で検索したもの。
     pub searches: History,
+    /// `:` のコマンド。
+    pub commands: History,
+    /// 大文字のマーク。
+    pub file_marks: HashMap<char, FileMark>,
+    /// `.` で繰り返すもの。
+    last_change: Option<LastChange>,
+    substitution: Option<Substitution>,
 }
 
 /// 標準のキーでの、クリップボードの操作。
@@ -120,6 +144,11 @@ pub struct View<'a> {
     pub is_hidden: Option<&'a dyn Fn(usize) -> bool>,
     /// クリップボードの文字を読む。
     pub clipboard: &'a dyn Fn() -> Option<String>,
+    pub path: &'a Path,
+    /// スクロールせずにカーソルを置ける、最初の行と最後の行の先頭。
+    pub screen: (usize, usize),
+    /// ある位置の行から、折り返した行で数えて上か下に離れた行の範囲。折り返していなければ `None`。
+    pub rows: Option<&'a dyn Fn(usize, isize) -> Range<usize>>,
 }
 
 /// キーの結果、エディタに行うこと。モードは [`Vim::mode`] に入っている。
@@ -137,6 +166,45 @@ pub enum Outcome {
     AskSearch {
         forward: bool,
     },
+    /// `:` のコマンドを尋ねる。答えは [`Vim::command`] に渡す。
+    AskCommand {
+        /// 初めから入れておく文字。
+        input: String,
+    },
+    Run(Command),
+    /// 範囲の行を整形する。
+    Reformat(Range<usize>),
+    /// 最後の変更を繰り返す。[`Vim::begin_repeat`] で得たことを順に行う。
+    Repeat {
+        count: Option<usize>,
+    },
+    /// 折り返した行で数えて、下（負なら上）へスクロールする。
+    Scroll(isize),
+    /// ほかのファイルのマークへ移る。
+    OpenMark {
+        name: char,
+        line: bool,
+    },
+    Act {
+        action: Action,
+        times: usize,
+    },
+}
+
+/// 画面の中の、行を寄せる所。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    Top,
+    Center,
+    Bottom,
+}
+
+/// アプリの操作につなぐもの。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Back,
+    Forward,
+    GoToDefinition,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,6 +212,23 @@ enum Operator {
     Delete,
     Change,
     Yank,
+    Indent,
+    Outdent,
+    Reformat,
+}
+
+impl Operator {
+    fn of(char: char) -> Option<Self> {
+        Some(match char {
+            'd' => Self::Delete,
+            'c' => Self::Change,
+            'y' => Self::Yank,
+            '>' => Self::Indent,
+            '<' => Self::Outdent,
+            '=' => Self::Reformat,
+            _ => return None,
+        })
+    }
 }
 
 /// 次の 1 文字を待っているもの。
@@ -159,6 +244,12 @@ enum Prefix {
     Object { around: bool },
     /// `"`
     Register,
+    /// `m`
+    SetMark,
+    /// `'`（`line`）と `` ` ``
+    Mark { line: bool },
+    /// `z`
+    View,
     /// まだ扱わない命令。続く文字を、別の命令と取り違えないように捨てる。
     Unsupported,
 }
@@ -169,6 +260,8 @@ enum Column {
     /// 見た目の桁（[`column::CELL`] が半角 1 文字）。
     At(usize),
     End,
+    /// 折り返した行の中での、見た目の桁。
+    Row(usize),
 }
 
 #[derive(Clone, Copy)]
@@ -182,7 +275,13 @@ enum Case {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Span {
     range: Range<usize>,
-    linewise: bool,
+    kind: Kind,
+}
+
+impl Span {
+    fn is_lines(&self) -> bool {
+        self.kind == Kind::Line
+    }
 }
 
 /// 1 つのエディタの vim の状態。
@@ -209,6 +308,17 @@ pub struct Vim {
     taken: Option<(Register, Origin)>,
     /// いまの命令ができなかった理由。
     message: Option<Message>,
+    marks: Marks,
+    /// いまの命令で、離れた場所へ移る前の位置。
+    jumped: Option<usize>,
+    /// 打っている途中の命令。
+    recording: LastChange,
+    insertion: Option<Insertion>,
+    is_repeating: bool,
+    /// 矩形に文字を入れている間の、最初の行で入れ始めた位置。
+    block_insert: Option<usize>,
+    /// カーソルを移した後に、行を寄せる所。
+    revealing: Option<Place>,
 }
 
 impl Vim {
@@ -221,8 +331,11 @@ impl Vim {
         let mode = match self.mode {
             Mode::Normal => "NORMAL",
             Mode::Insert => "INSERT",
-            Mode::Visual { linewise, .. } if linewise => "VISUAL LINE",
-            Mode::Visual { .. } => "VISUAL",
+            Mode::Visual { kind, .. } => match kind {
+                Kind::Char => "VISUAL",
+                Kind::Line => "VISUAL LINE",
+                Kind::Block => "VISUAL BLOCK",
+            },
         };
         if self.typed.is_empty() {
             mode.to_owned()
@@ -260,15 +373,35 @@ impl Vim {
 
     pub fn press(&mut self, key: Key, view: &View, shared: &mut Shared) -> Outcome {
         if self.mode == Mode::Insert {
-            return self.press_in_insert(key, view);
+            return self.press_in_insert(key, view, shared);
         }
         if matches!(key, Key::Escape | Key::Ctrl('[')) {
             return self.escape(view, shared);
+        }
+        // 矩形は、主なカーソルからだけ選ぶ。
+        let view = &if key == Key::Ctrl('v') && !self.is_block() {
+            self.others.clear();
+            View {
+                selections: &view.selections[..1],
+                ..*view
+            }
+        } else {
+            *view
+        };
+        // 回数とレジスタは、繰り返すときに変わるので、キーとしては覚えない。
+        let is_setting = match self.prefix {
+            None => self.is_count(key) || key == Key::Char('"'),
+            prefix => prefix == Some(Prefix::Register),
+        };
+        if !is_setting {
+            let starts = self.operator.is_none() && self.prefix.is_none();
+            self.record(Step::Key(key), starts, view);
         }
         self.continues = false;
         let outcome = self.for_each_cursor(view, shared, |vim, view, shared| {
             vim.interpret(key, view, shared)
         });
+        self.keep_change(false, &outcome, shared);
         if self.continues {
             if let Key::Char(char) = key {
                 self.typed.push(char);
@@ -277,6 +410,10 @@ impl Vim {
             self.forget_command();
         }
         outcome
+    }
+
+    fn is_count(&self, key: Key) -> bool {
+        matches!(key, Key::Char(digit @ '0'..='9') if digit != '0' || self.count.is_some())
     }
 
     /// [`Outcome::AskSearch`] の答え。`input` が空なら、前と同じものを探す。
@@ -291,7 +428,9 @@ impl Vim {
             let last = shared.search.as_ref().ok_or(Message::NotFound)?;
             last.pattern.clone()
         } else {
-            shared.searches.add(input);
+            if !self.is_repeating {
+                shared.searches.add(input);
+            }
             Rc::new(Pattern::parse(input, None)?)
         };
         let search = Search::new(pattern, forward);
@@ -302,9 +441,15 @@ impl Vim {
         if found.is_none() {
             return Err(Message::NotFound);
         }
+        let step = Step::Search {
+            input: input.to_owned(),
+            forward,
+        };
+        self.record(step, false, view);
         let outcome = self.for_each_cursor(view, shared, |vim, view, shared| {
             vim.run_motion(Motion::SearchNext { reverse: false }, view, shared)
         });
+        self.keep_change(false, &outcome, shared);
         self.forget_command();
         Ok(outcome)
     }
@@ -330,6 +475,45 @@ impl Vim {
     /// いまの命令ができなかった理由があれば取り出す。
     pub fn take_message(&mut self) -> Option<Message> {
         self.message.take()
+    }
+
+    fn refuse(&mut self, message: Message) -> Outcome {
+        self.message = Some(message);
+        Outcome::Nothing
+    }
+
+    /// 選択を変えた後に行を寄せる所があれば取り出す。
+    pub fn take_place(&mut self) -> Option<Place> {
+        self.revealing.take()
+    }
+
+    /// いまの命令で離れた場所へ移っていれば、移る前の位置を取り出す。
+    pub fn take_jump(&mut self) -> Option<usize> {
+        self.jumped.take()
+    }
+
+    /// 本文の `old` が、`new_len` バイトの文字に置き換わった。
+    pub fn text_edited(&mut self, old: &Range<usize>, new_len: usize) {
+        let extends = self.insertion.is_some();
+        self.marks.edited(old, new_len, extends);
+    }
+
+    /// 開いているファイルのマークの、いまの位置。
+    pub fn mark(&self, name: char, text: &str) -> Option<usize> {
+        self.marks.get(name, text)
+    }
+
+    /// スクロールして見えなくなったカーソルを、見える行に移す。
+    pub fn stay_on_screen(&mut self, view: &View) -> Outcome {
+        let at = self.head(view);
+        let line = line_start(view.text, at);
+        let (top, bottom) = view.screen;
+        let to = line.clamp(top, bottom.max(top));
+        if to == line {
+            return Outcome::Nothing;
+        }
+        let column = self.kept_column(view, at);
+        self.move_or_operate(at, self.offset_at(view, to, column), Shape::Vertical, view)
     }
 
     /// 打ちかけの命令をやめる。
@@ -374,23 +558,37 @@ impl Vim {
         }
     }
 
-    fn press_in_insert(&mut self, key: Key, view: &View) -> Outcome {
+    fn press_in_insert(&mut self, key: Key, view: &View, shared: &mut Shared) -> Outcome {
         if !matches!(key, Key::Escape | Key::Ctrl('[')) {
             return Outcome::Pass;
         }
+        self.keep_insertion(view, shared);
         self.mode = Mode::Normal;
         self.column = None;
         self.others.clear();
+        if let Some(start) = self.block_insert.take() {
+            return put_cursor(start.min(view.text.len()), view.text);
+        }
         let cursors = view.selections.iter().map(|selection| {
             let cursor = cursors::cursor_of(selection);
-            let cursor = if cursor > line_start(view.text, cursor) {
-                prev_char(view.text, cursor)
-            } else {
-                cursor
-            };
+            let cursor = repeat::cursor_after_insertion(view.text, cursor);
             (cursor..cursor, false)
         });
         Outcome::Select(cursors.collect())
+    }
+
+    /// ビジュアルモードをやめる。選んでいたものは、`gv` のために覚える。
+    fn leave_visual(&mut self) {
+        if let Mode::Visual { anchor, head, kind } = self.mode {
+            self.marks.visual = Some(Chosen {
+                anchor,
+                head,
+                kind,
+                to_end: self.column == Some(Column::End),
+            });
+        }
+        self.mode = Mode::Normal;
+        self.column = None;
     }
 
     fn escape(&mut self, view: &View, shared: &mut Shared) -> Outcome {
@@ -408,7 +606,9 @@ impl Vim {
         }
         self.for_each_cursor(view, shared, |vim, view, _| {
             let head = vim.head(view);
-            vim.mode = Mode::Normal;
+            let column = vim.column;
+            vim.leave_visual();
+            vim.column = column;
             put_cursor(head, view.text)
         })
     }
@@ -417,8 +617,8 @@ impl Vim {
         if let Some(prefix) = self.prefix.take() {
             return self.after_prefix(prefix, key, view, shared);
         }
-        if let Key::Char(digit @ '0'..='9') = key
-            && (digit != '0' || self.count.is_some())
+        if let Key::Char(digit) = key
+            && self.is_count(key)
         {
             let digit = digit as usize - '0' as usize;
             let count = self.count.unwrap_or(0) * 10 + digit;
@@ -432,7 +632,33 @@ impl Vim {
         match key {
             Key::Char(char) => self.press_char(char, view, shared),
             Key::Delete => self.press_char('x', view, shared),
-            Key::Ctrl('r') => Outcome::Redo(self.total_count().unwrap_or(1)),
+            Key::Ctrl(char) => self.press_ctrl(char, view),
+            _ => Outcome::Pass,
+        }
+    }
+
+    fn press_ctrl(&mut self, char: char, view: &View) -> Outcome {
+        let times = self.total_count().unwrap_or(1);
+        let act = |action| Outcome::Act { action, times };
+        match char {
+            'r' => Outcome::Redo(times),
+            'v' if self.operator.is_none() => {
+                if self.is_block() {
+                    let head = self.head(view);
+                    self.leave_visual();
+                    return put_cursor(head, view.text);
+                }
+                let at = self.head(view);
+                let anchor = match self.mode {
+                    Mode::Visual { anchor, .. } => anchor,
+                    _ => at,
+                };
+                self.select(anchor, at, Kind::Block, view)
+            }
+            'e' => Outcome::Scroll(times.cast_signed()),
+            'y' => Outcome::Scroll(-times.cast_signed()),
+            'o' => act(Action::Back),
+            'i' => act(Action::Forward),
             _ => Outcome::Pass,
         }
     }
@@ -446,7 +672,9 @@ impl Vim {
     ) -> Outcome {
         let char = match key {
             Key::Char(char) => char,
-            Key::Enter if prefix == Prefix::Replace => '\n',
+            Key::Enter if matches!(prefix, Prefix::Replace | Prefix::View) => '\n',
+            Key::Down if prefix == Prefix::Go => 'j',
+            Key::Up if prefix == Prefix::Go => 'k',
             _ => return self.cancel(),
         };
         match prefix {
@@ -454,6 +682,13 @@ impl Vim {
                 'g' => self.run_motion(Motion::FirstLine, view, shared),
                 'e' => self.run_motion(Motion::PreviousWordEnd { big: false }, view, shared),
                 'E' => self.run_motion(Motion::PreviousWordEnd { big: true }, view, shared),
+                'j' => self.run_motion(Motion::RowDown, view, shared),
+                'k' => self.run_motion(Motion::RowUp, view, shared),
+                'd' if self.operator.is_none() => Outcome::Act {
+                    action: Action::GoToDefinition,
+                    times: 1,
+                },
+                'v' if self.operator.is_none() => self.select_again(view),
                 _ => self.cancel(),
             },
             Prefix::Find { forward, till } => {
@@ -468,18 +703,99 @@ impl Vim {
             Prefix::Replace => self.replace_chars(char, view),
             Prefix::Object { around } => {
                 let at = self.head(view);
-                match object::find(view, at, char, around) {
+                let times = self.total_count().unwrap_or(1);
+                let chosen = match self.mode {
+                    Mode::Visual { anchor, head, kind } if anchor != head => {
+                        Some(selected(view.text, anchor, head, kind).range)
+                    }
+                    _ => None,
+                };
+                match object::find(view, at, chosen.as_ref(), char, around, times) {
                     Some(span) => self.take_span(span, view),
                     None => self.cancel(),
                 }
             }
+            Prefix::SetMark if Marks::is_name(char) => self.set_mark(char, view, shared),
+            Prefix::Mark { line } => {
+                let is_elsewhere = char.is_ascii_uppercase()
+                    && shared
+                        .file_marks
+                        .get(&char)
+                        .is_some_and(|mark| mark.path != view.path);
+                if is_elsewhere {
+                    self.forget_command();
+                    return Outcome::OpenMark { name: char, line };
+                }
+                self.run_motion(Motion::Mark { name: char, line }, view, shared)
+            }
+            Prefix::View => self.reveal(char, view),
             Prefix::Register if Registers::is_name(char) => {
                 self.register = Some(char);
                 self.continues = true;
                 Outcome::Nothing
             }
-            Prefix::Register | Prefix::Unsupported => self.cancel(),
+            Prefix::Register | Prefix::SetMark | Prefix::Unsupported => self.cancel(),
         }
+    }
+
+    fn set_mark(&mut self, name: char, view: &View, shared: &mut Shared) -> Outcome {
+        let at = self.head(view);
+        self.marks.set(name, at);
+        if name.is_ascii_uppercase() {
+            let start = line_start(view.text, at);
+            shared.file_marks.insert(
+                name,
+                FileMark {
+                    path: view.path.to_owned(),
+                    line: view.text[..start].matches('\n').count(),
+                    column: view.text[start..at].chars().count(),
+                },
+            );
+        }
+        Outcome::Nothing
+    }
+
+    /// `z` の後の文字で、カーソルの行か、数で選んだ行を寄せる。
+    fn reveal(&mut self, char: char, view: &View) -> Outcome {
+        let place = match char {
+            'z' | '.' => Place::Center,
+            't' | '\n' => Place::Top,
+            'b' | '-' => Place::Bottom,
+            _ => return self.cancel(),
+        };
+        // どこへ寄せるかは、選択を変えた後のカーソルで決まる。
+        self.revealing = Some(place);
+        let at = self.head(view);
+        let line = match self.count {
+            Some(line) => Motion::LastLine
+                .run(view.text, at, Some(line))
+                .map_or(at, |(line, _)| line),
+            None => at,
+        };
+        let to = if matches!(char, '.' | '\n' | '-') {
+            first_non_blank(view.text, line)
+        } else if self.count.is_some() {
+            let column = self.kept_column(view, at);
+            self.offset_at(view, line_start(view.text, line), column)
+        } else {
+            return Outcome::Nothing;
+        };
+        if to == at {
+            return Outcome::Nothing;
+        }
+        self.move_or_operate(at, to, Shape::Exclusive, view)
+    }
+
+    /// `gv`。前に選んだ範囲を選び直す。
+    fn select_again(&mut self, view: &View) -> Outcome {
+        let Some(chosen) = self.marks.visual else {
+            return Outcome::Nothing;
+        };
+        // 選んでいる間なら、入れ替える。
+        self.leave_visual();
+        self.column = chosen.to_end.then_some(Column::End);
+        let at = |at| floor_boundary(view.text, at);
+        self.select(at(chosen.anchor), at(chosen.head), chosen.kind, view)
     }
 
     fn cancel(&mut self) -> Outcome {
@@ -508,30 +824,50 @@ impl Vim {
                 };
             }
             '"' => return self.wait(Prefix::Register),
-            '\'' | '`' | 'm' | 'q' | '@' | 'z' | 'Z' | '[' | ']' | '>' | '<' | '=' => {
-                return self.wait(Prefix::Unsupported);
-            }
+            '\'' | '`' => return self.wait(Prefix::Mark { line: char == '\'' }),
+            'm' if self.operator.is_none() => return self.wait(Prefix::SetMark),
+            'z' if self.operator.is_none() => return self.wait(Prefix::View),
+            'm' | 'z' | 'q' | '@' | 'Z' | '[' | ']' => return self.wait(Prefix::Unsupported),
+            ':' if self.operator.is_none() => return self.ask_command(),
+            '\t' if self.operator.is_none() => return self.press_ctrl('i', view),
             _ => {}
         }
         if let Some((operator, _)) = self.operator {
             return self.press_after_operator(operator, char, view);
         }
         match self.mode {
-            Mode::Visual {
-                anchor,
-                head,
-                linewise,
-            } => self.press_in_visual(char, anchor, head, linewise, view, shared),
+            Mode::Visual { anchor, head, kind } => {
+                if kind == Kind::Block
+                    && let Some(outcome) = self.press_in_block(char, anchor, head, view, shared)
+                {
+                    return outcome;
+                }
+                self.press_in_visual(char, anchor, head, kind, view, shared)
+            }
             Mode::Normal | Mode::Insert => self.press_in_normal(char, view, shared),
         }
     }
 
+    fn ask_command(&mut self) -> Outcome {
+        let input = if matches!(self.mode, Mode::Visual { .. }) {
+            self.leave_visual();
+            "'<,'>".to_owned()
+        } else {
+            match self.count {
+                None => String::new(),
+                Some(1) => ".".to_owned(),
+                Some(count) => format!(".,.+{}", count - 1),
+            }
+        };
+        Outcome::AskCommand { input }
+    }
+
     fn press_after_operator(&mut self, operator: Operator, char: char, view: &View) -> Outcome {
-        match (char, operator) {
-            ('i' | 'a', _) => self.wait(Prefix::Object {
+        match char {
+            'i' | 'a' => self.wait(Prefix::Object {
                 around: char == 'a',
             }),
-            ('d', Operator::Delete) | ('c', Operator::Change) | ('y', Operator::Yank) => {
+            _ if Operator::of(char) == Some(operator) => {
                 let count = self.total_count().unwrap_or(1);
                 self.operate_on_lines(operator, count, view)
             }
@@ -542,17 +878,13 @@ impl Vim {
     fn press_in_normal(&mut self, char: char, view: &View, shared: &mut Shared) -> Outcome {
         let (text, at) = (view.text, self.head(view));
         let count = self.count.unwrap_or(1);
+        if let Some(operator) = Operator::of(char) {
+            self.operator = Some((operator, self.count.take()));
+            self.continues = true;
+            return Outcome::Nothing;
+        }
         match char {
-            'd' | 'c' | 'y' => {
-                let operator = match char {
-                    'd' => Operator::Delete,
-                    'c' => Operator::Change,
-                    _ => Operator::Yank,
-                };
-                self.operator = Some((operator, self.count.take()));
-                self.continues = true;
-                Outcome::Nothing
-            }
+            '.' => Outcome::Repeat { count: self.count },
             'i' => self.insert_at(at),
             'a' => self.insert_at(after_char(text, at)),
             'I' => self.insert_at(first_non_blank(text, at)),
@@ -566,7 +898,8 @@ impl Vim {
                 self.mode = Mode::Insert;
                 change.map_or(Outcome::Nothing, Outcome::Change)
             }
-            'v' | 'V' => self.select(at, at, char == 'V', text),
+            'v' => self.select(at, at, Kind::Char, view),
+            'V' => self.select(at, at, Kind::Line, view),
             'x' | 's' => {
                 let end = (0..count).fold(at, |end, _| after_char(text, end));
                 let operator = if char == 'x' {
@@ -600,7 +933,7 @@ impl Vim {
             }
             'p' | 'P' => {
                 let register = self.read_register(view, shared);
-                self.put(at, char == 'p', count, text, &register)
+                self.put(at, char == 'p', count, view, &register)
             }
             'r' => self.wait(Prefix::Replace),
             'J' => self.join(at..at, text),
@@ -618,14 +951,14 @@ impl Vim {
         char: char,
         anchor: usize,
         head: usize,
-        linewise: bool,
+        kind: Kind,
         view: &View,
         shared: &mut Shared,
     ) -> Outcome {
         let text = view.text;
-        let selected = selected(text, anchor, head, linewise);
+        let selected = selected(text, anchor, head, kind);
         let start = selected.range.start;
-        let whole_lines = || self::selected(text, anchor, head, true);
+        let whole_lines = || self::selected(text, anchor, head, Kind::Line);
         let (operator, span) = match char {
             'd' | 'x' => (Operator::Delete, selected),
             'D' | 'X' => (Operator::Delete, whole_lines()),
@@ -633,25 +966,34 @@ impl Vim {
             'C' | 'S' | 'R' => (Operator::Change, whole_lines()),
             'y' => (Operator::Yank, selected),
             'Y' => (Operator::Yank, whole_lines()),
+            '>' => (Operator::Indent, whole_lines()),
+            '<' => (Operator::Outdent, whole_lines()),
+            '=' => (Operator::Reformat, whole_lines()),
             'v' | 'V' => {
-                let wanted = char == 'V';
-                if wanted == linewise {
-                    self.mode = Mode::Normal;
+                let wanted = if char == 'V' { Kind::Line } else { Kind::Char };
+                if wanted == kind {
+                    self.leave_visual();
                     return put_cursor(head, text);
                 }
-                return self.select(anchor, head, wanted, text);
+                return self.select(anchor, head, wanted, view);
             }
-            'o' | 'O' => return self.select(head, anchor, linewise, text),
+            'o' | 'O' => {
+                self.column = None;
+                return self.select(head, anchor, kind, view);
+            }
             'i' | 'a' => {
                 return self.wait(Prefix::Object {
                     around: char == 'a',
                 });
             }
-            'I' => return self.insert_at(start),
-            'A' => return self.insert_at(selected.range.end),
+            'I' | 'A' => {
+                self.leave_visual();
+                let end = selected.range.end;
+                return self.insert_at(if char == 'I' { start } else { end });
+            }
             'r' => return self.wait(Prefix::Replace),
             'J' => {
-                self.mode = Mode::Normal;
+                self.leave_visual();
                 return self.join(selected.range, text);
             }
             '~' | 'u' | 'U' => {
@@ -660,14 +1002,13 @@ impl Vim {
                     'u' => Case::Lower,
                     _ => Case::Upper,
                 };
-                self.mode = Mode::Normal;
+                self.leave_visual();
                 let changed = recase(&text[selected.range.clone()], case);
                 return self.replace_text(selected.range, &changed, start, text);
             }
             'p' | 'P' => return self.put_over(&selected, char == 'p', view, shared),
             _ => return Outcome::Nothing,
         };
-        self.mode = Mode::Normal;
         self.operate(operator, span, start, view)
     }
 
@@ -689,7 +1030,11 @@ impl Vim {
         let Some((target, shape)) = target else {
             return self.cancel();
         };
-        if !matches!(shape, Shape::Vertical) {
+        if motion.is_jump() && self.operator.is_none() && target != at {
+            self.marks.left(at);
+            self.jumped = Some(at);
+        }
+        if !matches!(shape, Shape::Vertical) && !matches!(motion, Motion::RowUp | Motion::RowDown) {
             self.column = (motion == Motion::LineEnd).then_some(Column::End);
         }
         let shape = match (motion, self.operator) {
@@ -723,9 +1068,8 @@ impl Vim {
             _ => None,
         };
         if let Some((down, lines)) = vertical {
-            let column = *self
-                .column
-                .get_or_insert_with(|| Column::At(column_of(view, at)));
+            let column = self.kept_column(view, at);
+            self.column = Some(column);
             let line = motion::vertical(view.text, at, down, lines, view.is_hidden)?;
             return Some((self.offset_at(view, line, column), Shape::Vertical));
         }
@@ -754,9 +1098,84 @@ impl Vim {
                 shared.highlights = true;
                 self.find_match(&search, view.text, start, false, times)
             }
+            Motion::RowUp | Motion::RowDown => {
+                self.move_rows(motion == Motion::RowDown, at, times, view, shared)
+            }
+            Motion::ScreenTop | Motion::ScreenMiddle | Motion::ScreenBottom => {
+                let (top, bottom) = view.screen;
+                let step = |from, down, lines| {
+                    motion::vertical(view.text, from, down, lines, view.is_hidden)
+                };
+                let line = match motion {
+                    Motion::ScreenTop => step(top, true, times - 1),
+                    Motion::ScreenBottom => step(bottom, false, times - 1),
+                    _ => {
+                        let last = bottom.max(top);
+                        let lines = view.text[top..last].matches('\n').count();
+                        step(top, true, lines / 2)
+                    }
+                };
+                let line = line.unwrap_or(top).clamp(top, bottom.max(top));
+                Some((first_non_blank(view.text, line), Shape::Linewise))
+            }
+            Motion::Mark { name, line } => {
+                let Some(to) = self.marks.get(name, view.text) else {
+                    self.message = Some(Message::NoMark(name));
+                    return None;
+                };
+                Some(if line {
+                    (first_non_blank(view.text, to), Shape::Linewise)
+                } else {
+                    (to, Shape::Exclusive)
+                })
+            }
             Motion::MatchingBracket => Some((brackets::matching(view, at)?, Shape::Inclusive)),
             _ => motion.run(view.text, at, count),
         }
+    }
+
+    /// 上下に動くときに保つ桁。
+    fn kept_column(&self, view: &View, at: usize) -> Column {
+        match self.column {
+            Some(column @ (Column::At(_) | Column::End)) => column,
+            Some(Column::Row(_)) | None => Column::At(column_of(view, at)),
+        }
+    }
+
+    /// `gj`・`gk`。
+    fn move_rows(
+        &mut self,
+        down: bool,
+        at: usize,
+        times: usize,
+        view: &View,
+        shared: &mut Shared,
+    ) -> Option<(usize, Shape)> {
+        let Some(rows) = view.rows else {
+            let motion = if down { Motion::Down } else { Motion::Up };
+            let (to, _) = self.motion_target(motion, at, view, shared)?;
+            return Some((to, Shape::Exclusive));
+        };
+        let here = rows(at, 0);
+        let x = match self.column {
+            Some(Column::Row(x)) => x,
+            _ => view.widths.width(&view.text[here.start.min(at)..at]),
+        };
+        self.column = Some(Column::Row(x));
+        let by = times.cast_signed();
+        let there = rows(at, if down { by } else { -by });
+        if there == here {
+            return None;
+        }
+        let row = &view.text[there.clone()];
+        let to = there.start + view.widths.at(row, x);
+        // 折り返しの境目は、次の行の先頭になる。
+        let to = if to >= there.end && to > there.start {
+            prev_char(view.text, to)
+        } else {
+            to
+        };
+        Some((to, Shape::Exclusive))
     }
 
     fn find_match(
@@ -790,16 +1209,14 @@ impl Vim {
             return self.operate(operator, span, first, view);
         }
         match self.mode {
-            Mode::Visual {
-                anchor, linewise, ..
-            } => {
+            Mode::Visual { anchor, kind, .. } => {
                 // `$` は、改行まで選ぶ。
                 let head = if self.column == Some(Column::End) {
                     target
                 } else {
                     on_char(text, target)
                 };
-                self.select(anchor, head, linewise, text)
+                self.select(anchor, head, kind, view)
             }
             Mode::Normal | Mode::Insert => put_cursor(target, text),
         }
@@ -814,8 +1231,14 @@ impl Vim {
         if span.range.is_empty() {
             return Outcome::Nothing;
         }
+        self.column = None;
         let last = prev_char(view.text, span.range.end);
-        self.select(span.range.start, last, span.linewise, view.text)
+        let kind = if self.is_block() {
+            Kind::Block
+        } else {
+            span.kind
+        };
+        self.select(span.range.start, last, kind, view)
     }
 
     /// カーソルの行から `count` 行に行う。
@@ -828,22 +1251,47 @@ impl Vim {
     /// `span` に `operator` を行う。`cursor` は、写した後のカーソルの位置。
     fn operate(&mut self, operator: Operator, span: Span, cursor: usize, view: &View) -> Outcome {
         let text = view.text;
-        let Span { range, linewise } = span;
+        let linewise = span.is_lines();
+        let range = span.range;
         let was_visual = matches!(self.mode, Mode::Visual { .. });
-        self.column = None;
+        // 選んでいるときの数は、字下げの段数。
+        let levels = if was_visual {
+            self.count.unwrap_or(1)
+        } else {
+            1
+        };
+        self.leave_visual();
+        if matches!(
+            operator,
+            Operator::Indent | Operator::Outdent | Operator::Reformat
+        ) {
+            let lines = line_start(text, range.start)..line_end(text, range.end);
+            if operator == Operator::Reformat {
+                return Outcome::Reformat(lines);
+            }
+            let indent = Indent {
+                unit: view.unit,
+                tab: view.widths.tab,
+            };
+            let change = shift(text, lines, levels, operator == Operator::Outdent, indent);
+            if change.edits.is_empty() {
+                return put_cursor(first_non_blank(text, range.start), text);
+            }
+            return Outcome::Change(change);
+        }
+        if operator == Operator::Yank {
+            self.marks.yanked(range.clone());
+        }
         if !range.is_empty() || linewise {
             let origin = if operator == Operator::Yank {
                 Origin::Yank
             } else {
                 Origin::Delete
             };
-            self.taken = Some((register(&text[range.clone()], linewise), origin));
+            self.taken = Some((register(&text[range.clone()], span.kind), origin));
         }
         match operator {
-            Operator::Yank => {
-                self.mode = Mode::Normal;
-                put_cursor(cursor, text)
-            }
+            Operator::Yank => put_cursor(cursor, text),
             Operator::Change => {
                 self.mode = Mode::Insert;
                 let start = if linewise {
@@ -854,8 +1302,7 @@ impl Vim {
                 };
                 change(start..range.end, "", start)
             }
-            Operator::Delete => {
-                self.mode = Mode::Normal;
+            _ => {
                 if range.is_empty() && !linewise {
                     return if was_visual {
                         put_cursor(cursor, text)
@@ -886,11 +1333,15 @@ impl Vim {
         at: usize,
         after: bool,
         count: usize,
-        text: &str,
+        view: &View,
         register: &Register,
     ) -> Outcome {
+        let text = view.text;
         if register.text.is_empty() {
             return Outcome::Nothing;
+        }
+        if register.kind == Kind::Block {
+            return self.put_block(at, after, count, view, register);
         }
         let repeated = register.text.repeat(count);
         if register.kind != Kind::Line {
@@ -931,13 +1382,13 @@ impl Vim {
         let text = view.text;
         let put = self.read_register(view, shared);
         if keep {
-            let replaced = register(&text[selected.range.clone()], selected.linewise);
+            let replaced = register(&text[selected.range.clone()], selected.kind);
             // 選んだレジスタから入れても、そのレジスタの中身は変えない。
             self.register = None;
             self.taken = Some((replaced, Origin::Delete));
         }
-        self.mode = Mode::Normal;
-        let (new, first_line) = match (selected.linewise, put.kind == Kind::Line) {
+        self.leave_visual();
+        let (new, first_line) = match (selected.is_lines(), put.kind == Kind::Line) {
             (_, false) => (put.text.to_string(), None),
             (false, true) => (format!("\n{}", put.text), Some(1)),
             (true, true) => (without_last_break(&put.text).to_owned(), Some(0)),
@@ -986,14 +1437,12 @@ impl Vim {
     fn replace_chars(&mut self, char: char, view: &View) -> Outcome {
         let text = view.text;
         let at = self.head(view);
-        if let Mode::Visual {
-            anchor,
-            head,
-            linewise,
-        } = self.mode
-        {
-            let range = selected(text, anchor, head, linewise).range;
-            self.mode = Mode::Normal;
+        if let Mode::Visual { anchor, head, kind } = self.mode {
+            if kind == Kind::Block {
+                return self.replace_block(char, anchor, head, view);
+            }
+            let range = selected(text, anchor, head, kind).range;
+            self.leave_visual();
             let new: String = text[range.clone()]
                 .graphemes(true)
                 .map(|old| {
@@ -1047,13 +1496,12 @@ impl Vim {
         Outcome::Select(vec![(at..at, false)])
     }
 
-    fn select(&mut self, anchor: usize, head: usize, linewise: bool, text: &str) -> Outcome {
-        self.mode = Mode::Visual {
-            anchor,
-            head,
-            linewise,
-        };
-        let range = selected(text, anchor, head, linewise).range;
+    fn select(&mut self, anchor: usize, head: usize, kind: Kind, view: &View) -> Outcome {
+        self.mode = Mode::Visual { anchor, head, kind };
+        if kind == Kind::Block {
+            return self.select_block(anchor, head, view);
+        }
+        let range = selected(view.text, anchor, head, kind).range;
         Outcome::Select(vec![(range, head < anchor)])
     }
 
@@ -1064,7 +1512,9 @@ impl Vim {
         match column {
             Column::End if self.operator.is_none() && self.mode != Mode::Normal => end,
             Column::End => on_char(text, end),
-            Column::At(x) => on_char(text, line + view.widths.at(&text[line..end], x)),
+            Column::At(x) | Column::Row(x) => {
+                on_char(text, line + view.widths.at(&text[line..end], x))
+            }
         }
     }
 }
@@ -1083,7 +1533,7 @@ fn put_cursor(at: usize, text: &str) -> Outcome {
 fn chars(range: Range<usize>) -> Span {
     Span {
         range,
-        linewise: false,
+        kind: Kind::Char,
     }
 }
 
@@ -1091,24 +1541,25 @@ fn chars(range: Range<usize>) -> Span {
 fn lines_of(text: &str, first: usize, last: usize) -> Span {
     Span {
         range: line_start(text, first)..line_end(text, last),
-        linewise: true,
+        kind: Kind::Line,
     }
 }
 
-fn selected(text: &str, anchor: usize, head: usize, linewise: bool) -> Span {
+/// 選択の範囲。矩形は、行ごとに扱う。
+fn selected(text: &str, anchor: usize, head: usize, kind: Kind) -> Span {
     let (first, last) = (
         anchor.min(head).min(text.len()),
         anchor.max(head).min(text.len()),
     );
-    if linewise {
-        lines_of(text, first, last)
-    } else {
+    if kind == Kind::Char {
         chars(first..next_char(text, last))
+    } else {
+        lines_of(text, first, last)
     }
 }
 
-fn register(text: &str, linewise: bool) -> Register {
-    if linewise {
+fn register(text: &str, kind: Kind) -> Register {
+    if kind == Kind::Line {
         Register::new(&format!("{text}\n"), Kind::Line)
     } else {
         Register::new(text, Kind::Char)

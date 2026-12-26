@@ -10,11 +10,13 @@ mod preview;
 mod recent;
 mod revision;
 mod saved_tabs;
+mod vim_actions;
 mod vim_bar;
 mod vim_input;
 mod vim_keys;
 
 use std::collections::HashSet;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,8 +24,8 @@ use std::time::Duration;
 use futures::lock::Mutex;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
-    Editor, EditorState, GoToDefinition, InputEvent, InputHitArea, Position, Rope, RopeExt as _,
-    TabSize, default_context_menu,
+    Editor, EditorState, GoToDefinition, InputEditsEvent, InputEvent, InputHitArea, Position, Rope,
+    RopeExt as _, TabSize, default_context_menu,
 };
 use gpui_kit::component::native_menu::NativeMenu;
 use gpui_kit::component::tab::{Tab, TabBar};
@@ -107,6 +109,11 @@ pub enum EditorTabsEvent {
     Renamed {
         path: PathBuf,
         editor: Entity<EditorState>,
+    },
+    /// 範囲の行を整形する。
+    Reformat {
+        editor: Entity<EditorState>,
+        range: Range<usize>,
     },
     /// 開いたまま、利用者がファイルの種類を選び直した。
     TypeChanged {
@@ -256,6 +263,7 @@ struct OpenFile {
     expansions: Box<Expansions>,
     vim: Box<VimFile>,
     _changes: Subscription,
+    _edits: Subscription,
     _selections: Subscription,
 }
 
@@ -677,6 +685,11 @@ impl EditorTabs {
                 }
             },
         );
+        let edits = cx.subscribe(&state, |this, state, event: &InputEditsEvent, cx| {
+            if let Some(file) = this.file_of(&state) {
+                file.vim_text_edited(event, cx);
+            }
+        });
         let selections = cx.observe(&state, |this, state, cx| {
             if let Some(file) = this.file_of(&state)
                 && !file.expansions.is_empty()
@@ -708,6 +721,7 @@ impl EditorTabs {
             expansions: Box::default(),
             vim: Box::default(),
             _changes: changes,
+            _edits: edits,
             _selections: selections,
         }
     }

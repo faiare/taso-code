@@ -173,7 +173,7 @@ impl Workbench {
         });
         let editor = cx.new(|cx| EditorTabs::new(cx).with_root(root.clone()));
         let open_file = cx.subscribe_in(&file_tree, window, Self::file_tree_event);
-        let editor_events = cx.subscribe(&editor, Self::editor_event);
+        let editor_events = cx.subscribe_in(&editor, window, Self::editor_event);
         // 見張るだけならプロジェクトの中身を実行しないので、制限モードでも使う。
         let watcher = cx.new(|cx| FileWatcher::new(root.clone(), cx));
         let file_changes = cx.subscribe_in(&watcher, window, Self::files_changed);
@@ -357,10 +357,18 @@ impl Workbench {
 
     fn editor_event(
         &mut self,
-        _: Entity<EditorTabs>,
+        _: &Entity<EditorTabs>,
         event: &EditorTabsEvent,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let EditorTabsEvent::Reformat { editor, range } = event {
+            // 頼んだ後に、ほかのタブが前面に出ていれば、整形しない。
+            if self.editor.read(cx).active_editor() == Some(editor) {
+                self.reformat(std::slice::from_ref(range), window, cx);
+            }
+            return;
+        }
         // 保存すると、コミットしていない変更が変わる。
         if let (EditorTabsEvent::Saved(_), GitIntegration::Repository { state, .. }) =
             (event, &self.git)
@@ -375,6 +383,7 @@ impl Workbench {
                 servers.open_document(path.clone(), editor.clone(), cx);
             }
             EditorTabsEvent::Saved(editor) => servers.saved(editor),
+            EditorTabsEvent::Reformat { .. } => {}
             EditorTabsEvent::Closed(editor) => servers.close_document(editor, cx),
             EditorTabsEvent::Renamed { path, editor }
             | EditorTabsEvent::TypeChanged { path, editor } => {

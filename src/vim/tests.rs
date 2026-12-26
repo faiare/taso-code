@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use super::pattern::PatternError;
 use super::*;
 
@@ -10,6 +12,18 @@ struct Editor {
     language: &'static str,
     clipboard: Option<String>,
     asked: Option<bool>,
+    /// 尋ねられているコマンドの、打っている途中の文字。
+    command: Option<String>,
+    /// 検索する、打っている途中の文字。
+    typed: String,
+    message: Option<Message>,
+    jumps: Vec<usize>,
+    places: Vec<Place>,
+    /// 画面が頼まれたこと。
+    asked_for: Vec<Outcome>,
+    screen: Option<(usize, usize)>,
+    /// 折り返す幅（文字）。
+    wrap: Option<usize>,
 }
 
 impl Editor {
@@ -31,6 +45,14 @@ impl Editor {
             language: "text",
             clipboard: None,
             asked: None,
+            command: None,
+            typed: String::new(),
+            message: None,
+            jumps: Vec::new(),
+            places: Vec::new(),
+            asked_for: Vec::new(),
+            screen: None,
+            wrap: None,
         }
     }
 
@@ -56,7 +78,32 @@ impl Editor {
 
     fn view<R>(&mut self, f: impl FnOnce(&mut Vim, &View, &mut Shared) -> R) -> R {
         let clipboard = self.clipboard.clone();
+        let text = &self.text;
+        let wrap = self.wrap.unwrap_or(usize::MAX);
+        let rows = |at: usize, by: isize| {
+            // 行ごとに `wrap` 文字ずつに分ける（ASCII だけ）。
+            let mut rows = Vec::new();
+            for line in text.split_inclusive('\n') {
+                let mut start = line.as_ptr() as usize - text.as_ptr() as usize;
+                let end = start + line.trim_end_matches('\n').len();
+                while end - start > wrap {
+                    rows.push(start..start + wrap);
+                    start += wrap;
+                }
+                rows.push(start..end);
+            }
+            let here = rows.iter().rposition(|row| row.start <= at).unwrap();
+            let to = here.saturating_add_signed(by).min(rows.len() - 1);
+            rows[to].clone()
+        };
+        let last = text
+            .trim_end_matches('\n')
+            .rfind('\n')
+            .map_or(0, |ix| ix + 1);
         let view = View {
+            path: Path::new("/a.txt"),
+            screen: self.screen.unwrap_or((0, last)),
+            rows: self.wrap.is_some().then_some(&rows),
             text: &self.text,
             selections: &self.selections,
             cursor: self.cursor(),
@@ -76,17 +123,55 @@ impl Editor {
     }
 
     fn apply(&mut self, outcome: Outcome) {
+        let was_insert = self.vim.insertion.is_some();
+        self.message = self.vim.take_message().or(self.message.take());
+        self.jumps.extend(self.vim.take_jump());
+        self.places.extend(self.vim.take_place());
         match outcome {
+            Outcome::Repeat { count } => {
+                for step in self.vim.begin_repeat(count, &mut self.shared) {
+                    let outcome = self.view(|vim, view, shared| vim.replay(&step, view, shared));
+                    self.apply(outcome);
+                }
+                self.vim.end_repeat();
+            }
             Outcome::Select(selections) => self.select(selections),
             Outcome::Change(change) => {
                 for edit in change.edits.iter().rev() {
+                    self.vim.text_edited(&edit.range, edit.text.len());
                     self.text.replace_range(edit.range.clone(), &edit.text);
                 }
                 let cursors = change.selections.into_iter().map(|range| (range, false));
                 self.select(cursors.collect());
             }
             Outcome::AskSearch { forward } => self.asked = Some(forward),
+            Outcome::AskCommand { input } => self.command = Some(input),
             Outcome::Pass | Outcome::Nothing | Outcome::Undo(_) | Outcome::Redo(_) => {}
+            other => self.asked_for.push(other),
+        }
+        if self.vim.mode() == Mode::Insert && !was_insert {
+            self.begin_insertion(false);
+        }
+    }
+
+    fn begin_insertion(&mut self, is_moved: bool) {
+        let cursors: Vec<usize> = self.selections.iter().map(cursors::cursor_of).collect();
+        let text = |range: Range<usize>| self.text[range].to_owned();
+        let insertion = Insertion::new(&cursors, self.text.len(), is_moved, text);
+        self.vim.insertion_began(insertion);
+    }
+
+    fn submit(&mut self) {
+        let result = if let Some(command) = self.command.take() {
+            self.view(|vim, view, shared| vim.command(&command, view, shared))
+        } else {
+            let text = std::mem::take(&mut self.typed);
+            let forward = self.asked.take().unwrap();
+            self.view(|vim, view, shared| vim.search(&text, forward, view, shared))
+        };
+        match result {
+            Ok(outcome) => self.apply(outcome),
+            Err(message) => self.message = Some(message),
         }
     }
 
@@ -96,6 +181,7 @@ impl Editor {
         for ix in 0..cursors.len() {
             let at = cursors[ix];
             self.text.insert_str(at, text);
+            self.vim.text_edited(&(at..at), text.len());
             for (other, cursor) in cursors.iter_mut().enumerate() {
                 if *cursor > at || other == ix {
                     *cursor += text.len();
@@ -111,10 +197,17 @@ impl Editor {
         self
     }
 
-    /// 文字を順に打つ。挿入モードでは本文に入る。`␛` は Esc、`⏎` は Enter。
+    /// 文字を順に打つ。挿入モードでは本文に入る。`␛` は Esc、`⏎` は Enter、`⌃` は Ctrl。
     fn keys(&mut self, keys: &str) -> &mut Self {
-        for char in keys.chars() {
+        let mut keys = keys.chars();
+        while let Some(char) = keys.next() {
             match char {
+                '⏎' if self.command.is_some() || self.asked.is_some() => self.submit(),
+                _ if self.command.is_some() => self.command.as_mut().unwrap().push(char),
+                _ if self.asked.is_some() => self.typed.push(char),
+                '⌃' => {
+                    self.key(Key::Ctrl(keys.next().unwrap()));
+                }
                 '␛' => {
                     self.key(Key::Escape);
                 }
@@ -271,7 +364,7 @@ fn an_operator_with_another_key_is_cancelled() {
         ("|ab\ncd", "dzzx", "|b\ncd"),
         ("|ab\ncd", "dyx", "|b\ncd"),
         ("|ab\ncd", "d␛x", "|b\ncd"),
-        ("|ab\ncd", ">jx", "|b\ncd"),
+        ("|ab\ncd", "dqqx", "|b\ncd"),
     ]);
 }
 
@@ -675,4 +768,390 @@ fn a_heavy_search_in_a_large_text_is_given_up() {
     assert!(matches!(result, Err(Message::TooSlow | Message::NotFound)));
     // 上限の時間に、最後の区切りを調べ終える時間を足しても、十分に短い。
     assert!(start.elapsed() < std::time::Duration::from_secs(10));
+}
+
+#[test]
+fn dot_repeats_the_last_change() {
+    check(&[
+        ("|abcd", "x.", "|cd"),
+        ("|abcdef", "2x.", "|ef"),
+        ("|abcdef", "x3.", "|ef"),
+        // 新しい数は、次からも使う。
+        ("|abcdefgh", "x3..", "|h"),
+        ("|a b c d", "dw..", "|d"),
+        ("|a b c d e", "2dw.", "|e"),
+        ("|a\nb\nc\nd\n", "dd.", "|c\nd\n"),
+        ("|foo bar", "cwx␛w.", "x |x"),
+        ("|foo bar", "ciwxy␛w.", "xy x|y"),
+        ("|a\nb", "Ax␛j.", "ax\nb|x"),
+        ("|a\nb\n", "ox␛.", "a\nx\n|x\nb\n"),
+        ("|(a) (b)", "ci(x␛f(.", "(x) (|x)"),
+        ("|ab\ncd", "rxj.", "xb\n|xd"),
+        ("|ab ab", "~w.", "Ab A|b"),
+        ("|a,b,c", "dt,l.", ",|,c"),
+        ("|a\nb\nc\n", "yyp.", "a\na\n|a\nb\nc\n"),
+        ("|a\nb\nc\nd", "Jj", "a b\n|c\nd"),
+        // 選んだ大きさを、カーソルから選び直す。
+        ("|abcdef", "vld.", "|ef"),
+        ("|a\nb\nc\nd\ne", "Vjd.", "|e"),
+        ("|abc\nabc\nx", "vjd.", "|"),
+        ("|ab\ncd\n", "veUj.", "AB\n|CD\n"),
+        // 検索での範囲。
+        ("|a x b x c", "d/x⏎l.", "x|x c"),
+        // 写すことは、変更ではない。
+        ("|ab cd", "xyw.", "| cd"),
+        // 取り消しも、繰り返さない。
+        ("|abcd", "xu.", "|cd"),
+        ("|a", ".", "|a"),
+        // `.` は繰り返しの後も、挿入した文字を覚えている。
+        ("|a b c", "cwx␛w.w.", "x x |x"),
+        // 番号の付いたレジスタは、次へ進む。
+        ("|a\nb\nc\n", "dddd\"1p.", "c\nb\n|a\n"),
+        // すべてのカーソルで繰り返す。
+        ("|a b\n|a b", "cwx␛w.", "x |x\nx |x"),
+    ]);
+}
+
+#[test]
+fn an_insertion_is_repeated_with_what_was_erased_and_closed() {
+    // 前の文字を消してから打ち、閉じ括弧が後ろに入った挿入。
+    let mut editor = Editor::new("ab|\ncd\n");
+    editor.keys("A");
+    let end = editor.cursor();
+    editor.text.replace_range(end - 1..end, "(x)");
+    editor.selections = vec![(end + 1..end + 1, false)];
+    editor.keys("␛j.");
+    assert_eq!(editor.marked(), "a(x)\nc(|x)\n");
+
+    // 途中でカーソルを動かしたら、その後に打った文字だけ。
+    let mut editor = Editor::new("|ab\ncd\n");
+    editor.keys("ix");
+    editor.selections = vec![(3..3, false)];
+    editor.begin_insertion(true);
+    editor.keys("y␛j.");
+    assert_eq!(editor.marked(), "xaby\nc|yd\n");
+}
+
+#[test]
+fn lines_are_indented_and_reformatted() {
+    check(&[
+        ("|a\n\nb\n", ">j.", "        |a\n\nb\n"),
+        ("|a\nb\nc\n", ">jj.", "    a\n        |b\n    c\n"),
+        ("|a\nb\nc\n", "2>>", "    |a\n    b\nc\n"),
+        ("      |a\n", "<<", "  |a\n"),
+        ("  |a\n", "<<", "|a\n"),
+        ("\t  |a\n", "<<", "  |a\n"),
+        ("|a\nb\n", "Vj2>", "        |a\n        b\n"),
+        (
+            "|a\nb\n",
+            "Vj2>.",
+            "                |a\n                b\n",
+        ),
+        ("f {\n|a\nb\n}\n", ">i{", "f {\n    |a\n    b\n}\n"),
+        ("|a\n  b\n", ">G", "    |a\n      b\n"),
+    ]);
+    let mut editor = Editor::new("a\n|b\nc\nd\n");
+    editor.keys("=j==ggVG=");
+    assert_eq!(
+        editor.asked_for,
+        [
+            Outcome::Reformat(2..5),
+            Outcome::Reformat(2..3),
+            Outcome::Reformat(0..7)
+        ]
+    );
+}
+
+#[test]
+fn a_block_is_selected_and_changed() {
+    check(&[
+        ("a|bcd\nabcd\nabcd", "⌃vjld", "a|d\nad\nabcd"),
+        ("a|bcd\na\nabcd", "⌃vjjld", "a|d\na\nad"),
+        ("abc|d\nabcd", "⌃vjhd", "a|b\nab"),
+        ("a|bcd\na\nabcdef", "⌃vjj$d", "|a\na\na"),
+        ("a|b\nab", "⌃vjIx␛", "a|xb\naxb"),
+        ("a|b\n\nab", "⌃vjjI--␛", "a|--b\n\na--b"),
+        ("a|b\na\nabc", "⌃vjjAx␛", "ab|x\na x\nabxc"),
+        ("a|b\na\nabc", "⌃vjj$Ax␛", "ab|x\nax\nabcx"),
+        ("a|bc\nabc", "⌃vjcxy␛", "a|xyc\naxyc"),
+        ("a|bcd\nabcd", "⌃vjCx␛", "a|x\nax"),
+        ("a|bc\nabc", "⌃vjrx", "a|xc\naxc"),
+        ("a|bc\nabc", "⌃vjlU", "a|BC\naBC"),
+        ("a|bc\nabc", "⌃vj>", "a|    bc\na    bc"),
+        ("a|   bc\na  bc", "⌃vj<", "a|bc\nabc"),
+        // 写した矩形は、同じ桁に入れる。
+        ("|abc\nabc\n", "⌃vjy$p", "abc|a\nabca\n"),
+        ("|abc\nabc\n", "⌃vjlyP", "|ababc\nababc\n"),
+        ("|ab\nab\nxyz\nx", "⌃vjyG$p", "ab\nab\nxyz\nx|a\n a"),
+        ("|ab\nc\nxyz\nxyz", "⌃vj$yjjp", "ab\nc\nx|abyz\nxc yz"),
+        ("|a\nab\nab", "yiwj⌃vjp", "a\n|ab\nab"),
+        ("|x\nab\nab", "yiwj⌃vjp", "x\n|xb\nxb"),
+        // 桁は、見た目の幅で合わせる。
+        ("|あb\nabc", "⌃vjd", "|b\nc"),
+        ("a|b\ncd", "⌃vjod␛", "|a\nc"),
+        ("a|bc\nabc", "⌃vjlOd", "|a\na"),
+        ("a|bc\nabc\nabc", "⌃vjd.", "|a\na\nabc"),
+    ]);
+    let mut editor = Editor::new("a|bcd\n\nabcd");
+    editor.keys("⌃vjjl");
+    assert_eq!(editor.vim.label(), "VISUAL BLOCK");
+    let ranges: Vec<_> = editor
+        .selections
+        .iter()
+        .map(|(range, _)| range.clone())
+        .collect();
+    assert_eq!(ranges, [7..9, 1..3]);
+    editor.keys("⌃v");
+    assert_eq!(editor.vim.label(), "NORMAL");
+    assert_eq!(editor.marked(), "abcd\n\nab|cd");
+    editor.keys("⌃vkkVy");
+    assert_eq!(
+        editor.shared.registers.read(None, || None).text.as_ref(),
+        "abcd\n\nabcd\n"
+    );
+}
+
+#[test]
+fn marks_follow_the_edits() {
+    check(&[
+        ("a |b\nc\n", "majx`a", "a |b\n\n"),
+        ("a\n  b|c\nd\n", "majx'a", "a\n  |bc\n\n"),
+        ("a\nb|c\n", "maggOx␛`a", "x\na\nb|c\n"),
+        ("a\n|b\nc\nd\n", "maGd'a", "|a\n"),
+        ("a |b c", "ma0d`a", "|b c"),
+        ("|a\nb\nc\n", "G''", "|a\nb\nc\n"),
+        ("|a\nb\nc\n", "G''''", "a\nb\n|c\n"),
+        ("|a b c", "wxgg`.", "a | c"),
+        ("|a b c", "wyw0`]", "a b| c"),
+        ("|abc\nabc\n", "vjy`>", "abc\n|abc\n"),
+        ("a|bcd", "vly$gvd", "a|d"),
+        ("|a\nb\nc\n", "Vj␛Ggvd", "|c\n"),
+        ("a|bc\nabc", "⌃vj␛gggvd", "a|c\nac"),
+        ("|a\nb", "V:s/a/x/⏎", "|x\nb"),
+    ]);
+    let mut editor = Editor::new("|abc");
+    editor.keys("'x");
+    assert_eq!(editor.message, Some(Message::NoMark('x')));
+
+    let mut editor = Editor::new("a\nb|c");
+    editor.keys("mA0'A");
+    assert_eq!(editor.marked(), "a\n|bc");
+    let mark = editor.shared.file_marks.get_mut(&'A').unwrap();
+    assert_eq!((mark.line, mark.column), (1, 1));
+    mark.path = "/other".into();
+    editor.keys("`A");
+    let expected = Outcome::OpenMark {
+        name: 'A',
+        line: false,
+    };
+    assert_eq!(editor.asked_for, [expected]);
+}
+
+#[test]
+fn moving_far_away_is_a_jump() {
+    let mut editor = Editor::new("|a (b)\nc\n\nd a\n");
+    editor.keys("G");
+    assert_eq!(editor.jumps, [0]);
+    editor.keys("ggjkwb");
+    assert_eq!(editor.jumps, [0, 9]);
+    editor.keys("}/b⏎*:2⏎");
+    assert_eq!(editor.jumps, [0, 9, 0, 8, 3]);
+    editor.keys("⌃o3⌃i\tgd");
+    let act = |action, times| Outcome::Act { action, times };
+    assert_eq!(
+        editor.asked_for,
+        [
+            act(Action::Back, 1),
+            act(Action::Forward, 3),
+            act(Action::Forward, 1),
+            act(Action::GoToDefinition, 1)
+        ]
+    );
+}
+
+#[test]
+fn the_screen_is_used_and_moved() {
+    let mut editor = Editor::new("0\n1\n|2\n3\n4\n5\n6\n");
+    editor.screen = Some((2, 10));
+    let mut at = |keys: &str| {
+        editor.keys(keys);
+        editor.text[editor.cursor()..=editor.cursor()].to_owned()
+    };
+    assert_eq!(at("H"), "1");
+    assert_eq!(at("L"), "5");
+    assert_eq!(at("M"), "3");
+    assert_eq!(at("2H"), "2");
+    assert_eq!(at("2L"), "4");
+    assert_eq!(at("zzztzb"), "4");
+    assert_eq!(at("6zz"), "5");
+    assert_eq!(at("2z⏎"), "1");
+    assert_eq!(
+        editor.places,
+        [
+            Place::Center,
+            Place::Top,
+            Place::Bottom,
+            Place::Center,
+            Place::Top
+        ]
+    );
+    editor.keys("⌃e3⌃y");
+    assert_eq!(editor.asked_for, [Outcome::Scroll(1), Outcome::Scroll(-3)]);
+    // 見えなくなったカーソルは、見える行に移る。
+    editor.screen = Some((6, 12));
+    let outcome = editor.view(|vim, view, _| vim.stay_on_screen(view));
+    editor.apply(outcome);
+    assert_eq!(editor.marked(), "0\n1\n2\n|3\n4\n5\n6\n");
+}
+
+#[test]
+fn wrapped_rows_are_moved_by_gj_and_gk() {
+    let mut editor = Editor::new("a|bcdefgh\nij\n");
+    editor.wrap = Some(3);
+    let mut keys = |keys: &str| editor.keys(keys).marked();
+    assert_eq!(keys("gj"), "abcd|efgh\nij\n");
+    assert_eq!(keys("lgj"), "abcdefg|h\nij\n");
+    assert_eq!(keys("gj"), "abcdefgh\ni|j\n");
+    assert_eq!(keys("3gk"), "ab|cdefgh\nij\n");
+    assert_eq!(keys("j"), "abcdefgh\ni|j\n");
+    assert_eq!(keys("kdgj"), "ab|fgh\nij\n");
+}
+
+#[test]
+fn sentences_and_tags_are_objects() {
+    check(&[
+        ("|One. Two!  Three", ")", "One. |Two!  Three"),
+        ("|One. Two!  Three", "2)", "One. Two!  |Three"),
+        ("One. Two!  Thr|ee", "((", "One. |Two!  Three"),
+        ("|文です。次の文。", ")", "文です。|次の文。"),
+        ("|a.b c.\n\nNext.", "))", "a.b c.\n\n|Next."),
+        ("One. T|wo. Three.", "dis", "One. | Three."),
+        ("One. T|wo. Three.", "das", "One. |Three."),
+        ("One. Two. Th|ree.", "das", "One. Two|."),
+        ("|One. Two. Three.", "d2as", "|Three."),
+        ("<p>a <b>x|y</b> c</p>", "dit", "<p>a <b>|</b> c</p>"),
+        ("<p>a <b>x|y</b> c</p>", "dat", "<p>a | c</p>"),
+        ("<p>a <b>x|y</b> c</p>", "d2it", "<p>|</p>"),
+        ("<p>a <b>x|y</b> c</p>", "vititd", "<p>a | c</p>"),
+        (
+            "<a on={() => 1} t='>'><br>x|<i/></a>",
+            "cit!␛",
+            "<a on={() => 1} t='>'>|!</a>",
+        ),
+        ("<>|x</>", "dit", "<>|</>"),
+        ("a |b c d", "d2aw", "a |d"),
+        ("a |b c d", "d3iw", "a | d"),
+        ("|aa b c d", "viwiwiwd", "| c d"),
+        ("|a b c d", "vawawd", "|c d"),
+        ("f(a, (b|, c))", "d2i(", "f(|)"),
+        ("f(a, (b|, c))", "vi(i(d", "f(|)"),
+        ("|a\n\nb\n\nc\n", "d2ap", "|c\n"),
+    ]);
+}
+
+#[test]
+fn commands_substitute_and_go_to_lines() {
+    check(&[
+        ("|a\nb\nc\n", ":3⏎", "a\nb\n|c\n"),
+        ("|a\nb\nc\n", ":99⏎", "a\nb\n|c\n"),
+        ("|a\nb\nc\n", ":$-1⏎", "a\n|b\nc\n"),
+        ("|aa\naa\n", ":s/a/x/⏎", "|xa\naa\n"),
+        ("|aa\naa\n", ":s/a/x/g⏎", "|xx\naa\n"),
+        ("|aa\n  aA\n", ":%s/a/xy/gi⏎", "xyxy\n  |xyxy\n"),
+        ("|a\na\na\n", ":2,3s/a/x⏎", "a\nx\n|x\n"),
+        ("|a\na\na\n", "2:s/a/x⏎", "x\n|x\na\n"),
+        ("|a\na\na\n", ":.,+1s/a/x⏎", "x\n|x\na\n"),
+        ("|a\na\na\n", "Vj:s/a/x⏎", "x\n|x\na\n"),
+        ("|a\na\na\n", "majj:'a,.s/a/x⏎", "x\nx\n|x\n"),
+        (
+            "|foo bar",
+            ":s/\\(\\w\\+\\) \\(\\w\\+\\)/\\2 \\u\\1 [&]⏎",
+            "|bar Foo [foo bar]",
+        ),
+        ("|foo bar", ":s/o\\+/\\U&\\E&⏎", "|fOOoo bar"),
+        ("|a/b", ":s#/#\\/\\##⏎", "|a/#b"),
+        ("|a/b", ":s/\\//\\/\\/⏎", "|a//b"),
+        ("|a,b", ":s/,/\\r/⏎", "|a\nb"),
+        ("|a\nb\n", ":%s/\\n/,/⏎", "a,|b,"),
+        ("|a\nb\n", ":%s/^/- /⏎", "- a\n|- b\n"),
+        ("|a\r\nb\r\n", ":%s/$/;/⏎", "a;\r\n|b;\r\n"),
+        // 空のパターンは、最後の検索。空の `:s` は、前の置換。
+        ("|a b\na b\n", "/b⏎:%s//x/⏎", "a x\n|a x\n"),
+        ("|aa\naa\n", ":s/a/x/⏎j:s⏎", "xa\n|xa\n"),
+    ]);
+}
+
+#[test]
+fn commands_are_passed_on_and_unknown_ones_are_told() {
+    let mut editor = Editor::new("|a\n");
+    editor.keys(":w⏎:q⏎:q!⏎:wq⏎:x⏎:e src/a b.rs⏎");
+    let edit = Command::Edit {
+        path: "src/a b.rs".to_owned(),
+    };
+    let expected = [
+        Command::Write,
+        Command::Quit { force: false },
+        Command::Quit { force: true },
+        Command::WriteQuit,
+        Command::WriteQuit,
+        edit,
+    ];
+    assert_eq!(editor.asked_for, expected.map(Outcome::Run));
+    let mut told = |command: &str| {
+        editor.keys(command);
+        editor.message.take()
+    };
+    let unknown = |command: &str| Some(Message::UnknownCommand(command.to_owned()));
+    assert_eq!(told(":foo⏎"), unknown("foo"));
+    assert_eq!(told(":!ls⏎"), unknown("!ls"));
+    assert_eq!(told(":%w⏎"), unknown("%w"));
+    assert_eq!(
+        told(":w b.txt⏎"),
+        Some(Message::Arguments("b.txt".to_owned()))
+    );
+    assert_eq!(told(":e⏎"), Some(Message::NoFileName));
+    assert_eq!(told(":s/a/b/c⏎"), Some(Message::UnknownFlag('c')));
+    assert_eq!(told(":s/z/b/⏎"), Some(Message::NotFound));
+    assert_eq!(told(":'z,.s/a/b/⏎"), Some(Message::NoMark('z')));
+    assert_eq!(editor.shared.commands.get("", 1), Some("'z,.s/a/b/"));
+    editor.keys("/a⏎");
+    assert!(editor.shared.highlights);
+    editor.keys(":noh⏎");
+    assert!(!editor.shared.highlights);
+}
+
+#[test]
+fn many_substitutions_are_one_edit_and_heavy_ones_are_given_up() {
+    let lines = 50_000;
+    let mut editor = Editor::new(&format!("|{}", "a b\n".repeat(lines)));
+    let start = std::time::Instant::now();
+    editor.keys(":%s/b/cc/⏎");
+    assert_eq!(editor.text, "a cc\n".repeat(lines));
+    assert_eq!(editor.cursor(), 5 * (lines - 1));
+    assert!(start.elapsed() < std::time::Duration::from_secs(10));
+
+    let line = format!("{}\n", "ab".repeat(2000));
+    let mut editor = Editor::new(&format!("|{}", line.repeat(2000)));
+    let before = editor.text.clone();
+    editor.keys(":%s/\\v(a|b|ab)*(b|a|ba)*(ab|a)*c\\d{200}/x/⏎");
+    let told = editor.message.take();
+    assert!(matches!(told, Some(Message::TooSlow | Message::NotFound)));
+    assert_eq!(editor.text, before);
+}
+
+#[test]
+fn a_long_line_is_searched_as_far_as_the_pattern_allows() {
+    let reach = |pattern: &str| Pattern::parse(pattern, None).unwrap().reach;
+    assert_eq!(reach("foo.bar\\."), reach(".*"));
+    assert_eq!(reach("foo(bar)"), usize::MAX);
+    assert!(reach(r#"\v(\w+)\s*\=\s*"([^"]*)"|<if>"#) > reach(r"\v[ab]*a[ab]{900}"));
+
+    let line = "ab".repeat(100_000);
+    let mut editor = Editor::new(&format!("|{line}zz\nx"));
+    editor.keys("/zz⏎");
+    assert_eq!(editor.cursor(), line.len());
+    editor.keys("/\\v[ab]*a[ab]{900}[cd]⏎");
+    assert_eq!(editor.message.take(), Some(Message::TooSlow));
+    editor.keys(":s/\\v[ab]*a[ab]{900}[cd]/x/⏎");
+    assert_eq!(editor.message.take(), Some(Message::TooSlow));
 }

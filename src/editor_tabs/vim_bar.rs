@@ -1,4 +1,4 @@
-//! エディタの下に出る vim の欄（`/` と `?` で検索する文字を尋ねる）と、一致した所の強調。
+//! エディタの下に出る vim の欄（`/`・`?` で検索する文字と、`:` のコマンドを尋ねる）と、一致した所の強調。
 
 use std::ops::Range;
 use std::rc::Rc;
@@ -27,12 +27,19 @@ const PREVIEW_LIMIT: Duration = Duration::from_millis(100);
 const MAX_SHOWN_BYTES: usize = 64 * 1024;
 const MAX_SHOWN_MATCHES: usize = 1000;
 
-/// 検索する文字を尋ねる欄。
+/// 欄で尋ねているもの。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Asking {
+    Search { forward: bool },
+    Command,
+}
+
+/// 検索する文字かコマンドを尋ねる欄。
 pub(super) struct VimBar {
-    /// 検索するエディタ。
+    /// 欄を開いたエディタ。
     editor: Entity<EditorState>,
     input: Entity<InputState>,
-    forward: bool,
+    asking: Asking,
     message: Option<Message>,
     /// 打っている間に見せている、一致する所。
     preview: Option<(Rc<Pattern>, Range<usize>)>,
@@ -48,7 +55,8 @@ impl EditorTabs {
     pub(super) fn open_vim_bar(
         &mut self,
         editor: Entity<EditorState>,
-        forward: bool,
+        asking: Asking,
+        text: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -64,12 +72,17 @@ impl EditorTabs {
                     InputEvent::Focus => {}
                 },
             );
-        input.update(cx, |input, cx| input.focus(window, cx));
+        input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            if !text.is_empty() {
+                input.insert(text.to_owned(), window, cx);
+            }
+        });
         self.vim.bar = Some(VimBar {
             scroll: editor.read(cx).scroll_offset(),
             editor,
             input,
-            forward,
+            asking,
             message: None,
             preview: None,
             back: 0,
@@ -147,7 +160,11 @@ impl EditorTabs {
         let text = if back == 0 {
             Some(bar.typed.clone())
         } else {
-            let entry = shared.searches.get(&bar.typed, back);
+            let history = match bar.asking {
+                Asking::Search { .. } => &shared.searches,
+                Asking::Command => &shared.commands,
+            };
+            let entry = history.get(&bar.typed, back);
             entry.map(str::to_owned)
         };
         drop(shared);
@@ -173,7 +190,11 @@ impl EditorTabs {
             return;
         };
         bar.message = None;
-        let (editor, forward, scroll) = (bar.editor.clone(), bar.forward, bar.scroll);
+        let Asking::Search { forward } = bar.asking else {
+            cx.notify();
+            return;
+        };
+        let (editor, scroll) = (bar.editor.clone(), bar.scroll);
         let text = bar.input.read(cx).value();
         let preview = self
             .with_vim(&editor, window, cx, |vim, view, _| {
@@ -194,15 +215,17 @@ impl EditorTabs {
         let Some(bar) = &self.vim.bar else {
             return;
         };
-        let (editor, forward) = (bar.editor.clone(), bar.forward);
+        let (editor, asking) = (bar.editor.clone(), bar.asking);
         let text = bar.input.read(cx).value().to_string();
-        let answer = self.with_vim(&editor, window, cx, |vim, view, shared| {
-            vim.search(&text, forward, view, shared)
+        let answer = self.with_vim(&editor, window, cx, |vim, view, shared| match asking {
+            Asking::Search { forward } => vim.search(&text, forward, view, shared),
+            Asking::Command => vim.command(&text, view, shared),
         });
         match answer {
             Some(Ok(outcome)) => {
-                self.run_vim(&editor, window, cx, |_, _, _| outcome);
+                // コマンドは、タブを閉じたり、ほかのファイルを開いたりする。
                 self.close_vim_bar(true, window, cx);
+                self.run_vim(&editor, window, cx, |_, _, _| outcome);
             }
             Some(Err(_)) if text.is_empty() => self.cancel_vim_bar(window, cx),
             Some(Err(message)) => {
@@ -245,7 +268,13 @@ impl EditorTabs {
         if bar.editor != active.state {
             return None;
         }
-        let label = tr!("ファイルの中を検索", "Search in file", "파일에서 검색");
+        let (mark, label) = match bar.asking {
+            Asking::Search { forward } => (
+                if forward { "/" } else { "?" },
+                tr!("ファイルの中を検索", "Search in file", "파일에서 검색"),
+            ),
+            Asking::Command => (":", tr!("Vim のコマンド", "Vim command", "Vim 명령")),
+        };
         Some(
             h_flex()
                 .flex_none()
@@ -255,7 +284,7 @@ impl EditorTabs {
                 .border_t_1()
                 .border_color(cx.theme().border)
                 .text_sm()
-                .child(if bar.forward { "/" } else { "?" })
+                .child(mark)
                 .child(
                     div().flex_1().child(
                         Input::new(&bar.input)
@@ -362,7 +391,8 @@ fn shown_matches(editor: &EditorState, pattern: &Pattern) -> Vec<Range<usize>> {
     } else {
         after
     };
-    let mut end = end.min(start + MAX_SHOWN_BYTES);
+    // 描くたびに調べるので、確定の検索より短くする。
+    let mut end = end.min(start + MAX_SHOWN_BYTES.min(pattern.reach / 8));
     while !text.is_char_boundary(end) {
         end -= 1;
     }
@@ -409,9 +439,10 @@ mod tests {
     use std::fs;
 
     use gpui_kit::component::input::EditorState;
-    use gpui_kit::{AnyWindowHandle, Entity, Pixels, TestAppContext, px};
+    use gpui_kit::{AnyWindowHandle, Entity, EntityInputHandler as _, Pixels, TestAppContext, px};
 
     use super::{SharedVim, shown_matches};
+    use crate::editor_scroll::whole_rows;
     use crate::editor_tabs::EditorTabs;
     use crate::editor_tabs::tests::{active_editor, open_file, press, render, setup, type_text};
     use crate::settings::{KeymapScheme, Settings};
@@ -513,5 +544,92 @@ mod tests {
         type_text(cx, handle, "/");
         press(cx, handle, "backspace");
         assert_eq!(typed(cx, &tabs), None);
+    }
+
+    #[gpui_kit::test]
+    async fn the_screen_scrolls_around_the_cursor(cx: &mut TestAppContext) {
+        let mut text = String::new();
+        for line in 0..400 {
+            writeln!(text, "{line}").unwrap();
+        }
+        let (_dir, handle, _tabs, editor) = open(cx, &text).await;
+        let mut keys = |keys: &[&str]| {
+            for key in keys {
+                if key.starts_with("ctrl-") {
+                    press(cx, handle, key);
+                } else {
+                    type_text(cx, handle, key);
+                }
+            }
+            render(cx, handle);
+            cx.read(|cx| {
+                let editor = editor.read(cx);
+                let rows = whole_rows(editor).unwrap();
+                let line = editor.cursor_position().line as usize;
+                (line, rows.start, rows.end - 1)
+            })
+        };
+        let (_, _, page) = keys(&["gg"]);
+        assert_eq!(keys(&["200Gzt"]), (199, 199, 199 + page));
+        let (line, top, bottom) = keys(&["zb"]);
+        assert_eq!((line, bottom), (199, 199));
+        // 部品が上下に残す行の内側に置き、画面は動かさない。
+        let (first, ..) = keys(&["H"]);
+        let margin = first - top;
+        assert!((1..=3).contains(&margin));
+        let below = margin - 1;
+        assert_eq!(keys(&["L"]), (bottom - below, top, bottom));
+        let (line, ..) = keys(&["M"]);
+        assert!(line.abs_diff(usize::midpoint(top, bottom)) <= 1);
+        // カーソルが見えている間は動かさず、外れたら端に移す。
+        assert_eq!(keys(&["ctrl-e"]), (line, top + 1, bottom + 1));
+        keys(&["H"]);
+        let (line, top, _) = keys(&["3", "ctrl-e"]);
+        assert_eq!(line, top + margin);
+        keys(&["L"]);
+        let (line, _, bottom) = keys(&["ctrl-y"]);
+        assert_eq!(line, bottom - below);
+    }
+
+    #[gpui_kit::test]
+    async fn wrapped_rows_are_moved_by_gj(cx: &mut TestAppContext) {
+        // 長い行に日本語があれば折り返す。
+        let long = "あいうえお ".repeat(4000);
+        let text = format!("{long}\nb\n");
+        let (_dir, handle, _tabs, editor) = open(cx, &text).await;
+        let at = |cx: &TestAppContext| cx.read(|cx| editor.read(cx).cursor());
+        type_text(cx, handle, "wgj");
+        let below = at(cx);
+        assert!(below > 0 && below < long.len());
+        type_text(cx, handle, "gk");
+        assert_eq!(at(cx), "あいうえお ".len());
+        type_text(cx, handle, "j");
+        assert_eq!(at(cx), long.len() + 1);
+    }
+
+    /// 日本語入力の確定は、本文の全体を置き換えたことになる。
+    #[gpui_kit::test]
+    async fn marks_survive_an_input_method(cx: &mut TestAppContext) {
+        let (_dir, handle, _tabs, editor) = open(cx, "ab\ncd\n").await;
+        type_text(cx, handle, "jlmaggi");
+        handle
+            .update(cx, |_, window, cx| {
+                editor.update(cx, |editor, cx| {
+                    editor.replace_and_mark_text_in_range(None, "か", None, window, cx);
+                    editor.replace_text_in_range(None, "化", window, cx);
+                });
+            })
+            .unwrap();
+        press(cx, handle, "escape");
+        type_text(cx, handle, "`a");
+        let (text, at) = cx.read(|cx| {
+            let editor = editor.read(cx);
+            (editor.text().to_string(), editor.cursor())
+        });
+        assert_eq!(text, "化ab\ncd\n");
+        assert_eq!(&text[at..], "d\n");
+        type_text(cx, handle, ".");
+        let text = cx.read(|cx| editor.read(cx).text().to_string());
+        assert_eq!(text, "化ab\nc化d\n");
     }
 }

@@ -8,7 +8,9 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::component::input::{Copy, Cut, EditorState, Paste, Redo, Rope, RopeExt as _, Undo};
+use gpui_kit::component::input::{
+    Copy, Cut, EditorState, InputEditsEvent, Paste, Redo, Rope, RopeExt as _, Undo,
+};
 use gpui_kit::{
     App, Bounds, ClipboardItem, ContentMask, Context, Entity, Focusable as _, Global, InputHandler,
     InteractiveElement, IntoElement, KeystrokeEvent, Pixels, SharedString, Styled as _,
@@ -19,11 +21,14 @@ use super::commands::{apply, indent_unit};
 use super::vim_bar::VimBar;
 use super::vim_keys::PendingKeys;
 use super::{EditorTabs, OpenFile};
+use crate::editor_scroll::{place_offset, steady_lines};
 use crate::languages::PLAIN_TEXT;
 use crate::notifications::Notice;
 use crate::settings::{KeymapScheme, Settings};
 use crate::vim::column::{CELL, Widths};
-use crate::vim::{Clipboard, Key, Mode, Outcome, Picked, Selection, Shared, View, Vim};
+use crate::vim::{
+    Clipboard, Insertion, Key, Mode, Outcome, Picked, Place, Selection, Shared, View, Vim,
+};
 
 /// 1 つのファイルの vim の状態。
 #[derive(Default)]
@@ -34,6 +39,10 @@ pub(super) struct VimFile {
     /// 取り消しを 1 度にまとめている挿入の途中か。
     inserting: bool,
     pending: PendingKeys,
+    /// 最後に選択を見たときの、本文の長さ。
+    len: usize,
+    /// 最後の編集までを反映した本文。編集の範囲を狭めるのに使う。
+    edited: Option<Rope>,
 }
 
 /// レジスタなど、ウィンドウをまたいで使うもの。キーを打つたびに変わるので、グローバルの変化としては
@@ -188,6 +197,9 @@ impl EditorTabs {
         run: impl FnOnce(&mut Vim, &View, &mut Shared) -> R,
     ) -> Option<R> {
         let file = self.file_of(state)?;
+        file.vim
+            .edited
+            .get_or_insert_with(|| state.read(cx).text().clone());
         let shared = SharedVim::get(cx);
         let mut shared = shared.borrow_mut();
         shared.registers.is_synced = Settings::vim_clipboard(cx);
@@ -197,6 +209,7 @@ impl EditorTabs {
             let map = editor.display_map();
             let is_hidden = |line| map.is_buffer_line_hidden(line);
             let selections = editor.selections();
+            let rows = |at, by| rows_from(editor, at, by);
             run(
                 &mut file.vim.vim,
                 &View {
@@ -217,6 +230,9 @@ impl EditorTabs {
                     },
                     is_hidden: (!map.folded_ranges().is_empty()).then_some(&is_hidden),
                     clipboard: &|| cx.read_from_clipboard()?.text(),
+                    path: &file.path,
+                    screen: steady_lines(editor).unwrap_or((0, text.len())),
+                    rows: file.wrapped.then_some(&rows),
                 },
                 &mut shared,
             )
@@ -245,6 +261,8 @@ impl EditorTabs {
             return false;
         };
         let message = file.vim.vim.take_message();
+        let jumped = file.vim.vim.take_jump();
+        let place = file.vim.vim.take_place();
         let is_insert = file.vim.vim.mode() == Mode::Insert;
         let (starts, ends) = (
             is_insert && !file.vim.inserting,
@@ -253,7 +271,8 @@ impl EditorTabs {
         file.vim.inserting = is_insert;
 
         let handled = outcome != Outcome::Pass;
-        let mut search = None;
+        let from = jumped.map(|at| state.read(cx).text().offset_to_position(at));
+        let mut next = None;
         state.update(cx, |state, cx| {
             if starts {
                 collapse(state, cx);
@@ -276,19 +295,36 @@ impl EditorTabs {
                         window.dispatch_action(Box::new(Redo), cx);
                     }
                 }
-                Outcome::AskSearch { forward } => search = Some(forward),
+                other => next = Some(other),
             }
             if ends {
                 state.end_undo_group();
             }
+            if let Some(place) = place {
+                let ratio = match place {
+                    Place::Top => 0.,
+                    Place::Center => 0.5,
+                    Place::Bottom => 1.,
+                };
+                place_offset(state, state.cursor(), ratio, cx);
+            }
             cx.notify();
         });
-        let shown = state.read(cx).selections();
+        let editor = state.read(cx);
+        let (shown, len) = (editor.selections(), editor.text().len());
+        let insertion = starts.then(|| insertion(editor, false));
         if let Some(file) = self.file_of(state) {
             file.vim.selections = shown;
+            file.vim.len = len;
+            if let Some(insertion) = insertion {
+                file.vim.vim.insertion_began(insertion);
+            }
         }
-        if let Some(forward) = search {
-            self.open_vim_bar(state.clone(), forward, window, cx);
+        if let Some(from) = from {
+            self.jumped_within(state, from, cx);
+        }
+        if let Some(next) = next {
+            self.do_vim_outcome(state, next, window, cx);
         }
         if let Some(message) = message {
             cx.emit(Notice::warning(message.text()));
@@ -305,7 +341,12 @@ impl EditorTabs {
             return;
         }
         let editor = state.read(cx);
+        if editor.is_composing() {
+            return;
+        }
         let selections = editor.selections();
+        let len = editor.text().len();
+        let moved = insertion(editor, true);
         let picked: Vec<Picked> = selections
             .iter()
             .map(|(range, reversed)| Picked {
@@ -322,6 +363,10 @@ impl EditorTabs {
             return;
         }
         file.vim.selections = selections;
+        let was_typed = std::mem::replace(&mut file.vim.len, len) != len;
+        if file.vim.inserting && !was_typed {
+            file.vim.vim.insertion_began(moved);
+        }
         let label = file.vim.vim.label();
         file.vim.vim.selection_changed(&picked);
         if label != file.vim.vim.label() {
@@ -331,8 +376,32 @@ impl EditorTabs {
 }
 
 impl OpenFile {
+    pub(super) fn vim(&self) -> &Vim {
+        &self.vim.vim
+    }
+
     pub(super) fn vim_mut(&mut self) -> &mut Vim {
         &mut self.vim.vim
+    }
+
+    /// 本文が変わった。マークをずらす。
+    pub(super) fn vim_text_edited(&mut self, event: &InputEditsEvent, cx: &App) {
+        if !is_enabled(cx) {
+            return;
+        }
+        for (edit, after) in event.edits() {
+            let mut old = edit.start_byte..edit.old_end_byte;
+            let mut new_len = edit.new_end_byte - edit.start_byte;
+            let before = self.vim.edited.replace(after.clone());
+            // 日本語入力の確定などでは、本文の全体を置き換えたことになっている。
+            if let Some(before) = before
+                && old == (0..before.len())
+                && new_len == after.len()
+            {
+                (old, new_len) = narrowed(&before.to_string(), &after.to_string());
+            }
+            self.vim.vim.text_edited(&old, new_len);
+        }
     }
 
     pub(super) fn vim_parts(&mut self) -> (&mut Vim, &mut PendingKeys) {
@@ -346,6 +415,7 @@ impl OpenFile {
             return None;
         }
         let heads = self.vim.vim.heads();
+        let block_head = self.vim.vim.block_head();
         let state = self.state.clone();
         Some(
             canvas(
@@ -358,8 +428,12 @@ impl OpenFile {
                     }
                     let editor = state.read(cx);
                     // 部品が選択を変えた直後は、vim の側の状態がまだ古い。
-                    let blocks: Vec<_> = editor
-                        .selections()
+                    let mut selections = editor.selections();
+                    if block_head.is_some() {
+                        // 矩形は、行ごとの選択で見せている。カーソルは 1 つ。
+                        selections.truncate(1);
+                    }
+                    let blocks: Vec<_> = selections
                         .iter()
                         .enumerate()
                         .map(|(ix, (range, reversed))| match heads.get(ix) {
@@ -384,6 +458,55 @@ impl OpenFile {
             .size_full(),
         )
     }
+}
+
+/// `at` の行から `by` だけ離れた、折り返した行の範囲。
+fn rows_from(editor: &EditorState, at: usize, by: isize) -> Range<usize> {
+    let map = editor.display_map();
+    let mut row = map.offset_to_display_row(at, false);
+    let mut left = by.unsigned_abs();
+    let mut next = row;
+    while left > 0 {
+        next = match next.checked_add_signed(by.signum()) {
+            Some(next) if next < map.display_row_count() => next,
+            _ => break,
+        };
+        // 本文のない行は数えない。
+        if !map.is_spacer_row(next) {
+            row = next;
+            left -= 1;
+        }
+    }
+    let start = map.display_row_column_to_offset(row, 0);
+    start..map.display_row_column_to_offset(row, editor.text().len())
+}
+
+fn insertion(editor: &EditorState, is_moved: bool) -> Insertion {
+    let text = editor.text();
+    let cursors: Vec<usize> = editor
+        .selections()
+        .iter()
+        .map(|(range, _)| range.start)
+        .collect();
+    Insertion::new(&cursors, text.len(), is_moved, |mut range| {
+        while !text.is_char_boundary(range.start) {
+            range.start += 1;
+        }
+        text.slice(range).to_string()
+    })
+}
+
+/// `before` が `after` になったときに、変わった範囲と、そこに入ったものの長さ。
+fn narrowed(before: &str, after: &str) -> (Range<usize>, usize) {
+    let same = |a: &mut dyn Iterator<Item = u8>, b: &mut dyn Iterator<Item = u8>| {
+        a.zip(b).take_while(|(a, b)| a == b).count()
+    };
+    let start = same(&mut before.bytes(), &mut after.bytes());
+    let end = same(
+        &mut before.as_bytes()[start..].iter().rev().copied(),
+        &mut after.as_bytes()[start..].iter().rev().copied(),
+    );
+    (start..before.len() - end, after.len() - end - start)
 }
 
 /// `head` の文字を囲む四角。画面の外なら `None`。

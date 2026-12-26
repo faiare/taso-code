@@ -1,7 +1,7 @@
 //! カーソルの移動。
 
 use super::text::{first_non_blank, line_break_end, line_end, line_start, next_char, prev_char};
-use super::{Key, Span, chars, lines_of};
+use super::{Key, Span, chars, lines_of, sentence};
 
 /// 操作に使うときの範囲の取り方。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,10 +36,18 @@ pub enum Motion {
     HalfPageDown,
     PageUp,
     PageDown,
-    NextWord { big: bool },
-    WordEnd { big: bool },
-    PreviousWord { big: bool },
-    PreviousWordEnd { big: bool },
+    NextWord {
+        big: bool,
+    },
+    WordEnd {
+        big: bool,
+    },
+    PreviousWord {
+        big: bool,
+    },
+    PreviousWordEnd {
+        big: bool,
+    },
     LineStart,
     FirstNonBlank,
     LineEnd,
@@ -50,9 +58,29 @@ pub enum Motion {
     PreviousParagraph,
     MatchingBracket,
     Find(Find),
-    RepeatFind { reverse: bool },
-    SearchNext { reverse: bool },
-    SearchWord { forward: bool },
+    RepeatFind {
+        reverse: bool,
+    },
+    SearchNext {
+        reverse: bool,
+    },
+    SearchWord {
+        forward: bool,
+    },
+    NextSentence,
+    PreviousSentence,
+    /// 画面に見えている、上・中央・下の行。
+    ScreenTop,
+    ScreenMiddle,
+    ScreenBottom,
+    /// 折り返した行での上下。
+    RowUp,
+    RowDown,
+    /// マークへ移る。`line` なら、その行の最初の文字。
+    Mark {
+        name: char,
+        line: bool,
+    },
 }
 
 impl Motion {
@@ -83,11 +111,36 @@ impl Motion {
             Key::Char('N') => Self::SearchNext { reverse: true },
             Key::Char('*') => Self::SearchWord { forward: true },
             Key::Char('#') => Self::SearchWord { forward: false },
+            Key::Char(')') => Self::NextSentence,
+            Key::Char('(') => Self::PreviousSentence,
+            Key::Char('H') => Self::ScreenTop,
+            Key::Char('M') => Self::ScreenMiddle,
+            Key::Char('L') => Self::ScreenBottom,
             _ => return None,
         })
     }
 
-    /// `at` から動いた先。動けなければ `None`。上下の移動・検索・対応する括弧は、呼ぶ側が決める。
+    /// 離れた場所への移動か。戻る先として覚える。
+    pub fn is_jump(self) -> bool {
+        matches!(
+            self,
+            Self::FirstLine
+                | Self::LastLine
+                | Self::NextParagraph
+                | Self::PreviousParagraph
+                | Self::NextSentence
+                | Self::PreviousSentence
+                | Self::MatchingBracket
+                | Self::SearchNext { .. }
+                | Self::SearchWord { .. }
+                | Self::ScreenTop
+                | Self::ScreenMiddle
+                | Self::ScreenBottom
+                | Self::Mark { .. }
+        )
+    }
+
+    /// `at` から動いた先。動けなければ `None`。本文だけで決まらないものは、呼ぶ側が決める。
     pub fn run(self, text: &str, at: usize, count: Option<usize>) -> Option<(usize, Shape)> {
         let times = count.unwrap_or(1);
         let exclusive = |to: usize| Some((to, Shape::Exclusive));
@@ -151,6 +204,10 @@ impl Motion {
                 exclusive(repeat(at, times, |at| previous_paragraph(text, at)))
             }
             Self::Find(find) => find.run(text, at, false, times),
+            Self::NextSentence => exclusive(repeat(at, times, |at| sentence::next(text, at))),
+            Self::PreviousSentence => {
+                exclusive(repeat(at, times, |at| sentence::previous(text, at)))
+            }
             Self::Up
             | Self::Down
             | Self::HalfPageUp
@@ -160,7 +217,13 @@ impl Motion {
             | Self::MatchingBracket
             | Self::RepeatFind { .. }
             | Self::SearchNext { .. }
-            | Self::SearchWord { .. } => None,
+            | Self::SearchWord { .. }
+            | Self::ScreenTop
+            | Self::ScreenMiddle
+            | Self::ScreenBottom
+            | Self::RowUp
+            | Self::RowDown
+            | Self::Mark { .. } => None,
         }
     }
 }
