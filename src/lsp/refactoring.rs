@@ -440,7 +440,13 @@ impl LanguageServers {
         let name = kind.name();
         loop {
             match this.update(cx, |this, cx| this.readiness(kind, file, cx))? {
-                Readiness::Ready(connection) => return Ok(connection),
+                Readiness::Ready(connection) => {
+                    // 知らせている途中の変更を、尋ねるより先に届ける。
+                    if let Some(told) = this.update(cx, |this, _| this.changes_told(kind))? {
+                        told.await.ok();
+                    }
+                    return Ok(connection);
+                }
                 Readiness::Unavailable => bail!(tr_format!(
                     "{name} を使えません",
                     "{name} is unavailable",
