@@ -66,7 +66,7 @@ fn the_selection_is_searched_and_excluding_a_directory_takes_effect(cx: &mut Tes
     let data = Dir::empty();
     start(cx, &data.path);
     let window = open_trusted(cx, &project.path);
-    window.click(cx, &project.row("a.txt"));
+    window.double_click(cx, &project.row("a.txt"));
     window.wait_editor(cx, "needle\n");
     window.press(
         cx,
@@ -244,7 +244,7 @@ fn all_matches_are_replaced_after_confirming_and_undone_at_once(cx: &mut TestApp
     wait_notice(cx, window, "4 か所（2 ファイル）を置き換えました");
 
     // 開いているファイルにも反映している。
-    window.click(cx, &project.row("a.txt"));
+    window.double_click(cx, &project.row("a.txt"));
     window.wait_editor(cx, "my one pin\r\npin pin");
 
     window.click(cx, &project.row("src"));

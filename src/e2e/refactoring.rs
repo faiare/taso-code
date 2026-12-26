@@ -43,7 +43,7 @@ fn tab(path: &Path) -> String {
 /// ツリーでファイルを開き、エディタに中身が出るまで待つ。
 #[track_caller]
 fn open_file(cx: &mut TestAppContext, window: Win, path: &Path) {
-    window.click(cx, &row(path));
+    window.double_click(cx, &row(path));
     window.wait(cx, &tab(path));
     window.wait_editor(cx, &read(path));
 }

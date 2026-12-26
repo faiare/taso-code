@@ -332,7 +332,7 @@ fn in_restricted_mode_reformat_does_not_run_the_project_formatter(cx: &mut TestA
 
     // 信頼すれば同じスクリプトが動く（印ができないのは、制限モードだから）。
     window.click(cx, "trust");
-    window.click(cx, &project.row("main.yaml"));
+    window.double_click(cx, &project.row("main.yaml"));
     window.wait_editor(cx, YAML_TIDIED);
     reformat(cx, window);
     window.wait_editor(cx, "KEY: VALUE\nOTHER: 1\n");
@@ -353,7 +353,7 @@ fn a_failing_formatter_leaves_the_text_and_is_reported(cx: &mut TestAppContext) 
     wait_notice(cx, window, "prettier exploded");
     wait_notice(cx, window, "main.yaml を整形できません");
     assert_eq!(project.read("main.yaml"), YAML);
-    window.click(cx, &project.row("main.yaml"));
+    window.double_click(cx, &project.row("main.yaml"));
     window.wait_editor(cx, YAML);
 }
 
@@ -589,7 +589,7 @@ fn a_selection_whose_formatting_changes_distant_lines_is_left_alone(cx: &mut Tes
     reformat(cx, window);
 
     wait_notice(cx, window, "選択範囲から離れた所も変わる");
-    window.click(cx, &project.row("main.py"));
+    window.double_click(cx, &project.row("main.py"));
     window.wait_editor(cx, BLOCKS);
 }
 
@@ -603,7 +603,7 @@ fn a_formatter_without_ranges_reports_it_unless_everything_is_selected(cx: &mut 
     reformat(cx, window);
 
     wait_notice(cx, window, "Prettier は、この種類のファイルでは");
-    window.click(cx, &project.row("main.yaml"));
+    window.double_click(cx, &project.row("main.yaml"));
     window.wait_editor(cx, "a: 1\nb: 2\n");
     select(cx, window, &[(0..9, false)]);
     reformat(cx, window);

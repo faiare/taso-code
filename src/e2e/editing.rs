@@ -1,8 +1,12 @@
 //! ファイルの編集・操作と、外で起きた変更が、エディタ・ツリー・Git に伝わる流れ。
 
-use gpui_kit::TestAppContext;
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{MouseButton, TestAppContext};
 
-use super::{Dir, open_file, open_trusted, secondary, start, wait_for, wait_for_watcher};
+use super::tools::press_label;
+use super::{
+    Dir, element_id, open_file, open_trusted, secondary, start, wait_for, wait_for_watcher,
+};
 use crate::git::test_repo::git;
 
 #[gpui_kit::test]
@@ -178,4 +182,52 @@ fn the_status_bar_follows_the_cursor_and_selection_of_the_front_editor(cx: &mut 
     window.wait_gone(cx, &project.tab("note.txt"));
     window.wait_gone(cx, "cursor-position");
     window.wait_gone(cx, "selection-size");
+}
+
+#[gpui_kit::test]
+fn keys_stay_in_the_tree_until_a_file_is_opened_to_edit(cx: &mut TestAppContext) {
+    let project = Dir::with_files(&[("a.txt", "one\n"), ("b.txt", "two\n"), ("c.txt", "three\n")]);
+    let data = Dir::empty();
+    start(cx, &data.path);
+    let window = open_trusted(cx, &project.path);
+
+    // クリックで開いても（開いているタブを出しても）、キーはツリーに効く。
+    for _ in 0..2 {
+        window.click(cx, &project.row("a.txt"));
+        window.wait(cx, &project.tab("a.txt"));
+        assert_eq!(window.editor_text(cx), None);
+    }
+    window.press(cx, "down");
+    window.press(cx, "enter");
+    window.wait_editor(cx, "two\n");
+
+    // エディタにフォーカスがあるときにクリックすると、ツリーに移る。
+    window.click(cx, &project.row("a.txt"));
+    assert_eq!(window.editor_text(cx), None);
+
+    // メニューを閉じた後も、ダイアログをやめた後も、続けて操作できる。
+    window.frame(cx, |window, cx| {
+        window.right_click(element_id(&project.row("b.txt")), cx);
+    });
+    cx.run_until_parked();
+    window.wait_for_label(cx, "名前を変更…");
+    window.press(cx, "escape");
+    window.press(cx, "f2");
+    window.wait(cx, "ok");
+    window.press(cx, "escape");
+    window.wait_dialog_closed(cx, "ok");
+    window.frame(cx, |window, cx| {
+        window.right_click(element_id(&project.row("b.txt")), cx);
+    });
+    cx.run_until_parked();
+    press_label(cx, window, "名前を変更…", MouseButton::Left);
+    window.wait(cx, "ok");
+    window.input(cx, "bb");
+    window.press(cx, "enter");
+    window.wait_dialog_closed(cx, "ok");
+    window.wait(cx, &project.row("bb.txt"));
+    window.press(cx, "down");
+    window.press(cx, "enter");
+    window.wait_editor(cx, "three\n");
+    assert_eq!(project.read("bb.txt"), "two\n");
 }
