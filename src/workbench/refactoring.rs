@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Result, bail};
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::{
     App, AppContext as _, AsyncWindowContext, Context, Entity, Task, WeakEntity, Window,
 };
@@ -88,6 +89,44 @@ impl Workbench {
             );
             return;
         };
+        // 前に尋ねた答えは、もう要らない。
+        self.rename_check = None;
+        let Some(answer) = language.servers.read(cx).prepare_rename(&symbol, cx) else {
+            Self::ask_new_name(symbol, window, cx);
+            return;
+        };
+        let waiting = Self::tell_when_slow(
+            tr!(
+                "名前を変えられるかを調べています…",
+                "Checking whether the name can be changed…",
+                "이름을 바꿀 수 있는지 확인하는 중…"
+            ),
+            window,
+            cx,
+        );
+        self.rename_check = Some(cx.spawn_in(window, async move |this, cx| {
+            let answer = answer.await;
+            drop(waiting);
+            this.update_in(cx, |this, window, cx| {
+                // 待っている間にほかのことを始めていたら、割り込まない。
+                if this.editor.read(cx).active_editor() != Some(&editor)
+                    || window.has_active_dialog(cx)
+                {
+                    return;
+                }
+                match answer {
+                    Ok(()) => Self::ask_new_name(symbol, window, cx),
+                    Err(error) => {
+                        this.notify_user(rename_failed(&symbol.name, &error), window, cx);
+                    }
+                }
+            })
+            .ok();
+        }));
+    }
+
+    /// `symbol` の新しい名前をダイアログで尋ねて、変える。
+    fn ask_new_name(symbol: Symbol, window: &mut Window, cx: &mut Context<Self>) {
         let name = symbol.name.clone();
         let this = cx.entity().downgrade();
         name_dialog::open(
@@ -178,15 +217,7 @@ impl Workbench {
             this.update_in(cx, |this, window, cx| {
                 let count = rewritten(&done);
                 if let Some(error) = error {
-                    this.notify_user(
-                        Notice::error(first_line(&error)).title(tr_format!(
-                            "「{old_name}」の名前を変えられません",
-                            "Couldn't rename “{old_name}”",
-                            "‘{old_name}’의 이름을 바꿀 수 없습니다"
-                        )),
-                        window,
-                        cx,
-                    );
+                    this.notify_user(rename_failed(&old_name, &error), window, cx);
                 } else if count > 1 {
                     // 開いていないファイルも変わったことが分かるようにする。
                     let (hint, files) = (undo_hint(cx), plural(count, "file", "files"));
@@ -365,6 +396,14 @@ pub(super) fn rewritten(done: &Done) -> usize {
         })
         .collect();
     paths.len()
+}
+
+fn rename_failed(name: &str, error: &anyhow::Error) -> Notice {
+    Notice::error(first_line(error)).title(tr_format!(
+        "「{name}」の名前を変えられません",
+        "Couldn't rename “{name}”",
+        "‘{name}’의 이름을 바꿀 수 없습니다"
+    ))
 }
 
 /// エラーの文の 1 行目。サーバーによっては、内部の詳細が続く。

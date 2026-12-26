@@ -22,7 +22,7 @@ use futures::future::{Either, select};
 use gpui_kit::component::input::{EditorState, Rope, RopeExt as _};
 use gpui_kit::{App, AppContext as _, AsyncApp, Context, Entity, Task, WeakEntity};
 use lsp_types::notification::{DidCloseTextDocument, DidOpenTextDocument};
-use lsp_types::request::{ExecuteCommand, Rename, Request, WillRenameFiles};
+use lsp_types::request::{ExecuteCommand, PrepareRenameRequest, Rename, Request, WillRenameFiles};
 use lsp_types::{
     DidCloseTextDocumentParams, DidOpenTextDocumentParams, ExecuteCommandParams, FileRename,
     Position, Range, RenameFilesParams, RenameParams, TextDocumentIdentifier, TextDocumentItem,
@@ -133,6 +133,40 @@ impl LanguageServers {
             .map(|view| view.kind)
             .find(|kind| renames_symbols(*kind))?;
         Symbol::at_cursor(kind, editor, cx)
+    }
+
+    /// `symbol` の名前を変えられるかを尋ねる。変えられなければ、答えは理由のエラーになる。
+    ///
+    /// 先に尋ねられないサーバーと、準備の終わっていないサーバーでは `None`（名前を入れる前に
+    /// 待たせないため。変えられないことは [`Self::rename_symbol`] で分かる）。
+    pub fn prepare_rename(&self, symbol: &Symbol, cx: &App) -> Option<Task<Result<()>>> {
+        let Some(Server::Running(running)) = self.servers.get(&symbol.kind) else {
+            return None;
+        };
+        if !running.prepares_rename || !running.is_ready() {
+            return None;
+        }
+        let document = self
+            .documents
+            .iter()
+            .find(|document| document.editor == symbol.editor)?;
+        let params = TextDocumentPositionParams {
+            text_document: TextDocumentIdentifier {
+                uri: document.uri.clone(),
+            },
+            position: symbol.position(running.encoding, cx)?,
+        };
+        let server = running.server.clone();
+        Some(cx.spawn(async move |cx| {
+            ask::<PrepareRenameRequest>(&server, &params, cx)
+                .await?
+                .map(drop)
+                .context(tr!(
+                    "ここにある名前は変えられません",
+                    "The name here can't be changed",
+                    "여기에 있는 이름은 바꿀 수 없습니다"
+                ))
+        }))
     }
 
     /// `symbol` の名前を `new_name` に変える編集を尋ねる。

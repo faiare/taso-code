@@ -22,6 +22,7 @@ use super::{LanguageServers, Move, ProjectEdit, uri};
 use crate::file_ops::run_all;
 use crate::test_wait;
 
+const PREPARE: &str = "textDocument/prepareRename";
 const RENAME: &str = "textDocument/rename";
 const WILL_RENAME: &str = "workspace/willRenameFiles";
 const EXECUTE: &str = "workspace/executeCommand";
@@ -207,6 +208,95 @@ async fn a_symbol_rename_asks_at_the_start_of_the_name_with_the_new_name(cx: &mu
     assert_eq!(asked[0]["newName"], "total");
     apply(edit);
     assert_eq!(read(&project.file), "let a;\n/* 😀 */ total = 1;\n");
+}
+
+/// 名前を変えられるかを先に尋ねられると宣言するサーバーの能力。
+fn prepares_rename() -> Value {
+    json!({
+        "positionEncoding": "utf-16",
+        "textDocumentSync": 2,
+        "renameProvider": {"prepareProvider": true}
+    })
+}
+
+/// カーソルを `line` 行目の `column` 文字目に置いて、名前を変えられるかを尋ねる。
+fn ask_prepare(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    servers: &Entity<LanguageServers>,
+    editor: &Entity<EditorState>,
+    (line, column): (u32, u32),
+) -> Option<Task<Result<()>>> {
+    cx.update_window(window, |_, window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.set_cursor_position(Position::new(line, column), window, cx);
+        });
+        let servers = servers.read(cx);
+        let symbol = servers.symbol_at_cursor(editor, cx).expect("名前がある");
+        servers.prepare_rename(&symbol, cx)
+    })
+    .unwrap()
+}
+
+#[gpui_kit::test]
+async fn whether_a_name_can_be_changed_is_asked_at_its_start(cx: &mut TestAppContext) {
+    let range = json!({
+        "start": {"line": 1, "character": 9},
+        "end": {"line": 1, "character": 14}
+    });
+    let project = typescript(
+        "let a;\n/* 😀 */ count = 1;\n",
+        &json!({"capabilities": prepares_rename(), "answers": {PREPARE: [
+            range,
+            {"range": range, "placeholder": "count"},
+            null,
+            failure("a column of the database")
+        ]}}),
+    );
+    let window = open_window(cx).await;
+    let servers = servers_for(cx, &project.root);
+    let editor = open(cx, window, &servers, &project.file);
+    wait_until(cx, |_| !opened(&project.log).is_empty());
+
+    let mut ask = || {
+        let task = ask_prepare(cx, window, &servers, &editor, (1, 10)).expect("尋ねられる");
+        finish(cx, task).map_err(|error| error.to_string())
+    };
+    assert_eq!(ask(), Ok(()));
+    assert_eq!(ask(), Ok(()));
+    assert_eq!(ask(), Err("ここにある名前は変えられません".to_owned()));
+    let refused = ask().unwrap_err();
+    assert!(refused.contains("a column of the database"), "{refused}");
+
+    let asked = params(&project.log, PREPARE);
+    assert_eq!(asked[0]["textDocument"]["uri"], uri_of(&project.file));
+    assert_eq!(asked[0]["position"], json!({"line": 1, "character": 9}));
+    assert_eq!(
+        logged(&project.log, "initialize")[0]["params"]["capabilities"]["textDocument"]["rename"]["prepareSupport"],
+        true
+    );
+}
+
+#[gpui_kit::test]
+async fn a_server_that_is_starting_or_cannot_tell_is_not_asked_first(cx: &mut TestAppContext) {
+    for capabilities in [
+        prepares_rename(),
+        json!({"textDocumentSync": 2, "renameProvider": true}),
+    ] {
+        let can_tell = capabilities == prepares_rename();
+        let project = typescript("count = 1;\n", &json!({"capabilities": capabilities}));
+        fs::write(hold(&project.log), "").unwrap();
+        let window = open_window(cx).await;
+        let servers = servers_for(cx, &project.root);
+        let editor = open(cx, window, &servers, &project.file);
+        cx.run_until_parked();
+        assert!(ask_prepare(cx, window, &servers, &editor, (0, 0)).is_none());
+
+        fs::remove_file(hold(&project.log)).unwrap();
+        wait_until(cx, |_| !opened(&project.log).is_empty());
+        let asked = ask_prepare(cx, window, &servers, &editor, (0, 0));
+        assert_eq!(asked.is_some(), can_tell);
+    }
 }
 
 #[gpui_kit::test]

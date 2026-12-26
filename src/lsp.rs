@@ -65,12 +65,13 @@ use lsp_types::{
     FileEvent, GeneralClientCapabilities, GotoCapability, HoverClientCapabilities,
     InitializeParams, InitializeResult, MarkupKind, MessageType, OneOf, PartialResultParams,
     Position, PositionEncodingKind, ProgressParams, ProgressParamsValue, ProgressToken,
-    PublishDiagnosticsClientCapabilities, PublishDiagnosticsParams, ResourceOperationKind,
-    ShowMessageParams, TextDocumentClientCapabilities, TextDocumentContentChangeEvent,
-    TextDocumentIdentifier, TextDocumentItem, TextDocumentSyncCapability,
-    TextDocumentSyncClientCapabilities, TextDocumentSyncKind, Uri, VersionedTextDocumentIdentifier,
-    WindowClientCapabilities, WorkDoneProgress, WorkDoneProgressParams,
-    WorkspaceEditClientCapabilities, WorkspaceFileOperationsClientCapabilities, WorkspaceFolder,
+    PublishDiagnosticsClientCapabilities, PublishDiagnosticsParams, RenameClientCapabilities,
+    ResourceOperationKind, ShowMessageParams, TextDocumentClientCapabilities,
+    TextDocumentContentChangeEvent, TextDocumentIdentifier, TextDocumentItem,
+    TextDocumentSyncCapability, TextDocumentSyncClientCapabilities, TextDocumentSyncKind, Uri,
+    VersionedTextDocumentIdentifier, WindowClientCapabilities, WorkDoneProgress,
+    WorkDoneProgressParams, WorkspaceEditClientCapabilities,
+    WorkspaceFileOperationsClientCapabilities, WorkspaceFolder,
 };
 
 use serde_json::{Value, json};
@@ -219,6 +220,8 @@ struct Running {
     unreported: bool,
     /// ファイルを移す前に、参照の書き換えを尋ねられる（`workspace/willRenameFiles`）。
     will_rename: bool,
+    /// 名前を変えられるかを、新しい名前を決める前に尋ねられる（`textDocument/prepareRename`）。
+    prepares_rename: bool,
     /// ファイルを整形できる（`textDocument/formatting`）。
     formats: bool,
     /// ファイルの一部だけを整形できる（`textDocument/rangeFormatting`）。
@@ -1577,6 +1580,10 @@ fn running(
             .as_ref()
             .and_then(|workspace| workspace.file_operations.as_ref())
             .is_some_and(|operations| operations.will_rename.is_some()),
+        prepares_rename: matches!(
+            &capabilities.rename_provider,
+            Some(OneOf::Right(options)) if options.prepare_provider == Some(true)
+        ),
         formats: capabilities
             .document_formatting_provider
             .as_ref()
@@ -1748,6 +1755,10 @@ fn typed_initialize_params(
                     ..Default::default()
                 }),
                 code_action: Some(code_actions::client_capabilities()),
+                rename: Some(RenameClientCapabilities {
+                    prepare_support: Some(true),
+                    ..Default::default()
+                }),
                 ..Default::default()
             }),
             experimental: Some(json!({"serverStatusNotification": true})),
@@ -1781,7 +1792,7 @@ pub(crate) mod tests {
     const CONFIG_ENV: &str = "TASO_FAKE_LSP_CONFIG";
 
     /// 偽のサーバーがログに残すメソッド。
-    const RECORDED: [&str; 21] = [
+    const RECORDED: [&str; 22] = [
         "initialize",
         "textDocument/didOpen",
         "textDocument/didChange",
@@ -1792,6 +1803,7 @@ pub(crate) mod tests {
         "textDocument/definition",
         "textDocument/diagnostic",
         "textDocument/references",
+        "textDocument/prepareRename",
         "textDocument/rename",
         "textDocument/formatting",
         "textDocument/rangeFormatting",
