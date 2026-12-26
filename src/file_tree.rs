@@ -39,6 +39,7 @@ use crate::git_state::GitState;
 use crate::localization::{plural, tr, tr_format};
 use crate::notifications::Notice;
 use file_icon::{directory_icon, file_icon};
+pub use listing::is_hidden_name;
 use listing::read_listing;
 pub use menu::reveal_label;
 use rows::{DirState, Row, RowKind, VisibleRows};

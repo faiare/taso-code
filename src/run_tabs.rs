@@ -19,9 +19,10 @@ use gpui_kit::{
 
 use crate::localization::{tr, tr_format};
 use crate::notifications::Notice;
+use crate::path_location::PathLocation;
 use crate::run_configurations::{RunConfiguration, RunConfigurationId, RunConfigurationStore};
 use crate::tabs::Tabs;
-use crate::terminal::{Exit, Program, TerminalEvent, TerminalView};
+use crate::terminal::{Exit, Program, TerminalEvent, TerminalKind, TerminalView};
 use crate::terminal_tabs::{CloseTab, NextTab, PreviousTab};
 use crate::windows::{RunConfigured, StopRunning};
 
@@ -30,6 +31,8 @@ pub const CONTEXT: &str = "RunTabs";
 pub enum RunTabsEvent {
     /// 最後のタブが閉じた。
     Emptied,
+    /// 出力の中のパスを見せる。
+    ShowPath(PathLocation),
 }
 
 impl EventEmitter<RunTabsEvent> for RunTabs {}
@@ -274,7 +277,15 @@ impl RunTabs {
         let program = self
             .shell
             .running(&configuration.command, configuration.environment.clone());
-        let view = match TerminalView::open(&program, &directory, window, cx) {
+        let opened = TerminalView::open(
+            TerminalKind::Command,
+            &program,
+            &directory,
+            &self.root,
+            window,
+            cx,
+        );
+        let view = match opened {
             Ok(view) => view,
             Err(error) => {
                 cx.emit(Notice::error(tr_format!(
@@ -288,6 +299,9 @@ impl RunTabs {
         let events = cx.subscribe(&view, |_, _, event, cx| match event {
             // タブには構成の名前を出す。
             TerminalEvent::TitleChanged => {}
+            TerminalEvent::ShowPath(location) => {
+                cx.emit(RunTabsEvent::ShowPath(location.clone()));
+            }
             TerminalEvent::Exited => cx.notify(),
         });
         Some(RunTab {
@@ -571,6 +585,7 @@ mod tests {
             .detach();
             cx.subscribe(&run, move |_, event: &RunTabsEvent, _| match event {
                 RunTabsEvent::Emptied => *emptied.borrow_mut() = true,
+                RunTabsEvent::ShowPath(_) => {}
             })
             .detach();
         });
@@ -673,6 +688,18 @@ mod tests {
         .unwrap();
         f.render(cx);
         assert!(!f.screen(cx).contains("typed"));
+    }
+
+    #[gpui_kit::test]
+    async fn the_menu_of_the_output_does_not_offer_to_paste(cx: &mut TestAppContext) {
+        let f = setup(cx, true).await;
+        f.run(cx, &configuration("echo done"));
+        f.wait_status(cx, "終了コード 0");
+        let labels = cx.read(|cx| {
+            let tab = f.run.read(cx).tabs.active_item().unwrap();
+            tab.view.read(cx).enabled_menu_labels()
+        });
+        assert_eq!(labels, ["すべて選択", "消去"]);
     }
 
     #[gpui_kit::test]

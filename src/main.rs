@@ -34,6 +34,7 @@ mod lsp;
 mod markdown_preview;
 mod name_dialog;
 mod notifications;
+mod path_location;
 mod problems;
 mod project_states;
 mod quick_search;

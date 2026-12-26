@@ -260,6 +260,18 @@ impl Pty {
         Ok(())
     }
 
+    /// プログラムのいまの作業ディレクトリを調べる処理。別のスレッドで呼べる。終わっていれば `None`
+    /// を返す。
+    pub fn working_directory(&self) -> impl FnOnce() -> Option<PathBuf> + Send + 'static {
+        let child = self.child.clone();
+        let pid = self.pid;
+        move || {
+            // 回収した後の番号は、ほかのプロセスに使われうる。調べ終わるまで、回収させない。
+            let mut child = lock(&child);
+            matches!(child.try_wait(), Ok(None)).then(|| working_directory(pid))?
+        }
+    }
+
     /// プログラムが終わるのを待って、終了コードを返す。分からなければ `None`。待てるのは 1 度だけ。
     pub fn wait(&mut self) -> impl Future<Output = Option<ExitStatus>> + use<> {
         let exit = self.exit.take();
@@ -298,6 +310,44 @@ impl Pty {
             .ok();
         stopped_rx
     }
+}
+
+#[cfg(target_os = "linux")]
+fn working_directory(pid: Pid) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{}/cwd", pid.as_raw_nonzero())).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn working_directory(pid: Pid) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt as _;
+
+    let size = libc::c_int::try_from(size_of::<libc::proc_vnodepathinfo>()).ok()?;
+    #[expect(
+        unsafe_code,
+        reason = "ほかのプロセスの作業ディレクトリを尋ねる方法が、標準ライブラリにない"
+    )]
+    // SAFETY: `proc_vnodepathinfo` は数値と配列だけからなり、すべて 0 でも正しい値。
+    // `proc_pidinfo` には、その大きさを渡しているので、外に書かれることはない。
+    let info = unsafe {
+        let mut info: libc::proc_vnodepathinfo = std::mem::zeroed();
+        let written = libc::proc_pidinfo(
+            pid.as_raw_nonzero().get(),
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            (&raw mut info).cast(),
+            size,
+        );
+        (written == size).then_some(info)?
+    };
+    let path: Vec<u8> = info
+        .pvi_cdir
+        .vip_path
+        .as_flattened()
+        .iter()
+        .map(|c| c.cast_unsigned())
+        .take_while(|c| *c != 0)
+        .collect();
+    (!path.is_empty()).then(|| PathBuf::from(OsString::from_vec(path)))
 }
 
 impl Drop for Pty {
@@ -408,6 +458,25 @@ mod tests {
             arg0: "sh".into(),
             args: vec!["-c".into(), script.into()],
             env: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_working_directory_follows_the_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("日本語 a")).unwrap();
+        let program = sh("cd '日本語 a'; echo moved; read line");
+        let (pty, mut output) = Pty::spawn(&program, &root, SIZE, Shutdown::default()).unwrap();
+        futures::executor::block_on(output.next()).unwrap();
+        assert_eq!(pty.working_directory()(), Some(root.join("日本語 a")));
+
+        pty.write(b"\n");
+        while futures::executor::block_on(output.next()).is_some() {}
+        let deadline = Instant::now() + crate::test_wait::TIMEOUT;
+        while pty.working_directory()().is_some() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
         }
     }
 
