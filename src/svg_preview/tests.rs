@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{AnyWindowHandle, Entity, RenderImage, TestAppContext};
 
 use super::svg_file;
@@ -197,4 +198,25 @@ async fn beside_the_editor_the_image_follows_the_typing(cx: &mut TestAppContext)
 
     let image = opened.wait_image(cx, None);
     assert_eq!(first_pixel(&image), [0, 0, 255, 255]);
+}
+
+#[gpui_kit::test]
+async fn a_board_is_judged_again_when_the_text_changes(cx: &mut TestAppContext) {
+    let icon = |color: &str| {
+        format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"30\" height=\"20\">\
+             <rect width=\"15\" height=\"20\" fill=\"{color}\"/></svg>"
+        )
+    };
+    let opened = Opened::new(cx, &icon("white")).await;
+    cx.update(|cx| Theme::change(ThemeMode::Dark, None, cx));
+    press(cx, opened.handle, TOGGLE_KEY);
+    let white = opened.wait_image(cx, None);
+    cx.run_until_parked();
+    render(cx, opened.handle);
+    assert!(!has(cx, opened.handle, "image-checkerboard"));
+
+    opened.rewrite(cx, &icon("black"));
+    opened.wait_image(cx, Some(&white));
+    opened.wait_for(cx, "image-checkerboard");
 }

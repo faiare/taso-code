@@ -24,6 +24,7 @@ mod git_log;
 mod git_menus;
 mod git_state;
 mod grouped_rows;
+mod image_backdrop;
 mod image_file;
 mod image_view;
 mod keymap;
