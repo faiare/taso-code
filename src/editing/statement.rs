@@ -7,7 +7,7 @@ use super::scanner::{Family, Scanner, State, closer};
 use super::{Edit, Piece, TextChange, cursor_lines, indent_of, line_end, line_start};
 
 /// 宣言の前に付く語。読み飛ばして、その後の語で種類を決める。
-const MODIFIERS: [&str; 15] = [
+const MODIFIERS: [&str; 30] = [
     "pub",
     "export",
     "default",
@@ -22,6 +22,21 @@ const MODIFIERS: [&str; 15] = [
     "async",
     "unsafe",
     "extern",
+    "internal",
+    "fileprivate",
+    "sealed",
+    "open",
+    "override",
+    "virtual",
+    "partial",
+    "data",
+    "inner",
+    "inline",
+    "suspend",
+    "companion",
+    "annotation",
+    "indirect",
+    "mutating",
     "const",
 ];
 
@@ -166,7 +181,7 @@ fn complete_code(line: &mut Line, family: Family) -> Completion {
             suffix.push(quote);
             suffix.push_str(&"#".repeat(raw.unwrap_or_default()));
         }
-        State::BlockComment => return Completion::default(),
+        State::BlockComment | State::TextBlock { .. } => return Completion::default(),
         State::Code => {}
     }
     let code = line.code();
@@ -176,6 +191,7 @@ fn complete_code(line: &mut Line, family: Family) -> Completion {
     let unclosed = unclosed(line, &scanner);
     let context = Context {
         text,
+        line_start: line.start,
         family,
         outer: outer.last().copied(),
         next: text[line.end..]
@@ -183,10 +199,10 @@ fn complete_code(line: &mut Line, family: Family) -> Completion {
             .map(str::trim)
             .find(|line| !line.is_empty())
             .unwrap_or_default(),
-        semicolon: if family == Family::Script && omits_semicolons(text, line) {
-            ""
-        } else {
-            ";"
+        semicolon: match family {
+            Family::Kotlin => "",
+            Family::Script if omits_semicolons(text, line) => "",
+            _ => ";",
         },
     };
 
@@ -251,6 +267,8 @@ fn complete_code(line: &mut Line, family: Family) -> Completion {
 /// 補う行の周り。
 struct Context<'a> {
     text: &'a str,
+    /// 補う行の始まり。
+    line_start: usize,
     family: Family,
     /// 行を囲む、いちばん内側の括弧。
     outer: Option<(usize, char)>,
@@ -275,7 +293,15 @@ impl Context<'_> {
 
     /// 終わりに `:` の付く `case`・`default`。
     fn is_case(&self, code: &str) -> bool {
-        matches!(self.family, Family::Script | Family::Php | Family::C)
+        let has_labels = match self.family {
+            Family::Script | Family::Php | Family::C | Family::Cpp => true,
+            // `case 1 -> …` は、値まで 1 つの文。
+            Family::Java => !code.contains("->"),
+            // Swift の列挙の `case red` ではない。
+            Family::Kotlin => !self.is_inside(&["enum"]),
+            Family::Rust | Family::Css | Family::Json => false,
+        };
+        has_labels
             && (code == "default" || first_word(code) == "case")
             && !code.ends_with([':', ';', '}'])
     }
@@ -305,10 +331,27 @@ impl Context<'_> {
                 }
             }
             // `} while (x)` は、`do` の終わり。
-            Family::C if code.starts_with('}') && word == "while" => false,
+            Family::C | Family::Cpp | Family::Java | Family::Kotlin
+                if code.starts_with('}') && word == "while" =>
+            {
+                false
+            }
             Family::C => {
                 is_header(word, self.family) || is_c_type_body(code) || self.is_c_function(code)
             }
+            Family::Cpp => {
+                is_header(word, self.family) || is_cpp_type_body(code) || self.is_c_function(code)
+            }
+            Family::Java => match word {
+                "using" => code.contains("using ("),
+                _ => {
+                    is_header(word, self.family)
+                        || code.ends_with("->")
+                        || code.ends_with("=>")
+                        || self.is_java_function(code)
+                }
+            },
+            Family::Kotlin => self.starts_kotlin_block(code, word),
             Family::Script | Family::Php => {
                 let bodiless = word == "function"
                     && (code.split_whitespace().any(|word| word == "abstract")
@@ -342,12 +385,73 @@ impl Context<'_> {
             return false;
         };
         // 型と名前が要る（`MODULE_LICENSE("GPL")` のようなマクロは、名前だけ）。
-        let words = head.split([' ', '\t', '*']).filter(|word| !word.is_empty());
-        self.outer.is_none()
-            && code.ends_with(')')
+        let words = head
+            .split([' ', '\t', '*', '&'])
+            .filter(|word| !word.is_empty());
+        let is_cpp = self.family == Family::Cpp;
+        let mut end = code;
+        if is_cpp {
+            while let Some(rest) = ["const", "noexcept", "override", "final"]
+                .iter()
+                .find_map(|word| end.strip_suffix(word))
+            {
+                end = rest.trim_end();
+            }
+        }
+        (self.outer.is_none() || is_cpp && self.is_inside(&["namespace"]))
+            && end.ends_with(')')
             && !head.contains('=')
             && !["extern", "typedef", "return"].contains(&first_word(code))
-            && words.count() >= 2
+            // C++ のコンストラクター（`Point::Point(int x)`）には、型がない。
+            && words.count() >= if is_cpp && head.contains("::") { 1 } else { 2 }
+    }
+
+    /// Java・C#・Dart のメソッドか関数の定義の始まりか。
+    fn is_java_function(&self, code: &str) -> bool {
+        let Some((head, rest)) = code.split_once('(') else {
+            return false;
+        };
+        let is_head =
+            code.ends_with(')') || code.ends_with(") async") || rest.contains(") throws ");
+        if !is_head || head.contains('=') || code.contains("=>") || code.starts_with(['@', '[']) {
+            return false;
+        }
+        let is_abstract = ["abstract", "extern", "external", "native", "partial"]
+            .iter()
+            .any(|word| head.split_whitespace().any(|other| other == *word));
+        if self.outer.is_none() {
+            // C# の文と、Dart の関数。
+            return !is_abstract
+                && head.split_whitespace().count() >= 2
+                && !["await", "return", "throw", "new", "yield"].contains(&first_word(code));
+        }
+        !is_abstract && self.is_inside(&["class", "enum", "record", "struct", "extension", "mixin"])
+    }
+
+    /// Kotlin か Swift で、続けてブロックを書く行か。
+    fn starts_kotlin_block(&self, code: &str, word: &str) -> bool {
+        let after_arguments = code.rsplit_once(')').map_or("", |(_, rest)| rest);
+        let value = code.split_once(" = ").map_or("", |(_, value)| value);
+        match word {
+            "fun" | "func" => {
+                !after_arguments.contains('=')
+                    && !code.split_whitespace().any(|word| word == "abstract")
+                    && !self.is_inside(&["interface", "protocol"])
+            }
+            // `class Point(val x: Int)` は、中身がなくてよい。
+            "class" => !code.ends_with(')') || code.contains(" : "),
+            "guard" => code.ends_with(" else"),
+            "val" | "var" | "let" | "return" => {
+                let value = if word == "return" {
+                    &code[word.len()..]
+                } else {
+                    value
+                };
+                ["if", "when", "switch", "try"].contains(&first_word(value.trim_start()))
+                    && !code.contains(" else ")
+            }
+            _ => is_header(word, self.family),
+        }
     }
 
     fn starts_css_block(&self, code: &str) -> bool {
@@ -367,6 +471,9 @@ impl Context<'_> {
             Family::Css | Family::Json => false,
             _ if is_header(word, self.family) => false,
             Family::C => is_c_type_body(code) || code.contains(" = "),
+            Family::Cpp => is_cpp_type_body(code) || code.contains(" = "),
+            Family::Kotlin => false,
+            Family::Java if word == "using" && code.ends_with(')') => false,
             _ => is_declaration(code) || code.contains(" = "),
         }
     }
@@ -378,7 +485,8 @@ impl Context<'_> {
                 && code.ends_with('}')
                 && (is_declaration(code)
                     || self.separates_with_commas(code)
-                    || (self.family == Family::C && code.contains(" = "))));
+                    || (matches!(self.family, Family::C | Family::Cpp | Family::Java)
+                        && code.contains(" = "))));
         }
         if code.ends_with([';', ',', '(', '[', ':', '.', '=', '&', '|', '%', '\\'])
             || ["=>", "->", "*/"].iter().any(|end| code.ends_with(end))
@@ -388,7 +496,15 @@ impl Context<'_> {
         match self.family {
             Family::Css | Family::Json => false,
             Family::Rust => code.starts_with('#') || continues_from_above(self.next),
-            Family::Script | Family::Php | Family::C => {
+            // `template <typename T>` と `[Serializable]`。
+            Family::Cpp if code.starts_with("template") => true,
+            Family::Java if code.starts_with('[') && code.ends_with(']') => true,
+            Family::Script
+            | Family::Php
+            | Family::C
+            | Family::Cpp
+            | Family::Java
+            | Family::Kotlin => {
                 let unfinished = code.ends_with(['+', '-', '*', '/', '?', '<'])
                     && !code.ends_with("++")
                     && !code.ends_with("--");
@@ -415,6 +531,12 @@ impl Context<'_> {
             _ if self.separates_with_commas(code) => ",",
             _ => self.semicolon,
         }
+    }
+
+    /// 行を囲む括弧の始まりから、補う行までの間に `;` があるか。
+    fn has_semicolon_above(&self) -> bool {
+        self.outer
+            .is_some_and(|(open, _)| self.text[open..self.line_start].contains(';'))
     }
 
     /// 項目を `,` で区切る波括弧の中か。
@@ -447,14 +569,36 @@ impl Context<'_> {
                                 .iter()
                                 .any(|end| opening.ends_with(end))))
             }
-            Family::C => {
+            Family::C | Family::Cpp => {
                 opening.ends_with('=')
                     || (opening.split_whitespace().any(|word| word == "enum")
                         && !opening.contains('('))
             }
+            // 列挙の値の後に `;` があれば、その後はメソッドなど。
+            Family::Java => {
+                (self.is_inside(&["enum"]) && !self.has_semicolon_above())
+                    || opening.ends_with(" switch")
+            }
+            Family::Kotlin => opening.contains("enum class") && !self.has_semicolon_above(),
             Family::Php => opening.contains("match (") || opening.contains("match("),
         }
     }
+}
+
+/// `class Point : public Base`・`enum class Color` のように、C++ の型の中身が続くか。
+fn is_cpp_type_body(code: &str) -> bool {
+    let head = code.split_once('{').map_or(code, |(head, _)| head);
+    let is_type = ["class", "struct", "union", "enum", "typedef"].contains(&first_word(head));
+    if !is_type || head.contains(['(', '=', ';']) {
+        return false;
+    }
+    // `struct point origin` は、変数の宣言。
+    let name = head.split_once(" : ").map_or(head, |(name, _)| name);
+    let words = name.split_whitespace();
+    words
+        .filter(|word| !["typedef", "class", "struct", "union", "enum", "final"].contains(word))
+        .count()
+        <= 1
 }
 
 fn closers(open: &[char]) -> String {
@@ -493,6 +637,9 @@ fn keyword(code: &str) -> &str {
         code = rest;
     }
 }
+
+/// C から続く言語に共通の、後ろにブロックが続く語。
+const CONTROL: [&str; 6] = ["if", "else", "for", "while", "do", "switch"];
 
 /// 後ろにブロックが続く語か。
 fn is_header(word: &str, family: Family) -> bool {
@@ -535,10 +682,47 @@ fn is_header(word: &str, family: Family) -> bool {
             "trait",
             "enum",
         ],
-        Family::C => &["if", "else", "for", "while", "do", "switch"],
+        Family::C => &CONTROL,
+        Family::Cpp => &["try", "catch", "namespace"],
+        Family::Java => &[
+            "foreach",
+            "try",
+            "catch",
+            "finally",
+            "class",
+            "interface",
+            "enum",
+            "record",
+            "struct",
+            "namespace",
+            "lock",
+            "synchronized",
+            "extension",
+            "mixin",
+        ],
+        Family::Kotlin => &[
+            "repeat",
+            "try",
+            "catch",
+            "finally",
+            "when",
+            "class",
+            "interface",
+            "object",
+            "struct",
+            "enum",
+            "protocol",
+            "extension",
+            "actor",
+            "init",
+            "deinit",
+            "constructor",
+            "subscript",
+        ],
         Family::Css | Family::Json => &[],
     };
-    words.contains(&word)
+    let shares_control = matches!(family, Family::Cpp | Family::Java | Family::Kotlin);
+    words.contains(&word) || shares_control && CONTROL.contains(&word)
 }
 
 /// `struct point`・`typedef enum` のように、C の型の中身が続くか。`{` までを見る。

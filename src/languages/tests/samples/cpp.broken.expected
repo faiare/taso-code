@@ -1,0 +1,34 @@
+1:1 type int
+1:5 function broken
+2:5 type auto
+2:10 variable a
+2:14 string "not closed;
+3:5 type int
+3:9 variable b
+3:13 number 1
+4:5 type char
+4:10 variable c
+4:14 string 'x
+5:5 type int
+5:9 variable d
+5:13 number 2
+6:5 type std
+7:5 variable foo
+8:5 type int
+8:9 variable e
+8:13 number 3
+9:5 type std
+9:10 variable vector
+9:17 type int
+10:5 function call
+10:10 variable a
+10:13 variable b
+11:1 keyword #include
+11:10 string <never
+12:5 type int
+12:9 variable f
+12:13 number 4
+13:5 type auto
+13:10 variable g
+13:14 string R"x(never closed )"
+14:1 string     int inside = 1;

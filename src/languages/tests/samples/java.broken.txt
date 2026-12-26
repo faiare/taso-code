@@ -1,0 +1,12 @@
+class Broken {
+    String open = "not closed
+    int after = 1;
+    char c = 'x
+    void next() { return; }
+    String s = "\
+    foo.
+    int value = list.get(
+    if (a < b) }}) ]
+    String text = """
+        never closed "
+    int inside = 1;

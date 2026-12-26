@@ -1,0 +1,34 @@
+package com.example.app;
+
+import java.util.List;
+import static java.lang.Math.*;
+
+/* 入れ子にならない /* コメント */
+/** @param name 説明 */
+@Entity(name = "users")
+public sealed class User<T extends Comparable<T>> extends Base implements Shape permits Admin {
+    private static final int MAX_SIZE = 0x1F_FF;
+    private final Map<String, List<int[]>> items = new HashMap<>();
+    double ratio = 1.5e-3, half = .5f;
+    char quote = '\'', slash = '\\', unicode = '\u0041';
+
+    public User(String name) { this.name = name; }
+
+    @Override
+    public <R> R accept(Visitor<R> visitor) throws IOException {
+        var text = "it's \"quoted\" // not a comment\n" + "";
+        String block = """
+            <a href="x">/* text */</a> \t "quoted"
+            """;
+        for (int i = 0; i < items.size() && i > MAX_SIZE; i++) { continue; }
+        Function<Integer, String> f = String::valueOf;
+        Supplier<User> make = User::new;
+        Class<?> type = User.class;
+        if (visitor instanceof Admin admin && !admin.isActive()) return null;
+        return switch (kind) { case CIRCLE -> visitor.<R>visit(this); default -> { yield true; } };
+    }
+
+    record Point(int x, int y) {}
+    enum Color { RED, GREEN(1); }
+    int record = 1, 名前 = 2;
+}

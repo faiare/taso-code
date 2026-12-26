@@ -5,7 +5,8 @@
 //! - Gruvbox: morhetz/gruvbox（ダークは hard）
 //! - Everforest: sainnhe/everforest（hard）
 //!
-//! 既定は部品（gpui-component）のテーマの値。残りはこのアプリのもの。
+//! 既定は部品（gpui-component）のテーマの値。ただし、部品の `property` と `variable` は本文の文字と
+//! ほとんど同じ色なので、このアプリのもの。残りの配色もこのアプリのもの。
 
 use crate::settings::colors::ColorScheme;
 
@@ -32,6 +33,7 @@ pub struct Palette {
     pub function: u32,
     pub type_: u32,
     pub property: u32,
+    pub variable: u32,
     pub tag: u32,
     pub attribute: u32,
 }
@@ -73,7 +75,8 @@ const DEFAULT_LIGHT: Palette = Palette {
     comment: 0x0000_7fff,
     function: 0x0000_00a2,
     type_: 0x006f_42c1,
-    property: 0x0033_3333,
+    property: 0x00a0_326e,
+    variable: 0x000b_7285,
     tag: 0x0004_33ff,
     attribute: 0x0095_7931,
 };
@@ -98,7 +101,8 @@ const DEFAULT_DARK: Palette = Palette {
     comment: 0x009d_9d9d,
     function: 0x00b3_c5f3,
     type_: 0x00cb_a6f7,
-    property: 0x00bc_c4e0,
+    property: 0x00e5_9ac8,
+    variable: 0x008b_d5ca,
     tag: 0x0041_9cff,
     attribute: 0x007f_aef9,
 };
@@ -122,8 +126,9 @@ const JETBRAINS_LIGHT: Palette = Palette {
     number: 0x001c_55e4,
     comment: 0x0076_7a80,
     function: 0x000a_6378,
-    type_: 0x002c_3a66,
+    type_: 0x0075_600a,
     property: 0x0086_1a90,
+    variable: 0x005b_4fb0,
     tag: 0x000a_39b0,
     attribute: 0x001d_52c8,
 };
@@ -149,6 +154,7 @@ const JETBRAINS_DARK: Palette = Palette {
     function: 0x005f_a8ee,
     type_: 0x00c9_b27a,
     property: 0x00c4_80b8,
+    variable: 0x009a_8cf0,
     tag: 0x00d4_b67a,
     attribute: 0x00b5_ae62,
 };
@@ -174,6 +180,7 @@ const GITHUB_LIGHT: Palette = Palette {
     function: 0x0082_50df,
     type_: 0x0095_3800,
     property: 0x0005_50ae,
+    variable: 0x001b_7c83,
     tag: 0x0011_6329,
     attribute: 0x0005_50ae,
 };
@@ -199,6 +206,7 @@ const GITHUB_DARK: Palette = Palette {
     function: 0x00d2_a8ff,
     type_: 0x00ff_a657,
     property: 0x0079_c0ff,
+    variable: 0x0039_c5cf,
     tag: 0x007e_e787,
     attribute: 0x0079_c0ff,
 };
@@ -224,6 +232,7 @@ const GRUVBOX_LIGHT: Palette = Palette {
     function: 0x0042_7b58,
     type_: 0x00b5_7614,
     property: 0x0007_6678,
+    variable: 0x00af_3a03,
     tag: 0x0007_6678,
     attribute: 0x0042_7b58,
 };
@@ -249,6 +258,7 @@ const GRUVBOX_DARK: Palette = Palette {
     function: 0x008e_c07c,
     type_: 0x00fa_bd2f,
     property: 0x0083_a598,
+    variable: 0x00fe_8019,
     tag: 0x0083_a598,
     attribute: 0x008e_c07c,
 };
@@ -274,6 +284,7 @@ const EVERFOREST_LIGHT: Palette = Palette {
     function: 0x008d_a101,
     type_: 0x00df_a000,
     property: 0x003a_94c5,
+    variable: 0x003a_94c5,
     tag: 0x00f5_7d26,
     attribute: 0x00df_a000,
 };
@@ -299,6 +310,7 @@ const EVERFOREST_DARK: Palette = Palette {
     function: 0x00a7_c080,
     type_: 0x00db_bc7f,
     property: 0x007f_bbb3,
+    variable: 0x007f_bbb3,
     tag: 0x00e6_9875,
     attribute: 0x00db_bc7f,
 };
@@ -323,7 +335,8 @@ const HIGH_CONTRAST_LIGHT: Palette = Palette {
     comment: 0x004a_4a4a,
     function: 0x005a_4300,
     type_: 0x0000_5a52,
-    property: 0x001a_1a1a,
+    property: 0x005b_2a86,
+    variable: 0x001f_3a93,
     tag: 0x008a_2c00,
     attribute: 0x003f_5600,
 };
@@ -348,7 +361,8 @@ const HIGH_CONTRAST_DARK: Palette = Palette {
     comment: 0x00bd_bdbd,
     function: 0x00ff_e27a,
     type_: 0x006f_e3cf,
-    property: 0x00f2_f2f2,
+    property: 0x00d9_b8ff,
+    variable: 0x00a8_c7ff,
     tag: 0x00ff_b454,
     attribute: 0x00c9_e88f,
 };

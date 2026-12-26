@@ -195,6 +195,9 @@ impl<'a> Outline<'a> {
                 (State::String { quote, .. }, State::Code) if ch == quote => {
                     outline.push_token(start..next, inner..at);
                 }
+                (State::TextBlock { .. }, State::Code) => {
+                    outline.push_token(start..next, inner..at);
+                }
                 _ => {}
             }
             at = next;

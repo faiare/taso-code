@@ -60,13 +60,14 @@ pub enum ColorRole {
     Function,
     Type,
     Property,
+    Variable,
     Tag,
     Attribute,
 }
 
 impl ColorRole {
     /// 画面に並べる順。
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Background,
         Self::Foreground,
         Self::Accent,
@@ -78,6 +79,7 @@ impl ColorRole {
         Self::Function,
         Self::Type,
         Self::Property,
+        Self::Variable,
         Self::Tag,
         Self::Attribute,
     ];
@@ -96,6 +98,7 @@ impl ColorRole {
             Self::Function => "function",
             Self::Type => "type",
             Self::Property => "property",
+            Self::Variable => "variable",
             Self::Tag => "tag",
             Self::Attribute => "attribute",
         }
@@ -114,6 +117,7 @@ impl ColorRole {
             Self::Function => tr!("関数", "Functions", "함수"),
             Self::Type => tr!("型", "Types", "타입"),
             Self::Property => tr!("プロパティ", "Properties", "속성(프로퍼티)"),
+            Self::Variable => tr!("変数", "Variables", "변수"),
             Self::Tag => tr!("タグ", "Tags", "태그"),
             Self::Attribute => tr!("属性", "Attributes", "속성(어트리뷰트)"),
         }

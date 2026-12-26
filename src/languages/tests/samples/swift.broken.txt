@@ -1,0 +1,13 @@
+func broken() {
+    let a = "not closed \(foo
+    let b = 1
+    let c = "\(foo(
+    let d = 2
+    let e = "\
+    let f = "\("inner
+    let g = #"raw \#(x
+    foo.
+    let h = items.map { $0
+    let i = """
+        never closed \(name) "
+    let inside = 1

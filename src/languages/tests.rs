@@ -1,4 +1,8 @@
+mod names;
+mod tokens;
+
 use std::path::Path;
+use std::sync::LazyLock;
 
 use gpui_kit::Hsla;
 use gpui_kit::component::Rope;
@@ -34,52 +38,96 @@ fn colors(
     let start = code.find(context).expect("context が本文にない")
         + context.find(token).expect("token が context にない");
     let range = start..start + token.len();
+    // 画面と同じく、周りも含めて尋ねる（範囲の外の節は、色の順番に効かない）。
+    let whole = 0..highlighter.text().len();
     highlighter
-        .styles(&range, theme)
+        .styles(&whole, theme)
         .iter()
         .filter(|(part, _)| part.start < range.end && range.start < part.end)
         .map(|(_, style)| style.color)
         .collect()
 }
 
-/// `context` の中の `token` が、両方のテーマで `style` の色だけになることを、組ごとに確かめる。
-fn assert_highlights(language: &str, code: &str, expected: &[(&str, &str, &str)]) {
-    let highlighter = highlighted(language, code);
+/// どの配色でも色のある、構文の名前（`appearance.rs` のテストが確かめる）。
+pub const COLORED: [&str; 19] = [
+    "attribute",
+    "boolean",
+    "comment",
+    "constant",
+    "constructor",
+    "function",
+    "keyword",
+    "link_text",
+    "link_uri",
+    "number",
+    "property",
+    "string",
+    "string.escape",
+    "string.regex",
+    "tag",
+    "text.literal",
+    "title",
+    "type",
+    "variable",
+];
 
-    for theme in [
-        HighlightTheme::default_dark(),
-        HighlightTheme::default_light(),
-    ] {
-        for &(context, token, style) in expected {
-            let color = theme.style(style).and_then(|style| style.color);
-            assert!(color.is_some(), "テーマに {style} の色がない");
-
-            let colors = colors(&highlighter, &theme, code, context, token);
-            assert!(
-                !colors.is_empty() && colors.iter().all(|&actual| actual == color),
-                "{language} ({}): {context:?} の {token:?} が {style} でない: {colors:?}",
-                theme.name
+/// 名前ごとに違う色を付ける、テスト用のテーマ。配色によっては、違う名前が同じ色になる。
+static THEME: LazyLock<HighlightTheme> = LazyLock::new(|| {
+    let syntax: serde_json::Map<_, _> = COLORED
+        .iter()
+        .enumerate()
+        .map(|(ix, name)| {
+            let color = format!(
+                "#{:06x}",
+                0x0010_0000 * (ix / 4 + 1) + 0x3000 * (ix % 4 + 1)
             );
-        }
-    }
+            ((*name).to_owned(), serde_json::json!({"color": color}))
+        })
+        .collect();
+    let theme = serde_json::json!({"name": "test", "style": {"syntax": syntax}});
+    serde_json::from_value(theme).unwrap()
+});
+
+/// テスト用のテーマでの、`color` の名前。
+fn name_of(color: Option<Hsla>) -> &'static str {
+    let color = color.map(crate::appearance::to_u32);
+    COLORED
+        .into_iter()
+        .find(|name| {
+            let style = THEME.style(name).and_then(|style| style.color);
+            color.is_some() && style.map(crate::appearance::to_u32) == color
+        })
+        .unwrap_or("-")
 }
 
-/// `context` の中の `token` に、両方のテーマで色が付かないことを、組ごとに確かめる。
+/// `context` の中の `token` が `style` の色だけになることを、組ごとに確かめる。
+fn assert_highlights(language: &str, code: &str, expected: &[(&str, &str, &str)]) {
+    let highlighter = highlighted(language, code);
+    let mut failures = Vec::new();
+    for &(context, token, style) in expected {
+        assert!(COLORED.contains(&style), "{style} は配色にない");
+        let names: Vec<_> = colors(&highlighter, &THEME, code, context, token)
+            .into_iter()
+            .map(name_of)
+            .collect();
+        if names.is_empty() || names.iter().any(|name| *name != style) {
+            failures.push(format!(
+                "{context:?} の {token:?} が {style} でない: {names:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{language}: {failures:#?}");
+}
+
+/// `context` の中の `token` に色が付かないことを、組ごとに確かめる。
 fn assert_uncolored(language: &str, code: &str, expected: &[(&str, &str)]) {
     let highlighter = highlighted(language, code);
-
-    for theme in [
-        HighlightTheme::default_dark(),
-        HighlightTheme::default_light(),
-    ] {
-        for &(context, token) in expected {
-            let colors = colors(&highlighter, &theme, code, context, token);
-            assert!(
-                colors.iter().all(Option::is_none),
-                "{language} ({}): {context:?} の {token:?} に色が付く: {colors:?}",
-                theme.name
-            );
-        }
+    for &(context, token) in expected {
+        let colors = colors(&highlighter, &THEME, code, context, token);
+        assert!(
+            colors.iter().all(Option::is_none),
+            "{language}: {context:?} の {token:?} に色が付く: {colors:?}"
+        );
     }
 }
 
@@ -158,7 +206,15 @@ fn picks_config_and_code_languages_from_the_added_extensions() {
         ("a.go", "go"),
         ("a.c", "c"),
         ("a.h", "c"),
-        ("a.cpp", "text"),
+        ("a.cpp", "cpp"),
+        ("a.hpp", "cpp"),
+        ("a.cs", "csharp"),
+        ("Main.java", "java"),
+        ("a.kt", "kotlin"),
+        ("build.gradle.kts", "kotlin"),
+        ("a.swift", "swift"),
+        ("a.dart", "dart"),
+        ("a.sql", "sql"),
         ("a.mk", "make"),
         ("a.tf", "hcl"),
         ("a.tfvars", "hcl"),
@@ -319,7 +375,10 @@ fn falls_back_to_text() {
 
 #[test]
 fn indents_by_four_or_two_depending_on_the_language() {
-    for language in ["rust", "c", "php", "blade", "python", "go", "make", "nginx"] {
+    for language in [
+        "rust", "c", "cpp", "csharp", "java", "kotlin", "swift", "php", "blade", "python", "go",
+        "make", "nginx",
+    ] {
         assert_eq!(indent_width(language), 4, "{language}");
     }
     for language in [
@@ -333,6 +392,8 @@ fn indents_by_four_or_two_depending_on_the_language() {
         "vue",
         "bash",
         "hcl",
+        "dart",
+        "sql",
         "text",
     ] {
         assert_eq!(indent_width(language), 2, "{language}");
@@ -371,6 +432,13 @@ fn every_language_has_a_grammar_that_colors_something() {
         ("gitattributes", "*.txt text\n"),
         ("nginx", "listen 80;\n"),
         ("blade", "@if($a)\n@endif\n"),
+        ("java", "class A {}\n"),
+        ("kotlin", "class A\n"),
+        ("swift", "struct A {}\n"),
+        ("csharp", "class A {}\n"),
+        ("cpp", "class A {};\n"),
+        ("dart", "class A {}\n"),
+        ("sql", "select 1;\n"),
     ];
     grammars::init();
     // 部品の登録は何度呼んでもよい。
@@ -618,7 +686,7 @@ fn highlights_c() {
             ("typedef struct point", "struct", "keyword"),
             ("typedef struct point", "point", "type"),
             ("int x;", "int", "type"),
-            ("int x;", "x", "attribute"),
+            ("int x;", "x", "property"),
             ("{ Red, Green }", "Red", "constant"),
             ("static int area", "static", "keyword"),
             ("static int area", "area", "function"),
@@ -679,7 +747,6 @@ fn highlights_blade_and_html_comments() {
 
 #[test]
 fn highlights_php_in_blade_echoes_and_directive_arguments() {
-    // 暗いテーマには `variable` の色がないので、PHP の変数は `property` の色にする。
     let code = r"<p>{{ route('home', 42) }}</p>
 <p>{!! $body !!}</p>
 <p>{{ new App\Models\User(true, false, null) }}</p>
@@ -699,7 +766,7 @@ fn highlights_php_in_blade_echoes_and_directive_arguments() {
             ("route(", "route", "function"),
             ("'home'", "'home'", "string"),
             ("42", "42", "number"),
-            ("$body", "body", "property"),
+            ("$body", "body", "variable"),
             ("new App", "new", "keyword"),
             ("true,", "true", "boolean"),
             ("false,", "false", "boolean"),
@@ -707,7 +774,7 @@ fn highlights_php_in_blade_echoes_and_directive_arguments() {
             (r"Models\Post", "Post", "type"),
             ("count()", "count", "function"),
             ("/* note */", "/* note */", "comment"),
-            ("$users as", "users", "property"),
+            ("$users as", "users", "variable"),
             (" as $user", "as", "keyword"),
             ("'partials.nav'", "'partials.nav'", "string"),
             ("fn ()", "fn", "keyword"),
@@ -732,9 +799,9 @@ fn highlights_php_blocks_in_blade() {
         code,
         &[
             ("// first", "// first", "comment"),
-            ("$total", "total", "property"),
+            ("$total", "total", "variable"),
             ("= 1", "1", "number"),
-            ("$name", "name", "property"),
+            ("$name", "name", "variable"),
             ("'a'", "'a'", "string"),
             ("class=", "class", "attribute"),
         ],
@@ -775,12 +842,12 @@ fn highlights_blade_inside_tags_and_attribute_values() {
         "blade",
         code,
         &[
-            ("$color", "color", "property"),
+            ("$color", "color", "variable"),
             ("@if($active)", "@if", "keyword"),
-            ("$active", "active", "property"),
+            ("$active", "active", "variable"),
             ("on @endif", "@endif", "keyword"),
             ("@if($locked)", "@if", "keyword"),
-            ("$locked", "locked", "property"),
+            ("$locked", "locked", "variable"),
             ("hidden", "hidden", "attribute"),
             ("hidden @endif", "@endif", "keyword"),
         ],
@@ -825,11 +892,11 @@ p { margin: 0; }
         code,
         &[
             ("const a", "const", "keyword"),
-            ("$x", "x", "property"),
+            ("$x", "x", "variable"),
             // 埋め込んだ Blade の後ろの JavaScript も読む。
             ("const b", "const", "keyword"),
             ("@json", "@json", "keyword"),
-            ("$y", "y", "property"),
+            ("$y", "y", "variable"),
             ("let c", "let", "keyword"),
             ("= 3", "3", "number"),
             // `@media`・`@font-face` は CSS の規則で、後ろの CSS も壊れない。
@@ -858,7 +925,7 @@ fn ends_blade_directive_arguments_at_their_parentheses() {
         &[
             ("count(", "count", "function"),
             ("[1, 2]", "2", "number"),
-            ("$x = 1", "x", "property"),
+            ("$x = 1", "x", "variable"),
             // `@php(...)` は、`@endphp` までのブロックではない。
             ("class=", "class", "attribute"),
             (r#""after""#, "after", "string"),
@@ -887,4 +954,43 @@ fn leaves_escaped_blade_syntax_and_mail_addresses_uncolored() {
             ("@{{ $x }}", "@{{ $x }}"),
         ],
     );
+}
+
+/// 部品は、クエリが文法に合わないと、何も言わずにハイライトをやめる。
+#[test]
+fn every_query_fits_its_grammar_and_uses_colored_names() {
+    /// 色を付けないと決めた名前と、付属のクエリにあって、手前に足したものが先に効く名前。
+    const PLAIN: [&str; 6] = [
+        "embedded",
+        "none",
+        "operator",
+        "punctuation",
+        "label",
+        "text",
+    ];
+    use gpui_kit::component::highlighter::LanguageRegistry;
+
+    grammars::init();
+    let mut problems = Vec::new();
+    for file_type in crate::file_types::all() {
+        let name = file_type.language;
+        let config = LanguageRegistry::singleton().language(name).unwrap();
+        let Some(grammar) = &config.language else {
+            continue;
+        };
+        match tree_sitter::Query::new(grammar, &config.highlights) {
+            Ok(query) => problems.extend(
+                query
+                    .capture_names()
+                    .iter()
+                    .filter(|capture| {
+                        let base = capture.split('.').next().unwrap_or_default();
+                        THEME.style(capture).is_none() && !PLAIN.contains(&base)
+                    })
+                    .map(|capture| format!("{name}: @{capture}")),
+            ),
+            Err(error) => problems.push(format!("{name}: {error}")),
+        }
+    }
+    assert!(problems.is_empty(), "{problems:#?}");
 }

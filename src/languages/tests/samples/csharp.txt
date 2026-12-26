@@ -1,0 +1,39 @@
+#nullable enable
+using System.Collections.Generic;
+using static System.Math;
+namespace Example.App;
+
+#region it's a title
+/* 入れ子にならない /* コメント */
+/// <summary>説明</summary>
+[Obsolete("old"), Serializable]
+public partial class User<T> : Base, IShape where T : class, new()
+{
+    private const int MaxSize = 0x1F, MAX = 1;
+    private readonly List<string> _items = new();
+    public string? Name { get; private set; } = null;
+    public required List<int> Items { get; init; }
+    public User Parent => this;
+    public event EventHandler<int>? Changed;
+#endregion
+
+    public User(string name) : base(name) => Name = name;
+
+    public async Task<int> LoadAsync(params int[] values)
+    {
+        var path = @"C:\dir\" + @"say ""hi"" \";
+        var text = $"total {items.Count:N2} {{literal}} {(a ? "x" : "y")} {d["k}"]}\n";
+        var both = $@"C:\{name}\""q"" " + @$"{name}";
+        var raw = """a \n "quoted" b""" + $$"""{"id": {{id}}, "x": {1}}""";
+        var utf = "bytes"u8.ToArray();
+        char c = '\'', d = '"';
+        foreach (var item in values) { if (item is > 0 and not 5) continue; }
+        var query = from x in values where x > 1 orderby x descending select new { x, Y = 2 };
+        var user = new User<T>(name) { Name = "a" };
+        System.Console.WriteLine(nameof(User), @class, global::System.Int32.MaxValue);
+        return await Task.FromResult<int>(user?.Parent!.Items[^1] ?? 1_000);
+    }
+
+    public record Point(int X, int Y);
+    enum Color { Red, Green = 2 }
+}

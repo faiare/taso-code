@@ -67,7 +67,7 @@
   (sized_type_specifier)
 ] @type
 
-(field_identifier) @attribute
+(field_identifier) @property
 
 (statement_identifier) @constant
 
@@ -91,3 +91,5 @@
 ] @boolean
 
 (null) @constant
+
+(identifier) @variable

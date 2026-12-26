@@ -1,0 +1,34 @@
+@file:JvmName("Main")
+package com.example
+
+import kotlin.collections.List as KList
+
+/* 外 /* 入れ子 */ まだコメント */
+typealias Handler = (Int) -> Unit
+
+@Serializable
+data class User(val name: String, private var age: Int = 1_000) : Base(), Shape {
+    companion object { const val MAX_SIZE = 10L }
+    override fun area(scale: Double): Double? = scale * 1.5e3
+    var total: Int
+        get() = field
+        private set(value) { field = value }
+    init { require(age > 0) }
+}
+
+sealed interface Shape
+suspend inline fun <reified T> load(crossinline block: suspend () -> T): T where T : Any {
+    val data = "plain $name and ${user.name.map { "in ${it + 1} \$x" }.joinToString("}")} end\n"
+    val raw = """a \n $name "quoted" ${1 + 2}"""" + 'c' + '\''
+    val dollars = $$"""{"$id": $${count}, "$ref": $$name}"""
+    val price = "$5 and $"
+    `quoted name`(1)
+    for (i in 0..<10 step 2) { items.filter { it.size > i }.forEach(::println) }
+    outer@ for (item in items) { if (item !is String) continue@outer }
+    return when (val x = data) { is Int -> x.toLong(); null -> throw Error(); else -> this@User as T }
+    val type = User::class.java
+    val list = listOf<Int>(1, 2)
+    val open = 1; val value = open to true
+    val shape = object : Shape {}
+    val lazyValue by lazy { user?.name ?: "none" }
+}
