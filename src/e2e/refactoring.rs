@@ -150,6 +150,113 @@ fn renaming_a_symbol_in_the_editor_rewrites_files_and_the_tree_undoes_it(cx: &mu
     window.wait_editor(cx, MAIN);
 }
 
+/// 名前を変えられるかを先に尋ねられるサーバーの設定。`first` は 1 回目の答えで、2 回目は変えられる。
+fn preparing(first: &Value) -> Value {
+    json!({
+        "capabilities": {
+            "positionEncoding": "utf-16",
+            "textDocumentSync": 2,
+            "renameProvider": {"prepareProvider": true}
+        },
+        "answers": {PREPARE: [first, {
+            "start": {"line": 0, "character": 0},
+            "end": {"line": 0, "character": 5}
+        }]}
+    })
+}
+
+const PREPARE: &str = "textDocument/prepareRename";
+
+#[gpui_kit::test]
+fn a_name_that_cannot_be_changed_is_refused_before_asking_for_a_new_one(cx: &mut TestAppContext) {
+    let (project, _) = typescript(MAIN, LIB);
+    project.configure(&preparing(
+        &json!({"error": {"code": -32803, "message": "a column of the database"}}),
+    ));
+    let data = Dir::empty();
+    start(cx, &data.path);
+    let window = open_trusted(cx, &project.root);
+    window.click(cx, &row(&project.root.join("src")));
+    open_file(cx, window, &project.file);
+    wait_for(cx, "サーバーの起動", |_| {
+        !logged(&project.log, "textDocument/didOpen").is_empty()
+    });
+
+    window.press(cx, "f2");
+    wait_notice(cx, window, "a column of the database");
+    assert!(!window.has(cx, "ok"));
+
+    window.press(cx, "f2");
+    window.wait(cx, "ok");
+    assert_eq!(logged(&project.log, PREPARE).len(), 2);
+}
+
+/// `prepareRename` の答えを、返すファイルがある間は待たせるサーバーで、`src/main.ts` を開く。
+fn open_with_held_answer(cx: &mut TestAppContext, data: &Dir, project: &Project) -> (Win, PathBuf) {
+    let held = project.root.join("answer.hold");
+    fs::write(&held, "").expect("hold the answer");
+    let mut config = preparing(&json!({
+        "start": {"line": 0, "character": 0},
+        "end": {"line": 0, "character": 5}
+    }));
+    config["holdAnswer"] = json!({PREPARE: held});
+    project.configure(&config);
+    start(cx, &data.path);
+    let window = open_trusted(cx, &project.root);
+    window.click(cx, &row(&project.root.join("src")));
+    open_file(cx, window, &project.file);
+    wait_for(cx, "サーバーの起動", |_| {
+        !logged(&project.log, "textDocument/didOpen").is_empty()
+    });
+    window.press(cx, "f2");
+    wait_for(cx, "問い合わせ", |_| {
+        logged(&project.log, PREPARE).len() == 1
+    });
+    assert!(!window.has(cx, "ok"));
+    (window, held)
+}
+
+#[gpui_kit::test]
+fn the_answer_for_a_tab_that_was_left_opens_no_dialog(cx: &mut TestAppContext) {
+    let (project, lib) = typescript(MAIN, LIB);
+    let data = Dir::empty();
+    let (window, held) = open_with_held_answer(cx, &data, &project);
+
+    open_file(cx, window, &lib);
+    fs::remove_file(&held).expect("release the answer");
+    // サーバーは順に答えるので、次に進んだときには、前の答えを書き終えている。
+    wait_for(cx, "前の答え", |_| {
+        logged(&project.log, "textDocument/didOpen").len() == 2
+    });
+    assert!(!window.has(cx, "ok"));
+
+    window.press(cx, "f2");
+    window.wait(cx, "ok");
+    window.press(cx, "escape");
+    window.wait_dialog_closed(cx, "ok");
+    assert_eq!(logged(&project.log, PREPARE).len(), 2);
+}
+
+#[gpui_kit::test]
+fn asking_twice_cancels_the_first_and_opens_one_dialog(cx: &mut TestAppContext) {
+    let (project, _) = typescript(MAIN, LIB);
+    let data = Dir::empty();
+    let (window, held) = open_with_held_answer(cx, &data, &project);
+
+    window.press(cx, "f2");
+    fs::remove_file(&held).expect("release the answer");
+    window.wait(cx, "ok");
+    window.press(cx, "escape");
+    window.wait_dialog_closed(cx, "ok");
+
+    let first = logged(&project.log, PREPARE)[0]["id"].clone();
+    wait_for(cx, "取りやめ", |_| {
+        logged(&project.log, "$/cancelRequest")
+            .iter()
+            .any(|cancel| cancel["params"]["id"] == first)
+    });
+}
+
 #[gpui_kit::test]
 fn renaming_a_file_in_the_tree_rewrites_imports_and_one_undo_restores_both(
     cx: &mut TestAppContext,

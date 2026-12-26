@@ -115,6 +115,8 @@ pub struct Workbench {
     double_shift: DoubleShift,
     /// 残っている索引を調べて、消してよいかを確かめるまでの処理。
     index_search: Option<Task<()>>,
+    /// 名前を変えられるかを尋ねて、新しい名前のダイアログを開くまでの処理。
+    rename_check: Option<Task<()>>,
     /// プロジェクトのディレクトリの見張り。
     _watcher: Entity<FileWatcher>,
     _subscriptions: [Subscription; 15],
@@ -230,6 +232,7 @@ impl Workbench {
             search: None,
             double_shift: DoubleShift::default(),
             index_search: None,
+            rename_check: None,
             _watcher: watcher,
             _subscriptions: [
                 activation,
