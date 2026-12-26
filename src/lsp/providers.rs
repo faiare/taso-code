@@ -11,20 +11,27 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use futures::FutureExt as _;
 use futures::future::{BoxFuture, Shared};
+use futures::stream::FuturesUnordered;
+use futures::{FutureExt as _, StreamExt as _, pin_mut, select_biased};
 use gpui_kit::component::input::{HoverProvider, Rope, RopeExt as _};
-use gpui_kit::{App, AppContext as _, Task, Window};
-use lsp_types::request::{Completion, GotoDefinition, HoverRequest};
+use gpui_kit::{App, AppContext as _, BackgroundExecutor, Task, Window};
+use lsp_types::request::{
+    Completion, GotoDefinition, HoverRequest, ResolveCompletionItem, SignatureHelpRequest,
+};
 use lsp_types::{
     CompletionContext, CompletionItem, CompletionParams, CompletionResponse, CompletionTextEdit,
     CompletionTriggerKind, GotoDefinitionParams, GotoDefinitionResponse, Hover, HoverParams,
-    LocationLink, PartialResultParams, Range, ShowDocumentParams, TextDocumentIdentifier,
-    TextDocumentPositionParams, Uri, WorkDoneProgressParams,
+    LocationLink, PartialResultParams, Range, ServerCapabilities, ShowDocumentParams,
+    SignatureHelpParams, TextDocumentIdentifier, TextDocumentPositionParams, Uri,
+    WorkDoneProgressParams,
 };
 
-use super::client::LanguageServer;
-use super::completion_items::{in_server_order, is_word, with_edit, without_snippet, word_before};
+use super::calls::{CallSite, takes_function};
+use super::client::{LanguageServer, Requester};
+use super::completion_items::{
+    arrange, in_server_order, is_word, with_edit, without_snippet, word_before,
+};
 use super::position::{self, Encoding};
 
 /// 1 つのファイルの、サーバーへの問い合わせ。
@@ -34,9 +41,44 @@ pub struct DocumentProvider {
     pub encoding: Encoding,
     /// 補完を始める文字（`.` など）。サーバーが決める。
     pub trigger_characters: Vec<String>,
+    /// ハイライトの言語。
+    language: &'static str,
+    completion_support: CompletionSupport,
     /// 最後に尋ねた定義。
     definition: RefCell<Option<AskedDefinition>>,
 }
+
+/// 補完の候補について、サーバーに後から尋ねられること。
+#[derive(Clone, Copy, Debug)]
+pub struct CompletionSupport {
+    /// 候補の続き（`completionItem/resolve`）。
+    resolves: bool,
+    /// 入力している引数（`textDocument/signatureHelp`）。
+    describes_arguments: bool,
+}
+
+impl CompletionSupport {
+    pub fn declared(capabilities: &ServerCapabilities) -> Self {
+        Self {
+            resolves: capabilities
+                .completion_provider
+                .as_ref()
+                .is_some_and(|completion| completion.resolve_provider == Some(true)),
+            describes_arguments: capabilities.signature_help_provider.is_some(),
+        }
+    }
+}
+
+/// 続き（引数の有無・`import` の追加）を尋ねる候補の数。並べた順に、選ばれそうなものだけにする。
+const RESOLVED_ITEMS: usize = 20;
+
+/// 候補を出すのを、続きと引数の答えのために待たせてよい時間。過ぎたら、届いた分だけを使う。
+const RESOLVE_LIMIT: Duration = if cfg!(test) {
+    // テストの時計は、偽のサーバーが答えるより速く進む。
+    Duration::from_hours(1)
+} else {
+    Duration::from_millis(150)
+};
 
 /// 尋ねた定義を、同じ単語について使い回す時間。サーバーに見せていないファイルが外で
 /// 変わったときに、古い答えを使い続けないよう短くする。
@@ -72,12 +114,16 @@ impl DocumentProvider {
         uri: Uri,
         encoding: Encoding,
         trigger_characters: Vec<String>,
+        language: &'static str,
+        completion_support: CompletionSupport,
     ) -> Self {
         Self {
             server,
             uri,
             encoding,
             trigger_characters,
+            language,
+            completion_support,
             definition: RefCell::default(),
         }
     }
@@ -130,12 +176,13 @@ impl DocumentProvider {
             })
     }
 
-    /// `offset` に入りうる候補を尋ねる。サーバーの勧める順に並べて返す。
+    /// `offset` に入りうる候補を尋ね、打ちかけの語に合うものを、確定するとそのまま入る形にして返す。
     pub fn completions(
         &self,
         text: &Rope,
         offset: usize,
         context: CompletionContext,
+        executor: BackgroundExecutor,
     ) -> impl Future<Output = Result<Vec<CompletionItem>>> + use<> {
         let request = self.server.request::<Completion>(&CompletionParams {
             text_document_position: self.position_params(text, offset),
@@ -143,6 +190,21 @@ impl DocumentProvider {
             partial_result_params: PartialResultParams::default(),
             context: Some(context),
         });
+        let site = CallSite::new(text, offset, self.language);
+        let asks_arguments = self.completion_support.describes_arguments
+            && site.as_ref().is_some_and(CallSite::may_pass_function);
+        let help = asks_arguments.then(|| {
+            self.server
+                .request::<SignatureHelpRequest>(&SignatureHelpParams {
+                    context: None,
+                    text_document_position_params: self.position_params(text, offset),
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                })
+        });
+        let requester = self
+            .completion_support
+            .resolves
+            .then(|| self.server.requester());
         let text = text.clone();
         let encoding = self.encoding;
         async move {
@@ -151,11 +213,59 @@ impl DocumentProvider {
                 Some(CompletionResponse::List(list)) => list.items,
                 None => Vec::new(),
             };
-            Ok(in_server_order(items)
-                .into_iter()
+            let received = in_server_order(items);
+            let items = received
+                .iter()
                 .map(|item| {
-                    let item = completion_to_editor(item, &text, encoding);
-                    without_snippet(with_edit(item, &text, offset), &text)
+                    let item = completion_to_editor(item.clone(), &text, encoding);
+                    with_edit(item, &text, offset)
+                })
+                .collect();
+            let items = arrange(items, &text, offset);
+            if items.is_empty() {
+                return Ok(items);
+            }
+            let mut resolved = vec![None; items.len().min(RESOLVED_ITEMS)];
+            let mut passes_function = false;
+            {
+                let asking = async {
+                    futures::join!(
+                        async {
+                            if let Some(requester) = requester {
+                                resolve(&requester, &received, &items, &mut resolved).await;
+                            }
+                        },
+                        async {
+                            if let Some(help) = help
+                                && let Ok(Some(help)) = help.await
+                            {
+                                passes_function = takes_function(&help);
+                            }
+                        }
+                    );
+                }
+                .fuse();
+                let mut limit = executor.timer(RESOLVE_LIMIT).fuse();
+                pin_mut!(asking);
+                select_biased! {
+                    () = asking => {}
+                    () = limit => {}
+                }
+            }
+            let mut resolved = resolved.into_iter();
+            Ok(items
+                .into_iter()
+                .map(|mut item| {
+                    let mut detail = None;
+                    if let Some(more) = resolved.next().flatten() {
+                        let more = completion_to_editor(more, &text, encoding);
+                        item.additional_text_edits = more.additional_text_edits;
+                        detail = more.detail;
+                    }
+                    if let Some(site) = &site {
+                        item = site.complete(item, detail.as_deref(), passes_function);
+                    }
+                    without_snippet(item, &text)
                 })
                 .collect())
         }
@@ -236,6 +346,33 @@ fn to_editor_range(text: &Rope, range: Range, encoding: Encoding) -> Range {
         position::to_editor(text, range.start, encoding),
         position::to_editor(text, range.end, encoding),
     )
+}
+
+/// 並べた `items` の初めのほうの続きを尋ね、届いた順に `resolved` に入れる。`received` は、
+/// 受け取ったままの候補（サーバーには、エディタの位置に直す前のものを返す）。
+async fn resolve(
+    requester: &Requester,
+    received: &[CompletionItem],
+    items: &[CompletionItem],
+    resolved: &mut [Option<CompletionItem>],
+) {
+    let mut answers: FuturesUnordered<_> = items
+        .iter()
+        .take(resolved.len())
+        .enumerate()
+        // `data` は、続きを尋ねるときにサーバーが使うもの。なければ、続きもない。
+        .filter(|(_, item)| item.data.is_some() && item.additional_text_edits.is_none())
+        .filter_map(|(ix, item)| {
+            let original = received
+                .iter()
+                .find(|original| original.label == item.label && original.data == item.data)?;
+            let answer = requester.request::<ResolveCompletionItem>(original);
+            Some(answer.map(move |answer| (ix, answer)))
+        })
+        .collect();
+    while let Some((ix, answer)) = answers.next().await {
+        resolved[ix] = answer.ok();
+    }
 }
 
 /// 補完の候補の範囲を、エディタの位置に直す。

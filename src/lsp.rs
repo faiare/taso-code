@@ -3,6 +3,7 @@
 //! プロジェクトを信頼したときだけ使う。サーバーは言語ごとに、その言語のファイルを
 //! 初めて開いたときに起動し、プロジェクトのウィンドウを閉じると止める。
 
+mod calls;
 mod clangd;
 #[cfg(test)]
 mod clangd_tests;
@@ -64,15 +65,16 @@ use lsp_types::request::{
 };
 use lsp_types::{
     ClientCapabilities, ClientInfo, CompletionClientCapabilities, CompletionItemCapability,
-    Diagnostic, DidChangeTextDocumentParams, DidChangeWatchedFilesClientCapabilities,
-    DidChangeWatchedFilesParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
-    DidSaveTextDocumentParams, DocumentDiagnosticParams, DocumentDiagnosticReport,
-    DocumentDiagnosticReportResult, DynamicRegistrationClientCapabilities, FileChangeType,
-    FileEvent, GeneralClientCapabilities, GotoCapability, HoverClientCapabilities,
-    InitializeParams, InitializeResult, MarkupKind, MessageType, OneOf, PartialResultParams,
-    Position, PositionEncodingKind, ProgressParams, ProgressParamsValue, ProgressToken,
-    PublishDiagnosticsClientCapabilities, PublishDiagnosticsParams, RenameClientCapabilities,
-    ResourceOperationKind, ShowMessageParams, TextDocumentClientCapabilities,
+    CompletionItemCapabilityResolveSupport, Diagnostic, DidChangeTextDocumentParams,
+    DidChangeWatchedFilesClientCapabilities, DidChangeWatchedFilesParams,
+    DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
+    DocumentDiagnosticParams, DocumentDiagnosticReport, DocumentDiagnosticReportResult,
+    DynamicRegistrationClientCapabilities, FileChangeType, FileEvent, GeneralClientCapabilities,
+    GotoCapability, HoverClientCapabilities, InitializeParams, InitializeResult, MarkupKind,
+    MessageType, OneOf, PartialResultParams, Position, PositionEncodingKind, ProgressParams,
+    ProgressParamsValue, ProgressToken, PublishDiagnosticsClientCapabilities,
+    PublishDiagnosticsParams, RenameClientCapabilities, ResourceOperationKind, ShowMessageParams,
+    SignatureHelpClientCapabilities, TextDocumentClientCapabilities,
     TextDocumentContentChangeEvent, TextDocumentIdentifier, TextDocumentItem,
     TextDocumentSyncCapability, TextDocumentSyncClientCapabilities, TextDocumentSyncKind, Uri,
     VersionedTextDocumentIdentifier, WindowClientCapabilities, WorkDoneProgress,
@@ -100,7 +102,7 @@ pub use index_dirs::{IndexDir, Unremoved, find as find_indexes, remove as remove
 pub use position::{Encoding, to_editor as to_editor_position};
 pub use problems::{DiagnosticsChanged, Problem};
 use problems::{EDITOR_ENCODING, Unopened};
-use providers::DocumentProvider;
+use providers::{CompletionSupport, DocumentProvider};
 pub use refactoring::Symbol;
 pub use references::Reference;
 use servers::Located;
@@ -220,6 +222,7 @@ struct Running {
     /// 診断を、サーバーが送ってくるのではなく、こちらから問い合わせる（`textDocument/diagnostic`）。
     pull_diagnostics: bool,
     trigger_characters: Vec<String>,
+    completion_support: CompletionSupport,
     /// PHP のサーバーがプロジェクトの索引を作っている間の、進み具合の知らせの印。
     indexing: Option<ProgressToken>,
     /// rust-analyzer がプロジェクトを読み込んでいる（`SERVER_STATUS`）。
@@ -1166,6 +1169,8 @@ impl LanguageServers {
             uri,
             running.encoding,
             running.trigger_characters.clone(),
+            language,
+            running.completion_support,
         )));
         // 開く前に届いていた診断。変わらない限り、サーバーは送り直してこない。
         if let Some((encoding, diagnostics)) = self.unopened.take(&document.path, kind)
@@ -1667,6 +1672,7 @@ fn running(
             .as_ref()
             .and_then(|completion| completion.trigger_characters.clone())
             .unwrap_or_default(),
+        completion_support: CompletionSupport::declared(capabilities),
         indexing: None,
         loading: false,
         unreported: false,
@@ -1854,14 +1860,19 @@ fn typed_initialize_params(
                     ..Default::default()
                 }),
                 completion: Some(CompletionClientCapabilities {
-                    // 入力する場所（`$1` など）を巡れないので、求めない。それでも返すサーバーの
-                    // 候補は、平文に直す（`snippet`）。
                     completion_item: Some(CompletionItemCapability {
-                        snippet_support: Some(false),
+                        // 入力する場所（`$1` など）を巡れないので、平文に直す（`snippet`）。
+                        snippet_support: Some(kind.wants_snippets()),
+                        // `use` や `import` の追加は、選ばれそうな候補だけ後から尋ねる。`detail` を
+                        // 足すと、php-taso-lsp が一覧の説明を省く。
+                        resolve_support: Some(CompletionItemCapabilityResolveSupport {
+                            properties: vec!["additionalTextEdits".into()],
+                        }),
                         ..Default::default()
                     }),
                     ..Default::default()
                 }),
+                signature_help: Some(SignatureHelpClientCapabilities::default()),
                 hover: Some(HoverClientCapabilities {
                     content_format: Some(vec![MarkupKind::Markdown, MarkupKind::PlainText]),
                     ..Default::default()
@@ -1913,13 +1924,15 @@ pub(crate) mod tests {
     const CONFIG_ENV: &str = "TASO_FAKE_LSP_CONFIG";
 
     /// 偽のサーバーがログに残すメソッド。
-    const RECORDED: [&str; 22] = [
+    const RECORDED: [&str; 24] = [
         "initialize",
         "textDocument/didOpen",
         "textDocument/didChange",
         "textDocument/didSave",
         "textDocument/didClose",
         "textDocument/completion",
+        "completionItem/resolve",
+        "textDocument/signatureHelp",
         "textDocument/hover",
         "textDocument/definition",
         "textDocument/diagnostic",

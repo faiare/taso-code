@@ -6,7 +6,9 @@
 use std::ops::Range as ByteRange;
 
 use gpui_kit::component::input::{Rope, RopeExt as _, highlight_characters};
-use lsp_types::{CompletionItem, CompletionTextEdit, InsertTextFormat, Range, TextEdit};
+use lsp_types::{
+    CompletionItem, CompletionTextEdit, InsertTextFormat, InsertTextMode, Range, TextEdit,
+};
 
 use super::snippet::{self, Expanded};
 
@@ -78,10 +80,18 @@ pub fn without_snippet(mut item: CompletionItem, text: &Rope) -> CompletionItem 
         Some(CompletionTextEdit::InsertAndReplace(edit)) => (&mut edit.new_text, &mut edit.replace),
         None => return item,
     };
+    let snippet = if item.insert_text_mode == Some(InsertTextMode::AS_IS) {
+        std::mem::take(new_text)
+    } else {
+        // 2 行目からは、入れる行の字下げに揃える。
+        let line = line_before(text, text.position_to_offset(&range.start));
+        let indent = &line[..line.len() - line.trim_start().len()];
+        new_text.replace('\n', &format!("\n{indent}"))
+    };
     let Expanded {
         text: mut head,
         cursor,
-    } = snippet::expand(new_text);
+    } = snippet::expand(&snippet);
     let mut tail = head.split_off(cursor);
     if !tail.is_empty() && range.start == range.end {
         // 何も置き換えないと、同じ位置に足す `tail` が前に入ってしまうので、前の 1 文字を含める。
@@ -119,10 +129,16 @@ fn replaced_from(line: &str, new_text: &str) -> usize {
         .unwrap_or(word)
 }
 
-/// 打ちかけの語に合う候補だけを、合い方のよい順に並べる。同じ合い方なら、受け取った順のまま。
+/// 確定すると `use` を足す候補か。rust-analyzer は、すぐに使える名前より先に勧めることがある。
+fn is_imported(item: &CompletionItem) -> bool {
+    item.label.contains("(use ")
+}
+
+/// 打ちかけの語に合う候補だけを、合い方のよい順に並べる。同じ合い方なら、`use` の要らないものを
+/// 先にし、ほかは受け取った順のまま。
 pub fn arrange(items: Vec<CompletionItem>, text: &Rope, offset: usize) -> Vec<CompletionItem> {
     let word = word_before(text, offset);
-    let mut found: Vec<(Fit, CompletionItem)> = items
+    let mut found: Vec<((Fit, bool), CompletionItem)> = items
         .into_iter()
         .filter_map(|item| {
             let name = item.filter_text.as_ref().unwrap_or(&item.label);
@@ -133,10 +149,10 @@ pub fn arrange(items: Vec<CompletionItem>, text: &Rope, offset: usize) -> Vec<Co
                 .into_iter()
                 .flatten()
                 .filter_map(|typed| fit(typed, name));
-            Some((best.min()?, item))
+            Some(((best.min()?, is_imported(&item)), item))
         })
         .collect();
-    found.sort_by_key(|(fit, _)| *fit);
+    found.sort_by_key(|(order, _)| *order);
     found.into_iter().map(|(_, item)| item).collect()
 }
 

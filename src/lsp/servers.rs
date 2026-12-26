@@ -102,6 +102,12 @@ impl ServerKind {
         matches!(self, Self::RustAnalyzer | Self::Php)
     }
 
+    /// 補完の候補を、スニペットで求めるか。求めると、rust-analyzer と clangd は関数に `()` を、
+    /// TypeScript は JSX の属性に `=""` を付ける。ほかは、求めても変わらない。
+    pub fn wants_snippets(self) -> bool {
+        matches!(self, Self::RustAnalyzer | Self::Clangd | Self::TypeScript)
+    }
+
     /// 進み具合の題 `title` が、プロジェクトの索引を作り始めた知らせか。
     pub fn is_indexing_title(self, title: &str) -> bool {
         self == Self::Php && title == "Indexing workspace"
@@ -151,7 +157,7 @@ pub fn locate(
     let package = match kind {
         ServerKind::RustAnalyzer => {
             if let Some(program) = find_executable("rust-analyzer", search_path) {
-                return Located::Ready(plain(program, &[]));
+                return Located::Ready(rust_analyzer(program));
             }
             Package::RustAnalyzer
         }
@@ -162,7 +168,7 @@ pub fn locate(
         }
         ServerKind::TypeScript => match project_typescript(file, root) {
             Some(ProjectTypeScript::Native(program)) => {
-                return Located::Ready(plain(program, &["--lsp", "--stdio"]));
+                return Located::Ready(native_typescript(program));
             }
             Some(ProjectTypeScript::Legacy) => Package::Vtsls,
             None => Package::Tsc,
@@ -215,8 +221,8 @@ pub fn installed_launch(
         initialization_options: Value::Null,
     };
     match package {
-        Package::RustAnalyzer => plain(dir.join("rust-analyzer"), &[]),
-        Package::Tsc => plain(dir.join("package/lib/tsc"), &["--lsp", "--stdio"]),
+        Package::RustAnalyzer => rust_analyzer(dir.join("rust-analyzer")),
+        Package::Tsc => native_typescript(dir.join("package/lib/tsc")),
         Package::Vtsls => Launch {
             // プロジェクトの TypeScript を使う（使わないと、vtsls に同梱のものになる）。
             settings: json!({"vtsls": {"autoUseWorkspaceTsdk": true}}),
@@ -268,6 +274,27 @@ pub fn find_runtime(
     match runtime(package) {
         Some((name, label)) => find_executable(name, search_path).map(Some).ok_or(label),
         None => Ok(None),
+    }
+}
+
+fn rust_analyzer(program: PathBuf) -> Launch {
+    Launch {
+        // スニペットを求めると、値を返さない関数の後に `;` を足し、`.` の後に式を包む候補
+        // （`p.match` など）を大量に加える。
+        initialization_options: json!({
+            "completion": {"addSemicolonToUnit": false, "postfix": {"enable": false}}
+        }),
+        ..plain(program, &[])
+    }
+}
+
+/// TypeScript 7 以降の `tsc`。
+fn native_typescript(program: PathBuf) -> Launch {
+    // 渡さないと、JSX の属性の候補に `=""` や `={}` を付けない。
+    let preferences = json!({"preferences": {"jsxAttributeCompletionStyle": "auto"}});
+    Launch {
+        settings: json!({"typescript": preferences, "javascript": preferences}),
+        ..plain(program, &["--lsp", "--stdio"])
     }
 }
 
@@ -412,8 +439,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        Located, ServerKind, find_executable, language_id, locate, node_arch, node_platform,
-        search_path, typescript_major,
+        Located, ServerKind, find_executable, installed_launch, language_id, locate, node_arch,
+        node_platform, search_path, typescript_major,
     };
     use crate::lsp::download::{self, Package};
     use crate::lsp::position::Encoding;
@@ -671,6 +698,32 @@ mod tests {
             ),
             Located::Download(Package::LaravelLsp)
         );
+    }
+
+    #[test]
+    fn servers_asked_for_snippets_are_told_what_to_leave_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let bin = root.join("bin");
+        make_executable(&bin.join("rust-analyzer"));
+        let search_path = std::slice::from_ref(&bin);
+        let file = root.join("main.rs");
+        let Located::Ready(launch) =
+            locate(ServerKind::RustAnalyzer, &file, &root, search_path, None)
+        else {
+            panic!("rust-analyzer を使わない");
+        };
+        assert_eq!(launch.args, [] as [String; 0]);
+        let completion = &launch.initialization_options["completion"];
+        assert_eq!(completion["addSemicolonToUnit"], false);
+        assert_eq!(completion["postfix"]["enable"], false);
+
+        let launch = installed_launch(ServerKind::TypeScript, Package::Tsc, &root, None);
+        assert_eq!(launch.args, ["--lsp", "--stdio"]);
+        for language in ["typescript", "javascript"] {
+            let preferences = &launch.settings[language]["preferences"];
+            assert_eq!(preferences["jsxAttributeCompletionStyle"], "auto");
+        }
     }
 
     #[test]

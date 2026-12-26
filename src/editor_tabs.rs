@@ -3,6 +3,7 @@
 //! 画像（`ImageView`）と、ファイルの新旧の比較（`DiffView`）も、同じ並びのタブに出す。
 
 mod commands;
+mod completed_call;
 mod content;
 mod file_links;
 mod go_to_line;
@@ -272,6 +273,8 @@ struct OpenFile {
     preview: Option<Box<Shown>>,
     /// 選択範囲を広げた履歴。本文か選択がほかで変わったら捨てる。
     expansions: Box<Expansions>,
+    /// 補完で `()` まで入れた直後の、カーソルの位置。次の編集かキーで捨てる。
+    completed_call: Option<usize>,
     vim: Box<VimFile>,
     /// Compose のファイルか Dockerfile の、パスを指す所。
     links: Option<Rc<FileLinks>>,
@@ -709,6 +712,7 @@ impl EditorTabs {
         let edits = cx.subscribe(&state, |this, state, event: &InputEditsEvent, cx| {
             if let Some(file) = this.file_of(&state) {
                 file.vim_text_edited(event, cx);
+                file.note_completed_call(event, cx);
             }
         });
         let selections = cx.observe(&state, |this, state, cx| {
@@ -741,6 +745,7 @@ impl EditorTabs {
             centering: None,
             preview: None,
             expansions: Box::default(),
+            completed_call: None,
             vim: Box::default(),
             links: None,
             _changes: changes,
@@ -1730,6 +1735,7 @@ impl Render for EditorTabs {
             Self::on_vim_clipboard(Self::on_edit_actions(v_flex().id("editor-tabs"), cx), cx)
                 .key_context(CONTEXT)
                 .track_focus(&self.focus_handle)
+                .capture_key_down(cx.listener(Self::skip_typed_parenthesis))
                 .on_action(cx.listener(Self::save))
                 .on_action(cx.listener(Self::close_tab))
                 .on_action(cx.listener(Self::toggle_preview))
