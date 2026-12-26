@@ -884,6 +884,11 @@ pub fn fixed() -> Vec<Fixed> {
         "Row selection in the Git log",
         "Git 로그의 행 선택"
     );
+    let categories = tr!(
+        "設定の分類の選択",
+        "Settings category selection",
+        "설정 분류 선택"
+    );
     vec![
         fixed(
             tr!("補完の候補の確定", "Accept completion", "자동 완성 적용"),
@@ -912,6 +917,18 @@ pub fn fixed() -> Vec<Fixed> {
             git_log::change_list::CONTEXT,
             "space",
             git_log::change_list::ToggleStaged,
+        ),
+        fixed(
+            categories,
+            settings::view::CATEGORIES,
+            "up",
+            settings::view::SelectPrevious,
+        ),
+        fixed(
+            categories,
+            settings::view::CATEGORIES,
+            "down",
+            settings::view::SelectNext,
         ),
     ]
 }

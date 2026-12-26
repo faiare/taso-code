@@ -43,6 +43,18 @@ pub enum Item {
 }
 
 impl Item {
+    const ALL: [Self; 9] = [
+        Self::Language,
+        Self::Theme,
+        Self::FontFamily,
+        Self::FontSize,
+        Self::ToolDirectories,
+        Self::FormattingOrder,
+        Self::LanguageFormatting,
+        Self::Keymap,
+        Self::Keys,
+    ];
+
     /// ファイルでの名前。保存に使うので変えない。
     fn key(self) -> &'static str {
         match self {

@@ -12,8 +12,8 @@ use crate::localization::tr;
 use crate::settings::view::SettingsView;
 
 const SIZES: WindowSizes = WindowSizes {
-    initial: size(px(680.), px(600.)),
-    min: size(px(480.), px(360.)),
+    initial: size(px(840.), px(600.)),
+    min: size(px(560.), px(360.)),
 };
 
 /// 設定のウィンドウの状態。
