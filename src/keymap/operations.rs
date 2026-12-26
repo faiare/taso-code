@@ -392,9 +392,9 @@ fn editing() -> Vec<Operation> {
         command(
             "togglePreview",
             tr!(
-                "マークダウンのエディタとプレビューの切り替え",
-                "Toggle Markdown editor and preview",
-                "Markdown 편집기/미리보기 전환"
+                "エディタとプレビューの切り替え",
+                "Toggle editor and preview",
+                "편집기/미리보기 전환"
             ),
             [on(
                 EDITOR_TABS,

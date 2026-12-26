@@ -1,11 +1,12 @@
 //! 中央のペイン。開いたファイルをタブに並べ、前面のタブをエディタで編集する。
-//! マークダウンは、プレビュー（`MarkdownPreview`）に切り替えられる。
+//! マークダウンと SVG は、プレビュー（`preview`）に切り替えられる。
 //! 画像（`ImageView`）と、ファイルの新旧の比較（`DiffView`）も、同じ並びのタブに出す。
 
 mod commands;
 mod content;
 mod go_to_line;
 mod history;
+mod preview;
 mod recent;
 mod revision;
 mod saved_tabs;
@@ -45,10 +46,9 @@ use crate::git::Comparison;
 use crate::git_state::GitState;
 use crate::image_view::ImageView;
 use crate::localization::{tr, tr_format};
-use crate::markdown_preview::{MarkdownPreview, MarkdownPreviewEvent};
 use crate::notifications::Notice;
 use crate::tabs::Tabs;
-use crate::{document, languages, markdown_preview, shutdown, unopenable, unsaved_dialog};
+use crate::{document, languages, shutdown, unopenable, unsaved_dialog};
 pub use commands::{
     AcceptCompletion, CompleteStatement, DeleteLine, DuplicateLine, ExpandSelection, FindUsages,
     GoToLine, JoinLines, MoveLineDown, MoveLineUp, ReformatCode, ShrinkSelection, StartNewLine,
@@ -57,6 +57,7 @@ pub use commands::{
 use content::{Content, OpenError};
 pub use go_to_line::prompt_for_line;
 use history::{History, Place};
+use preview::Preview;
 use recent::RecentFiles;
 use revision::Revision;
 pub use saved_tabs::{EditorView, SavedTab, SavedTabs};
@@ -73,7 +74,7 @@ actions!(
         NextTab,
         /// 左のタブを前面に出す。
         PreviousTab,
-        /// マークダウンのエディタとプレビューを切り替える。
+        /// マークダウンか SVG の、エディタとプレビューを切り替える。
         TogglePreview,
         /// 定義へ移動する前の場所に戻る。プロジェクトのウィンドウが受ける。
         GoBack,
@@ -208,7 +209,7 @@ struct OpenFile {
     /// カーソルの行を中央に寄せるために、最初に描かれるのを待っている購読。
     centering: Option<Subscription>,
     /// エディタの代わりに出しているプレビュー。
-    preview: Option<Entity<MarkdownPreview>>,
+    preview: Option<Box<Preview>>,
     /// 選択範囲を広げた履歴。本文か選択がほかで変わったら捨てる。
     expansions: Expansions,
     vim: Box<VimFile>,
@@ -970,7 +971,7 @@ impl EditorTabs {
         })
     }
 
-    /// 前面のファイルを、プレビューかエディタで見せる。マークダウンでなければ `false`。
+    /// 前面のファイルを、プレビューかエディタで見せる。プレビューできなければ `false`。
     fn set_preview(&mut self, shown: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
         // 語に重ねたカードなどを、戻ったときに残さない。
         self.close_hover(cx);
@@ -979,7 +980,7 @@ impl EditorTabs {
             .tabs
             .active()
             .and_then(|ix| self.tabs.get_mut(ix)?.file_mut())
-            .filter(|file| markdown_preview::is_supported(&file.path))
+            .filter(|file| preview::is_supported(&file.path))
         else {
             return false;
         };
@@ -990,16 +991,7 @@ impl EditorTabs {
             let (path, state) = (file.path.clone(), file.state.clone());
             // プロジェクトがなければ、文書のあるディレクトリの中だけを扱う。
             let root = root.or_else(|| path.parent().map(Path::to_path_buf));
-            let view = cx.new(|cx| MarkdownPreview::new(path, root, state, cx));
-            // 購読は、プレビューを捨てると一緒に消える。
-            cx.subscribe_in(&view, window, |this, _, event, window, cx| {
-                let MarkdownPreviewEvent::OpenFile(path) = event;
-                this.open(path.clone(), window, cx);
-            })
-            .detach();
-            cx.subscribe(&view, |_, _, notice: &Notice, cx| cx.emit(notice.clone()))
-                .detach();
-            file.preview = Some(view);
+            file.preview = Some(Box::new(Preview::new(path, root, state, window, cx)));
         }
         self.show_active(true, window, cx);
         true
@@ -1141,11 +1133,10 @@ impl EditorTabs {
             };
             file.path = path;
             file.name = display_name(&file.path).into();
-            if !markdown_preview::is_supported(&file.path) {
-                file.preview = None;
-            } else if let Some(preview) = &file.preview {
-                let path = file.path.clone();
-                preview.update(cx, |view, cx| view.set_path(path, cx));
+            file.preview
+                .take_if(|preview| !preview.supports(&file.path));
+            if let Some(preview) = &file.preview {
+                preview.set_path(file.path.clone(), cx);
             }
             // 言語サーバーと同じく、今の大きさで決め直す。
             file.light = file.state.read(cx).text().len() > document::LIGHT_BYTES;
@@ -1198,9 +1189,7 @@ impl EditorTabs {
                 OpenTab::File(OpenFile {
                     preview: Some(preview),
                     ..
-                }) => preview.update(cx, |view, cx| {
-                    view.files_changed(|path| is_touched(changes, path), cx);
-                }),
+                }) => preview.files_changed(|path| is_touched(changes, path), cx),
                 _ => {}
             }
         }
@@ -1637,7 +1626,7 @@ impl Render for EditorTabs {
         };
         let switch = active
             .file()
-            .filter(|file| markdown_preview::is_supported(&file.path))
+            .filter(|file| preview::is_supported(&file.path))
             .map(|file| Self::render_preview_switch(file.preview.is_some(), cx));
         // プレビューの間と、もともとどちらもない CSV やログでは出さない。
         let light = active
@@ -1652,7 +1641,7 @@ impl Render for EditorTabs {
             OpenTab::File(OpenFile {
                 preview: Some(preview),
                 ..
-            }) => preview.clone().into_any_element(),
+            }) => preview.element(),
             OpenTab::File(file) => self.render_editor(file, cx),
             // 読み終えるまでは、何も描かない。
             OpenTab::Unloaded(_) => div().size_full().into_any_element(),
@@ -1860,10 +1849,25 @@ pub(crate) mod tests {
         cx: &TestAppContext,
         tabs: &Entity<EditorTabs>,
     ) -> Option<Entity<crate::markdown_preview::MarkdownPreview>> {
-        cx.read(|cx| {
-            let file = tabs.read(cx).active_file()?;
-            file.preview.clone()
-        })
+        cx.read(
+            |cx| match tabs.read(cx).active_file()?.preview.as_deref()? {
+                super::Preview::Markdown(view) => Some(view.clone()),
+                super::Preview::Svg(_) => None,
+            },
+        )
+    }
+
+    /// 前面の SVG のプレビュー。
+    pub(crate) fn svg_preview(
+        cx: &TestAppContext,
+        tabs: &Entity<EditorTabs>,
+    ) -> Option<Entity<crate::svg_preview::SvgPreview>> {
+        cx.read(
+            |cx| match tabs.read(cx).active_file()?.preview.as_deref()? {
+                super::Preview::Svg(view) => Some(view.clone()),
+                super::Preview::Markdown(_) => None,
+            },
+        )
     }
 
     /// 1 つのファイルを開き、1 文字打って未保存にした状態を作る。

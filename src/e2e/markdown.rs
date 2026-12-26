@@ -6,7 +6,7 @@ use super::shortcuts::{double_shift, wait_first_result};
 use super::{Dir, Win, keep_restricted, open_file, start, wait_for_project_window, welcome_window};
 use crate::windows;
 
-const COMMAND: &str = "マークダウンのエディタとプレビューの切り替え";
+const COMMAND: &str = "エディタとプレビューの切り替え";
 
 /// どこでも検索から、切り替えの操作を実行する。
 #[track_caller]

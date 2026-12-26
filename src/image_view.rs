@@ -1,4 +1,4 @@
-//! 画像のタブの中身。収まらなければ縮小し、収まれば等倍で中央に出す。
+//! 画像のタブと、SVG のプレビューの中身。収まらなければ縮小し、収まれば等倍で中央に出す。
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -6,8 +6,8 @@ use std::sync::Arc;
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::{
     AppContext as _, Context, InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _,
-    Render, RenderImage, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
-    StyledImage as _, Task, TestSupportExt as _, Window, div, img,
+    Pixels, Render, RenderImage, Role, SharedString, Size, StatefulInteractiveElement as _,
+    Styled as _, StyledImage as _, Task, TestSupportExt as _, Window, div, img,
 };
 
 use crate::image_file::{self, ImageError, LoadedImage, Stamp};
@@ -15,8 +15,10 @@ use crate::localization::tr_format;
 
 pub struct ImageView {
     image: Arc<RenderImage>,
+    /// 等倍の大きさ。SVG は、画素数と違う。
+    size: Size<Pixels>,
     stamp: Stamp,
-    /// ディスクの今のファイルを表示できない理由。その間は、最後に読んだ画像を出しておく。
+    /// 今の中身を表示できない理由。その間は、最後に読んだ画像を出しておく。
     problem: Option<ImageError>,
     /// 読み直しの途中。次の読み直しで置き換える。
     reloading: Option<Task<()>>,
@@ -29,6 +31,7 @@ impl ImageView {
             .detach();
         Self {
             image: loaded.image,
+            size: loaded.size,
             stamp: loaded.stamp,
             problem: None,
             reloading: None,
@@ -42,23 +45,31 @@ impl ImageView {
             let loaded = cx
                 .background_spawn(async move { image_file::load_if_changed(&path, shown) })
                 .await;
-            this.update(cx, |this, cx| {
-                match loaded {
-                    Ok(loaded) => {
-                        if let Some(LoadedImage { image, stamp }) = loaded {
-                            cx.drop_image(std::mem::replace(&mut this.image, image), None);
-                            this.stamp = stamp;
-                        }
-                        this.problem = None;
-                    }
-                    Err(error) => {
-                        this.problem = Some(error);
-                    }
+            this.update(cx, |this, cx| match loaded {
+                Ok(Some(loaded)) => this.show(loaded, cx),
+                Ok(None) => {
+                    this.problem = None;
+                    cx.notify();
                 }
-                cx.notify();
+                Err(error) => this.fail(error, cx),
             })
             .ok();
         }));
+    }
+
+    /// 画像を `loaded` に替える。
+    pub fn show(&mut self, loaded: LoadedImage, cx: &mut Context<Self>) {
+        cx.drop_image(std::mem::replace(&mut self.image, loaded.image), None);
+        self.size = loaded.size;
+        self.stamp = loaded.stamp;
+        self.problem = None;
+        cx.notify();
+    }
+
+    /// 前の画像を残して、今の中身を表示できない理由を出す。
+    pub fn fail(&mut self, error: ImageError, cx: &mut Context<Self>) {
+        self.problem = Some(error);
+        cx.notify();
     }
 
     #[cfg(test)]
@@ -68,8 +79,7 @@ impl ImageView {
 
     /// 画素の大きさとファイルの大きさ。
     fn info(&self) -> SharedString {
-        let size = self.image.size(0);
-        let (width, height) = (i32::from(size.width), i32::from(size.height));
+        let (width, height) = (length(self.size.width), length(self.size.height));
         let bytes = file_size(self.stamp.bytes);
         tr_format!(
             "{width} × {height} ピクセル、{bytes}",
@@ -88,6 +98,12 @@ impl ImageView {
         );
         Some(text.into())
     }
+}
+
+/// 小数点以下は、あるときだけ 2 桁まで出す。
+fn length(length: Pixels) -> String {
+    let text = format!("{:.2}", length.as_f32());
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
 /// 利用者に見せる大きさ。
@@ -114,13 +130,24 @@ impl Render for ImageView {
             .child(
                 // 高さが決まらないと、画像の縦横比から決められて枠をはみ出すので、枠に重ねて置く。
                 div().relative().flex_1().min_h_0().m_4().child(
-                    img(self.image.clone())
-                        .object_fit(ObjectFit::ScaleDown)
-                        .id("image")
-                        .test_support()
-                        .absolute()
-                        .inset_0()
-                        .size_full(),
+                    h_flex().absolute().inset_0().justify_center().child(
+                        div()
+                            .relative()
+                            .flex_none()
+                            .w(self.size.width)
+                            .h(self.size.height)
+                            .max_w_full()
+                            .max_h_full()
+                            .child(
+                                img(self.image.clone())
+                                    .object_fit(ObjectFit::Contain)
+                                    .id("image")
+                                    .test_support()
+                                    .absolute()
+                                    .inset_0()
+                                    .size_full(),
+                            ),
+                    ),
                 ),
             )
             .child(
@@ -158,7 +185,16 @@ impl Render for ImageView {
 
 #[cfg(test)]
 mod tests {
-    use super::file_size;
+    use gpui_kit::px;
+
+    use super::{file_size, length};
+
+    #[test]
+    fn lengths_show_a_fraction_only_when_there_is_one() {
+        assert_eq!(length(px(300.)), "300");
+        assert_eq!(length(px(16.5)), "16.5");
+        assert_eq!(length(px(33.333)), "33.33");
+    }
 
     #[test]
     fn file_sizes_are_shown_in_a_readable_unit() {

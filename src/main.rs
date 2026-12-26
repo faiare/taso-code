@@ -44,6 +44,8 @@ mod run_tabs;
 mod settings;
 mod shutdown;
 mod status_bar;
+mod svg_file;
+mod svg_preview;
 mod tabs;
 mod terminal;
 mod terminal_tabs;
