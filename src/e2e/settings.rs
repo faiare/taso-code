@@ -14,9 +14,11 @@ use super::{
     Dir, Win, element_id, open_file, open_trusted, open_welcome, secondary, start, wait_for,
     welcome_window,
 };
+use crate::appearance::to_u32;
 use crate::localization::Language;
 use crate::lsp::tests::{logged, project as typescript_project};
 use crate::settings::Settings;
+use crate::settings::colors::ColorRole;
 use crate::windows;
 
 /// 設定のウィンドウ（分類の一覧がある）。
@@ -239,6 +241,34 @@ fn the_font_size_follows_what_is_typed(cx: &mut TestAppContext) {
     settings.click(cx, "reset-fontSize");
     assert_eq!(size(cx), px(13.));
     wait_for(cx, "設定の保存", |_| saved(&data) == json!({}));
+}
+
+#[gpui_kit::test]
+fn colors_are_chosen_and_adjusted_from_the_settings(cx: &mut TestAppContext) {
+    let project = Dir::with_files(&[("a.txt", "one\n")]);
+    let contents = json!({"colors": {"light": {"string": "red"}}}).to_string();
+    let data = Dir::with_files(&[("settings.json", &contents)]);
+    start(cx, &data.path);
+    let window = open_trusted(cx, &project.path);
+    wait_notice(cx, window, "light.string");
+
+    let settings = open_settings(cx, window);
+    show(cx, settings, "appearance");
+    settings.wait(cx, "colors-problem");
+    choose(cx, settings, "light-colors", "Gruvbox");
+    let background = |cx: &mut TestAppContext| cx.read(|cx| to_u32(cx.theme().background));
+    assert_eq!(background(cx), 0x00fb_f1c7);
+
+    cx.update(|cx| Settings::set_color(false, ColorRole::Background, Some(0x00ff_ffff), cx));
+    assert_eq!(background(cx), 0x00ff_ffff);
+    settings.click(cx, "reset-color:background");
+    assert_eq!(background(cx), 0x00fb_f1c7);
+    // 読めない値も、まとめて戻すと消える。
+    settings.click(cx, "reset-colors");
+    assert!(!settings.has(cx, "colors-problem"));
+    wait_for(cx, "設定の保存", |_| {
+        saved(&data) == json!({"lightColors": "gruvbox"})
+    });
 }
 
 #[gpui_kit::test]

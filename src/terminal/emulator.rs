@@ -6,7 +6,7 @@
 
 use std::time::{Duration, Instant};
 
-use libghostty_vt::color::Rgb;
+use libghostty_vt::color::{Palette, Rgb};
 use libghostty_vt::effect;
 use libghostty_vt::fmt::{Format, Formatter};
 use libghostty_vt::key::{self, Key, Mods};
@@ -168,6 +168,15 @@ fn whole(value: f32) -> u32 {
     (value.round() as u32).max(1)
 }
 
+/// テーマで決まる色。
+#[derive(Clone, PartialEq, Eq)]
+pub struct Colors {
+    pub foreground: Rgb,
+    pub background: Rgb,
+    /// プログラムが番号で選ぶ 16 色。
+    pub ansi: [Rgb; 16],
+}
+
 /// プログラムの問い合わせに答え、知らせを受け取る。libghostty-vt がターミナルの中に持つ。
 struct Effects {
     /// プログラムへ返すバイト列。
@@ -245,6 +254,8 @@ struct SelectionGesture {
 
 pub struct Emulator {
     terminal: Terminal<'static>,
+    /// 渡してあるテーマの色。
+    colors: Option<Colors>,
     render: RenderState<'static>,
     rows: RowIterator<'static>,
     cells: CellIterator<'static>,
@@ -289,6 +300,7 @@ impl Emulator {
         mouse.set_track_last_cell(true);
         Ok(Self {
             terminal,
+            colors: None,
             render: RenderState::new()?,
             rows: RowIterator::new()?,
             cells: CellIterator::new()?,
@@ -348,13 +360,17 @@ impl Emulator {
         Ok(())
     }
 
-    /// 既定の文字と背景の色（テーマの色）を決める。プログラムが色を変えていれば、そちらが勝つ。
-    pub fn set_theme(&mut self, foreground: Rgb, background: Rgb, dark: bool) -> Result<()> {
-        if self.terminal.default_fg_color()? != Some(foreground) {
-            self.terminal.set_default_fg_color(Some(foreground))?;
-        }
-        if self.terminal.default_bg_color()? != Some(background) {
-            self.terminal.set_default_bg_color(Some(background))?;
+    /// 既定の色（テーマの色）を決める。プログラムが色を変えていれば、そちらが勝つ。
+    pub fn set_theme(&mut self, colors: &Colors, dark: bool) -> Result<()> {
+        // 描くたびに呼ばれるので、変わったときだけ渡す。
+        if self.colors.as_ref() != Some(colors) {
+            let mut palette = Palette::default();
+            palette.0[..colors.ansi.len()].copy_from_slice(&colors.ansi);
+            self.terminal
+                .set_default_fg_color(Some(colors.foreground))?
+                .set_default_bg_color(Some(colors.background))?
+                .set_default_color_palette(Some(palette))?;
+            self.colors = Some(colors.clone());
         }
         self.effects_mut()?.dark = dark;
         Ok(())
@@ -797,7 +813,7 @@ mod tests {
     use libghostty_vt::color::Rgb;
     use libghostty_vt::key::{Key, Mods};
 
-    use super::{CellSize, CursorShape, Emulator, KeyPress, Line, MouseButton, MouseInput};
+    use super::{CellSize, Colors, CursorShape, Emulator, KeyPress, Line, MouseButton, MouseInput};
 
     const CELL: CellSize = CellSize {
         width: 8.,
@@ -809,10 +825,20 @@ mod tests {
         b: 255,
     };
     const BLACK: Rgb = Rgb { r: 0, g: 0, b: 0 };
+    const RED: Rgb = Rgb {
+        r: 200,
+        g: 10,
+        b: 10,
+    };
 
     fn emulator(cols: u16, rows: u16) -> Emulator {
         let mut emulator = Emulator::new(cols, rows, CELL).unwrap();
-        emulator.set_theme(WHITE, BLACK, true).unwrap();
+        let colors = Colors {
+            foreground: WHITE,
+            background: BLACK,
+            ansi: [RED; 16],
+        };
+        emulator.set_theme(&colors, true).unwrap();
         emulator
     }
 
@@ -863,6 +889,7 @@ mod tests {
         let line = &emulator.frame().unwrap().lines[0];
         assert_eq!(line.backgrounds.len(), 2);
         assert_eq!((line.backgrounds[0].start, line.backgrounds[0].end), (0, 2));
+        assert_eq!(line.backgrounds[0].color, RED);
         // 反転した文字は、文字の色で塗り、背景の色で書く。
         assert_eq!(line.backgrounds[1].color, WHITE);
         assert_eq!(line.runs[1].look.color, BLACK);

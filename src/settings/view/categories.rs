@@ -4,6 +4,7 @@ use gpui_kit::SharedString;
 
 use crate::localization::tr;
 use crate::settings::Item;
+use crate::settings::colors::ColorRole;
 
 /// 左の一覧に並べる分類。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,7 +30,12 @@ impl Category {
     fn of(item: Item) -> Self {
         match item {
             Item::Language => Self::General,
-            Item::Theme | Item::FontFamily | Item::FontSize => Self::Appearance,
+            Item::Theme
+            | Item::LightColors
+            | Item::DarkColors
+            | Item::Colors
+            | Item::FontFamily
+            | Item::FontSize => Self::Appearance,
             Item::FormattingOrder | Item::LanguageFormatting => Self::Formatting,
             Item::ToolDirectories => Self::Tools,
             Item::Keymap | Item::Keys => Self::Keymap,
@@ -64,6 +70,9 @@ pub fn title(item: Item) -> &'static str {
     match item {
         Item::Language => tr!("言語", "Language", "언어"),
         Item::Theme => tr!("テーマ", "Theme", "테마"),
+        Item::LightColors => tr!("ライトの配色", "Light color scheme", "라이트 색 구성표"),
+        Item::DarkColors => tr!("ダークの配色", "Dark color scheme", "다크 색 구성표"),
+        Item::Colors => tr!("色の調整", "Custom colors", "색 조정"),
         Item::FontFamily => tr!("フォント", "Font", "글꼴"),
         Item::FontSize => tr!("フォントの大きさ", "Font size", "글꼴 크기"),
         Item::ToolDirectories => {
@@ -80,6 +89,15 @@ pub fn title(item: Item) -> &'static str {
     }
 }
 
+/// `item` を検索で見つける名前。
+fn names(item: Item) -> Vec<&'static str> {
+    let mut names = vec![title(item)];
+    if item == Item::Colors {
+        names.extend(ColorRole::ALL.map(ColorRole::name));
+    }
+    names
+}
+
 /// `query` に一致する分類と、その中で名前が一致した項目。空なら、すべての分類。
 pub fn search(query: &str) -> Vec<(Category, Vec<&'static str>)> {
     let query = query.trim().to_lowercase();
@@ -93,8 +111,8 @@ pub fn search(query: &str) -> Vec<(Category, Vec<&'static str>)> {
             let items: Vec<_> = Item::ALL
                 .into_iter()
                 .filter(|item| Category::of(*item) == category)
-                .map(title)
-                .filter(|title| matches(title))
+                .flat_map(names)
+                .filter(|name| matches(name))
                 .collect();
             (!items.is_empty() || matches(category.name())).then_some((category, items))
         })
@@ -124,6 +142,10 @@ mod tests {
                 (Category::General, vec!["言語"]),
                 (Category::Formatting, vec!["言語ごとの整形"]),
             ]
+        );
+        assert_eq!(
+            search("コメント"),
+            [(Category::Appearance, vec!["コメント"])]
         );
         assert_eq!(search("存在しない").len(), 0);
     }

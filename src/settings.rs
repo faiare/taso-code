@@ -5,6 +5,7 @@
 //!
 //! 使う側は、必要になるたびに [`Settings`] から読む。変わったことは `observe_global` で知る。
 
+pub mod colors;
 pub mod fonts;
 pub mod formatting;
 mod keymap_view;
@@ -31,6 +32,10 @@ pub const MAX_FONT_SIZE: f32 = 72.;
 pub enum Item {
     Language,
     Theme,
+    LightColors,
+    DarkColors,
+    /// 配色に重ねる色。
+    Colors,
     FontFamily,
     FontSize,
     ToolDirectories,
@@ -43,9 +48,12 @@ pub enum Item {
 }
 
 impl Item {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 12] = [
         Self::Language,
         Self::Theme,
+        Self::LightColors,
+        Self::DarkColors,
+        Self::Colors,
         Self::FontFamily,
         Self::FontSize,
         Self::ToolDirectories,
@@ -60,6 +68,9 @@ impl Item {
         match self {
             Self::Language => "language",
             Self::Theme => "theme",
+            Self::LightColors => "lightColors",
+            Self::DarkColors => "darkColors",
+            Self::Colors => "colors",
             Self::FontFamily => "fontFamily",
             Self::FontSize => "fontSize",
             Self::ToolDirectories => "toolDirectories",

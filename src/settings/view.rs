@@ -2,6 +2,7 @@
 
 mod categories;
 pub mod choices;
+mod colors;
 mod formatting;
 
 use std::path::{Path, PathBuf};
@@ -21,6 +22,7 @@ use gpui_kit::{
 };
 
 use self::categories::{Category, title};
+use self::colors::ColorsView;
 use super::keymap_view::KeymapView;
 use super::{Item, KeymapScheme, MAX_FONT_SIZE, MIN_FONT_SIZE, Settings, fonts};
 use crate::app_data::home_dir;
@@ -51,6 +53,7 @@ pub struct SettingsView {
     categories_focus: FocusHandle,
     search: Entity<InputState>,
     font_size: Entity<InputState>,
+    colors: Entity<ColorsView>,
     keymap: Entity<KeymapView>,
     /// 選べるフォント。調べ終わるまでは `None`。
     families: Option<Vec<SharedString>>,
@@ -64,6 +67,7 @@ pub struct SettingsView {
 impl SettingsView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         // ウィンドウを閉じるアクションは、フォーカスがこのビューの中にあるときに届く。
+        let focus_handle = cx.focus_handle();
         let categories_focus = cx.focus_handle().tab_stop(true);
         categories_focus.focus(window, cx);
         let search = cx.new(|cx| {
@@ -105,7 +109,8 @@ impl SettingsView {
             .ok();
         });
         Self {
-            focus_handle: cx.focus_handle(),
+            colors: cx.new(|cx| ColorsView::new(focus_handle.clone(), window, cx)),
+            focus_handle,
             category: Category::General,
             categories_focus,
             search,
@@ -273,6 +278,30 @@ impl SettingsView {
     fn render_theme(cx: &mut Context<Self>) -> impl IntoElement {
         let control = choices::theme(cx);
         Self::row(Item::Theme, control, cx)
+    }
+
+    fn render_scheme(dark: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let item = if dark {
+            Item::DarkColors
+        } else {
+            Item::LightColors
+        };
+        let (menu, sample) = colors::scheme(dark, cx);
+        v_flex()
+            .gap_2()
+            .child(Self::row(item, menu, cx))
+            .child(sample)
+    }
+
+    fn render_colors(cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .gap_3()
+            .children(
+                Settings::color_problem(cx)
+                    .map(|problem| message("colors-problem", problem, cx.theme().warning)),
+            )
+            .child(Self::render_scheme(false, cx))
+            .child(Self::render_scheme(true, cx))
     }
 
     fn render_keymap(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -537,7 +566,9 @@ fn search_label() -> &'static str {
 /// `category` に、直さないと使われない設定があるか。
 fn has_problem(category: Category, cx: &App) -> bool {
     match category {
-        Category::Appearance => unusable_font(cx).is_some(),
+        Category::Appearance => {
+            unusable_font(cx).is_some() || Settings::color_problem(cx).is_some()
+        }
         Category::Keymap => keymap::problem(cx).is_some(),
         Category::General | Category::Formatting | Category::Tools => false,
     }
@@ -699,6 +730,10 @@ impl SettingsView {
                 .gap_6()
                 .child(Self::render_theme(cx))
                 .child(section(
+                    tr!("配色", "Color schemes", "색 구성표"),
+                    Self::render_colors(cx),
+                ))
+                .child(section(
                     tr!(
                         "エディタとターミナルのフォント",
                         "Editor and terminal font",
@@ -706,6 +741,7 @@ impl SettingsView {
                     ),
                     self.render_font(cx),
                 ))
+                .child(section(title(Item::Colors), self.colors.clone()))
                 .into_any_element(),
             Category::Formatting => self.render_formatting(cx).into_any_element(),
             Category::Tools => self.render_tools(cx).into_any_element(),

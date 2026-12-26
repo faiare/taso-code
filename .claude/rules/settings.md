@@ -3,6 +3,7 @@ paths:
   - "src/settings.rs"
   - "src/settings/**"
   - "src/appearance.rs"
+  - "src/appearance/**"
   - "src/windows/settings_window.rs"
   - "src/welcome/first_run.rs"
 ---
@@ -19,6 +20,10 @@ paths:
   - 開いたときのフォーカスは分類の一覧に置く。検索欄に置くと、カーソルの点滅でアプリが動き続ける。
   - 直さないと使われない設定は、中身に知らせを出し、一覧の分類にも印を付ける（`has_problem`）。
 - キーマップの画面は `settings/keymap_view.rs`。値の読み方と割り当ては `keymap.md`。
+- 配色は、ライトとダークのそれぞれで選び（`lightColors`・`darkColors`）、その上に利用者の色（`colors`）を重ねる。読めない値は、その分だけ無視して知らせる（`Settings::color_problem`）。
+  - 組み込みの配色は `appearance/palette.rs` の小さな表。部品のテーマは、選ばれたときだけ `appearance/theme.rs` が組み立てる（起動時にすべてを組み立てない）。既定のままなら、部品のテーマをそのまま使う。
+  - 配色の色は、文字なら 4.5:1、境目なら 3:1 に足りないと明暗を動かして使う。利用者が選んだ色は動かさない。すべての配色を `appearance.rs`・`status_color.rs`・`terminal/colors.rs` のテストが確かめる（`each_scheme`）。
+  - 色を直接書かず、テーマの色を使う。決まった色が要るところは `contrast::readable` で背景に合わせる。
 - フォントは等幅だけを使う（ターミナルの格子と、エディタの長い行の計算が前提にしている）。等幅かは文字の幅を測って決める。フォントが名乗る印は、日本語のフォントでは当てにならない。
   - 入っていないか等幅でない名前は、既定のフォントで表示して知らせる（GPUI は、等幅でないものを代わりに使う）。
   - 一覧は、画面を開いてからバックグラウンドで Core Text に尋ねる。GPUI で調べると、読み込んだすべてのフォントを持ち続ける。

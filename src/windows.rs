@@ -913,8 +913,9 @@ fn show_error(error: SharedString, cx: &mut App) {
 
 /// 設定ファイルを読めなかったことを、まだ知らせていなければ、開いたウィンドウで知らせる。
 fn tell_settings_problem(cx: &mut App) {
-    if let Some(problem) =
-        Settings::take_untold_problem(cx).or_else(|| keymap::take_untold_problem(cx))
+    if let Some(problem) = Settings::take_untold_problem(cx)
+        .or_else(|| keymap::take_untold_problem(cx))
+        .or_else(|| appearance::take_untold_problem(cx))
     {
         // ウィンドウを開いている最中なので、開いてから出す。
         cx.defer(move |cx| show_error(problem, cx));
