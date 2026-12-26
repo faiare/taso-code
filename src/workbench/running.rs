@@ -155,6 +155,7 @@ impl Workbench {
                     self.toggle_tool(ToolWindow::Run, window, cx);
                 }
             }
+            RunTabsEvent::ShowPath(location) => self.show_path(location, window, cx),
         }
     }
 

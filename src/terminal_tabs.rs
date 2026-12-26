@@ -7,16 +7,19 @@ use std::path::{Path, PathBuf};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, v_flex};
 use gpui_kit::{
     App, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, Styled as _, Subscription, Window, actions, div,
+    IntoElement, ParentElement as _, Pixels, Render, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window, actions, div, px,
 };
 
 use crate::localization::{tr, tr_format};
 use crate::notifications::Notice;
+use crate::path_location::PathLocation;
 use crate::tabs::Tabs;
-use crate::terminal::{Program, TerminalEvent, TerminalView};
+use crate::terminal::{Program, TerminalEvent, TerminalKind, TerminalView};
 
 actions!(
     terminal_tabs,
@@ -34,9 +37,14 @@ actions!(
 
 pub const CONTEXT: &str = "TerminalTabs";
 
+/// タブの幅の上限。長い題は、これに収まるよう省略する。
+const MAX_TAB_WIDTH: Pixels = px(200.);
+
 pub enum TerminalTabsEvent {
     /// 最後のタブが閉じた。
     Emptied,
+    /// 出力の中のパスを見せる。
+    ShowPath(PathLocation),
 }
 
 impl EventEmitter<TerminalTabsEvent> for TerminalTabs {}
@@ -83,7 +91,15 @@ impl TerminalTabs {
 
     /// `cwd` で起動したシェルを新しいタブに開き、フォーカスを移す。
     pub fn new_tab(&mut self, cwd: &Path, window: &mut Window, cx: &mut Context<Self>) {
-        let view = match TerminalView::open(&self.program, cwd, window, cx) {
+        let opened = TerminalView::open(
+            TerminalKind::Shell,
+            &self.program,
+            cwd,
+            &self.cwd,
+            window,
+            cx,
+        );
+        let view = match opened {
             Ok(view) => view,
             Err(error) => {
                 cx.emit(Notice::error(tr_format!(
@@ -96,6 +112,9 @@ impl TerminalTabs {
         };
         let events = cx.subscribe_in(&view, window, |this, view, event, window, cx| match event {
             TerminalEvent::TitleChanged => cx.notify(),
+            TerminalEvent::ShowPath(location) => {
+                cx.emit(TerminalTabsEvent::ShowPath(location.clone()));
+            }
             TerminalEvent::Exited => {
                 if let Some(ix) = this.tabs.position(|open| &open.view == view) {
                     this.close(ix, window, cx);
@@ -164,7 +183,12 @@ impl TerminalTabs {
                 cx.stop_propagation();
                 this.close(ix, window, cx);
             }));
-        Tab::new().label(open.view.read(cx).title()).suffix(close)
+        let view = open.view.read(cx);
+        let title = view.title();
+        Tab::new()
+            .label(view.short_title())
+            .suffix(close)
+            .tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx))
     }
 }
 
@@ -211,6 +235,7 @@ impl Render for TerminalTabs {
         content
             .child(
                 TabBar::new("terminal-tab-bar")
+                    .max_width(MAX_TAB_WIDTH)
                     .selected_index(self.tabs.active().unwrap_or_default())
                     .on_click(cx.listener(|this, ix: &usize, window, cx| {
                         this.activate(*ix, window, cx);
@@ -240,17 +265,21 @@ impl Render for TerminalTabs {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
+    use std::fs;
+    use std::path::PathBuf;
     use std::rc::Rc;
 
-    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
     use gpui_kit::{
-        AnyWindowHandle, AppContext as _, Bounds, Entity, TestAppContext, WindowBounds,
-        WindowOptions, point, px, size,
+        Action, AnyWindowHandle, AppContext as _, Bounds, ClipboardItem, Entity, InputEvent as _,
+        Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+        TestAppContext, WindowBounds, WindowOptions, point, px, size,
     };
 
     use super::{TerminalTabs, TerminalTabsEvent};
-    use crate::terminal::Program;
+    use crate::path_location::PathLocation::{self, InTree, Outside};
+    use crate::terminal::{self, Program, TerminalView};
 
     const NEW_KEY: &str = if cfg!(target_os = "macos") {
         "cmd-t"
@@ -270,9 +299,13 @@ mod tests {
 
     struct Fixture {
         _cwd: tempfile::TempDir,
+        /// `_cwd` の、正規化したパス。
+        root: PathBuf,
         handle: AnyWindowHandle,
         tabs: Entity<TerminalTabs>,
         emptied: Rc<Cell<bool>>,
+        /// 見せるよう頼まれたパス。
+        shown: Rc<RefCell<Vec<PathLocation>>>,
         _subscription: gpui_kit::Subscription,
     }
 
@@ -289,7 +322,8 @@ mod tests {
             args: Vec::new(),
             env: Vec::new(),
         };
-        let root = cwd.path().to_path_buf();
+        let root = cwd.path().canonicalize().unwrap();
+        let project = root.clone();
         let (handle, tabs) = cx
             .update(|cx| {
                 gpui_kit::open_window(
@@ -301,16 +335,18 @@ mod tests {
                         ..Default::default()
                     },
                     cx,
-                    move |_, cx| cx.new(|cx| TerminalTabs::new(program, root, cx)),
+                    move |_, cx| cx.new(|cx| TerminalTabs::new(program, project, cx)),
                 )
             })
             .await
             .expect("open test window");
         let emptied = Rc::new(Cell::new(false));
+        let shown = Rc::new(RefCell::new(Vec::new()));
         let subscription = cx.update(|cx| {
-            let emptied = emptied.clone();
+            let (emptied, shown) = (emptied.clone(), shown.clone());
             cx.subscribe(&tabs, move |_, event: &TerminalTabsEvent, _| match event {
                 TerminalTabsEvent::Emptied => emptied.set(true),
+                TerminalTabsEvent::ShowPath(location) => shown.borrow_mut().push(location.clone()),
             })
         });
         cx.update_window(handle, |_, window, cx| {
@@ -320,9 +356,11 @@ mod tests {
         render(cx, handle);
         Fixture {
             _cwd: cwd,
+            root,
             handle,
             tabs,
             emptied,
+            shown,
             _subscription: subscription,
         }
     }
@@ -388,6 +426,38 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    async fn long_titles_are_shortened_and_kept_within_the_width(cx: &mut TestAppContext) {
+        let f = setup(cx).await;
+        let titles = |cx: &mut TestAppContext| {
+            cx.read(|cx| {
+                let view = f.tabs.read(cx).tabs.active_item().unwrap().view.read(cx);
+                (view.short_title().to_string(), view.title().to_string())
+            })
+        };
+
+        type_line(
+            cx,
+            f.handle,
+            r"printf '\033]0;me@my-mac.local: ~/work/app\007'",
+        );
+        wait_until(cx, f.handle, |cx| titles(cx).0 == "app");
+        assert_eq!(titles(cx).1, "me@my-mac.local: ~/work/app");
+        let label = |cx: &mut TestAppContext, label: &str| {
+            cx.update_window(f.handle, |_, window, _| {
+                window.try_find_by_label(label).map(|tab| tab.bounds())
+            })
+            .unwrap()
+        };
+        assert!(label(cx, "app").is_some());
+
+        let long = "x".repeat(200);
+        type_line(cx, f.handle, &format!(r"printf '\033]0;{long}\007'"));
+        wait_until(cx, f.handle, |cx| titles(cx).0 == long);
+        let tab = label(cx, &long).expect("tab");
+        assert!(tab.size.width <= super::MAX_TAB_WIDTH, "{tab:?}");
+    }
+
+    #[gpui_kit::test]
     async fn control_c_interrupts_the_running_command(cx: &mut TestAppContext) {
         let f = setup(cx).await;
         // 打った行も画面に出るので、出力は計算で作り、行そのものと区別する。
@@ -439,5 +509,227 @@ mod tests {
 
         wait_until(cx, f.handle, |cx| tab_count(cx, &f.tabs) == 0);
         assert!(f.emptied.get());
+    }
+
+    /// リンクをたどるときに押すキー。
+    fn secondary() -> Modifiers {
+        if cfg!(target_os = "macos") {
+            Modifiers::command()
+        } else {
+            Modifiers::control()
+        }
+    }
+
+    fn with_view<R>(
+        cx: &mut TestAppContext,
+        f: &Fixture,
+        read: impl FnOnce(&mut TerminalView) -> R,
+    ) -> R {
+        let view = cx.read(|cx| f.tabs.read(cx).tabs.active_item().unwrap().view.clone());
+        cx.update(|cx| view.update(cx, |view, _| read(view)))
+    }
+
+    /// 画面に `text` が出るのを待って、その最初のセルの位置を返す。
+    #[track_caller]
+    fn wait_position(cx: &mut TestAppContext, f: &Fixture, text: &str) -> Point<Pixels> {
+        wait_until(cx, f.handle, |cx| {
+            with_view(cx, f, |view| view.position_of(text)).is_some()
+        });
+        with_view(cx, f, |view| view.position_of(text)).unwrap()
+    }
+
+    fn move_to(cx: &mut TestAppContext, f: &Fixture, at: Point<Pixels>, modifiers: Modifiers) {
+        let event = MouseMoveEvent {
+            position: at,
+            pressed_button: None,
+            modifiers,
+        };
+        cx.update_window(f.handle, |_, window, cx| {
+            window.dispatch_event(event.to_platform_input(), cx);
+        })
+        .unwrap();
+        render(cx, f.handle);
+    }
+
+    fn click(
+        cx: &mut TestAppContext,
+        f: &Fixture,
+        button: MouseButton,
+        at: Point<Pixels>,
+        modifiers: Modifiers,
+    ) {
+        move_to(cx, f, at, modifiers);
+        cx.update_window(f.handle, |_, window, cx| {
+            let down = MouseDownEvent {
+                button,
+                position: at,
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            };
+            window.dispatch_event(down.to_platform_input(), cx);
+            let up = MouseUpEvent {
+                button,
+                position: at,
+                modifiers,
+                click_count: 1,
+            };
+            window.dispatch_event(up.to_platform_input(), cx);
+        })
+        .unwrap();
+        render(cx, f.handle);
+        // macOS のほかでは、部品の描くメニューがテストのウィンドウにも出て、フォーカスを取る。
+        if button == MouseButton::Right && !cfg!(target_os = "macos") {
+            press(cx, f.handle, "escape");
+        }
+    }
+
+    /// 右クリックのメニューで選んだことにする。
+    fn choose(cx: &mut TestAppContext, f: &Fixture, action: &dyn Action) {
+        cx.update_window(f.handle, |_, window, cx| {
+            window.dispatch_action(action.boxed_clone(), cx);
+        })
+        .unwrap();
+        render(cx, f.handle);
+    }
+
+    fn clipboard(cx: &TestAppContext) -> Option<String> {
+        cx.read_from_clipboard().and_then(|item| item.text())
+    }
+
+    #[gpui_kit::test]
+    async fn urls_open_only_with_the_modifier(cx: &mut TestAppContext) {
+        let f = setup(cx).await;
+        type_line(cx, f.handle, "echo https://a.example/$((40 + 2))");
+        let at = wait_position(cx, &f, "https://a.example/42");
+
+        click(cx, &f, MouseButton::Left, at, Modifiers::default());
+        assert_eq!(cx.opened_url(), None);
+        assert!(!with_view(cx, &f, |view| view.has_highlighted_link()));
+
+        move_to(cx, &f, at, secondary());
+        assert!(with_view(cx, &f, |view| view.has_highlighted_link()));
+        move_to(cx, &f, at, Modifiers::default());
+        assert!(!with_view(cx, &f, |view| view.has_highlighted_link()));
+
+        click(cx, &f, MouseButton::Left, at, secondary());
+        assert_eq!(cx.opened_url().as_deref(), Some("https://a.example/42"));
+    }
+
+    #[gpui_kit::test]
+    async fn existing_paths_are_shown_from_the_directory_of_the_shell(cx: &mut TestAppContext) {
+        let f = setup(cx).await;
+        fs::create_dir(f.root.join("sub")).unwrap();
+        fs::write(f.root.join("sub/a.txt"), "").unwrap();
+        type_line(
+            cx,
+            f.handle,
+            "cd sub; echo $((1 + 1)): a.txt:3:1 none.txt /usr",
+        );
+
+        wait_position(cx, &f, "2: a.txt");
+        let path = wait_position(cx, &f, "a.txt:3");
+        let missing = wait_position(cx, &f, "none.txt");
+        let outside = wait_position(cx, &f, "/usr");
+
+        click(cx, &f, MouseButton::Left, missing, secondary());
+        assert!(f.shown.borrow().is_empty());
+        assert!(!with_view(cx, &f, |view| view.has_highlighted_link()));
+
+        click(cx, &f, MouseButton::Left, path, secondary());
+        let file = f.root.join("sub/a.txt");
+        wait_until(cx, f.handle, |_| f.shown.borrow().len() == 1);
+        assert_eq!(f.shown.borrow_mut().pop(), Some(InTree(file)));
+
+        click(cx, &f, MouseButton::Left, outside, secondary());
+        wait_until(cx, f.handle, |_| f.shown.borrow().len() == 1);
+        assert_eq!(f.shown.borrow_mut().pop(), Some(Outside("/usr".into())));
+    }
+
+    #[gpui_kit::test]
+    async fn the_menu_offers_what_is_under_the_pointer(cx: &mut TestAppContext) {
+        let f = setup(cx).await;
+        fs::write(f.root.join("a.txt"), "").unwrap();
+        type_line(
+            cx,
+            f.handle,
+            "echo $((1 + 1)); echo a.txt https://a.example/",
+        );
+        // 打った行でなく、出力の行。
+        let two = wait_position(cx, &f, "2 ");
+        let labels = |cx: &mut TestAppContext| with_view(cx, &f, |view| view.enabled_menu_labels());
+
+        click(cx, &f, MouseButton::Right, two, Modifiers::default());
+        assert_eq!(labels(cx), ["貼り付け", "すべて選択", "消去"]);
+
+        let path = wait_position(cx, &f, "a.txt https");
+        click(cx, &f, MouseButton::Right, path, Modifiers::default());
+        wait_until(cx, f.handle, |cx| labels(cx).contains(&"パスをコピー"));
+        assert_eq!(labels(cx)[0], "ファイルツリーで表示");
+        choose(cx, &f, &terminal::CopyLink);
+        let file = f.root.join("a.txt");
+        assert_eq!(clipboard(cx), Some(file.display().to_string()));
+        choose(cx, &f, &terminal::OpenLink);
+        assert_eq!(f.shown.borrow_mut().pop(), Some(InTree(file)));
+
+        let url = wait_position(cx, &f, "https://a.example/");
+        click(cx, &f, MouseButton::Right, url, Modifiers::default());
+        assert_eq!(labels(cx)[..2], ["リンクを開く", "リンクをコピー"]);
+        choose(cx, &f, &terminal::CopyLink);
+        assert_eq!(clipboard(cx).as_deref(), Some("https://a.example/"));
+        assert_eq!(cx.opened_url(), None);
+        choose(cx, &f, &terminal::OpenLink);
+        assert_eq!(cx.opened_url().as_deref(), Some("https://a.example/"));
+
+        choose(cx, &f, &terminal::SelectAll);
+        assert!(labels(cx).contains(&"コピー"));
+        choose(cx, &f, &terminal::Copy);
+        assert!(clipboard(cx).unwrap().contains("a.txt https://a.example/"));
+        cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+
+        choose(cx, &f, &terminal::Clear);
+        assert!(!active_screen(cx, &f.tabs).contains("a.example"));
+        type_line(cx, f.handle, "echo after-$((1 + 2))");
+        wait_until(cx, f.handle, |cx| {
+            active_screen(cx, &f.tabs).contains("after-3")
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn programs_that_ask_for_the_mouse_get_clicks_unless_shift_is_held(
+        cx: &mut TestAppContext,
+    ) {
+        let f = setup(cx).await;
+        // 届いた報告（ESC [ < …）を、見える形で書く。
+        type_line(
+            cx,
+            f.handle,
+            r"stty -echo -icanon; printf '\033[?1000h\033[?1006hhttps://a.example/%s\n' $((1 + 1)); cat -v",
+        );
+        let at = wait_position(cx, &f, "https://a.example/2");
+
+        click(cx, &f, MouseButton::Right, at, Modifiers::default());
+        wait_until(cx, f.handle, |cx| {
+            active_screen(cx, &f.tabs).contains("^[[<2;")
+        });
+        assert!(!with_view(cx, &f, |view| {
+            view.enabled_menu_labels().contains(&"リンクを開く")
+        }));
+
+        let at = wait_position(cx, &f, "https://a.example/2");
+        click(cx, &f, MouseButton::Right, at, Modifiers::shift());
+        assert!(with_view(cx, &f, |view| {
+            view.enabled_menu_labels().contains(&"リンクを開く")
+        }));
+
+        // Ctrl はプログラムにも届けられるので、Shift を合わせて押したときだけ開く。⌘ はいつも開く。
+        click(cx, &f, MouseButton::Left, at, secondary());
+        assert_eq!(cx.opened_url().is_some(), cfg!(target_os = "macos"));
+        let modifiers = Modifiers {
+            shift: true,
+            ..secondary()
+        };
+        click(cx, &f, MouseButton::Left, at, modifiers);
+        assert_eq!(cx.opened_url().as_deref(), Some("https://a.example/2"));
     }
 }

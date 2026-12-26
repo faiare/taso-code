@@ -56,6 +56,7 @@ use crate::localization::tr;
 use crate::lost_focus;
 use crate::lsp::{self, LanguageServers, LanguageServersEvent};
 use crate::notifications::{Notice, Notifications};
+use crate::path_location::PathLocation;
 use crate::problems::{self, OpenProblem, Problems};
 use crate::quick_search::Scope;
 use crate::run_tabs::RunTabs;
@@ -459,6 +460,18 @@ impl Workbench {
         let Some(path) = self.editor.read(cx).active_path().map(PathBuf::from) else {
             return;
         };
+        self.show_in_tree(path, window, cx);
+    }
+
+    /// パスを、プロジェクトの中ならファイルツリーで、外なら OS のファイルマネージャーで見せる。
+    fn show_path(&mut self, location: &PathLocation, window: &mut Window, cx: &mut Context<Self>) {
+        match location {
+            PathLocation::InTree(path) => self.show_in_tree(path.clone(), window, cx),
+            PathLocation::Outside(path) => cx.reveal_path(path),
+        }
+    }
+
+    fn show_in_tree(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if !self.layout.is_open(ToolWindow::Project) {
             self.layout.toggle(ToolWindow::Project);
         }
@@ -680,6 +693,7 @@ impl Workbench {
                     self.toggle_tool(ToolWindow::Terminal, window, cx);
                 }
             }
+            TerminalTabsEvent::ShowPath(location) => self.show_path(location, window, cx),
         }
     }
 

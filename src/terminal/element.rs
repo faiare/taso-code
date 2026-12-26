@@ -13,7 +13,7 @@ use gpui_kit::{
 use libghostty_vt::color::Rgb;
 
 use super::TerminalView;
-use super::emulator::{CellSize, CursorShape, Frame, Look, Run};
+use super::emulator::{CellSize, CursorShape, Frame, Look, Run, Span};
 
 /// 行の高さ。フォントの大きさに対する比。
 const LINE_HEIGHT: f32 = 1.3;
@@ -86,6 +86,8 @@ pub struct Prepaint {
     cursor_text: Option<ShapedLine>,
     /// IME で変換中の文字。
     marked: Option<ShapedLine>,
+    /// 下線で示すリンク。
+    link: Vec<Span>,
 }
 
 impl gpui_kit::Element for TerminalElement {
@@ -128,10 +130,14 @@ impl gpui_kit::Element for TerminalElement {
         let foreground = to_rgb(theme.foreground);
         let background = to_rgb(theme.background);
         let dark = theme.is_dark();
-        let (frame, marked) = self.view.update(cx, |view, _| {
+        let (frame, marked, link) = self.view.update(cx, |view, _| {
             view.layout(bounds.origin, &metrics, cols, rows);
             view.set_theme(foreground, background, dark);
-            (view.frame(), view.marked_text().map(ToOwned::to_owned))
+            (
+                view.frame(),
+                view.marked_text().map(ToOwned::to_owned),
+                view.highlighted_link().to_vec(),
+            )
         });
 
         let mut lines = Vec::new();
@@ -191,6 +197,7 @@ impl gpui_kit::Element for TerminalElement {
             lines,
             cursor_text,
             marked: marked_line,
+            link,
         }
     }
 
@@ -230,6 +237,15 @@ impl gpui_kit::Element for TerminalElement {
         for (origin, line) in &prepaint.lines {
             line.paint(*origin, line_height, TextAlign::Left, None, window, cx)
                 .ok();
+        }
+        for span in &prepaint.link {
+            let x = bounds.origin.x + cell.width * f32::from(span.start);
+            let y = bounds.origin.y + cell.height * f32::from(span.row + 1) - px(1.);
+            let width = cell.width * f32::from(span.end - span.start);
+            window.paint_quad(fill(
+                Bounds::new(point(x, y), size(width, px(1.))),
+                to_hsla(frame.foreground),
+            ));
         }
 
         let Some(cursor) = &frame.cursor else {

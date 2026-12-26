@@ -4,16 +4,18 @@
 //! プログラムへ返すバイト列（問い合わせへの答え・キー・貼り付け）は [`Emulator::take_responses`]
 //! で取り出す。描くものは [`Emulator::frame`] が行ごとにまとめて返す。
 
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use libghostty_vt::color::Rgb;
 use libghostty_vt::effect;
 use libghostty_vt::fmt::{Format, Formatter};
+use libghostty_vt::grid_ref::GridRef;
 use libghostty_vt::key::{self, Key, Mods};
 use libghostty_vt::mode::Mode;
 use libghostty_vt::mouse;
 use libghostty_vt::paste;
-use libghostty_vt::point::{Coordinate, Point};
+use libghostty_vt::point::{Coordinate, Point, Space};
 use libghostty_vt::render::{CellIterator, RenderState, RowIterator};
 use libghostty_vt::report::{ColorScheme, SizeReportSize};
 use libghostty_vt::screen::{CellWide, Screen};
@@ -28,6 +30,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 const SCROLLBACK_LINES: usize = 10_000;
 /// 2 回目のクリックをダブルクリックとみなす間隔。
 const REPEAT_CLICK_INTERVAL: Duration = Duration::from_millis(500);
+/// 折り返しをつないで読む行数の上限（前と後ろのそれぞれ）。1 行が巨大な出力で、固まらないようにする。
+const MAX_WRAPPED_ROWS: u32 = 50;
 
 /// 画面の 1 行に描くもの。
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -99,6 +103,65 @@ pub struct Frame {
     pub foreground: Rgb,
     pub lines: Vec<Line>,
     pub cursor: Option<Cursor>,
+}
+
+/// 見えている画面のセル。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CellPosition {
+    pub col: u16,
+    pub row: u16,
+}
+
+/// 見えている画面の `row` 行目の、`start` 列から `end` 列の手前まで。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub row: u16,
+    pub start: u16,
+    pub end: u16,
+}
+
+impl Span {
+    pub fn contains(self, cell: CellPosition) -> bool {
+        self.row == cell.row && (self.start..self.end).contains(&cell.col)
+    }
+}
+
+/// 折り返しをつないだ 1 行の文字と、その中の 1 つのセル。
+#[derive(Debug)]
+pub struct WrappedLine {
+    /// 何も書かれていないセルは、空白にする。
+    pub text: String,
+    /// 尋ねたセルの文字が、`text` のどこにあるか。
+    pub at: usize,
+    cells: Vec<LineCell>,
+}
+
+/// [`WrappedLine`] の 1 文字。
+#[derive(Debug)]
+struct LineCell {
+    /// `text` の中の位置。
+    start: usize,
+    /// 履歴の先頭から数えた位置。
+    point: Coordinate,
+    /// 見えている画面の行。画面の外なら `None`。
+    row: Option<u16>,
+    width: u16,
+}
+
+impl WrappedLine {
+    /// `text` の中の範囲を描くセル。画面の外は含めない。
+    pub fn spans(&self, range: &Range<usize>) -> Vec<Span> {
+        let mut spans: Vec<Span> = Vec::new();
+        for cell in self.cells.iter().filter(|cell| range.contains(&cell.start)) {
+            let Some(row) = cell.row else { continue };
+            let (start, end) = (cell.point.x, cell.point.x + cell.width);
+            match spans.last_mut() {
+                Some(last) if last.row == row && last.end == start => last.end = end,
+                _ => spans.push(Span { row, start, end }),
+            }
+        }
+        spans
+    }
 }
 
 /// 押したキー。GPUI のキー入力から [`super::keys`] が作る。
@@ -452,6 +515,11 @@ impl Emulator {
         self.respond(&buf[..len])
     }
 
+    /// プログラムに押したことを送ったボタンが、まだ押されているか。
+    pub fn is_mouse_pressed(&self) -> bool {
+        self.mouse_pressed
+    }
+
     /// マウスの操作をプログラムに送るか（マウスの報告を求めていて、Shift を押していない）。
     pub fn reports_mouse(&self, mods: Mods) -> Result<bool> {
         Ok(self.terminal.is_mouse_tracking()? && !mods.contains(Mods::SHIFT))
@@ -583,6 +651,167 @@ impl Emulator {
 
     pub fn is_selecting(&self) -> bool {
         self.selection.selecting
+    }
+
+    pub fn has_selection(&self) -> bool {
+        matches!(self.terminal.selection(), Ok(Some(_)))
+    }
+
+    /// 履歴も含めて、すべてを選ぶ。
+    pub fn select_all(&mut self) -> Result<()> {
+        self.terminal.set_selection(self.terminal.select_all()?)?;
+        Ok(())
+    }
+
+    /// 全画面のプログラム（less・vim など）が、代替画面を使っているか。
+    pub fn is_full_screen(&self) -> bool {
+        matches!(self.terminal.active_screen(), Ok(Screen::Alternate))
+    }
+
+    /// 履歴と画面を消し、カーソルのある行（プロンプト）だけを先頭に残す。
+    ///
+    /// シェルには知らせない。全画面のプログラムの画面は、そのプログラムが描いているので消さない。
+    pub fn clear(&mut self) -> Result<()> {
+        if self.is_full_screen() {
+            return Ok(());
+        }
+        self.clear_selection()?;
+        self.scroll_to_bottom()?;
+        let mut top = u32::from(self.terminal.cursor_y()?);
+        while top > 0
+            && self
+                .terminal
+                .grid_ref(Point::Active(Coordinate { x: 0, y: top }))?
+                .row()?
+                .is_wrap_continuation()?
+        {
+            top -= 1;
+        }
+        if top > 0 {
+            // 上へ送り（SU）、カーソルも同じだけ上げる（CUU）。
+            self.write(format!("\x1b[{top}S\x1b[{top}A").as_bytes());
+        }
+        // 送った行も含めて、履歴を消す。
+        self.write(b"\x1b[3J");
+        Ok(())
+    }
+
+    /// 格子の上の位置（ピクセル）のセル。格子の外なら `None`。
+    pub fn cell_at(&self, (x, y): (f32, f32)) -> Option<CellPosition> {
+        let (cols, rows) = self.size().ok()?;
+        let inside = x >= 0.
+            && y >= 0.
+            && x < self.cell_size.width * f32::from(cols)
+            && y < self.cell_size.height * f32::from(rows);
+        inside.then(|| CellPosition {
+            col: cell_index(x, self.cell_size.width, cols),
+            row: cell_index(y, self.cell_size.height, rows),
+        })
+    }
+
+    /// `cell` を含む行を、折り返しをつないで読む。
+    pub fn line_at(&self, cell: CellPosition) -> Result<Option<WrappedLine>> {
+        let grid_ref = self.terminal.grid_ref(Point::Viewport(Coordinate {
+            x: cell.col,
+            y: cell.row.into(),
+        }))?;
+        let Some(at) = self.terminal.point_from_grid_ref(grid_ref, Space::Screen)? else {
+            return Ok(None);
+        };
+        let row = |y| {
+            self.terminal
+                .grid_ref(Point::Screen(Coordinate { x: 0, y }))?
+                .row()
+        };
+        let mut first = at.y;
+        while first > at.y.saturating_sub(MAX_WRAPPED_ROWS) && row(first)?.is_wrap_continuation()? {
+            first -= 1;
+        }
+        let mut last = at.y;
+        while last < at.y + MAX_WRAPPED_ROWS && row(last)?.is_wrapped()? {
+            last += 1;
+        }
+        self.read_rows(first..=last, at, cell.row)
+    }
+
+    /// `rows` 行をつないで読む。`at`（見えている画面の `at_row` 行目）の文字がなければ `None`。
+    fn read_rows(
+        &self,
+        rows: std::ops::RangeInclusive<u32>,
+        at: Coordinate,
+        at_row: u16,
+    ) -> Result<Option<WrappedLine>> {
+        let (cols, screen_rows) = self.size()?;
+        let mut text = String::new();
+        let mut cells = Vec::new();
+        let mut found = None;
+        for y in rows {
+            let row = (u32::from(at_row) + y)
+                .checked_sub(at.y)
+                .and_then(|row| u16::try_from(row).ok())
+                .filter(|row| *row < screen_rows);
+            for x in 0..cols {
+                let point = Coordinate { x, y };
+                let grid_ref = self.terminal.grid_ref(Point::Screen(point))?;
+                let width = match grid_ref.cell()?.wide()? {
+                    CellWide::SpacerTail | CellWide::SpacerHead => continue,
+                    CellWide::Wide => 2,
+                    CellWide::Narrow => 1,
+                };
+                let start = text.len();
+                if y == at.y && (x..x + width).contains(&at.x) {
+                    found = Some(start);
+                }
+                push_graphemes(grid_ref, &mut text)?;
+                cells.push(LineCell {
+                    start,
+                    point,
+                    row,
+                    width,
+                });
+            }
+        }
+        Ok(found.map(|at| WrappedLine { text, at, cells }))
+    }
+
+    /// 尋ねたセルに付いたリンク（OSC 8）の URI と、同じリンクの続く範囲。
+    pub fn hyperlink(&self, line: &WrappedLine) -> Result<Option<(String, Range<usize>)>> {
+        let Some(ix) = line.cells.iter().position(|cell| cell.start == line.at) else {
+            return Ok(None);
+        };
+        let Some(uri) = self.uri_at(line.cells[ix].point)? else {
+            return Ok(None);
+        };
+        let same =
+            |cell: &LineCell| matches!(self.uri_at(cell.point), Ok(Some(other)) if other == uri);
+        let before = line.cells[..ix].iter().rev().take_while(|cell| same(cell));
+        let start = before.last().map_or(line.at, |cell| cell.start);
+        let end = line.cells[ix..]
+            .iter()
+            .find(|cell| !same(cell))
+            .map_or(line.text.len(), |cell| cell.start);
+        Ok(Some((
+            String::from_utf8_lossy(&uri).into_owned(),
+            start..end,
+        )))
+    }
+
+    /// `point`（履歴の先頭から数えた位置）のセルに付いたリンクの URI。
+    fn uri_at(&self, point: Coordinate) -> Result<Option<Vec<u8>>> {
+        let grid_ref = self.terminal.grid_ref(Point::Screen(point))?;
+        if !grid_ref.cell()?.has_hyperlink()? {
+            return Ok(None);
+        }
+        let mut uri = vec![0; 256];
+        let len = match grid_ref.hyperlink_uri(&mut uri) {
+            Err(Error::OutOfSpace { required }) => {
+                uri.resize(required, 0);
+                grid_ref.hyperlink_uri(&mut uri)?
+            }
+            len => len?,
+        };
+        uri.truncate(len);
+        Ok((len > 0).then_some(uri))
     }
 
     pub fn clear_selection(&mut self) -> Result<()> {
@@ -719,6 +948,22 @@ impl Emulator {
     }
 }
 
+/// セルの文字を `text` に足す。何もなければ空白を足す。
+fn push_graphemes(cell: GridRef<'_>, text: &mut String) -> Result<()> {
+    let mut chars = ['\0'; 8];
+    match cell.graphemes(&mut chars) {
+        Ok(0) => text.push(' '),
+        Ok(len) => text.extend(&chars[..len]),
+        Err(Error::OutOfSpace { required }) => {
+            let mut chars = vec!['\0'; required];
+            let len = cell.graphemes(&mut chars)?;
+            text.extend(&chars[..len]);
+        }
+        Err(error) => return Err(error),
+    }
+    Ok(())
+}
+
 fn cursor_shape(style: CursorStyle) -> CursorShape {
     match style {
         CursorStyle::Bar => CursorShape::Bar,
@@ -797,7 +1042,10 @@ mod tests {
     use libghostty_vt::color::Rgb;
     use libghostty_vt::key::{Key, Mods};
 
-    use super::{CellSize, CursorShape, Emulator, KeyPress, Line, MouseButton, MouseInput};
+    use super::{
+        CellPosition, CellSize, CursorShape, Emulator, KeyPress, Line, MouseButton, MouseInput,
+        Span,
+    };
 
     const CELL: CellSize = CellSize {
         width: 8.,
@@ -994,6 +1242,131 @@ mod tests {
         emulator.write(b"\x1b[?1049h");
         emulator.scroll(-2).unwrap();
         assert_eq!(emulator.take_responses(), b"\x1b[A\x1b[A");
+    }
+
+    /// `row` 行 `col` 列を含む行の文字と、そのセルから始まる文字列。
+    fn line_from(emulator: &Emulator, col: u16, row: u16) -> (String, String) {
+        let line = emulator
+            .line_at(CellPosition { col, row })
+            .unwrap()
+            .unwrap();
+        let rest = line.text[line.at..].trim_end().to_owned();
+        (line.text.trim_end().to_owned(), rest)
+    }
+
+    #[test]
+    fn reads_wrapped_lines_as_one() {
+        let mut emulator = emulator(8, 4);
+        emulator.write("前\r\nab日本語cdef\r\nnext".as_bytes());
+        // 「ab日本語」で 8 列。
+        assert_eq!(
+            line_from(&emulator, 1, 2),
+            ("ab日本語cdef".into(), "def".into())
+        );
+        // 全角の文字の右半分。
+        assert_eq!(line_from(&emulator, 5, 1).1, "本語cdef");
+        assert_eq!(line_from(&emulator, 0, 3).0, "next");
+
+        let line = emulator
+            .line_at(CellPosition { col: 0, row: 1 })
+            .unwrap()
+            .unwrap();
+        let start = line.text.find('本').unwrap();
+        let end = line.text.find('e').unwrap();
+        let span = |row, start, end| Span { row, start, end };
+        assert_eq!(line.spans(&(start..end)), [span(1, 4, 8), span(2, 0, 2)]);
+    }
+
+    #[test]
+    fn reads_wrapped_lines_that_start_above_the_screen() {
+        let mut emulator = emulator(4, 2);
+        emulator.write(b"abcdefghijkl");
+        assert_eq!(
+            line_from(&emulator, 1, 0),
+            ("abcdefghijkl".into(), "fghijkl".into())
+        );
+        let line = emulator
+            .line_at(CellPosition { col: 0, row: 0 })
+            .unwrap()
+            .unwrap();
+        // 画面の外の「abcd」は描かない。
+        let spans = line.spans(&(0..6));
+        assert_eq!(
+            spans,
+            [Span {
+                row: 0,
+                start: 0,
+                end: 2
+            }]
+        );
+    }
+
+    #[test]
+    fn reads_the_hyperlink_of_a_cell() {
+        let mut emulator = emulator(10, 2);
+        let uri = format!("https://a.example/{}", "x".repeat(300));
+        emulator.write(format!("a \x1b]8;;{uri}\x1b\\日本 link\x1b]8;;\x1b\\ b").as_bytes());
+        for cell in [
+            CellPosition { col: 4, row: 0 },
+            CellPosition { col: 0, row: 1 },
+        ] {
+            let line = emulator.line_at(cell).unwrap().unwrap();
+            let (found, range) = emulator.hyperlink(&line).unwrap().unwrap();
+            assert_eq!(found, uri);
+            assert_eq!(&line.text[range], "日本 link");
+        }
+        let plain = emulator
+            .line_at(CellPosition { col: 0, row: 0 })
+            .unwrap()
+            .unwrap();
+        assert_eq!(emulator.hyperlink(&plain).unwrap(), None);
+    }
+
+    #[test]
+    fn finds_cells_only_inside_the_grid() {
+        let emulator = emulator(10, 2);
+        let at = |col: f32, row: f32| emulator.cell_at((CELL.width * col, CELL.height * row));
+        assert_eq!(at(9.5, 1.5), Some(CellPosition { col: 9, row: 1 }));
+        for (col, row) in [(-0.1, 0.), (0., -0.1), (10., 0.), (0., 2.)] {
+            assert_eq!(at(col, row), None);
+        }
+    }
+
+    #[test]
+    fn selecting_all_includes_the_history() {
+        let mut emulator = emulator(10, 2);
+        emulator.write(b"1\r\n2\r\n3");
+        assert!(!emulator.has_selection());
+        emulator.select_all().unwrap();
+        assert!(emulator.has_selection());
+        assert_eq!(
+            emulator.selected_text().unwrap().as_deref(),
+            Some("1\n2\n3")
+        );
+    }
+
+    #[test]
+    fn clearing_keeps_only_the_line_of_the_cursor() {
+        let mut emulator = emulator(6, 3);
+        emulator.write(b"1\r\n2\r\n3\r\n4\r\n$ abcdefg");
+        emulator.clear().unwrap();
+        let frame = emulator.frame().unwrap();
+        assert_eq!(texts(&frame.lines[0]), [(0, "$ abcd")]);
+        assert_eq!(texts(&frame.lines[1]), [(0, "efg")]);
+        assert_eq!(frame.cursor.unwrap().row, 1);
+        emulator.scroll(-10).unwrap();
+        assert_eq!(texts(&emulator.frame().unwrap().lines[0]), [(0, "$ abcd")]);
+        // 続きは、残した行の後に書かれる。
+        emulator.write(b"h");
+        assert_eq!(texts(&emulator.frame().unwrap().lines[1]), [(0, "efgh")]);
+    }
+
+    #[test]
+    fn clearing_leaves_full_screen_programs_alone() {
+        let mut emulator = emulator(6, 3);
+        emulator.write(b"\x1b[?1049hvim");
+        emulator.clear().unwrap();
+        assert_eq!(texts(&emulator.frame().unwrap().lines[0]), [(0, "vim")]);
     }
 
     #[test]
