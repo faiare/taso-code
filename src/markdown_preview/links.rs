@@ -127,8 +127,8 @@ pub fn resolve(root: &Path, path: &Path) -> Result<PathBuf, ResolveError> {
     Ok(root.join(inside))
 }
 
-/// `source` の見出しのうち、`anchor` の指すものの範囲（バイト）。名前は GitHub と同じ規則で付ける。
-pub fn heading_range(source: &str, anchor: &str) -> Option<Range<usize>> {
+/// 部品と同じ規則で `source` を解析する。
+pub fn parse(source: &str) -> Option<Node> {
     let options = ParseOptions {
         // 部品の解析に合わせる。
         constructs: Constructs {
@@ -140,9 +140,14 @@ pub fn heading_range(source: &str, anchor: &str) -> Option<Range<usize>> {
         ..ParseOptions::gfm()
     };
     // この版のパーサーは、入力によっては panic する（wooorm/markdown-rs#275）。
-    let tree = catch_unwind(AssertUnwindSafe(|| markdown::to_mdast(source, &options)))
+    catch_unwind(AssertUnwindSafe(|| markdown::to_mdast(source, &options)))
         .ok()?
-        .ok()?;
+        .ok()
+}
+
+/// `source` の見出しのうち、`anchor` の指すものの範囲（バイト）。名前は GitHub と同じ規則で付ける。
+pub fn heading_range(source: &str, anchor: &str) -> Option<Range<usize>> {
+    let tree = parse(source)?;
     let mut headings = Vec::new();
     collect_headings(&tree, &mut headings);
     let wanted = anchor.to_lowercase();

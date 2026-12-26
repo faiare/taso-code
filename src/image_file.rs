@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use gpui_kit::RenderImage;
+use gpui_kit::{Pixels, RenderImage, Size, px, size};
 use image::metadata::Orientation;
 use image::{DynamicImage, Frame, ImageDecoder as _, ImageFormat, ImageReader};
 
@@ -44,10 +44,20 @@ impl Stamp {
             bytes: metadata.len(),
         }
     }
+
+    /// 本文から描いた画像。ディスクとは比べない。
+    pub fn of_text(text: &str) -> Self {
+        Self {
+            modified: None,
+            bytes: text.len() as u64,
+        }
+    }
 }
 
 pub struct LoadedImage {
     pub image: Arc<RenderImage>,
+    /// 等倍で見せるときの大きさ。
+    pub size: Size<Pixels>,
     pub stamp: Stamp,
 }
 
@@ -64,6 +74,13 @@ pub enum ImageError {
         height: u32,
     },
     Broken,
+    /// SVG として読めない。中身は部品の示す理由。
+    BadSvg(String),
+    SvgTooLarge {
+        limit: usize,
+    },
+    /// 描くのに時間がかかっている。
+    Slow,
 }
 
 impl std::fmt::Display for ImageError {
@@ -105,6 +122,24 @@ impl std::fmt::Display for ImageError {
                 "画像を読み取れません。壊れている可能性があります",
                 "The image couldn't be read. It may be damaged",
                 "이미지를 읽을 수 없습니다. 손상되었을 수 있습니다"
+            )),
+            Self::BadSvg(reason) => f.write_str(&tr_format!(
+                "SVG を読み取れません: {reason}",
+                "The SVG couldn't be read: {reason}",
+                "SVG를 읽을 수 없습니다: {reason}"
+            )),
+            Self::SvgTooLarge { limit } => {
+                let limit = limit / 1024 / 1024;
+                f.write_str(&tr_format!(
+                    "ファイルが大きいため、プレビューを表示できません（表示できるのは {limit} MB まで）",
+                    "The file is too large to preview (the limit is {limit} MB)",
+                    "파일이 커서 미리 볼 수 없습니다(최대 {limit} MB)"
+                ))
+            }
+            Self::Slow => f.write_str(tr!(
+                "SVG が複雑なため、描画に時間がかかっています",
+                "This SVG is complex and is taking a long time to draw",
+                "SVG가 복잡하여 그리는 데 시간이 걸리고 있습니다"
             )),
         }
     }
@@ -157,8 +192,11 @@ pub fn load(path: &Path) -> Result<LoadedImage, ImageError> {
     for pixel in pixels.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
+    #[allow(clippy::cast_precision_loss)] // 1 辺の上限までは正確に表せる。
+    let size = size(px(pixels.width() as f32), px(pixels.height() as f32));
     Ok(LoadedImage {
         image: Arc::new(RenderImage::new([Frame::new(pixels)])),
+        size,
         stamp,
     })
 }

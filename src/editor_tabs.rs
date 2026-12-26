@@ -1,11 +1,12 @@
 //! 中央のペイン。開いたファイルをタブに並べ、前面のタブをエディタで編集する。
-//! マークダウンは、プレビュー（`MarkdownPreview`）に切り替えられる。
+//! マークダウンと SVG は、プレビュー（`preview`）に切り替えられる。
 //! 画像（`ImageView`）と、ファイルの新旧の比較（`DiffView`）も、同じ並びのタブに出す。
 
 mod commands;
 mod content;
 mod go_to_line;
 mod history;
+mod preview;
 mod recent;
 mod revision;
 mod saved_tabs;
@@ -25,7 +26,7 @@ use gpui_kit::component::input::{
 use gpui_kit::component::native_menu::NativeMenu;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
-    ActiveTheme as _, IconName, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, IconName, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, ElementId, Entity, EventEmitter, FocusHandle,
@@ -46,12 +47,9 @@ use crate::git_state::GitState;
 use crate::image_view::ImageView;
 use crate::languages::PLAIN_TEXT;
 use crate::localization::{tr, tr_format};
-use crate::markdown_preview::{MarkdownPreview, MarkdownPreviewEvent};
 use crate::notifications::Notice;
 use crate::tabs::Tabs;
-use crate::{
-    document, file_types, languages, markdown_preview, shutdown, unopenable, unsaved_dialog,
-};
+use crate::{document, file_types, languages, shutdown, unopenable, unsaved_dialog};
 pub use commands::{
     AcceptCompletion, CompleteStatement, DeleteLine, DuplicateLine, ExpandSelection, FindUsages,
     GoToLine, JoinLines, MoveLineDown, MoveLineUp, ReformatCode, ShrinkSelection, StartNewLine,
@@ -60,9 +58,10 @@ pub use commands::{
 use content::{Content, OpenError};
 pub use go_to_line::prompt_for_line;
 use history::{History, Place};
+use preview::Shown;
 use recent::RecentFiles;
 use revision::Revision;
-pub use saved_tabs::{EditorView, SavedTab, SavedTabs};
+pub use saved_tabs::{EditorView, Layout, SavedTab, SavedTabs};
 use vim_input::{VimFile, VimShared};
 
 actions!(
@@ -76,8 +75,10 @@ actions!(
         NextTab,
         /// 左のタブを前面に出す。
         PreviousTab,
-        /// マークダウンのエディタとプレビューを切り替える。
+        /// マークダウンか SVG の、エディタとプレビューを切り替える。
         TogglePreview,
+        /// マークダウンか SVG の、エディタとプレビューを並べる。並べていればエディタだけに戻す。
+        ToggleSplitPreview,
         /// 定義へ移動する前の場所に戻る。プロジェクトのウィンドウが受ける。
         GoBack,
         /// 戻る前の場所に進む。プロジェクトのウィンドウが受ける。
@@ -118,6 +119,19 @@ impl EventEmitter<Notice> for EditorTabs {}
 /// 開いたファイルのどこにカーソルを置くか。テキストから位置を決める。
 pub type Placement = Box<dyn FnOnce(&Rope) -> Position>;
 
+/// 開いたファイルを、どう見せるか。
+enum Arrival {
+    /// 前面に出すだけで、見せ方は変えない。
+    Front,
+    /// カーソルを置く。エディタでしか見せられない。
+    At(Placement),
+    /// プレビューのリンクから開いた。リンク元と同じ `layout` で見せ、`anchor` の見出しに移る。
+    Linked {
+        layout: Layout,
+        anchor: Option<String>,
+    },
+}
+
 pub struct EditorTabs {
     /// プロジェクトのディレクトリ。プレビューのリンクと画像は、この中のファイルだけを扱う。
     /// プロジェクトのない単体のファイルのウィンドウでは `None`。
@@ -129,6 +143,8 @@ pub struct EditorTabs {
     next_unloaded: u64,
     history: History,
     recent: RecentFiles,
+    /// 次にエディタとプレビューを並べるときの、エディタの幅の割合。
+    split_ratio: f32,
     focus_handle: FocusHandle,
     vim: VimShared,
     _vim: [Subscription; 2],
@@ -194,9 +210,20 @@ struct UnloadedFile {
     path: PathBuf,
     name: SharedString,
     view: EditorView,
-    /// `view` より優先する、カーソルの置き場所。
-    placement: Option<Placement>,
+    /// `view` より優先する見せ方。
+    arrival: Arrival,
     loading: bool,
+}
+
+impl Arrival {
+    /// `current` の見せ方だったファイルを、どう見せるか。
+    fn layout(&self, current: Layout) -> Layout {
+        match self {
+            Self::At(_) if current == Layout::Preview => Layout::Editor,
+            Self::Front | Self::At(_) => current,
+            Self::Linked { layout, .. } => *layout,
+        }
+    }
 }
 
 struct OpenFile {
@@ -221,8 +248,8 @@ struct OpenFile {
     auto_save: Option<Task<()>>,
     /// カーソルの行を中央に寄せるために、最初に描かれるのを待っている購読。
     centering: Option<Subscription>,
-    /// エディタの代わりに出しているプレビュー。
-    preview: Option<Entity<MarkdownPreview>>,
+    /// エディタの代わりか、エディタと並べて出しているプレビュー。
+    preview: Option<Box<Shown>>,
     /// 選択範囲を広げた履歴。本文か選択がほかで変わったら捨てる。
     expansions: Box<Expansions>,
     vim: Box<VimFile>,
@@ -271,6 +298,7 @@ impl EditorTabs {
             next_unloaded: 0,
             history: History::default(),
             recent: RecentFiles::default(),
+            split_ratio: 0.5,
             focus_handle: cx.focus_handle(),
             vim: VimShared::default(),
             _vim: Self::watch_vim(cx),
@@ -289,7 +317,7 @@ impl EditorTabs {
 
     /// [`Self::open`] と同じだが、ほかの所にあるフォーカスを奪わない。
     pub fn show(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_with(path, None, false, window, cx);
+        self.arrive(path, Arrival::Front, false, window, cx);
     }
 
     /// `path` を開いて前面に出し、`placement` があればそこにカーソルを置く。
@@ -300,31 +328,28 @@ impl EditorTabs {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_with(path, placement, true, window, cx);
+        let arrival = placement.map_or(Arrival::Front, Arrival::At);
+        self.arrive(path, arrival, true, window, cx);
     }
 
-    fn open_with(
+    /// `path` を開いて前面に出し、`arrival` に合わせて見せる。`focus` なら、フォーカスも移す。
+    fn arrive(
         &mut self,
         path: PathBuf,
-        placement: Option<Placement>,
+        arrival: Arrival,
         focus: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(ix) = self.tabs.position(|tab| tab.path() == Some(&path)) {
             if let Some(OpenTab::Unloaded(file)) = self.tabs.get_mut(ix) {
-                // カーソルは、読み終えてから置く。
-                file.placement = placement.or(file.placement.take());
-                self.bring_to_front(ix, focus, window, cx);
-            } else {
-                // カーソルの場所は、エディタでしか見せられない。
-                if placement.is_some()
-                    && let Some(file) = self.tabs.get_mut(ix).and_then(OpenTab::file_mut)
-                {
-                    file.preview = None;
+                // 読み終えてから見せる。
+                if !matches!(arrival, Arrival::Front) {
+                    file.arrival = arrival;
                 }
                 self.bring_to_front(ix, focus, window, cx);
-                self.place_cursor(ix, placement, window, cx);
+            } else {
+                self.present(ix, arrival, focus, window, cx);
             }
             return;
         }
@@ -356,13 +381,14 @@ impl EditorTabs {
                     .position(|tab| tab.path() == Some(&path))
                     .is_some()
                 {
-                    this.open_with(path, placement, focus, window, cx);
+                    this.arrive(path, arrival, focus, window, cx);
                     return;
                 }
                 match loaded {
                     Ok(content) => {
-                        let ix = this.insert(path, content, focus, window, cx);
-                        this.place_cursor(ix, placement, window, cx);
+                        let tab = this.tab_for(path, content, window, cx);
+                        let ix = this.tabs.insert(tab);
+                        this.present(ix, arrival, focus, window, cx);
                     }
                     Err(error) => Self::report_failure(&path, error, window, cx),
                 }
@@ -425,7 +451,7 @@ impl EditorTabs {
             return;
         };
         self.history.record(from);
-        self.place_cursor(ix, Some(Box::new(move |_| position)), window, cx);
+        self.place_cursor(ix, Box::new(move |_| position), window, cx);
         cx.notify();
     }
 
@@ -522,13 +548,10 @@ impl EditorTabs {
     fn place_cursor(
         &mut self,
         ix: usize,
-        placement: Option<Placement>,
+        placement: Placement,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(placement) = placement else {
-            return;
-        };
         let Some(file) = self.tabs.get_mut(ix).and_then(OpenTab::file_mut) else {
             return;
         };
@@ -557,18 +580,39 @@ impl EditorTabs {
             .map(|file| (file.path.as_path(), &file.state))
     }
 
-    fn insert(
+    /// 読み終えたタブ `ix` を、`arrival` に合わせて前面に出す。
+    fn present(
         &mut self,
-        path: PathBuf,
-        content: Content,
+        ix: usize,
+        arrival: Arrival,
         focus: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> usize {
-        let tab = self.tab_for(path, content, window, cx);
-        let ix = self.tabs.insert(tab);
+    ) {
+        let layout = self
+            .tabs
+            .get_mut(ix)
+            .and_then(|tab| tab.file())
+            .map_or(Layout::Editor, OpenFile::layout);
+        self.set_layout_at(ix, arrival.layout(layout), window, cx);
         self.bring_to_front(ix, focus, window, cx);
-        ix
+        self.settle(ix, arrival, window, cx);
+    }
+
+    /// 見せ方を決めたタブ `ix` の、`arrival` の指す場所に移る。
+    fn settle(&mut self, ix: usize, arrival: Arrival, window: &mut Window, cx: &mut Context<Self>) {
+        match arrival {
+            Arrival::Front => {}
+            Arrival::At(placement) => self.place_cursor(ix, placement, window, cx),
+            Arrival::Linked { anchor, .. } => {
+                if let Some(anchor) = anchor
+                    && let Some(file) = self.tabs.get_mut(ix).and_then(OpenTab::file_mut)
+                    && let Some(shown) = &file.preview
+                {
+                    shown.view.show_heading(anchor, cx);
+                }
+            }
+        }
     }
 
     /// 読んだ中身を見せるタブを作る。
@@ -707,7 +751,7 @@ impl EditorTabs {
         };
         let path = unloaded.path.clone();
         let view = unloaded.view;
-        let placement = unloaded.placement.take();
+        let arrival = std::mem::replace(&mut unloaded.arrival, Arrival::Front);
         // 開いただけなら、フォーカスを奪わない。
         let focused = self.focus_handle.is_focused(window);
         match loaded {
@@ -718,7 +762,7 @@ impl EditorTabs {
                         let offset = state.text().position_to_offset(&view.cursor);
                         state.set_selected_range(offset..offset, cx);
                         // 置き場所の指定があれば、前の位置には戻さず、そこを見せる。
-                        if placement.is_none() {
+                        if !matches!(arrival, Arrival::At(_)) {
                             state.set_scroll_offset(view.scroll_offset(), cx);
                         }
                     });
@@ -726,8 +770,9 @@ impl EditorTabs {
                 if let Some(tab) = self.tabs.get_mut(ix) {
                     *tab = loaded;
                 }
+                self.set_layout_at(ix, arrival.layout(view.layout), window, cx);
                 let front = self.tabs.active() == Some(ix);
-                self.place_cursor(ix, placement, window, cx);
+                self.settle(ix, arrival, window, cx);
                 self.show_active(front && focused, window, cx);
             }
             Err(error) => {
@@ -761,10 +806,13 @@ impl EditorTabs {
         // 打った文字を届けない。
         let focus = focus && !window.has_active_dialog(cx);
         match self.tabs.active_item() {
-            Some(OpenTab::File(file)) if focus => match &file.preview {
-                Some(preview) => preview.focus_handle(cx).focus(window, cx),
-                None => file.state.update(cx, |state, cx| state.focus(window, cx)),
-            },
+            Some(OpenTab::File(file)) if focus => {
+                if file.shows_editor() {
+                    file.state.update(cx, |state, cx| state.focus(window, cx));
+                } else {
+                    file.focus_target(cx).focus(window, cx);
+                }
+            }
             Some(OpenTab::Diff(view)) if focus => {
                 view.update(cx, |view, cx| view.focus(window, cx));
             }
@@ -809,7 +857,7 @@ impl EditorTabs {
             .iter()
             .filter_map(|tab| {
                 let view = match tab {
-                    OpenTab::File(file) => EditorView::of(file.state.read(cx)),
+                    OpenTab::File(file) => EditorView::of(file.state.read(cx), file.layout()),
                     OpenTab::Image(_) => EditorView::default(),
                     OpenTab::Unloaded(file) => file.view,
                     OpenTab::Diff(_) => return None,
@@ -864,7 +912,7 @@ impl EditorTabs {
                         name: display_name(&path).into(),
                         path,
                         view,
-                        placement: None,
+                        arrival: Arrival::Front,
                         loading: false,
                     };
                     (false, OpenTab::Unloaded(file))
@@ -1032,7 +1080,7 @@ impl EditorTabs {
 
     /// 前面に見えているエディタのファイルの種類と、名前から自動で決まる種類。
     pub fn active_file_type(&self) -> Option<(&'static str, &'static str)> {
-        let file = self.active_file().filter(|file| file.preview.is_none())?;
+        let file = self.active_file().filter(|file| file.shows_editor())?;
         Some((file.language, languages::language_for(&file.path)))
     }
 
@@ -1057,105 +1105,15 @@ impl EditorTabs {
     }
 
     /// 前面に見えているエディタ。まだ読んでいないファイルと、画像・比較のタブなら `None`。
-    /// プレビューの間も、見えない本文を操作しないように `None`。
+    /// プレビューだけを出している間も、見えない本文を操作しないように `None`。
     pub fn active_editor(&self) -> Option<&Entity<EditorState>> {
         let file = self.active_file()?;
-        file.preview.is_none().then_some(&file.state)
+        file.shows_editor().then_some(&file.state)
     }
 
     /// 前面のファイルのエディタかプレビューの、フォーカスを受けるところ。
     pub fn active_focus(&self, cx: &App) -> Option<FocusHandle> {
-        let file = self.active_file()?;
-        Some(match &file.preview {
-            Some(preview) => preview.focus_handle(cx),
-            None => file.state.focus_handle(cx),
-        })
-    }
-
-    /// 前面のファイルを、プレビューかエディタで見せる。マークダウンでなければ `false`。
-    fn set_preview(&mut self, shown: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        // 語に重ねたカードなどを、戻ったときに残さない。
-        self.close_hover(cx);
-        let root = self.root.clone();
-        let Some(file) = self
-            .tabs
-            .active()
-            .and_then(|ix| self.tabs.get_mut(ix)?.file_mut())
-            .filter(|file| markdown_preview::is_supported(&file.path))
-        else {
-            return false;
-        };
-        if !shown {
-            // 見えない間に解析もメモリも使わないよう、残しておかない。
-            file.preview = None;
-        } else if file.preview.is_none() {
-            let (path, state) = (file.path.clone(), file.state.clone());
-            // プロジェクトがなければ、文書のあるディレクトリの中だけを扱う。
-            let root = root.or_else(|| path.parent().map(Path::to_path_buf));
-            let view = cx.new(|cx| MarkdownPreview::new(path, root, state, cx));
-            // 購読は、プレビューを捨てると一緒に消える。
-            cx.subscribe_in(&view, window, |this, _, event, window, cx| {
-                let MarkdownPreviewEvent::OpenFile(path) = event;
-                this.open(path.clone(), window, cx);
-            })
-            .detach();
-            cx.subscribe(&view, |_, _, notice: &Notice, cx| cx.emit(notice.clone()))
-                .detach();
-            file.preview = Some(view);
-        }
-        self.show_active(true, window, cx);
-        true
-    }
-
-    fn toggle_preview(&mut self, _: &TogglePreview, window: &mut Window, cx: &mut Context<Self>) {
-        let shown = self
-            .active_file()
-            .is_some_and(|file| file.preview.is_some());
-        if !self.set_preview(!shown, window, cx) {
-            cx.propagate();
-        }
-    }
-
-    /// エディタとプレビューを切り替えるボタンの列。
-    fn render_preview_switch(previewing: bool, cx: &Context<Self>) -> impl IntoElement {
-        let button = |id: &'static str, label: &'static str, shown: bool| {
-            Button::new(id)
-                .ghost()
-                .xsmall()
-                .label(label)
-                .selected(previewing == shown)
-                .toggled(previewing == shown)
-                .tooltip_with_action(
-                    tr!(
-                        "エディタとプレビューの切り替え",
-                        "Switch between editor and preview",
-                        "편집기와 미리보기 전환"
-                    ),
-                    &TogglePreview,
-                    Some(CONTEXT),
-                )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.set_preview(shown, window, cx);
-                }))
-        };
-        h_flex()
-            .flex_none()
-            .justify_end()
-            .gap_1()
-            .px_2()
-            .py_0p5()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .child(button(
-                "show-editor",
-                tr!("エディタ", "Editor", "편집기"),
-                false,
-            ))
-            .child(button(
-                "show-preview",
-                tr!("プレビュー", "Preview", "미리보기"),
-                true,
-            ))
+        Some(self.active_file()?.focus_target(cx))
     }
 
     fn render_editor(&self, file: &OpenFile, cx: &Context<Self>) -> AnyElement {
@@ -1245,11 +1203,10 @@ impl EditorTabs {
             };
             file.path = path;
             file.name = display_name(&file.path).into();
-            if !markdown_preview::is_supported(&file.path) {
-                file.preview = None;
-            } else if let Some(preview) = &file.preview {
-                let path = file.path.clone();
-                preview.update(cx, |view, cx| view.set_path(path, cx));
+            file.preview
+                .take_if(|shown| !shown.view.supports(&file.path));
+            if let Some(shown) = &file.preview {
+                shown.view.set_path(file.path.clone(), cx);
             }
             let language = file_types::language_of(root.as_deref(), &file.path, cx);
             file.set_language(language, cx);
@@ -1297,11 +1254,11 @@ impl EditorTabs {
                         .update(cx, |view, cx| view.reload(file.path.clone(), cx));
                 }
                 OpenTab::File(OpenFile {
-                    preview: Some(preview),
+                    preview: Some(shown),
                     ..
-                }) => preview.update(cx, |view, cx| {
-                    view.files_changed(|path| is_touched(changes, path), cx);
-                }),
+                }) => shown
+                    .view
+                    .files_changed(|path| is_touched(changes, path), cx),
                 _ => {}
             }
         }
@@ -1719,6 +1676,7 @@ impl Render for EditorTabs {
             .on_action(cx.listener(Self::save))
             .on_action(cx.listener(Self::close_tab))
             .on_action(cx.listener(Self::toggle_preview))
+            .on_action(cx.listener(Self::toggle_split))
             .on_action(cx.listener(|this, _: &NextTab, window, cx| this.cycle(1, window, cx)))
             .on_action(cx.listener(|this, _: &PreviousTab, window, cx| {
                 this.cycle(-1, window, cx);
@@ -1738,19 +1696,15 @@ impl Render for EditorTabs {
         };
         let switch = active
             .file()
-            .filter(|file| markdown_preview::is_supported(&file.path))
-            .map(|file| Self::render_preview_switch(file.preview.is_some(), cx));
-        // プレビューの間と、もともとどちらもない CSV やログでは出さない。
+            .filter(|file| preview::is_supported(&file.path))
+            .map(|file| self.render_layout_switch(file, cx));
+        // エディタが見えない間と、もともとどちらもない CSV やログでは出さない。
         let light = active
             .file()
-            .filter(|file| file.light && file.preview.is_none() && file.language != PLAIN_TEXT)
+            .filter(|file| file.light && file.shows_editor() && file.language != PLAIN_TEXT)
             .map(|_| Self::render_light_banner(cx));
         let body = match active {
-            OpenTab::File(OpenFile {
-                preview: Some(preview),
-                ..
-            }) => preview.clone().into_any_element(),
-            OpenTab::File(file) => self.render_editor(file, cx),
+            OpenTab::File(file) => self.render_file(file, cx),
             // 読み終えるまでは、何も描かない。
             OpenTab::Unloaded(_) => div().size_full().into_any_element(),
             OpenTab::Image(file) => file.view.clone().into_any_element(),
@@ -1958,10 +1912,25 @@ pub(crate) mod tests {
         cx: &TestAppContext,
         tabs: &Entity<EditorTabs>,
     ) -> Option<Entity<crate::markdown_preview::MarkdownPreview>> {
-        cx.read(|cx| {
-            let file = tabs.read(cx).active_file()?;
-            file.preview.clone()
-        })
+        cx.read(
+            |cx| match &tabs.read(cx).active_file()?.preview.as_ref()?.view {
+                super::preview::Preview::Markdown(view) => Some(view.clone()),
+                super::preview::Preview::Svg(_) => None,
+            },
+        )
+    }
+
+    /// 前面の SVG のプレビュー。
+    pub(crate) fn svg_preview(
+        cx: &TestAppContext,
+        tabs: &Entity<EditorTabs>,
+    ) -> Option<Entity<crate::svg_preview::SvgPreview>> {
+        cx.read(
+            |cx| match &tabs.read(cx).active_file()?.preview.as_ref()?.view {
+                super::preview::Preview::Svg(view) => Some(view.clone()),
+                super::preview::Preview::Markdown(_) => None,
+            },
+        )
     }
 
     /// 1 つのファイルを開き、1 文字打って未保存にした状態を作る。
@@ -3305,6 +3274,7 @@ pub(crate) mod tests {
         let view = EditorView {
             cursor: Position::new(100, 0),
             scroll: (0., -1800.),
+            ..EditorView::default()
         };
         assert_eq!(restored_view(cx, view).await, view);
     }
@@ -3314,6 +3284,7 @@ pub(crate) mod tests {
         let view = EditorView {
             cursor: Position::new(0, 0),
             scroll: (0., -1800.),
+            ..EditorView::default()
         };
         assert_eq!(restored_view(cx, view).await, view);
     }
@@ -3462,6 +3433,7 @@ pub(crate) mod tests {
         wanted.tabs[1].view = EditorView {
             cursor: Position::new(250, 0),
             scroll: (0., -4500.),
+            ..EditorView::default()
         };
         restore(cx, handle, &tabs, wanted, &[]);
         wait_front_loaded(cx, handle, &tabs);

@@ -276,6 +276,7 @@ mod tests {
                     view: EditorView {
                         cursor: Position::new(3, 4),
                         scroll: (-5., -60.),
+                        ..EditorView::default()
                     },
                 })
                 .collect(),

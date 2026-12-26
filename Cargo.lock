@@ -7108,6 +7108,7 @@ dependencies = [
  "percent-encoding",
  "regex",
  "regex-syntax",
+ "resvg",
  "rustix",
  "serde",
  "serde_json",

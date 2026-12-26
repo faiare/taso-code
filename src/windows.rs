@@ -32,7 +32,7 @@ use crate::editor_tabs::{
     CompleteStatement, DeleteLine, DuplicateLine, EditorTabs, ExpandSelection, FindUsages, GoBack,
     GoForward, GoToLine, JoinLines, MoveLineDown, MoveLineUp, ReformatCode, RenameSymbol,
     ShrinkSelection, StartNewLine, StartNewLineBefore, ToggleBlockComment, ToggleCase,
-    ToggleLineComment, TogglePreview,
+    ToggleLineComment, TogglePreview, ToggleSplitPreview,
 };
 use crate::file_window::FileWindow;
 use crate::keymap::{self, Keymap};
@@ -420,11 +420,19 @@ fn view_menu() -> Menu {
         ),
         MenuItem::action(
             tr!(
-                "マークダウンのエディタとプレビューの切り替え",
-                "Toggle Markdown editor and preview",
-                "Markdown 편집기/미리보기 전환"
+                "エディタとプレビューの切り替え",
+                "Toggle editor and preview",
+                "편집기/미리보기 전환"
             ),
             TogglePreview,
+        ),
+        MenuItem::action(
+            tr!(
+                "エディタとプレビューを並べて表示",
+                "Show editor and preview side by side",
+                "편집기와 미리보기를 나란히 표시"
+            ),
+            ToggleSplitPreview,
         ),
         MenuItem::separator(),
         MenuItem::action(tr!("プロジェクト", "Project", "프로젝트"), ToggleProject),

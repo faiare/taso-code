@@ -31,8 +31,8 @@ pub fn mix(from: Hsla, to: Hsla, amount: f32) -> Hsla {
     .into()
 }
 
-/// WCAG の相対輝度。
-fn luminance(color: Hsla) -> f32 {
+/// WCAG の相対輝度。透け具合は見ない。
+fn luminance(color: Rgba) -> f32 {
     let linear = |channel: f32| {
         if channel <= 0.040_45 {
             channel / 12.92
@@ -40,13 +40,12 @@ fn luminance(color: Hsla) -> f32 {
             ((channel + 0.055) / 1.055).powf(2.4)
         }
     };
-    let color = Rgba::from(color);
     0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
 }
 
 /// 透けない 2 つの色の比。
-pub fn contrast(a: Hsla, b: Hsla) -> f32 {
-    let (a, b) = (luminance(a), luminance(b));
+pub fn contrast(a: impl Into<Rgba>, b: impl Into<Rgba>) -> f32 {
+    let (a, b) = (luminance(a.into()), luminance(b.into()));
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
@@ -90,7 +89,7 @@ mod tests {
     #[test]
     fn the_ratio_follows_wcag() {
         assert!((contrast(black(), white()) - 21.).abs() < 0.01);
-        assert!((contrast(rgb(0x0076_7676).into(), white()) - 4.54).abs() < 0.01);
+        assert!((contrast(rgb(0x0076_7676), white()) - 4.54).abs() < 0.01);
     }
 
     #[test]
