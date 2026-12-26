@@ -39,13 +39,6 @@ impl Workbench {
         )
     }
 
-    /// 検索のツールウィンドウの中にフォーカスがあるか。
-    pub(super) fn text_search_contains_focus(&self, window: &Window, cx: &App) -> bool {
-        self.text_search
-            .focus_handle(cx)
-            .contains_focused(window, cx)
-    }
-
     /// ⌘⇧F。検索のツールウィンドウを開いて、入力欄にフォーカスを移す。エディタで選んでいる文が
     /// あれば、それを探す。
     pub(super) fn find_in_files(
