@@ -23,7 +23,9 @@ use crate::editor_tabs::tests::{
     active_editor, click, files_changed, has, in_atlas, open_file, press, preview, render,
     set_root, setup, type_text,
 };
-use crate::editor_tabs::{AUTO_SAVE_DELAY, EditorTabs, Layout, SavedTabs, ToggleSplitPreview};
+use crate::editor_tabs::{
+    AUTO_SAVE_DELAY, EditorTabs, EditorView, Layout, SavedTab, SavedTabs, ToggleSplitPreview,
+};
 use crate::image_file::tests::write_image;
 use crate::notifications::record_notices;
 use crate::test_wait::wait_until;
@@ -727,6 +729,117 @@ async fn a_heading_link_brings_the_heading_to_the_top(cx: &mut TestAppContext) {
         assert_eq!(*notices.borrow(), Vec::<String>::new());
         scroll_top(cx, &view).item_ix == 101
     });
+}
+
+/// リンクをクリックして、`name` が前面に出るのを待つ。
+fn follow_link(cx: &mut TestAppContext, project: &Project, link: &str, name: &str) {
+    let view = project.preview(cx);
+    project.click_link(cx, &view, link, MouseButton::Left);
+    wait_until(cx, |cx| {
+        render(cx, project.handle);
+        project.active_path(cx) == Some(project.path(name))
+    });
+}
+
+#[gpui_kit::test]
+async fn a_linked_document_opens_in_the_layout_of_the_link(cx: &mut TestAppContext) {
+    let project = Project::new(
+        cx,
+        &[
+            ("a.md", "[next](b.md)\n\n[plain](c.txt)\n"),
+            ("b.md", "[back](a.md)\n"),
+            ("c.txt", "c"),
+        ],
+    )
+    .await;
+    // すでにエディタで開いているタブも、プレビューにする。
+    project.open(cx, "b.md");
+    project.open_preview(cx, "a.md");
+
+    follow_link(cx, &project, "next", "b.md");
+    assert_eq!(project.layout(cx), Layout::Preview);
+    let view = project.preview(cx);
+    project.wait_parsed(cx, &view);
+
+    // 並べて表示から、プレビューだけのタブへ。
+    click(cx, project.handle, "show-split");
+    follow_link(cx, &project, "back", "a.md");
+    assert_eq!(project.layout(cx), Layout::Split { editor: 0.5 });
+    let view = project.preview(cx);
+    project.wait_parsed(cx, &view);
+
+    // プレビューできないファイルは、エディタで開く。
+    follow_link(cx, &project, "plain", "c.txt");
+    assert_eq!(project.layout(cx), Layout::Editor);
+    assert_eq!(
+        cx.read(|cx| project.tabs.read(cx).saved_tabs(cx).tabs.len()),
+        3
+    );
+}
+
+#[gpui_kit::test]
+async fn a_link_to_a_heading_of_another_document_shows_the_heading(cx: &mut TestAppContext) {
+    let target = format!("{}## Target\n\n{}", paragraphs(100), paragraphs(100));
+    let project = Project::new(
+        cx,
+        &[
+            ("a.md", "[next](b.md#target)\n"),
+            ("b.md", &target),
+            ("c.md", "[next](b.md#target)\n"),
+        ],
+    )
+    .await;
+    let shows_heading = |cx: &mut TestAppContext| {
+        let view = project.preview(cx);
+        wait_until(cx, |cx| {
+            render(cx, project.handle);
+            scroll_top(cx, &view).item_ix == 100
+        });
+        // 並べていても、エディタの位置に戻さない。
+        for _ in 0..3 {
+            cx.run_until_parked();
+            render(cx, project.handle);
+        }
+        assert_eq!(scroll_top(cx, &view).item_ix, 100);
+    };
+
+    project.open_preview(cx, "a.md");
+    follow_link(cx, &project, "next", "b.md");
+    shows_heading(cx);
+
+    // 開いているタブでも、並べて表示でも同じ。
+    project.open_split(cx, "c.md");
+    follow_link(cx, &project, "next", "b.md");
+    assert_eq!(project.layout(cx), Layout::Split { editor: 0.5 });
+    shows_heading(cx);
+}
+
+#[gpui_kit::test]
+async fn a_restored_tab_opens_in_the_layout_of_the_link(cx: &mut TestAppContext) {
+    let project = Project::new(cx, &[("a.md", "[next](b.md)\n"), ("b.md", "b")]).await;
+    let saved = SavedTabs {
+        tabs: vec![SavedTab {
+            path: project.path("b.md"),
+            view: EditorView::default(),
+        }],
+        active: None,
+    };
+    project.open_preview(cx, "a.md");
+    cx.update_window(project.handle, |_, window, cx| {
+        project.tabs.update(cx, |tabs, cx| {
+            tabs.restore(saved, &HashSet::new(), None, window, cx);
+        });
+    })
+    .unwrap();
+    // 戻したことで替わった前面を、リンクのある文書に戻す。
+    project.open(cx, "a.md");
+
+    follow_link(cx, &project, "next", "b.md");
+    wait_until(cx, |cx| {
+        render(cx, project.handle);
+        has(cx, project.handle, "markdown-preview")
+    });
+    assert_eq!(project.layout(cx), Layout::Preview);
 }
 
 // ---- 画像 ----

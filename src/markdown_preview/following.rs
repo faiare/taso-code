@@ -12,11 +12,18 @@ use super::{MarkdownPreview, links};
 #[derive(Default)]
 pub(super) struct Following {
     blocks: Option<Blocks>,
-    /// 最後に見た、エディタの一番上の行。
+    /// 最後に合わせたときの、エディタの一番上の行。
     top: Option<f64>,
-    /// 次に描くときに、エディタの位置に合わせるか。
-    pending: bool,
+    /// 初めの 1 度は、位置を覚えるだけで合わせない。
+    held: bool,
     finding: Option<Task<()>>,
+}
+
+impl Following {
+    /// 次にエディタがスクロールするまで、合わせない。
+    pub(super) fn hold(&mut self) {
+        self.held = self.top.is_none();
+    }
 }
 
 /// 本文の一番外側の要素。部品は、この順に 1 つずつリストの項目にする。
@@ -84,10 +91,7 @@ impl MarkdownPreview {
         if self.following.is_some() == beside {
             return;
         }
-        self.following = beside.then(|| Following {
-            pending: true,
-            ..Following::default()
-        });
+        self.following = beside.then(Following::default);
         // 待っていた更新は、次に描くときに済ませる。
         self.stale |= self.pause.take().is_some();
         if !self.stale {
@@ -115,32 +119,19 @@ impl MarkdownPreview {
         }));
     }
 
-    /// エディタがスクロールしていたら、次に描くときに合わせる。
-    pub(super) fn editor_changed(&mut self, cx: &mut Context<Self>) {
-        let Some(following) = &mut self.following else {
-            return;
-        };
-        let top = top_line(self.editor.read(cx));
-        if following.top != top {
-            following.top = top;
-            following.pending = true;
-            cx.notify();
-        }
-    }
-
-    /// 待っていれば、エディタの位置に合わせる。部品が段落を並べ直した後に呼ぶ。
+    /// エディタがスクロールしていれば合わせる。部品が段落を並べ直した後に呼ぶ。
+    ///
+    /// エディタは描く途中で位置を決めることがあり、通知では分からないので、描くたびに比べる。
     pub(super) fn follow_editor(&mut self, cx: &mut Context<Self>) {
         let Some(following) = &mut self.following else {
             return;
         };
-        let (true, Some(blocks), Some(top)) = (
-            following.pending,
-            &following.blocks,
-            top_line(self.editor.read(cx)),
-        ) else {
+        let (Some(blocks), Some(top)) = (&following.blocks, top_line(self.editor.read(cx))) else {
             return;
         };
-        following.pending = false;
+        if following.top.replace(top) == Some(top) || std::mem::take(&mut following.held) {
+            return;
+        }
         let list = self.text.read(cx).list_state();
         if !blocks.matches(list.item_count()) {
             return;

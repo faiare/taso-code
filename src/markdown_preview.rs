@@ -47,7 +47,11 @@ pub fn is_supported(path: &Path) -> bool {
 
 pub enum MarkdownPreviewEvent {
     /// プロジェクトの中のファイルへのリンクが押された。
-    OpenFile(PathBuf),
+    OpenFile {
+        path: PathBuf,
+        /// 開いた先で上に出す見出し。
+        anchor: Option<String>,
+    },
 }
 
 impl EventEmitter<MarkdownPreviewEvent> for MarkdownPreview {}
@@ -67,12 +71,14 @@ pub struct MarkdownPreview {
     too_large: bool,
     /// 解析し直した後に戻すスクロールの位置。部品は、段落の数が変わると先頭に戻してしまう。
     scroll: Option<ListOffset>,
+    /// 解析が終わったら上に出す見出し。
+    heading: Option<String>,
     images: Images,
     /// エディタと並べている間のスクロールの同期。プレビューだけを出していれば `None`。
     following: Option<Following>,
     /// 編集が止まるのを待っている更新。次の編集で置き換える。
     pause: Option<Task<()>>,
-    _changes: [Subscription; 2],
+    _changes: Subscription,
 }
 
 impl MarkdownPreview {
@@ -87,7 +93,6 @@ impl MarkdownPreview {
                 this.text_changed(cx);
             }
         });
-        let scrolls = cx.observe(&editor, |this, _, cx| this.editor_changed(cx));
         cx.on_release(|this, cx| this.images.clear(cx)).detach();
         Self {
             path,
@@ -98,10 +103,11 @@ impl MarkdownPreview {
             stale: true,
             too_large: false,
             scroll: None,
+            heading: None,
             images: Images::default(),
             following: None,
             pause: None,
-            _changes: [changes, scrolls],
+            _changes: changes,
         }
     }
 
@@ -203,12 +209,21 @@ impl MarkdownPreview {
             this.update(cx, |this, cx| match (resolved, anchor) {
                 // 自分の名前を付けて書いた、見出しへのリンク。
                 (Ok(path), Some(anchor)) if path == this.path => this.go_to_heading(anchor, cx),
-                (Ok(path), _) => cx.emit(MarkdownPreviewEvent::OpenFile(path)),
+                (Ok(path), anchor) => cx.emit(MarkdownPreviewEvent::OpenFile { path, anchor }),
                 (Err(error), _) => cx.emit(Self::refusal(&url, error.to_string())),
             })
             .ok();
         })
         .detach();
+    }
+
+    /// 解析が終わるのを待って、見出し `anchor` を上に出す。
+    pub fn show_heading(&mut self, anchor: String, cx: &mut Context<Self>) {
+        self.heading = Some(anchor);
+        if let Some(following) = &mut self.following {
+            following.hold();
+        }
+        cx.notify();
     }
 
     /// 見出し `anchor` が上に来るようにスクロールする。
@@ -259,6 +274,9 @@ impl MarkdownPreview {
             text.list_state().scroll_to(scroll);
         }
         self.follow_editor(cx);
+        if let Some(anchor) = self.heading.take() {
+            self.go_to_heading(anchor, cx);
+        }
     }
 }
 

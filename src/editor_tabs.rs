@@ -116,6 +116,19 @@ impl EventEmitter<Notice> for EditorTabs {}
 /// 開いたファイルのどこにカーソルを置くか。テキストから位置を決める。
 pub type Placement = Box<dyn FnOnce(&Rope) -> Position>;
 
+/// 開いたファイルを、どう見せるか。
+enum Arrival {
+    /// 前面に出すだけで、見せ方は変えない。
+    Front,
+    /// カーソルを置く。エディタでしか見せられない。
+    At(Placement),
+    /// プレビューのリンクから開いた。リンク元と同じ `layout` で見せ、`anchor` の見出しに移る。
+    Linked {
+        layout: Layout,
+        anchor: Option<String>,
+    },
+}
+
 pub struct EditorTabs {
     /// プロジェクトのディレクトリ。プレビューのリンクと画像は、この中のファイルだけを扱う。
     /// プロジェクトのない単体のファイルのウィンドウでは `None`。
@@ -187,9 +200,20 @@ struct UnloadedFile {
     path: PathBuf,
     name: SharedString,
     view: EditorView,
-    /// `view` より優先する、カーソルの置き場所。
-    placement: Option<Placement>,
+    /// `view` より優先する見せ方。
+    arrival: Arrival,
     loading: bool,
+}
+
+impl Arrival {
+    /// `current` の見せ方だったファイルを、どう見せるか。
+    fn layout(&self, current: Layout) -> Layout {
+        match self {
+            Self::At(_) if current == Layout::Preview => Layout::Editor,
+            Self::Front | Self::At(_) => current,
+            Self::Linked { layout, .. } => *layout,
+        }
+    }
 }
 
 struct OpenFile {
@@ -271,21 +295,26 @@ impl EditorTabs {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let arrival = placement.map_or(Arrival::Front, Arrival::At);
+        self.arrive(path, arrival, window, cx);
+    }
+
+    fn arrive(
+        &mut self,
+        path: PathBuf,
+        arrival: Arrival,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(ix) = self.tabs.position(|tab| tab.path() == Some(&path)) {
             if let Some(OpenTab::Unloaded(file)) = self.tabs.get_mut(ix) {
-                // カーソルは、読み終えてから置く。
-                file.placement = placement.or(file.placement.take());
-                self.activate(ix, window, cx);
-            } else {
-                // カーソルの場所は、エディタでしか見せられない。
-                if placement.is_some()
-                    && let Some(file) = self.tabs.get_mut(ix).and_then(OpenTab::file_mut)
-                    && !file.shows_editor()
-                {
-                    file.preview = None;
+                // 読み終えてから見せる。
+                if !matches!(arrival, Arrival::Front) {
+                    file.arrival = arrival;
                 }
                 self.activate(ix, window, cx);
-                self.place_cursor(ix, placement, window, cx);
+            } else {
+                self.bring_to_front(ix, arrival, window, cx);
             }
             return;
         }
@@ -308,13 +337,13 @@ impl EditorTabs {
                     .position(|tab| tab.path() == Some(&path))
                     .is_some()
                 {
-                    this.open_at(path, placement, window, cx);
+                    this.arrive(path, arrival, window, cx);
                     return;
                 }
                 match loaded {
                     Ok(content) => {
-                        let ix = this.insert(path, content, window, cx);
-                        this.place_cursor(ix, placement, window, cx);
+                        let ix = this.tabs.insert(Self::tab_for(path, content, window, cx));
+                        this.bring_to_front(ix, arrival, window, cx);
                     }
                     Err(error) => Self::report_failure(&path, error, window, cx),
                 }
@@ -377,7 +406,7 @@ impl EditorTabs {
             return;
         };
         self.history.record(from);
-        self.place_cursor(ix, Some(Box::new(move |_| position)), window, cx);
+        self.place_cursor(ix, Box::new(move |_| position), window, cx);
         cx.notify();
     }
 
@@ -474,13 +503,10 @@ impl EditorTabs {
     fn place_cursor(
         &mut self,
         ix: usize,
-        placement: Option<Placement>,
+        placement: Placement,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(placement) = placement else {
-            return;
-        };
         let Some(file) = self.tabs.get_mut(ix).and_then(OpenTab::file_mut) else {
             return;
         };
@@ -509,17 +535,38 @@ impl EditorTabs {
             .map(|file| (file.path.as_path(), &file.state))
     }
 
-    fn insert(
+    /// 読み終えたタブ `ix` を、`arrival` に合わせて前面に出す。
+    fn bring_to_front(
         &mut self,
-        path: PathBuf,
-        content: Content,
+        ix: usize,
+        arrival: Arrival,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> usize {
-        let tab = Self::tab_for(path, content, window, cx);
-        let ix = self.tabs.insert(tab);
+    ) {
+        let layout = self
+            .tabs
+            .get_mut(ix)
+            .and_then(|tab| tab.file())
+            .map_or(Layout::Editor, OpenFile::layout);
+        self.set_layout_at(ix, arrival.layout(layout), window, cx);
         self.activate(ix, window, cx);
-        ix
+        self.settle(ix, arrival, window, cx);
+    }
+
+    /// 見せ方を決めたタブ `ix` の、`arrival` の指す場所に移る。
+    fn settle(&mut self, ix: usize, arrival: Arrival, window: &mut Window, cx: &mut Context<Self>) {
+        match arrival {
+            Arrival::Front => {}
+            Arrival::At(placement) => self.place_cursor(ix, placement, window, cx),
+            Arrival::Linked { anchor, .. } => {
+                if let Some(anchor) = anchor
+                    && let Some(file) = self.tabs.get_mut(ix).and_then(OpenTab::file_mut)
+                    && let Some(shown) = &file.preview
+                {
+                    shown.view.show_heading(anchor, cx);
+                }
+            }
+        }
     }
 
     /// 読んだ中身を見せるタブを作る。
@@ -650,7 +697,7 @@ impl EditorTabs {
         };
         let path = unloaded.path.clone();
         let view = unloaded.view;
-        let placement = unloaded.placement.take();
+        let arrival = std::mem::replace(&mut unloaded.arrival, Arrival::Front);
         // 開いただけなら、フォーカスを奪わない。
         let focused = self.focus_handle.is_focused(window);
         match loaded {
@@ -661,7 +708,7 @@ impl EditorTabs {
                         let offset = state.text().position_to_offset(&view.cursor);
                         state.set_selected_range(offset..offset, cx);
                         // 置き場所の指定があれば、前の位置には戻さず、そこを見せる。
-                        if placement.is_none() {
+                        if !matches!(arrival, Arrival::At(_)) {
                             state.set_scroll_offset(view.scroll_offset(), cx);
                         }
                     });
@@ -669,12 +716,9 @@ impl EditorTabs {
                 if let Some(tab) = self.tabs.get_mut(ix) {
                     *tab = loaded;
                 }
-                // 置き場所の指定は、エディタでしか見せられない。
-                if placement.is_none() || view.layout != Layout::Preview {
-                    self.set_layout_at(ix, view.layout, window, cx);
-                }
+                self.set_layout_at(ix, arrival.layout(view.layout), window, cx);
                 let front = self.tabs.active() == Some(ix);
-                self.place_cursor(ix, placement, window, cx);
+                self.settle(ix, arrival, window, cx);
                 self.show_active(front && focused, window, cx);
             }
             Err(error) => {
@@ -802,7 +846,7 @@ impl EditorTabs {
                         name: display_name(&path).into(),
                         path,
                         view,
-                        placement: None,
+                        arrival: Arrival::Front,
                         loading: false,
                     };
                     (false, OpenTab::Unloaded(file))

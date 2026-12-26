@@ -14,7 +14,9 @@ use gpui_kit::{
     Styled as _, Window, div, px, relative,
 };
 
-use super::{CONTEXT, EditorTabs, Layout, OpenFile, TogglePreview, ToggleSplitPreview};
+use super::{
+    Arrival, CONTEXT, EditorTabs, Layout, OpenFile, OpenTab, TogglePreview, ToggleSplitPreview,
+};
 use crate::localization::tr;
 use crate::markdown_preview::{self, MarkdownPreview, MarkdownPreviewEvent};
 use crate::notifications::Notice;
@@ -54,9 +56,13 @@ impl Preview {
         }
         let view = cx.new(|cx| MarkdownPreview::new(path, root, editor, cx));
         // 購読は、プレビューを捨てると一緒に消える。
-        cx.subscribe_in(&view, window, |this, _, event, window, cx| {
-            let MarkdownPreviewEvent::OpenFile(path) = event;
-            this.open(path.clone(), window, cx);
+        cx.subscribe_in(&view, window, |this, view, event, window, cx| {
+            let MarkdownPreviewEvent::OpenFile { path, anchor } = event;
+            let arrival = Arrival::Linked {
+                layout: this.layout_showing(view),
+                anchor: anchor.clone(),
+            };
+            this.arrive(path.clone(), arrival, window, cx);
         })
         .detach();
         cx.subscribe(&view, |_, _, notice: &Notice, cx| cx.emit(notice.clone()))
@@ -76,6 +82,14 @@ impl Preview {
         match self {
             Self::Markdown(view) => view.update(cx, |view, cx| view.set_path(path, cx)),
             // ほかのファイルを参照しない。
+            Self::Svg(_) => {}
+        }
+    }
+
+    /// 見出し `anchor` を上に出す。
+    pub(super) fn show_heading(&self, anchor: String, cx: &mut App) {
+        match self {
+            Self::Markdown(view) => view.update(cx, |view, cx| view.show_heading(anchor, cx)),
             Self::Svg(_) => {}
         }
     }
@@ -136,6 +150,19 @@ impl OpenFile {
 }
 
 impl EditorTabs {
+    /// `view` を出しているファイルの見せ方。
+    fn layout_showing(&self, view: &Entity<MarkdownPreview>) -> Layout {
+        self.tabs
+            .iter()
+            .filter_map(OpenTab::file)
+            .find(|file| {
+                file.preview.as_ref().is_some_and(
+                    |shown| matches!(&shown.view, Preview::Markdown(shown) if shown == view),
+                )
+            })
+            .map_or(Layout::Preview, OpenFile::layout)
+    }
+
     /// `ix` のファイルの見せ方を変える。続けて `show_active` を呼ぶこと。プレビューできなければ `false`。
     pub(super) fn set_layout_at(
         &mut self,
@@ -148,7 +175,7 @@ impl EditorTabs {
         let Some(file) = self
             .tabs
             .get_mut(ix)
-            .and_then(super::OpenTab::file_mut)
+            .and_then(OpenTab::file_mut)
             .filter(|file| is_supported(&file.path))
         else {
             return false;
