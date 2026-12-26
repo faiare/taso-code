@@ -1,3 +1,4 @@
+use super::pattern::PatternError;
 use super::*;
 
 /// 画面なしのエディタ。`|` がカーソルの位置。いくつあってもよく、最初のものが主なカーソル。
@@ -132,12 +133,14 @@ impl Editor {
     }
 
     fn search(&mut self, text: &str) -> bool {
+        self.try_search(text).is_ok()
+    }
+
+    fn try_search(&mut self, text: &str) -> Result<(), Message> {
         let forward = self.asked.take().expect("a search was asked for");
-        let search = Search::new(text.to_owned(), forward);
-        let outcome = self.view(|vim, view, shared| vim.search(search, view, shared));
-        let is_found = outcome.is_some();
-        self.apply(outcome.unwrap_or(Outcome::Nothing));
-        is_found
+        let outcome = self.view(|vim, view, shared| vim.search(text, forward, view, shared))?;
+        self.apply(outcome);
+        Ok(())
     }
 
     fn marked(&self) -> String {
@@ -564,4 +567,112 @@ fn every_cursor_runs_the_command() {
         ("(|a)\n|b", "ci(x␛", "(|x)\nb"),
         ("|ab\n|cd", "␛x", "|b\ncd"),
     ]);
+}
+
+/// `pattern` に一致する所を `[` と `]` で囲む。
+#[track_caller]
+fn matched(pattern: &str, text: &str) -> String {
+    let pattern =
+        Pattern::parse(pattern, None).unwrap_or_else(|error| panic!("{pattern}: {error:?}"));
+    let mut marked = text.to_owned();
+    for range in pattern.matches(text, 100).into_iter().rev() {
+        marked.insert(range.end, ']');
+        marked.insert(range.start, '[');
+    }
+    marked
+}
+
+#[test]
+fn patterns_are_written_like_vim() {
+    let cases = [
+        (r"a\+b", "aab a+b", "[aab] a+b"),
+        ("a+b", "aab a+b", "aab [a+b]"),
+        (r"\(ab\)\{2}", "ab abab", "ab [abab]"),
+        ("(a|b)", "(a|b) a", "[(a|b)] a"),
+        (r"a\|b", "a|b", "[a]|[b]"),
+        (r"\v(a|b)+c", "abc (a|b)", "[abc] (a|b)"),
+        (r"\Va.*", "a.* abc", "[a.*] abc"),
+        (r"\Ma.\.", "a.b abc", "[a.b] abc"),
+        ("*a", "*a a", "[*a] a"),
+        (r"^a\|b$", "aab\nb", "[a]a[b]\n[b]"),
+        ("a^b$c", "a^b$c", "[a^b$c]"),
+        (r"\<foo\>", "foo food をfooに", "[foo] food を[foo]に"),
+        (r"\<日本\>", "日本語", "[日本]語"),
+        (r"\d\{-1,}", "123", "[1][2][3]"),
+        (r"\s\+$", "a \t\nb", "a[ \t]\nb"),
+        ("[^a]*", "ab\ncd", "a[b]\n[cd]"),
+        ("[]x]", "a]x", "a[]][x]"),
+        ("[a", "[a", "[[a]"),
+        ("[[:digit:]a-c]", "1b-", "[1][b]-"),
+        (r"a\nb", "a\nb", "[a\nb]"),
+        (r"a\_s*b", "a \n b", "[a \n b]"),
+        (r"\w.*", "日 a.b\nc", "日 [a.b]\n[c]"),
+        ("foo", "Foo foo", "[Foo] [foo]"),
+        ("Foo", "Foo foo", "[Foo] foo"),
+        (r"foo\C", "Foo foo", "Foo [foo]"),
+        (r"Foo\c", "Foo foo", "[Foo] [foo]"),
+        // `\S` の大文字は、区別の印にしない。
+        (r"\Soo", "Foo foo", "[Foo] [foo]"),
+        ("a/b", "a/b", "[a/b]"),
+        (r"a\/b", "a/b", "[a/b]"),
+        ("a.$", "ab\r\nac", "[ab]\r\n[ac]"),
+    ];
+    for (pattern, text, expected) in cases {
+        assert_eq!(matched(pattern, text), expected, "{pattern}");
+    }
+}
+
+#[test]
+fn patterns_that_cannot_be_used_are_told() {
+    let error = |pattern| Pattern::parse(pattern, None).err();
+    let unsupported = |part: &str| Some(PatternError::Unsupported(part.to_owned()));
+    assert_eq!(error(r"a\zsb"), unsupported(r"\zs"));
+    assert_eq!(error(r"\(a\)\1"), unsupported(r"\1"));
+    assert_eq!(error(r"a\@=b"), unsupported(r"\@="));
+    assert_eq!(error(r"\(a"), Some(PatternError::Invalid));
+    assert_eq!(error(r"a\{2"), Some(PatternError::Invalid));
+    assert_eq!(
+        error(r"\v((a{1000}){1000}){1000}"),
+        Some(PatternError::TooComplex)
+    );
+}
+
+#[test]
+fn searching_with_a_pattern_and_the_history() {
+    let mut editor = Editor::new("|ab\nfoo1\nfoo22\n");
+    editor.keys("/");
+    assert!(editor.search(r"\d\+$"));
+    assert_eq!(editor.marked(), "ab\nfoo|1\nfoo22\n");
+    assert_eq!(editor.keys("n").marked(), "ab\nfoo1\nfoo|22\n");
+    assert_eq!(editor.keys("N").marked(), "ab\nfoo|1\nfoo22\n");
+    // 空なら、前と同じもの。
+    editor.keys("/");
+    assert!(editor.search(""));
+    assert_eq!(editor.marked(), "ab\nfoo1\nfoo|22\n");
+    editor.keys("/");
+    assert_eq!(editor.try_search("none"), Err(Message::NotFound));
+    let searches = &editor.shared.searches;
+    assert_eq!(searches.get("", 1), Some("none"));
+    assert_eq!(searches.get("", 2), Some(r"\d\+$"));
+    assert_eq!(searches.get("n", 2), None);
+
+    // 行の終わりでの一致でも、同じ所に止まり続けない。
+    let mut editor = Editor::new("|ab\ncd\nef");
+    editor.keys("/");
+    assert!(editor.search("$"));
+    assert_eq!(editor.marked(), "a|b\ncd\nef");
+    assert_eq!(editor.keys("n").marked(), "ab\nc|d\nef");
+    assert_eq!(editor.keys("nn").marked(), "a|b\ncd\nef");
+}
+
+#[test]
+fn a_heavy_search_in_a_large_text_is_given_up() {
+    let text = format!("|{}", format!("{}\\n", "ab".repeat(30)).repeat(300_000));
+    let mut editor = Editor::new(&text);
+    let start = std::time::Instant::now();
+    editor.keys("/");
+    let result = editor.try_search(r"\v(a|b|ab)*(b|a|ba)*(ab|a)*c\d{200}");
+    assert!(matches!(result, Err(Message::TooSlow | Message::NotFound)));
+    // 上限の時間に、最後の区切りを調べ終える時間を足しても、十分に短い。
+    assert!(start.elapsed() < std::time::Duration::from_secs(10));
 }

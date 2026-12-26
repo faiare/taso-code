@@ -7,8 +7,11 @@
 mod brackets;
 pub mod column;
 mod cursors;
+mod history;
+mod message;
 mod motion;
 mod object;
+mod pattern;
 mod registers;
 mod search;
 #[cfg(test)]
@@ -16,6 +19,8 @@ mod tests;
 mod text;
 
 use std::ops::Range;
+use std::rc::Rc;
+use std::time::Duration;
 
 use unicode_segmentation::UnicodeSegmentation as _;
 
@@ -23,7 +28,10 @@ use crate::editing::{Edit, TextChange, lines};
 use column::Widths;
 use cursors::Caret;
 pub use cursors::Picked;
+pub use history::History;
+pub use message::Message;
 use motion::{Find, Motion, Shape};
+pub use pattern::Pattern;
 pub use registers::Registers;
 use registers::{Kind, Origin, Register};
 pub use search::Search;
@@ -73,6 +81,10 @@ pub enum Mode {
 pub struct Shared {
     pub registers: Registers,
     pub search: Option<Search>,
+    /// 最後に検索したものと一致する所を、強調するか。
+    pub highlights: bool,
+    /// `/` と `?` で検索したもの。
+    pub searches: History,
 }
 
 /// 標準のキーでの、クリップボードの操作。
@@ -193,6 +205,8 @@ pub struct Vim {
     others: Vec<Caret>,
     /// いまの命令が写すか消した文字。すべてのカーソルに行ってから、レジスタに入れる。
     taken: Option<(Register, Origin)>,
+    /// いまの命令ができなかった理由。
+    message: Option<Message>,
 }
 
 impl Vim {
@@ -263,16 +277,57 @@ impl Vim {
         outcome
     }
 
-    /// [`Outcome::AskSearch`] の答え。見つからなければ `None`。
-    pub fn search(&mut self, search: Search, view: &View, shared: &mut Shared) -> Option<Outcome> {
+    /// [`Outcome::AskSearch`] の答え。`input` が空なら、前と同じものを探す。
+    pub fn search(
+        &mut self,
+        input: &str,
+        forward: bool,
+        view: &View,
+        shared: &mut Shared,
+    ) -> Result<Outcome, Message> {
+        let pattern = if input.is_empty() {
+            let last = shared.search.as_ref().ok_or(Message::NotFound)?;
+            last.pattern.clone()
+        } else {
+            shared.searches.add(input);
+            Rc::new(Pattern::parse(input, None)?)
+        };
+        let search = Search::new(pattern, forward);
         let count = self.total_count().unwrap_or(1);
-        search.find(view.text, self.head(view), false, count)?;
+        let found = search.find(view.text, self.head(view), false, count, search::TIME_LIMIT)?;
         shared.search = Some(search);
+        shared.highlights = true;
+        if found.is_none() {
+            return Err(Message::NotFound);
+        }
         let outcome = self.for_each_cursor(view, shared, |vim, view, shared| {
             vim.run_motion(Motion::SearchNext { reverse: false }, view, shared)
         });
         self.forget_command();
-        Some(outcome)
+        Ok(outcome)
+    }
+
+    /// 検索する文字を打っている間に見せる、一致する所。`limit` までに見つからなければ `None`。
+    pub fn preview_search(
+        &self,
+        input: &str,
+        forward: bool,
+        view: &View,
+        limit: Duration,
+    ) -> Option<(Rc<Pattern>, Range<usize>)> {
+        if input.is_empty() {
+            return None;
+        }
+        let pattern = Rc::new(Pattern::parse(input, None).ok()?);
+        let search = Search::new(pattern.clone(), forward);
+        let count = self.total_count().unwrap_or(1);
+        let found = search.find(view.text, self.head(view), false, count, limit);
+        Some((pattern, found.ok()??))
+    }
+
+    /// いまの命令ができなかった理由があれば取り出す。
+    pub fn take_message(&mut self) -> Option<Message> {
+        self.message.take()
     }
 
     /// 打ちかけの命令をやめる。
@@ -674,21 +729,43 @@ impl Vim {
                 find.run(view.text, at, true, times)
             }
             Motion::SearchNext { reverse } => {
-                let target = shared
-                    .search
-                    .as_ref()?
-                    .find(view.text, at, reverse, times)?;
-                Some((target, Shape::Exclusive))
+                let search = shared.search.clone()?;
+                shared.highlights = true;
+                self.find_match(&search, view.text, at, reverse, times)
             }
             Motion::SearchWord { forward } => {
-                let search = Search::word_at(view.text, at, forward)?;
+                let search = match Search::word_at(view.text, at, forward) {
+                    Ok(search) => search?,
+                    Err(error) => {
+                        self.message = Some(error.into());
+                        return None;
+                    }
+                };
                 let start = search::word_range(view.text, at)?.start;
-                let target = search.find(view.text, start, false, times);
-                shared.search = Some(search);
-                Some((target?, Shape::Exclusive))
+                shared.searches.add(search.pattern.source());
+                shared.search = Some(search.clone());
+                shared.highlights = true;
+                self.find_match(&search, view.text, start, false, times)
             }
             Motion::MatchingBracket => Some((brackets::matching(view, at)?, Shape::Inclusive)),
             _ => motion.run(view.text, at, count),
+        }
+    }
+
+    fn find_match(
+        &mut self,
+        search: &Search,
+        text: &str,
+        at: usize,
+        reverse: bool,
+        times: usize,
+    ) -> Option<(usize, Shape)> {
+        match search.find(text, at, reverse, times, search::TIME_LIMIT) {
+            Ok(found) => Some((found?.start, Shape::Exclusive)),
+            Err(error) => {
+                self.message = Some(error.into());
+                None
+            }
         }
     }
 
@@ -828,7 +905,8 @@ impl Vim {
     /// 選んだレジスタの、このカーソルに入れるもの。
     fn read_register(&self, view: &View, shared: &Shared) -> Register {
         if self.register == Some('/') {
-            let text = shared.search.as_ref().map_or("", Search::text);
+            let search = shared.search.as_ref();
+            let text = search.map_or("", |search| search.pattern.source());
             return Register::new(text, Kind::Char);
         }
         let register = shared.registers.read(self.register, view.clipboard);

@@ -8,12 +8,19 @@ use gpui_kit::component::input::EditorState;
 ///
 /// まだ一度も描いていないエディタでは、大きさが分からないので何もせず `false` を返す。
 pub fn center_cursor(editor: &mut EditorState, cx: &mut Context<EditorState>) -> bool {
+    center_offset(editor, editor.cursor(), cx)
+}
+
+/// [`center_cursor`] と同じことを、カーソルでなく `offset` の行に行う。
+pub fn center_offset(
+    editor: &mut EditorState,
+    offset: usize,
+    cx: &mut Context<EditorState>,
+) -> bool {
     let (Some(line_height), Some(bounds)) = (editor.line_height(), editor.text_bounds()) else {
         return false;
     };
-    let row = editor
-        .display_map()
-        .offset_to_display_row(editor.cursor(), false);
+    let row = editor.display_map().offset_to_display_row(offset, false);
     let line_height = f64::from(line_height.as_f32());
     let above = (f64::from(bounds.size.height.as_f32()) - line_height) / 2.;
     #[allow(clippy::cast_precision_loss)] // 行数は f64 で正確に表せる。

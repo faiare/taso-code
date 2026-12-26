@@ -10,6 +10,7 @@ mod preview;
 mod recent;
 mod revision;
 mod saved_tabs;
+mod vim_bar;
 mod vim_input;
 
 use std::collections::HashSet;
@@ -1141,6 +1142,7 @@ impl EditorTabs {
                     })
                     .size_full(),
             )
+            .children(self.render_vim_matches(file, cx))
             .children(file.render_vim_cursor(cx))
             .into_any_element()
     }
@@ -1738,7 +1740,7 @@ impl Render for EditorTabs {
             .children(switch)
             .children(light)
             .child(div().flex_1().min_h_0().child(body))
-            .children(self.render_vim_search(cx))
+            .children(self.render_vim_bar(cx))
     }
 }
 

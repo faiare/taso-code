@@ -7,24 +7,22 @@ use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 
-use gpui_kit::component::input::{
-    Copy, Cut, EditorState, Input, InputEvent, InputState, Paste, Redo, Rope, RopeExt as _, Undo,
-};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex};
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::input::{Copy, Cut, EditorState, Paste, Redo, Rope, RopeExt as _, Undo};
 use gpui_kit::{
-    App, AppContext as _, Bounds, ClipboardItem, ContentMask, Context, Entity, Focusable as _,
-    Global, InputHandler, InteractiveElement, IntoElement, KeystrokeEvent, ParentElement as _,
-    Pixels, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-    TestSupportExt as _, UTF16Selection, Window, canvas, div, fill, font, px, size,
+    App, Bounds, ClipboardItem, ContentMask, Context, Entity, Focusable as _, Global, InputHandler,
+    InteractiveElement, IntoElement, KeystrokeEvent, Pixels, SharedString, Styled as _,
+    Subscription, UTF16Selection, Window, canvas, fill, font, px, size,
 };
 
 use super::commands::{apply, indent_unit};
+use super::vim_bar::VimBar;
 use super::{EditorTabs, OpenFile};
 use crate::languages::PLAIN_TEXT;
-use crate::localization::tr;
+use crate::notifications::Notice;
 use crate::settings::{KeymapScheme, Settings};
 use crate::vim::column::{CELL, Widths};
-use crate::vim::{Clipboard, Key, Mode, Outcome, Picked, Search, Selection, Shared, View, Vim};
+use crate::vim::{Clipboard, Key, Mode, Outcome, Picked, Selection, Shared, View, Vim};
 
 /// 1 つのファイルの vim の状態。
 #[derive(Default)]
@@ -39,27 +37,28 @@ pub(super) struct VimFile {
 /// レジスタなど、ウィンドウをまたいで使うもの。キーを打つたびに変わるので、グローバルの変化としては
 /// 知らせない。
 #[derive(Clone, Default)]
-struct SharedVim(Rc<RefCell<Shared>>);
+pub(super) struct SharedVim(Rc<RefCell<Shared>>);
+
+impl SharedVim {
+    pub fn get(cx: &mut App) -> Rc<RefCell<Shared>> {
+        cx.default_global::<Self>().0.clone()
+    }
+
+    /// まだ使っていなければ `None`。
+    pub fn try_get(cx: &App) -> Option<Rc<RefCell<Shared>>> {
+        Some(cx.try_global::<Self>()?.0.clone())
+    }
+}
 
 impl Global for SharedVim {}
 
 /// ウィンドウごとに持つもの。
 #[derive(Default)]
 pub(super) struct VimWindow {
-    bar: Option<SearchBar>,
+    pub bar: Option<VimBar>,
 }
 
-/// `/` で検索する文字を尋ねる欄。
-struct SearchBar {
-    /// 検索するエディタ。
-    editor: Entity<EditorState>,
-    input: Entity<InputState>,
-    forward: bool,
-    not_found: bool,
-    _events: Subscription,
-}
-
-fn is_enabled(cx: &App) -> bool {
+pub(super) fn is_enabled(cx: &App) -> bool {
     Settings::keymap(cx) == KeymapScheme::Vim
 }
 
@@ -120,14 +119,8 @@ impl EditorTabs {
         let Some(key) = key_of(event) else {
             return false;
         };
-        if let Some(bar) = &self.vim.bar
-            && bar.input.focus_handle(cx).is_focused(window)
-        {
-            if key != Key::Escape || bar.input.read(cx).is_composing() {
-                return false;
-            }
-            self.close_search(true, window, cx);
-            return true;
+        if self.is_vim_bar_focused(window, cx) {
+            return self.press_in_vim_bar(key, window, cx);
         }
         let Some(file) = self.editable_file(window, cx) else {
             return false;
@@ -181,22 +174,19 @@ impl EditorTabs {
         }
     }
 
-    /// `run` に渡したエディタの状態から決まったことを行う。何もしないキーなら `false`。
-    fn run_vim(
+    /// エディタの状態を `run` に渡す。
+    pub(super) fn with_vim<R>(
         &mut self,
         state: &Entity<EditorState>,
         window: &mut Window,
         cx: &mut Context<Self>,
-        run: impl FnOnce(&mut Vim, &View, &mut Shared) -> Outcome,
-    ) -> bool {
-        let Some(file) = self.file_of(state) else {
-            return false;
-        };
-        let label = file.vim.vim.label();
-        let shared = cx.default_global::<SharedVim>().0.clone();
+        run: impl FnOnce(&mut Vim, &View, &mut Shared) -> R,
+    ) -> Option<R> {
+        let file = self.file_of(state)?;
+        let shared = SharedVim::get(cx);
         let mut shared = shared.borrow_mut();
         shared.registers.is_synced = Settings::vim_clipboard(cx);
-        let outcome = {
+        let result = {
             let editor = state.read(cx);
             let text = editor.text().to_string();
             let map = editor.display_map();
@@ -229,14 +219,33 @@ impl EditorTabs {
         if let Some(text) = shared.registers.take_outgoing() {
             cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
         }
-        drop(shared);
+        Some(result)
+    }
+
+    /// `run` に渡したエディタの状態から決まったことを行う。何もしないキーなら `false`。
+    pub(super) fn run_vim(
+        &mut self,
+        state: &Entity<EditorState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        run: impl FnOnce(&mut Vim, &View, &mut Shared) -> Outcome,
+    ) -> bool {
+        let label = |this: &mut Self| Some(this.file_of(state)?.vim.vim.label());
+        let before = label(self);
+        let Some(outcome) = self.with_vim(state, window, cx, run) else {
+            return false;
+        };
+        let label_changed = before != label(self);
+        let Some(file) = self.file_of(state) else {
+            return false;
+        };
+        let message = file.vim.vim.take_message();
         let is_insert = file.vim.vim.mode() == Mode::Insert;
         let (starts, ends) = (
             is_insert && !file.vim.inserting,
             !is_insert && file.vim.inserting,
         );
         file.vim.inserting = is_insert;
-        let label_changed = label != file.vim.vim.label();
 
         let handled = outcome != Outcome::Pass;
         let mut search = None;
@@ -274,7 +283,10 @@ impl EditorTabs {
             file.vim.selections = shown;
         }
         if let Some(forward) = search {
-            self.ask_search(state.clone(), forward, window, cx);
+            self.open_vim_bar(state.clone(), forward, window, cx);
+        }
+        if let Some(message) = message {
+            cx.emit(Notice::warning(message.text()));
         }
         if label_changed {
             cx.notify();
@@ -311,125 +323,13 @@ impl EditorTabs {
             cx.notify();
         }
     }
-
-    fn ask_search(
-        &mut self,
-        editor: Entity<EditorState>,
-        forward: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let input = cx.new(|cx| InputState::new(window, cx));
-        let events =
-            cx.subscribe_in(
-                &input,
-                window,
-                |this, _, event: &InputEvent, window, cx| match event {
-                    InputEvent::PressEnter { .. } => this.run_search(window, cx),
-                    InputEvent::Blur => this.close_search(false, window, cx),
-                    InputEvent::Change => {
-                        if let Some(bar) = &mut this.vim.bar {
-                            bar.not_found = false;
-                            cx.notify();
-                        }
-                    }
-                    InputEvent::Focus => {}
-                },
-            );
-        input.update(cx, |input, cx| input.focus(window, cx));
-        self.vim.bar = Some(SearchBar {
-            editor,
-            input,
-            forward,
-            not_found: false,
-            _events: events,
-        });
-        cx.notify();
-    }
-
-    fn run_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(bar) = &self.vim.bar else {
-            return;
-        };
-        let editor = bar.editor.clone();
-        let text = bar.input.read(cx).value().to_string();
-        if text.is_empty() {
-            self.close_search(true, window, cx);
-            return;
-        }
-        let search = Search::new(text, bar.forward);
-        let mut found = false;
-        self.run_vim(&editor, window, cx, |vim, view, shared| {
-            let outcome = vim.search(search, view, shared);
-            found = outcome.is_some();
-            outcome.unwrap_or(Outcome::Nothing)
-        });
-        if found {
-            self.close_search(true, window, cx);
-        } else if let Some(bar) = &mut self.vim.bar {
-            bar.not_found = true;
-            cx.notify();
-        }
-    }
-
-    /// 検索の欄を閉じる。`refocus` なら、エディタにフォーカスを戻す。
-    fn close_search(&mut self, refocus: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(bar) = self.vim.bar.take() else {
-            return;
-        };
-        if let Some(file) = self.file_of(&bar.editor) {
-            file.vim.vim.forget_command();
-        }
-        if refocus {
-            bar.editor.update(cx, |state, cx| state.focus(window, cx));
-        }
-        cx.notify();
-    }
-
-    /// 前面のエディタの下に出す、検索の欄。
-    pub(super) fn render_vim_search(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
-        let active = self.active_file()?;
-        let bar = self.vim.bar.as_ref()?;
-        if bar.editor != active.state {
-            return None;
-        }
-        Some(
-            h_flex()
-                .flex_none()
-                .gap_2()
-                .px_2()
-                .py_1()
-                .border_t_1()
-                .border_color(cx.theme().border)
-                .text_sm()
-                .child(if bar.forward { "/" } else { "?" })
-                .child(
-                    div().flex_1().child(
-                        Input::new(&bar.input)
-                            .small()
-                            .appearance(false)
-                            .aria_label(tr!(
-                                "ファイルの中を検索",
-                                "Search in file",
-                                "파일에서 검색"
-                            )),
-                    ),
-                )
-                .children(bar.not_found.then(|| {
-                    let message = tr!("見つかりません", "Not found", "찾을 수 없음");
-                    div()
-                        .id("vim-search-not-found")
-                        .role(Role::Alert)
-                        .test_support()
-                        .aria_label(message)
-                        .text_color(cx.theme().danger)
-                        .child(message)
-                })),
-        )
-    }
 }
 
 impl OpenFile {
+    pub(super) fn vim_mut(&mut self) -> &mut Vim {
+        &mut self.vim.vim
+    }
+
     /// 文字を入れないモードの間、エディタの上に重ねるもの。カーソルのある文字を塗り、日本語入力などが
     /// キーを先に取らないようにする。
     pub(super) fn render_vim_cursor(&self, cx: &App) -> Option<impl IntoElement + use<>> {
