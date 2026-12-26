@@ -35,8 +35,9 @@ impl Method {
 
 /// 言語ごとに変えられる言語の、ファイルでの名前と画面での名前。フォーマッタか言語サーバーを
 /// 使えるものだけを並べる。
-pub const LANGUAGES: [(&str, &str); 14] = [
+pub const LANGUAGES: [(&str, &str); 15] = [
     ("blade", "Blade"),
+    ("c", "C"),
     ("css", "CSS / SCSS / Less"),
     ("go", "Go"),
     ("graphql", "GraphQL"),

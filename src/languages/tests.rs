@@ -4,7 +4,7 @@ use gpui_kit::Hsla;
 use gpui_kit::component::Rope;
 use gpui_kit::component::highlighter::{HighlightTheme, SyntaxHighlighter};
 
-use super::{grammars, indent_width, language_for};
+use super::{PLAIN_TEXT, grammars, indent_width, language_for};
 
 /// (パス, 言語名) の組がすべて成り立つことを確かめる。
 fn assert_languages(cases: &[(&str, &str)]) {
@@ -156,6 +156,9 @@ fn picks_config_and_code_languages_from_the_added_extensions() {
         ("a.py", "python"),
         ("a.pyi", "python"),
         ("a.go", "go"),
+        ("a.c", "c"),
+        ("a.h", "c"),
+        ("a.cpp", "text"),
         ("a.mk", "make"),
         ("a.tf", "hcl"),
         ("a.tfvars", "hcl"),
@@ -221,6 +224,53 @@ fn picks_the_language_of_well_known_files_from_the_name() {
 }
 
 #[test]
+fn picks_dockerfiles_from_their_conventional_names() {
+    for name in [
+        "Dockerfile.prod",
+        "Dockerfile.dev.local",
+        "Dockerfile.service",
+        "Dockerfile.template",
+        "Dockerfile.php",
+        "Dockerfile.8.2",
+        "Dockerfile-dev",
+        "Dockerfile_dev",
+        "dev.Dockerfile",
+        "app.dockerfile",
+        "Containerfile.dev",
+        "Containerfile-dev",
+        "dev.Containerfile",
+        "dockerfile.dev",
+        "DOCKERFILE",
+        "docker/php/Dockerfile.fpm",
+    ] {
+        assert_languages(&[(name, "containerfile")]);
+    }
+}
+
+#[test]
+fn leaves_other_files_that_mention_dockerfiles_alone() {
+    assert_languages(&[
+        ("Dockerfile.md", "markdown"),
+        ("Dockerfile.dev.md", "markdown"),
+        ("Dockerfile.json", "json"),
+        ("Dockerfile.yml", "yaml"),
+        ("Dockerfile.txt", "text"),
+        ("Dockerfile.sh", "bash"),
+        ("dockerfile.go", "go"),
+        ("dockerfile.py", "python"),
+        ("dockerfile.rb", "text"),
+        ("dockerfile-parser.js", "javascript"),
+        ("dockerfile_test.rb", "text"),
+        ("Dockerfiles", "text"),
+        ("my-dockerfile", "text"),
+        ("Dockerfile.dockerignore", "gitignore"),
+        ("dev.Dockerfile.dockerignore", "gitignore"),
+        ("Containerfile.containerignore", "gitignore"),
+        (".dockerignore", "gitignore"),
+    ]);
+}
+
+#[test]
 fn picks_nginx_from_the_name_or_the_parent_directory() {
     assert_languages(&[
         ("nginx.conf", "nginx"),
@@ -269,7 +319,7 @@ fn falls_back_to_text() {
 
 #[test]
 fn indents_by_four_or_two_depending_on_the_language() {
-    for language in ["rust", "php", "blade", "python", "go", "make", "nginx"] {
+    for language in ["rust", "c", "php", "blade", "python", "go", "make", "nginx"] {
         assert_eq!(indent_width(language), 4, "{language}");
     }
     for language in [
@@ -310,6 +360,7 @@ fn every_language_has_a_grammar_that_colors_something() {
         ("bash", "echo a\n"),
         ("python", "def f():\n    pass\n"),
         ("go", "package main\n"),
+        ("c", "int a;\n"),
         ("make", "A = b\n"),
         ("hcl", "a = \"b\"\n"),
         ("diff", "+a\n"),
@@ -336,6 +387,15 @@ fn every_language_has_a_grammar_that_colors_something() {
             "{language} に色が付かない"
         );
     }
+    // 利用者は、そのどれでも選べる。
+    let mut colored: Vec<_> = samples.iter().map(|(language, _)| *language).collect();
+    let mut selectable: Vec<_> = crate::file_types::all()
+        .map(|file_type| file_type.language)
+        .filter(|language| *language != PLAIN_TEXT)
+        .collect();
+    colored.sort_unstable();
+    selectable.sort_unstable();
+    assert_eq!(colored, selectable);
 }
 
 #[test]
@@ -535,6 +595,42 @@ fn highlights_keywords_of_bash_python_and_go() {
         "go",
         "package main\n\nfunc main() {}\n",
         &[("func main", "func", "keyword")],
+    );
+}
+
+#[test]
+fn highlights_c() {
+    let code = "#include <stdio.h>\n#define LIMIT 10\n#define SQUARE(x) ((x) * (x))\n\n\
+                /* a point */\ntypedef struct point {\n    int x;\n    char *name;\n} point_t;\n\n\
+                enum color { Red, Green };\n\n\
+                static int area(const point_t *p) {\n    // twice\n    \
+                if (p->x > LIMIT) return -1;\n    printf(\"%d\", 42);\n    \
+                return p->name == NULL ? 'a' : SQUARE(p->x);\n}\n";
+    assert_highlights(
+        "c",
+        code,
+        &[
+            ("#include <stdio.h>", "#include", "keyword"),
+            ("#include <stdio.h>", "<stdio.h>", "string"),
+            ("#define LIMIT 10", "LIMIT", "constant"),
+            ("#define SQUARE(x)", "SQUARE", "function"),
+            ("/* a point */", "/* a point */", "comment"),
+            ("typedef struct point", "struct", "keyword"),
+            ("typedef struct point", "point", "type"),
+            ("int x;", "int", "type"),
+            ("int x;", "x", "attribute"),
+            ("{ Red, Green }", "Red", "constant"),
+            ("static int area", "static", "keyword"),
+            ("static int area", "area", "function"),
+            ("const point_t *p", "point_t", "type"),
+            ("// twice", "// twice", "comment"),
+            ("p->x > LIMIT", "LIMIT", "constant"),
+            ("printf(\"%d\", 42)", "printf", "function"),
+            ("printf(\"%d\", 42)", "\"%d\"", "string"),
+            ("printf(\"%d\", 42)", "42", "number"),
+            ("== NULL", "NULL", "constant"),
+            ("? 'a'", "'a'", "string"),
+        ],
     );
 }
 

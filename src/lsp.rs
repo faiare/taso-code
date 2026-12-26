@@ -3,6 +3,9 @@
 //! プロジェクトを信頼したときだけ使う。サーバーは言語ごとに、その言語のファイルを
 //! 初めて開いたときに起動し、プロジェクトのウィンドウを閉じると止める。
 
+mod clangd;
+#[cfg(test)]
+mod clangd_tests;
 mod client;
 mod code_actions;
 #[cfg(test)]
@@ -82,7 +85,7 @@ use crate::localization::{self, tr, tr_format};
 use crate::notifications::Notice;
 use crate::settings::Settings;
 use crate::shutdown;
-use crate::{document, languages};
+use crate::{document, file_types};
 use client::{LanguageServer, ServerMessage, StopOnDrop};
 pub use code_actions::OfferedAction;
 use code_actions::{ActionSource, ActionSupport, Offers};
@@ -411,13 +414,14 @@ impl LanguageServers {
         if editor.read(cx).text().len() > document::LIGHT_BYTES {
             return;
         }
-        let kinds = self.kinds_for(&path);
+        let kinds = self.kinds_for(&path, cx);
         self.show_to(&kinds, path, editor, cx);
     }
 
     /// `path` を見せるサーバー。
-    fn kinds_for(&mut self, path: &Path) -> Vec<ServerKind> {
-        let Some(kind) = ServerKind::for_language(languages::language_for(path)) else {
+    fn kinds_for(&mut self, path: &Path, cx: &App) -> Vec<ServerKind> {
+        let language = file_types::language_of(Some(&self.root), path, cx);
+        let Some(kind) = ServerKind::for_language(language) else {
             return Vec::new();
         };
         if kind != ServerKind::Php {
@@ -549,7 +553,7 @@ impl LanguageServers {
         }
     }
 
-    /// 開いているファイルのパスが変わった。新しいパスの言語のサーバーに見せ直す。
+    /// 開いているファイルのパスか種類が変わった。新しい種類のサーバーに見せ直す。
     pub fn rename_document(
         &mut self,
         path: PathBuf,
@@ -626,6 +630,10 @@ impl LanguageServers {
                         Located::NeedsRuntime(runtime) => {
                             this.unavailable(kind, None, cx);
                             cx.emit(runtime_notice(kind, runtime));
+                        }
+                        Located::NotInstalled => {
+                            this.unavailable(kind, None, cx);
+                            cx.emit(clangd::missing_notice());
                         }
                         Located::Unavailable => this.unavailable(kind, None, cx),
                     }
@@ -1071,7 +1079,8 @@ impl LanguageServers {
         let document = &mut self.documents[ix];
         let text = document.editor.read(cx).text().clone();
         let uri = document.uri.clone();
-        let language_id = servers::language_id(&document.path).to_owned();
+        let language = file_types::language_of(Some(&self.root), &document.path, cx);
+        let language_id = servers::language_id(&document.path, language).to_owned();
         let Some(view) = document.view_mut(kind) else {
             return;
         };

@@ -15,6 +15,7 @@ mod editor_tabs;
 mod exclusions;
 mod file_ops;
 mod file_tree;
+mod file_types;
 mod file_watcher;
 mod file_window;
 mod formatter;

@@ -19,7 +19,7 @@ fn open_paths(cx: &mut TestAppContext, paths: &[PathBuf]) {
 
 /// `dir` の `name` を単体で開き、中身が出るまで待つ。
 #[track_caller]
-fn open_single(cx: &mut TestAppContext, dir: &Dir, name: &str) -> Win {
+pub(super) fn open_single(cx: &mut TestAppContext, dir: &Dir, name: &str) -> Win {
     open_paths(cx, &[dir.join(name)]);
     wait_for(cx, "ファイルのウィンドウ", |cx| {
         cx.windows()

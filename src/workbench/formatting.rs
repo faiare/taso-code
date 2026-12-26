@@ -20,7 +20,6 @@ use crate::editor_tabs::{EditorTabs, ReformatCode};
 use crate::file_ops::display_name;
 use crate::formatter::editorconfig::{self, Style};
 use crate::formatter::{Formatter, Tool};
-use crate::languages;
 use crate::localization::{tr, tr_format};
 use crate::lsp::LanguageServers;
 use crate::notifications::Notice;
@@ -36,10 +35,11 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let tabs = self.editor.read(cx);
-        let (Some(editor), Some(path), Some(tab_size)) = (
+        let (Some(editor), Some(path), Some(tab_size), Some((language, _))) = (
             tabs.active_editor().cloned(),
             tabs.active_path().map(std::path::Path::to_path_buf),
             tabs.active_tab_size(),
+            tabs.active_file_type(),
         ) else {
             return;
         };
@@ -60,7 +60,6 @@ impl Workbench {
         let parts = (has_selection && !covers_everything(&before, &parts)).then_some(parts);
         // フォーマッタはプロジェクトの設定に従って動くので、制限モードでは使わない。
         let servers = self.servers();
-        let language = languages::language_for(&path);
         let request = Request {
             root: self.root.clone(),
             language,

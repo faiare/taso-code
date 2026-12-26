@@ -10,7 +10,6 @@ use super::{EditorTabs, OpenFile};
 use crate::editing::lines::{self, Direction};
 use crate::editing::selection::{self, Selections};
 use crate::editing::{TextChange, comments, statement};
-use crate::languages;
 use crate::languages::comments::{CommentSyntax, comment_syntax, language_at};
 
 actions!(
@@ -188,7 +187,7 @@ impl EditorTabs {
             return;
         };
         let state = file.state.clone();
-        let language = languages::language_for(&file.path);
+        let language = file.language;
         let before = state.read(cx).selections();
         let ranges: Vec<_> = before.iter().map(|(range, _)| range.clone()).collect();
         let text = state.read(cx).text().to_string();
@@ -228,7 +227,7 @@ impl EditorTabs {
             return;
         };
         let state = file.state.clone();
-        let language = languages::language_for(&file.path);
+        let language = file.language;
         let unit = indent_unit(file.tab_size);
         state.update(cx, |state, cx| {
             let text = state.text().to_string();

@@ -2,6 +2,7 @@
 paths:
   - "src/languages.rs"
   - "src/languages/**"
+  - "src/file_types.rs"
   - "crates/tree-sitter-blade/**"
   - "Cargo.toml"
 ---
@@ -9,6 +10,10 @@ paths:
 # 言語の判定とハイライト
 
 - 言語の判定は `src/languages.rs`（拡張子より先に、`.env.local`・`Dockerfile` などの名前で決める）。言語サーバーもこの名前で選ぶので、書式の違うファイルを `json` などに含めない（誤った診断が出る）。
+  - Dockerfile の慣例の名前は `is_containerfile` だけで決め、ファイルのアイコンもこれに従う。
+- 利用者は、ステータスバーでファイルごとに種類を選び直せる（`src/file_types.rs`）。開いているファイルの種類は、`language_for` でなく `OpenFile::language` か `file_types::language_of` で決める（ファイルのアイコン・差分・プレビューできるかは、名前だけで決める）。
+  - 言語を足したら、`file_types.rs` の一覧にも足す。
+  - フォーマッタには、選んだ種類の拡張子を足した名前を渡す（`formatter.rs` の `named_as`）。
 - ハイライトする文法は、gpui-component にあるものは `Cargo.toml` の `tree-sitter-*` フィーチャーで、ないものは文法のクレートを足して `src/languages/grammars.rs` で組み込む。クエリ（`languages/queries/*.scm`）のキャプチャには、テーマに色のある名前だけを使う（部品やクレートに付属のクエリは、空だったり色のない名前を使っていたりする）。
-  - 1 つごとにバイナリが増えるので、足す前に大きさを測る。SQL（約 26 MB）・Kotlin・C#・Swift・C++・Ruby（4〜11 MB）は、大きいので入れていない。`.env`・`.gitignore` などの単純な書式は、properties の文法を共有する。
+  - 1 つごとにバイナリが増えるので、足す前に大きさを測る。SQL（約 26 MB）・Kotlin・C#・Swift・C++・Ruby（3〜11 MB）は、大きいので入れていない（`.h` は C として読む）。`.env`・`.gitignore` などの単純な書式は、properties の文法を共有する。
   - Blade の文法は自作（`crates/tree-sitter-blade`。公開されている文法は約 3 MB ある）。要素を入れ子にせずに平らに読み、PHP の式は語に分けるだけにして小さく保つ（キーワードの見分けなどはクエリで行う）。部品は injection を入れ子にしないので、`<script>`・`<style>` は Blade の文法が直接読む。`grammar.js` を変えたら `parser.c` を生成し直す（手順は `src/lib.rs`）。
