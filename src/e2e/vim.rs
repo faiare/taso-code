@@ -2,7 +2,7 @@
 
 use gpui_kit::TestAppContext;
 
-use super::{Dir, Win, open_file, open_trusted, start};
+use super::{Dir, Win, open_file, open_trusted, secondary, start};
 use crate::settings::{KeymapScheme, Settings};
 
 fn project(cx: &mut TestAppContext, text: &str) -> (Dir, Dir, Win) {
@@ -139,4 +139,61 @@ fn japanese_is_typed_only_in_the_insert_mode(cx: &mut TestAppContext) {
     assert_eq!(text(cx, window), "one\n");
     window.input(cx, "i日本語");
     window.wait_editor(cx, "日本語one\n");
+}
+
+#[gpui_kit::test]
+fn registers_are_shared_between_windows(cx: &mut TestAppContext) {
+    let (_project, _data, window) = project(cx, "one two\n");
+    let other = Dir::with_files(&[("c.txt", "three\n")]);
+    let second = open_trusted(cx, &other.path);
+    open_file(cx, second, &other, "c.txt");
+    window.input(cx, "\"adw");
+    window.wait_editor(cx, "two\n");
+    second.input(cx, "\"aP");
+    second.wait_editor(cx, "one three\n");
+}
+
+#[gpui_kit::test]
+fn the_clipboard_follows_the_setting_and_the_standard_keys(cx: &mut TestAppContext) {
+    let clipboard = |cx: &mut TestAppContext| cx.read_from_clipboard().and_then(|it| it.text());
+    let (_project, _data, window) = project(cx, "one\ntwo\n");
+    window.input(cx, "yy");
+    assert_eq!(clipboard(cx), None);
+    window.input(cx, "V");
+    window.press(cx, &secondary("c"));
+    assert_eq!(clipboard(cx).as_deref(), Some("one\n"));
+    mode(cx, window, "VISUAL LINE");
+    window.input(cx, "jd");
+    window.wait_editor(cx, "");
+    if cfg!(target_os = "macos") {
+        // ほかの OS の Ctrl+V は、vim のキー。
+        window.press(cx, "cmd-v");
+        window.wait_editor(cx, "one\n");
+        window.input(cx, "dd");
+    }
+
+    cx.update(|cx| Settings::set_vim_clipboard(true, cx));
+    window.input(cx, "ix");
+    window.press(cx, "escape");
+    window.input(cx, "yy");
+    assert_eq!(clipboard(cx).as_deref(), Some("x\n"));
+}
+
+#[gpui_kit::test]
+fn every_cursor_types_and_repeats_the_motion(cx: &mut TestAppContext) {
+    let add_cursor_below = if cfg!(target_os = "macos") {
+        "cmd-alt-down"
+    } else {
+        "ctrl-alt-down"
+    };
+    let (_project, _data, window) = project(cx, "one a\ntwo b\n");
+    window.press(cx, add_cursor_below);
+    window.input(cx, "cwx");
+    window.wait_editor(cx, "x a\nx b\n");
+    window.press(cx, "escape");
+    window.input(cx, "wD");
+    window.wait_editor(cx, "x \nx \n");
+    window.press(cx, "escape");
+    window.input(cx, "x");
+    window.wait_editor(cx, "x\nx \n");
 }

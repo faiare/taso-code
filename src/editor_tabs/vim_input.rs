@@ -3,39 +3,49 @@
 //!
 //! キーは割り当てより先に受ける。割り当ての後では、Enter や Backspace を部品が先に使ってしまう。
 
+use std::cell::RefCell;
 use std::ops::Range;
+use std::rc::Rc;
 
 use gpui_kit::component::input::{
-    EditorState, Input, InputEvent, InputState, Redo, Rope, RopeExt as _, Undo,
+    Copy, Cut, EditorState, Input, InputEvent, InputState, Paste, Redo, Rope, RopeExt as _, Undo,
 };
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex};
 use gpui_kit::{
-    App, AppContext as _, Bounds, ContentMask, Context, Entity, Focusable as _, InputHandler,
-    InteractiveElement as _, IntoElement, KeystrokeEvent, ParentElement as _, Pixels, Role,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
-    UTF16Selection, Window, canvas, div, fill, px, size,
+    App, AppContext as _, Bounds, ClipboardItem, ContentMask, Context, Entity, Focusable as _,
+    Global, InputHandler, InteractiveElement, IntoElement, KeystrokeEvent, ParentElement as _,
+    Pixels, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    TestSupportExt as _, UTF16Selection, Window, canvas, div, fill, font, px, size,
 };
 
 use super::commands::{apply, indent_unit};
 use super::{EditorTabs, OpenFile};
+use crate::languages::PLAIN_TEXT;
 use crate::localization::tr;
 use crate::settings::{KeymapScheme, Settings};
-use crate::vim::{Key, Mode, Outcome, Search, Shared, View, Vim};
+use crate::vim::column::{CELL, Widths};
+use crate::vim::{Clipboard, Key, Mode, Outcome, Picked, Search, Selection, Shared, View, Vim};
 
 /// 1 つのファイルの vim の状態。
 #[derive(Default)]
 pub(super) struct VimFile {
     vim: Vim,
     /// 最後に見た選択。違っていたら、vim のキーの外で変わっている。
-    selection: Option<(Range<usize>, bool)>,
+    selections: Vec<Selection>,
     /// 取り消しを 1 度にまとめている挿入の途中か。
     inserting: bool,
 }
 
-/// 開いているファイルが共に使うもの。
+/// レジスタなど、ウィンドウをまたいで使うもの。キーを打つたびに変わるので、グローバルの変化としては
+/// 知らせない。
+#[derive(Clone, Default)]
+struct SharedVim(Rc<RefCell<Shared>>);
+
+impl Global for SharedVim {}
+
+/// ウィンドウごとに持つもの。
 #[derive(Default)]
-pub(super) struct VimShared {
-    shared: Shared,
+pub(super) struct VimWindow {
     bar: Option<SearchBar>,
 }
 
@@ -139,6 +149,38 @@ impl EditorTabs {
         })
     }
 
+    /// 標準のキーでの写す・切り取る・貼り付けを、vim のモードに合わせる。
+    pub(super) fn on_vim_clipboard<E: InteractiveElement>(element: E, cx: &Context<Self>) -> E {
+        element
+            .capture_action(cx.listener(|this, _: &Copy, window, cx| {
+                this.use_vim_clipboard(Clipboard::Copy, window, cx);
+            }))
+            .capture_action(cx.listener(|this, _: &Cut, window, cx| {
+                this.use_vim_clipboard(Clipboard::Cut, window, cx);
+            }))
+            .capture_action(cx.listener(|this, _: &Paste, window, cx| {
+                this.use_vim_clipboard(Clipboard::Paste, window, cx);
+            }))
+    }
+
+    fn use_vim_clipboard(&mut self, using: Clipboard, window: &mut Window, cx: &mut Context<Self>) {
+        if !is_enabled(cx) {
+            return;
+        }
+        let Some(state) = self
+            .editable_file(window, cx)
+            .map(|file| file.state.clone())
+        else {
+            return;
+        };
+        self.see_selection(&state, cx);
+        if self.run_vim(&state, window, cx, |vim, view, shared| {
+            vim.use_clipboard(using, view, shared)
+        }) {
+            cx.stop_propagation();
+        }
+    }
+
     /// `run` に渡したエディタの状態から決まったことを行う。何もしないキーなら `false`。
     fn run_vim(
         &mut self,
@@ -147,32 +189,47 @@ impl EditorTabs {
         cx: &mut Context<Self>,
         run: impl FnOnce(&mut Vim, &View, &mut Shared) -> Outcome,
     ) -> bool {
-        let Some(ix) = self.position_of(state) else {
-            return false;
-        };
-        let shared = &mut self.vim.shared;
-        let Some(file) = self.tabs.get_mut(ix).and_then(|tab| tab.file_mut()) else {
+        let Some(file) = self.file_of(state) else {
             return false;
         };
         let label = file.vim.vim.label();
+        let shared = cx.default_global::<SharedVim>().0.clone();
+        let mut shared = shared.borrow_mut();
+        shared.registers.is_synced = Settings::vim_clipboard(cx);
         let outcome = {
             let editor = state.read(cx);
             let text = editor.text().to_string();
             let map = editor.display_map();
             let is_hidden = |line| map.is_buffer_line_hidden(line);
-            let (range, reversed) = primary_selection(editor);
+            let selections = editor.selections();
             run(
                 &mut file.vim.vim,
                 &View {
                     text: &text,
-                    cursor: if reversed { range.start } else { range.end },
+                    selections: &selections,
+                    cursor: editor.cursor(),
+                    rank: 0,
                     page: editor.visible_row_range().map_or(1, |rows| rows.len()),
                     unit: &indent_unit(file.tab_size),
+                    widths: Widths {
+                        tab: file.tab_size.tab_size,
+                        wide: wide_width(window, cx),
+                    },
+                    language: if file.light {
+                        PLAIN_TEXT
+                    } else {
+                        file.language
+                    },
                     is_hidden: (!map.folded_ranges().is_empty()).then_some(&is_hidden),
+                    clipboard: &|| cx.read_from_clipboard()?.text(),
                 },
-                shared,
+                &mut shared,
             )
         };
+        if let Some(text) = shared.registers.take_outgoing() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+        }
+        drop(shared);
         let is_insert = file.vim.vim.mode() == Mode::Insert;
         let (starts, ends) = (
             is_insert && !file.vim.inserting,
@@ -190,9 +247,7 @@ impl EditorTabs {
             }
             match outcome {
                 Outcome::Pass | Outcome::Nothing => {}
-                Outcome::Select(range, reversed) => {
-                    state.set_selections(vec![(range, reversed)], cx);
-                }
+                Outcome::Select(selections) => state.set_selections(selections, cx),
                 Outcome::Change(change) => {
                     collapse(state, cx);
                     apply(state, change, window, cx);
@@ -214,9 +269,9 @@ impl EditorTabs {
             }
             cx.notify();
         });
-        let shown = primary_selection(state.read(cx));
+        let shown = state.read(cx).selections();
         if let Some(file) = self.file_of(state) {
-            file.vim.selection = Some(shown);
+            file.vim.selections = shown;
         }
         if let Some(forward) = search {
             self.ask_search(state.clone(), forward, window, cx);
@@ -233,20 +288,25 @@ impl EditorTabs {
             return;
         }
         let editor = state.read(cx);
-        let selection = primary_selection(editor);
-        let first_and_last = (!selection.0.is_empty()).then(|| {
-            let last = last_char(editor.text(), &selection.0);
-            (selection.0.start, last, selection.1)
-        });
+        let selections = editor.selections();
+        let picked: Vec<Picked> = selections
+            .iter()
+            .map(|(range, reversed)| Picked {
+                first: range.start,
+                last: last_char(editor.text(), range),
+                reversed: *reversed,
+                is_empty: range.is_empty(),
+            })
+            .collect();
         let Some(file) = self.file_of(state) else {
             return;
         };
-        if file.vim.selection.as_ref() == Some(&selection) {
+        if file.vim.selections == selections {
             return;
         }
-        file.vim.selection = Some(selection);
+        file.vim.selections = selections;
         let label = file.vim.vim.label();
-        file.vim.vim.selection_changed(first_and_last);
+        file.vim.vim.selection_changed(&picked);
         if label != file.vim.vim.label() {
             cx.notify();
         }
@@ -373,14 +433,10 @@ impl OpenFile {
     /// 文字を入れないモードの間、エディタの上に重ねるもの。カーソルのある文字を塗り、日本語入力などが
     /// キーを先に取らないようにする。
     pub(super) fn render_vim_cursor(&self, cx: &App) -> Option<impl IntoElement + use<>> {
-        if !is_enabled(cx) {
+        if !is_enabled(cx) || self.vim.vim.mode() == Mode::Insert {
             return None;
         }
-        let head = match self.vim.vim.mode() {
-            Mode::Insert => return None,
-            Mode::Normal => None,
-            Mode::Visual { head, .. } => Some(head),
-        };
+        let heads = self.vim.vim.heads();
         let state = self.state.clone();
         Some(
             canvas(
@@ -392,16 +448,26 @@ impl OpenFile {
                         return;
                     }
                     let editor = state.read(cx);
-                    let head = head.unwrap_or_else(|| editor.cursor());
-                    let Some(block) = cursor_block(editor, head) else {
-                        return;
-                    };
+                    // 部品が選択を変えた直後は、vim の側の状態がまだ古い。
+                    let blocks: Vec<_> = editor
+                        .selections()
+                        .iter()
+                        .enumerate()
+                        .map(|(ix, (range, reversed))| match heads.get(ix) {
+                            Some(Some(head)) => *head,
+                            _ if *reversed => range.start,
+                            _ => range.end,
+                        })
+                        .filter_map(|head| cursor_block(editor, head))
+                        .collect();
                     let color = cx.theme().foreground.opacity(0.4);
                     let mask = ContentMask {
                         bounds: editor.input_bounds(),
                     };
                     window.with_content_mask(Some(mask), |window| {
-                        window.paint_quad(fill(block, color));
+                        for block in blocks {
+                            window.paint_quad(fill(block, color));
+                        }
                     });
                 },
             )
@@ -430,13 +496,29 @@ fn cursor_block(editor: &EditorState, head: usize) -> Option<Bounds<Pixels>> {
     (start.left() >= gutter).then(|| Bounds::new(start.origin, size(width, height)))
 }
 
-fn primary_selection(editor: &EditorState) -> (Range<usize>, bool) {
-    (editor.selected_range(), editor.is_selection_reversed())
+/// 全角 1 文字の幅。フォントによっては、半角のちょうど 2 倍ではない。
+fn wide_width(window: &Window, cx: &App) -> usize {
+    let theme = cx.theme();
+    let text = window.text_system();
+    let font = text.resolve_font(&font(theme.mono_font_family.clone()));
+    let width = |char| f32::from(text.layout_width(font, theme.mono_font_size, char));
+    let ratio = width('あ') / width('a');
+    if !(1. ..=3.).contains(&ratio) {
+        return 2 * CELL;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss,
+        reason = "比の範囲は確かめた"
+    )]
+    let wide = (ratio * CELL as f32).round() as usize;
+    wide
 }
 
-/// 選択の最後の文字の先頭。
+/// 選択の最後の文字の先頭。選んでいなければ、カーソルの位置。
 fn last_char(text: &Rope, range: &Range<usize>) -> usize {
-    let mut last = range.end - 1;
+    let mut last = range.end.saturating_sub(1).max(range.start);
     while last > range.start && !text.is_char_boundary(last) {
         last -= 1;
     }
@@ -445,21 +527,30 @@ fn last_char(text: &Rope, range: &Range<usize>) -> usize {
 
 /// 取り消したときに選択が戻らないよう、カーソルだけにする。
 fn collapse(state: &mut EditorState, cx: &mut Context<EditorState>) {
-    let (range, _) = primary_selection(state);
-    let at = if range.is_empty() {
-        state.cursor()
-    } else {
-        range.start
-    };
-    state.set_selections(vec![(at..at, false)], cx);
+    let cursors = state.selections().into_iter();
+    let cursors = cursors.map(|(range, _)| (range.start..range.start, false));
+    state.set_selections(cursors.collect(), cx);
 }
 
 /// vim が扱うキー。⌘ や ⌥ との組み合わせと、⇧ と矢印での選択は、ふだんの割り当てに任せる。
 fn key_of(event: &KeystrokeEvent) -> Option<Key> {
     let stroke = &event.keystroke;
     let modifiers = stroke.modifiers;
-    if modifiers.platform || modifiers.alt {
+    if modifiers.platform {
         return None;
+    }
+    if modifiers.alt {
+        // ドイツ語などの配列では、⌥ で `[` や `{` を打つ。英語や日本語の配列の ⌥ では ASCII の記号は
+        // 出ないので、割り当てと取り違えない。
+        let mut chars = stroke.key_char.as_deref()?.chars();
+        return match (chars.next(), chars.next(), modifiers.control) {
+            (Some(char), None, false)
+                if char.is_ascii_punctuation() && stroke.key != *char.encode_utf8(&mut [0; 4]) =>
+            {
+                Some(Key::Char(char))
+            }
+            _ => None,
+        };
     }
     if modifiers.control {
         let mut chars = stroke.key.chars();

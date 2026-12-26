@@ -1,17 +1,20 @@
 //! テキストオブジェクト（`iw`・`a"`・`i(`・`ip` など）の範囲。
 
-use super::motion::{Class, closing, opening};
-use super::{Span, chars, line_break_end, line_end, line_start, lines_of};
+use super::brackets;
+use super::motion::Class;
+use super::text::{line_break_end, line_end, line_start};
+use super::{Span, View, chars, lines_of};
 
 /// `at` を含む、`kind` のテキストオブジェクト。
-pub fn find(text: &str, at: usize, kind: char, around: bool) -> Option<Span> {
+pub fn find(view: &View, at: usize, kind: char, around: bool) -> Option<Span> {
+    let text = view.text;
     match kind {
         'w' | 'W' => word(text, at, kind == 'W', around),
         '"' | '\'' | '`' => quoted(text, at, kind, around),
-        '(' | ')' | 'b' => bracketed(text, at, '(', ')', around),
-        '{' | '}' | 'B' => bracketed(text, at, '{', '}', around),
-        '[' | ']' => bracketed(text, at, '[', ']', around),
-        '<' | '>' => bracketed(text, at, '<', '>', around),
+        '(' | ')' | 'b' => bracketed(view, at, ('(', ')'), around),
+        '{' | '}' | 'B' => bracketed(view, at, ('{', '}'), around),
+        '[' | ']' => bracketed(view, at, ('[', ']'), around),
+        '<' | '>' => bracketed(view, at, ('<', '>'), around),
         'p' => Some(paragraph(text, at, around)),
         _ => None,
     }
@@ -79,13 +82,9 @@ fn quoted(text: &str, at: usize, quote: char, around: bool) -> Option<Span> {
     Some(chars(start + first..start + close + 1 + blanks))
 }
 
-fn bracketed(text: &str, at: usize, open: char, close: char, around: bool) -> Option<Span> {
-    let start = if text[at..].starts_with(open) {
-        at
-    } else {
-        opening(text, at, open, close)?
-    };
-    let end = closing(text, start + 1, open, close)?;
+fn bracketed(view: &View, at: usize, pair: (char, char), around: bool) -> Option<Span> {
+    let text = view.text;
+    let (start, end) = brackets::around(view, at, pair, 1)?;
     if around {
         return Some(chars(start..end + 1));
     }

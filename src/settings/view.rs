@@ -8,6 +8,7 @@ mod formatting;
 use std::path::{Path, PathBuf};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, NumberInput};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -323,12 +324,31 @@ impl SettingsView {
                     ).into(),
                     cx.theme().muted_foreground,
                 ))
+                .child(Self::render_vim_clipboard(cx))
             })
             .children(
                 keymap::problem(cx)
                     .map(|problem| message("keymap-problem", problem, cx.theme().warning)),
             )
             .child(self.keymap.clone())
+    }
+
+    fn render_vim_clipboard(cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let item = Item::VimClipboard;
+        let control = Checkbox::new("vim-clipboard")
+            .checked(Settings::vim_clipboard(cx))
+            .accessibility_label(title(item))
+            .on_click(|synced, _, cx| Settings::set_vim_clipboard(*synced, cx));
+        v_flex().gap_1().child(Self::row(item, control, cx)).child(
+            div()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(tr!(
+                    "切っていても、「コピー」などの操作と、+ と * のレジスタでは、クリップボードを使えます。",
+"Even when off, actions such as Copy and the + and * registers use the clipboard.",
+"꺼져 있어도 복사 등의 작업과 +, * 레지스터에서는 클립보드를 사용할 수 있습니다."
+                )),
+        )
     }
 
     fn render_font_family(&self, cx: &mut Context<Self>) -> impl IntoElement {

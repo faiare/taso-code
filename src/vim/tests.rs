@@ -1,54 +1,107 @@
 use super::*;
 
-/// 画面なしのエディタ。`|` がカーソルの位置。
+/// 画面なしのエディタ。`|` がカーソルの位置。いくつあってもよく、最初のものが主なカーソル。
 struct Editor {
     vim: Vim,
     shared: Shared,
     text: String,
-    selection: (Range<usize>, bool),
+    selections: Vec<Selection>,
+    language: &'static str,
+    clipboard: Option<String>,
     asked: Option<bool>,
 }
 
 impl Editor {
     fn new(marked: &str) -> Self {
-        let cursor = marked.find('|').expect("a cursor");
+        let mut text = String::new();
+        let mut selections = Vec::new();
+        for part in marked.split_inclusive('|') {
+            text.push_str(part.trim_end_matches('|'));
+            if part.ends_with('|') {
+                selections.push((text.len()..text.len(), false));
+            }
+        }
+        assert!(!selections.is_empty(), "カーソルがない: {marked:?}");
         Self {
             vim: Vim::default(),
             shared: Shared::default(),
-            text: marked.replacen('|', "", 1),
-            selection: (cursor..cursor, false),
+            text,
+            selections,
+            language: "text",
+            clipboard: None,
             asked: None,
         }
     }
 
     fn cursor(&self) -> usize {
-        let (range, reversed) = &self.selection;
-        if *reversed { range.start } else { range.end }
+        cursors::cursor_of(&self.selections[0])
+    }
+
+    /// 部品と同じく、主なカーソルのほかを前から順に並べ、重なるカーソルを 1 つにする。
+    fn select(&mut self, mut selections: Vec<Selection>) {
+        selections[1..].sort_by_key(|(range, _)| range.start);
+        let mut kept: Vec<Selection> = Vec::new();
+        for selection in selections {
+            let (range, _) = &selection;
+            let overlaps = kept.iter().any(|(other, _)| {
+                other == range || (other.start < range.end && range.start < other.end)
+            });
+            if !overlaps {
+                kept.push(selection);
+            }
+        }
+        self.selections = kept;
     }
 
     fn view<R>(&mut self, f: impl FnOnce(&mut Vim, &View, &mut Shared) -> R) -> R {
+        let clipboard = self.clipboard.clone();
         let view = View {
             text: &self.text,
+            selections: &self.selections,
             cursor: self.cursor(),
+            rank: 0,
             page: 10,
             unit: "    ",
+            widths: Widths { tab: 4, wide: 200 },
+            language: self.language,
             is_hidden: None,
+            clipboard: &|| clipboard.clone(),
         };
-        f(&mut self.vim, &view, &mut self.shared)
+        let result = f(&mut self.vim, &view, &mut self.shared);
+        if let Some(text) = self.shared.registers.take_outgoing() {
+            self.clipboard = Some(text.to_string());
+        }
+        result
     }
 
     fn apply(&mut self, outcome: Outcome) {
         match outcome {
-            Outcome::Select(range, reversed) => self.selection = (range, reversed),
+            Outcome::Select(selections) => self.select(selections),
             Outcome::Change(change) => {
                 for edit in change.edits.iter().rev() {
                     self.text.replace_range(edit.range.clone(), &edit.text);
                 }
-                self.selection = (change.selections[0].clone(), false);
+                let cursors = change.selections.into_iter().map(|range| (range, false));
+                self.select(cursors.collect());
             }
             Outcome::AskSearch { forward } => self.asked = Some(forward),
             Outcome::Pass | Outcome::Nothing | Outcome::Undo(_) | Outcome::Redo(_) => {}
         }
+    }
+
+    /// 挿入モードで、すべてのカーソルに文字を入れる。
+    fn insert(&mut self, text: &str) {
+        let mut cursors: Vec<usize> = self.selections.iter().map(cursors::cursor_of).collect();
+        for ix in 0..cursors.len() {
+            let at = cursors[ix];
+            self.text.insert_str(at, text);
+            for (other, cursor) in cursors.iter_mut().enumerate() {
+                if *cursor > at || other == ix {
+                    *cursor += text.len();
+                }
+            }
+        }
+        self.selections = cursors.into_iter().map(|at| (at..at, false)).collect();
     }
 
     fn key(&mut self, key: Key) -> &mut Self {
@@ -68,10 +121,7 @@ impl Editor {
                     self.key(Key::Enter);
                 }
                 _ if self.vim.mode() == Mode::Insert => {
-                    let at = self.cursor();
-                    self.text.insert(at, char);
-                    let end = at + char.len_utf8();
-                    self.selection = (end..end, false);
+                    self.insert(char.encode_utf8(&mut [0; 4]));
                 }
                 _ => {
                     self.key(Key::Char(char));
@@ -92,12 +142,16 @@ impl Editor {
 
     fn marked(&self) -> String {
         let mut text = self.text.clone();
-        text.insert(self.cursor(), '|');
+        let mut cursors: Vec<usize> = self.selections.iter().map(cursors::cursor_of).collect();
+        cursors.sort_unstable();
+        for cursor in cursors.into_iter().rev() {
+            text.insert(cursor, '|');
+        }
         text
     }
 
     fn selected(&self) -> &str {
-        &self.text[self.selection.0.clone()]
+        &self.text[self.selections[0].0.clone()]
     }
 }
 
@@ -215,7 +269,6 @@ fn an_operator_with_another_key_is_cancelled() {
         ("|ab\ncd", "dyx", "|b\ncd"),
         ("|ab\ncd", "d␛x", "|b\ncd"),
         ("|ab\ncd", ">jx", "|b\ncd"),
-        ("|ab", "\"ax", "|b"),
     ]);
 }
 
@@ -303,7 +356,7 @@ fn visual_selections() {
 fn visual_modes_show_what_is_selected() {
     let mut editor = Editor::new("ab|c\nd");
     assert_eq!(editor.keys("vh").selected(), "bc");
-    assert!(editor.selection.1, "カーソルは前の端にある");
+    assert!(editor.selections[0].1, "カーソルは前の端にある");
     assert_eq!(editor.vim.label(), "VISUAL");
     assert_eq!(editor.keys("V").selected(), "abc");
     assert_eq!(editor.vim.label(), "VISUAL LINE");
@@ -315,10 +368,16 @@ fn visual_modes_show_what_is_selected() {
 #[test]
 fn a_selection_made_elsewhere_starts_the_visual_mode() {
     let mut editor = Editor::new("|abcd");
-    editor.selection = (1..3, false);
-    editor.vim.selection_changed(Some((1, 2, false)));
+    editor.selections = vec![(1..3, false)];
+    let picked = |first, last, is_empty| Picked {
+        first,
+        last,
+        reversed: false,
+        is_empty,
+    };
+    editor.vim.selection_changed(&[picked(1, 2, false)]);
     assert_eq!(editor.keys("l").selected(), "bcd");
-    editor.vim.selection_changed(None);
+    editor.vim.selection_changed(&[picked(3, 3, true)]);
     assert_eq!(editor.vim.mode(), Mode::Normal);
 }
 
@@ -360,17 +419,16 @@ fn searching() {
 
 #[test]
 fn folded_lines_are_skipped() {
-    let mut vim = Vim::default();
     let is_hidden = |line| line == 1 || line == 2;
-    let view = View {
-        text: "a\nb\nc\nd",
-        cursor: 0,
-        page: 10,
-        unit: "    ",
-        is_hidden: Some(&is_hidden),
-    };
-    let outcome = vim.press(Key::Char('j'), &view, &mut Shared::default());
-    assert_eq!(outcome, Outcome::Select(6..6, false));
+    let mut editor = Editor::new("|a\nb\nc\nd");
+    let outcome = editor.view(|vim, view, shared| {
+        let view = View {
+            is_hidden: Some(&is_hidden),
+            ..*view
+        };
+        vim.press(Key::Char('j'), &view, shared)
+    });
+    assert_eq!(outcome, Outcome::Select(vec![(6..6, false)]));
 }
 
 #[test]
@@ -384,4 +442,126 @@ fn other_keys_are_left_to_the_key_map() {
     editor.keys("i");
     assert!(pass(&mut editor, Key::Char('d')));
     assert!(pass(&mut editor, Key::Enter));
+}
+
+#[test]
+fn vertical_motions_keep_the_visual_column() {
+    check(&[
+        // 全角は 2 桁、タブは次の区切りまで。
+        ("日本|語\nabcdef", "j", "日本語\nabcd|ef"),
+        ("abcd|ef\n日本語", "j", "abcdef\n日本|語"),
+        ("abc|def\n日本語\nabcdef", "jj", "abcdef\n日本語\nabc|def"),
+        ("\t|a\nabcdef", "j", "\ta\nabcd|ef"),
+        ("ab|cdef\n\ta", "j", "abcdef\n|\ta"),
+        ("한|국\nabcd", "j", "한국\nab|cd"),
+    ]);
+}
+
+#[test]
+fn the_end_of_a_line_in_the_visual_mode_includes_the_line_break() {
+    check(&[
+        ("a|bc\ndef", "v$d", "a|def"),
+        ("a|bc\r\ndef", "v$d", "a|def"),
+        ("a|bc\ndef\ng", "v$jd", "a|g"),
+        ("a|bc\ndef", "v$hd", "|a\ndef"),
+        ("a|bc", "v$d", "|a"),
+        ("a|bc\ndef", "d$", "|a\ndef"),
+    ]);
+}
+
+#[test]
+fn brackets_in_strings_and_comments_are_not_counted() {
+    let cases = [
+        ("|f(\")\", a)", "%", "f(\")\", a|)"),
+        ("f(a, \"(\"|)", "%", "f|(a, \"(\")"),
+        ("f(|a, /* ) */ b)", "di(", "f(|)"),
+        ("f(\"(a |b)\")", "di(", "f(\"(|)\")"),
+        ("f(\"a |b\", c)", "di(", "f(|)"),
+        ("f(\"|(a)\")", "%", "f(\"(a|)\")"),
+        ("// |(a)", "%", "// (a|)"),
+    ];
+    for (before, keys, after) in cases {
+        let mut editor = Editor::new(before);
+        editor.language = "rust";
+        assert_eq!(editor.keys(keys).marked(), after, "{before:?} で {keys}");
+    }
+}
+
+#[test]
+fn registers_keep_what_was_yanked_and_deleted() {
+    check(&[
+        ("|foo bar", "\"aywwP", "foo foo| bar"),
+        ("|foo bar", "\"aywdw\"aP", "foo| bar"),
+        // 大文字は、後ろに足す。
+        ("|a\nb\n", "\"ayyj\"Ayy\"ap", "a\nb\n|a\nb\n"),
+        ("|a\nb\n", "\"ayyx\"0P", "|\nb\n"),
+        // 消しても `"0` は残り、消した行は新しい順に番号が付く。
+        ("|a\nb\nc\n", "yyjdd\"0P", "a\n|a\nc\n"),
+        ("|a\nb\nc\n", "dddd\"2P", "|a\nc\n"),
+        ("|abc", "xl\"-p", "bc|a"),
+        ("|a b", "ywl\"_dlP", "aa| b"),
+        ("|ab", "\"!xx", "|"),
+    ]);
+}
+
+#[test]
+fn the_clipboard_is_used_only_when_asked_or_synced() {
+    let mut editor = Editor::new("|a b");
+    editor.keys("yw");
+    assert_eq!(editor.clipboard, None);
+    editor.keys("\"+yiw");
+    assert_eq!(editor.clipboard.as_deref(), Some("a"));
+    editor.clipboard = Some("x\n".to_owned());
+    assert_eq!(editor.keys("\"*p").marked(), "a b\n|x");
+
+    let mut editor = Editor::new("|a\nb");
+    editor.shared.registers.is_synced = true;
+    editor.keys("yy");
+    assert_eq!(editor.clipboard.as_deref(), Some("a\n"));
+    editor.clipboard = Some("z".to_owned());
+    assert_eq!(editor.keys("p").marked(), "a|z\nb");
+    // 名前を付ければ、クリップボードには入れない。
+    editor.keys("\"adl");
+    assert_eq!(editor.clipboard.as_deref(), Some("z"));
+}
+
+#[test]
+fn the_standard_keys_use_the_clipboard() {
+    let mut editor = Editor::new("|ab\ncd\n");
+    let using = |editor: &mut Editor, using| {
+        let outcome = editor.view(|vim, view, shared| vim.use_clipboard(using, view, shared));
+        let passes = outcome == Outcome::Pass;
+        editor.apply(outcome);
+        !passes
+    };
+    assert!(!using(&mut editor, Clipboard::Copy));
+    editor.keys("V");
+    assert!(using(&mut editor, Clipboard::Copy));
+    assert_eq!(editor.clipboard.as_deref(), Some("ab\n"));
+    assert_eq!(editor.vim.label(), "VISUAL LINE");
+    assert!(using(&mut editor, Clipboard::Cut));
+    assert_eq!(editor.marked(), "|cd\n");
+    editor.keys("j");
+    assert!(using(&mut editor, Clipboard::Paste));
+    assert_eq!(editor.marked(), "|ab\ncd\n");
+    editor.keys("i");
+    assert!(!using(&mut editor, Clipboard::Paste));
+}
+
+#[test]
+fn every_cursor_runs_the_command() {
+    check(&[
+        ("|ab\n|cd", "l", "a|b\nc|d"),
+        ("|ab cd\n|ef gh", "dw", "|cd\n|gh"),
+        ("|ab cd\n|ef gh", "cwx␛", "|x cd\n|x gh"),
+        ("|a\n|b\nc\n", "dd", "|c\n"),
+        ("|a b\n|c d", "ywwP", "a a| b\nc c| d"),
+        ("|a b\n|c d", "vld", "|b\n|d"),
+        ("|a\n|b", "ox␛", "a\n|x\nb\n|x"),
+        // 同じ行に行うものは、1 度だけ。
+        ("|ab |cd\nx", "dd", "|x"),
+        // 対象のないカーソルには、文字を入れない。
+        ("(|a)\n|b", "ci(x␛", "(|x)\nb"),
+        ("|ab\n|cd", "␛x", "|b\ncd"),
+    ]);
 }

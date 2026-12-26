@@ -97,6 +97,18 @@ pub(super) fn bracket_pairs(text: &str, language: &'static str) -> Vec<Range<usi
     Outline::read(text, language, 0..text.len()).pairs
 }
 
+/// `offset` の位置の言語が続く範囲と、その中の文字列とコメント（引用符や印を含む）。前から順。
+pub fn literals(
+    text: &str,
+    language: &'static str,
+    offset: usize,
+) -> (Range<usize>, Vec<Range<usize>>) {
+    let (language, range) = region_at(language, text, offset);
+    let outline = Outline::read(text, language, range.clone());
+    let literals = outline.tokens.into_iter().map(|token| token.outer);
+    (range, literals.collect())
+}
+
 fn is_word(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
 }

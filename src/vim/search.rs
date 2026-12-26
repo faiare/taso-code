@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use super::motion::Class;
-use super::{line_end, line_start};
+use super::text::{line_end, line_start};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Search {
@@ -28,6 +28,10 @@ impl Search {
             forward,
             whole_word: true,
         })
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
     }
 
     /// `at` から `times` 個目に見つかる位置。端まで来たら、反対の端から続ける。

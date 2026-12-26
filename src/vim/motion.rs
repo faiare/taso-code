@@ -1,9 +1,7 @@
 //! カーソルの移動。
 
-use super::{
-    Key, Span, chars, first_non_blank, line_break_end, line_end, line_start, lines_of, next_char,
-    prev_char,
-};
+use super::text::{first_non_blank, line_break_end, line_end, line_start, next_char, prev_char};
+use super::{Key, Span, chars, lines_of};
 
 /// 操作に使うときの範囲の取り方。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,7 +87,7 @@ impl Motion {
         })
     }
 
-    /// `at` から動いた先。動けなければ `None`。上下の移動と検索は、呼ぶ側が決める。
+    /// `at` から動いた先。動けなければ `None`。上下の移動・検索・対応する括弧は、呼ぶ側が決める。
     pub fn run(self, text: &str, at: usize, count: Option<usize>) -> Option<(usize, Shape)> {
         let times = count.unwrap_or(1);
         let exclusive = |to: usize| Some((to, Shape::Exclusive));
@@ -152,7 +150,6 @@ impl Motion {
             Self::PreviousParagraph => {
                 exclusive(repeat(at, times, |at| previous_paragraph(text, at)))
             }
-            Self::MatchingBracket => Some((matching_bracket(text, at)?, Shape::Inclusive)),
             Self::Find(find) => find.run(text, at, false, times),
             Self::Up
             | Self::Down
@@ -160,6 +157,7 @@ impl Motion {
             | Self::HalfPageDown
             | Self::PageUp
             | Self::PageDown
+            | Self::MatchingBracket
             | Self::RepeatFind { .. }
             | Self::SearchNext { .. }
             | Self::SearchWord { .. } => None,
@@ -447,58 +445,4 @@ fn previous_paragraph(text: &str, at: usize) -> usize {
         }
     }
     0
-}
-
-const BRACKETS: [(char, char); 3] = [('(', ')'), ('[', ']'), ('{', '}')];
-
-/// カーソルから行の終わりまでの、最初の括弧に対応する括弧。
-fn matching_bracket(text: &str, at: usize) -> Option<usize> {
-    let (ix, bracket) = text[at..line_end(text, at)]
-        .char_indices()
-        .find(|(_, char)| {
-            BRACKETS
-                .iter()
-                .any(|(open, close)| char == open || char == close)
-        })?;
-    let from = at + ix;
-    let (open, close) = *BRACKETS
-        .iter()
-        .find(|(open, close)| bracket == *open || bracket == *close)?;
-    if bracket == open {
-        closing(text, from + 1, open, close)
-    } else {
-        opening(text, from, open, close)
-    }
-}
-
-/// `from` より後ろの、まだ開いていない括弧を閉じる位置。
-pub fn closing(text: &str, from: usize, open: char, close: char) -> Option<usize> {
-    let mut depth = 0;
-    for (ix, char) in text[from..].char_indices() {
-        if char == open {
-            depth += 1;
-        } else if char == close {
-            if depth == 0 {
-                return Some(from + ix);
-            }
-            depth -= 1;
-        }
-    }
-    None
-}
-
-/// `before` より前の、まだ閉じていない括弧の位置。
-pub fn opening(text: &str, before: usize, open: char, close: char) -> Option<usize> {
-    let mut depth = 0;
-    for (ix, char) in text[..before].char_indices().rev() {
-        if char == close {
-            depth += 1;
-        } else if char == open {
-            if depth == 0 {
-                return Some(ix);
-            }
-            depth -= 1;
-        }
-    }
-    None
 }

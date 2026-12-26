@@ -7126,6 +7126,7 @@ dependencies = [
  "tree-sitter-vue-next",
  "tree-sitter-xml",
  "unicode-segmentation",
+ "unicode-width",
 ]
 
 [[package]]

@@ -45,10 +45,12 @@ pub enum Item {
     LanguageFormatting,
     Keymap,
     Keys,
+    /// vim で写した文字を、クリップボードにも入れるか。
+    VimClipboard,
 }
 
 impl Item {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::Language,
         Self::Theme,
         Self::LightColors,
@@ -61,6 +63,7 @@ impl Item {
         Self::LanguageFormatting,
         Self::Keymap,
         Self::Keys,
+        Self::VimClipboard,
     ];
 
     /// ファイルでの名前。保存に使うので変えない。
@@ -78,6 +81,7 @@ impl Item {
             Self::LanguageFormatting => "languageFormatting",
             Self::Keymap => "keymap",
             Self::Keys => "keys",
+            Self::VimClipboard => "vimClipboard",
         }
     }
 }
@@ -285,6 +289,17 @@ impl Settings {
     /// 操作ごとに変えたキー。書いてあるままで、読むのは `keymap`。
     pub fn keys(cx: &App) -> Option<&Value> {
         Self::value(Item::Keys, cx)
+    }
+
+    /// vim の `y`・`d`・`p` などで、名前を付けないレジスタの代わりにクリップボードを使うか。
+    pub fn vim_clipboard(cx: &App) -> bool {
+        Self::value(Item::VimClipboard, cx)
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    pub fn set_vim_clipboard(synced: bool, cx: &mut App) {
+        Self::set(Item::VimClipboard, synced.then(|| true.into()), cx);
     }
 
     /// 既定から変えているか。

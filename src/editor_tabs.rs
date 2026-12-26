@@ -62,7 +62,7 @@ use preview::Shown;
 use recent::RecentFiles;
 use revision::Revision;
 pub use saved_tabs::{EditorView, Layout, SavedTab, SavedTabs};
-use vim_input::{VimFile, VimShared};
+use vim_input::{VimFile, VimWindow};
 
 actions!(
     editor_tabs,
@@ -146,7 +146,7 @@ pub struct EditorTabs {
     /// 次にエディタとプレビューを並べるときの、エディタの幅の割合。
     split_ratio: f32,
     focus_handle: FocusHandle,
-    vim: VimShared,
+    vim: VimWindow,
     _vim: [Subscription; 2],
 }
 
@@ -300,7 +300,7 @@ impl EditorTabs {
             recent: RecentFiles::default(),
             split_ratio: 0.5,
             focus_handle: cx.focus_handle(),
-            vim: VimShared::default(),
+            vim: VimWindow::default(),
             _vim: Self::watch_vim(cx),
         }
     }
@@ -1670,18 +1670,19 @@ impl Focusable for EditorTabs {
 
 impl Render for EditorTabs {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = Self::on_edit_actions(v_flex().id("editor-tabs"), cx)
-            .key_context(CONTEXT)
-            .track_focus(&self.focus_handle)
-            .on_action(cx.listener(Self::save))
-            .on_action(cx.listener(Self::close_tab))
-            .on_action(cx.listener(Self::toggle_preview))
-            .on_action(cx.listener(Self::toggle_split))
-            .on_action(cx.listener(|this, _: &NextTab, window, cx| this.cycle(1, window, cx)))
-            .on_action(cx.listener(|this, _: &PreviousTab, window, cx| {
-                this.cycle(-1, window, cx);
-            }))
-            .size_full();
+        let content =
+            Self::on_vim_clipboard(Self::on_edit_actions(v_flex().id("editor-tabs"), cx), cx)
+                .key_context(CONTEXT)
+                .track_focus(&self.focus_handle)
+                .on_action(cx.listener(Self::save))
+                .on_action(cx.listener(Self::close_tab))
+                .on_action(cx.listener(Self::toggle_preview))
+                .on_action(cx.listener(Self::toggle_split))
+                .on_action(cx.listener(|this, _: &NextTab, window, cx| this.cycle(1, window, cx)))
+                .on_action(cx.listener(|this, _: &PreviousTab, window, cx| {
+                    this.cycle(-1, window, cx);
+                }))
+                .size_full();
         let Some(active) = self.tabs.active_item() else {
             return content
                 .items_center()
