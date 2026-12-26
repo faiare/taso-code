@@ -1,0 +1,38 @@
+1:1 type void
+1:6 function broken
+2:3 keyword var
+2:7 variable a
+2:11 string 'not closed 
+2:23 variable $name
+2:28 string  
+2:31 variable foo
+3:3 keyword var
+3:7 variable b
+3:11 number 1
+4:3 keyword var
+4:7 variable c
+4:11 string "
+4:14 function foo
+5:3 keyword var
+5:7 variable d
+5:11 number 2
+6:3 keyword var
+6:7 variable e
+6:11 string '$
+7:3 keyword var
+7:7 variable f
+7:11 string '
+7:14 string 'inner
+8:3 keyword var
+8:7 variable g
+8:11 string r'raw
+9:3 variable user
+10:3 keyword var
+10:7 variable h
+10:11 number 3
+11:3 keyword var
+11:7 variable i
+11:11 string '''never closed 
+11:27 variable $name
+11:32 string  '
+12:1 string   var inside = 1;

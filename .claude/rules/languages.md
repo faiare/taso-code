@@ -4,6 +4,7 @@ paths:
   - "src/languages/**"
   - "src/file_types.rs"
   - "crates/tree-sitter-blade/**"
+  - "crates/tree-sitter-tokens/**"
   - "Cargo.toml"
 ---
 
@@ -17,5 +18,8 @@ paths:
 - ハイライトする文法は、gpui-component にあるものは `Cargo.toml` の `tree-sitter-*` フィーチャーで、ないものは文法のクレートを足して `src/languages/grammars.rs` で組み込む。クエリ（`languages/queries/*.scm`）のキャプチャには、テーマに色のある名前だけを使う（部品やクレートに付属のクエリは、空だったり色のない名前を使っていたりする）。
   - 部品は、同じ範囲のキャプチャが続くと先のものだけを使う（tree-sitter の慣例と逆）。細かい条件のパターンを先に、すべての名前に当てるものを最後に書く。付属のクエリは後のものが勝つ前提なので、そのまま使うと変数や型の色が消える。
   - 変数・引数・型・モジュールなどの名前は、本文の文字の色のままにしない（`languages/tests/names.rs` が、言語ごとのコードで確かめる）。句読点と演算子には色を付けない。
-  - 1 つごとにバイナリが増えるので、足す前に大きさを測る。SQL（約 26 MB）・Kotlin・C#・Swift・C++・Ruby（3〜11 MB）は、大きいので入れていない（`.h` は C として読む）。`.env`・`.gitignore` などの単純な書式は、properties の文法を共有する。
+  - 1 つごとにバイナリが増えるので、足す前に大きさを測る。約 1 MB を超えるものは入れない（Ruby は約 4 MB あるので入れていない）。`.h` は C として読む。`.env`・`.gitignore` などの単純な書式は、properties の文法を共有する。
+  - Java・Kotlin・Swift・C#・C++・Dart・SQL は、自作の `crates/tree-sitter-tokens` を共有する（公開されている文法は、それぞれ約 1〜26 MB ある）。構文を読まずに、`src/scanner.c` が字句に分けるだけ。言語の違いは、文字列・コメントなどの書き方は `Dialect`、キーワードなどの名前は言語ごとのクエリ（`tokens.scm` の前に足す。SQL は単独）に書く。
+    - 後ろの語まで見るクエリのパターンは、先に届くものに負ける。後ろを見て決めることは、スキャナで節の種類を分ける。
+    - `languages/tests/samples/` に、言語ごとの見本と、書きかけの壊れたコードと、その色を置いている。色を変えたら書き直して、差分を確かめる（`languages/tests/tokens.rs`）。
   - Blade の文法は自作（`crates/tree-sitter-blade`。公開されている文法は約 3 MB ある）。要素を入れ子にせずに平らに読み、PHP の式は語に分けるだけにして小さく保つ（キーワードの見分けなどはクエリで行う）。部品は injection を入れ子にしないので、`<script>`・`<style>` は Blade の文法が直接読む。`grammar.js` を変えたら `parser.c` を生成し直す（手順は `src/lib.rs`）。

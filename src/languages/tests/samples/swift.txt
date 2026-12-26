@@ -1,0 +1,40 @@
+import SwiftUI
+#if os(iOS)
+/* 外 /* 入れ子 */ まだコメント */
+@main
+#endif
+public struct ContentView<Item: Hashable>: View where Item: Sendable {
+    @State private var count = 0
+    @Environment(\.colorScheme) var scheme
+    let names: [String: Int?] = ["a": 1, "b": nil]
+    static let MAX_SIZE = 0xFF_FF, ratio = 1.25e-2
+
+    var body: some View {
+        VStack(alignment: .leading) {
+            Text("Hello \(user.name) and \(names.map { "\($0.key)" }.joined(separator: ")")) end\n")
+                .padding(.top, 10)
+            ForEach(items, id: \.self) { item in Text(item) }
+        }
+    }
+
+    init?(name: String) { self.name = name; super.init() }
+    deinit {}
+    subscript(index: Int) -> Int { get { index } set { count = newValue } }
+    mutating func load(_ url: URL, with options: [Any] = []) async throws -> Self {
+        let raw = #"raw \n \(no) \#(count) "quoted""# + ##"a "# b"##
+        let text = """
+            multi "quoted" \(count) \u{1F600}
+            line
+            """
+        guard let value = try? await fetch(url), value > 0 else { return self }
+        let sorted = items.sorted { $0 < $1 }
+        for index in 0..<items.count where index != 3 { print(index) }
+        let regex = #/a"b+/#
+        let `default` = items.first?.default ?? .init()
+        switch shape { case .circle(let radius): break; default: fallthrough }
+        if #available(iOS 17, *), let get = value as? Foo.Bar { get.self }
+        return true ? self : false
+    }
+}
+actor Store { var some = 1; nonisolated func run() {} }
+let 名前 = "日本語"

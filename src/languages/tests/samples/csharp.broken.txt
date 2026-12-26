@@ -1,0 +1,15 @@
+class Broken {
+    string a = "not closed;
+    int after = 1;
+    string b = $"open {name
+    int c = 1;
+    string d = $"{Foo(
+    int e = 2;
+    char f = 'x
+    string g = $"{"inner
+    user.
+    int h = 3;
+#if
+    #error it's wrong
+    string i = @"never closed \
+    int inside = 1;

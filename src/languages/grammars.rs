@@ -34,6 +34,9 @@ pub fn init() {
             registry.register(name, &config);
         }
     }
+    for (name, grammar, highlights) in token_languages() {
+        registry.register(name, &language(name, grammar, &highlights, "", &[]));
+    }
     if let Some(mut c) = registry.language("c") {
         c.injections = include_str!("queries/c_injections.scm").into();
         c.injection_languages = vec!["c".into()];
@@ -71,6 +74,49 @@ fn replaced_highlights() -> [(&'static str, String); 12] {
         ("toml", include_str!("queries/toml.scm").into()),
         ("c", include_str!("queries/c.scm").into()),
         ("graphql", include_str!("queries/graphql.scm").into()),
+    ]
+}
+
+/// 字句だけの文法（`crates/tree-sitter-tokens`）で読む言語。公開されている文法は、多くが 1 つで
+/// 3〜26 MB ある。
+fn token_languages() -> [(&'static str, LanguageFn, String); 7] {
+    let common = include_str!("queries/tokens.scm");
+    [
+        (
+            "java",
+            tree_sitter_tokens::JAVA,
+            [include_str!("queries/java.scm"), common].concat(),
+        ),
+        (
+            "kotlin",
+            tree_sitter_tokens::KOTLIN,
+            [include_str!("queries/kotlin.scm"), common].concat(),
+        ),
+        (
+            "swift",
+            tree_sitter_tokens::SWIFT,
+            [include_str!("queries/swift.scm"), common].concat(),
+        ),
+        (
+            "csharp",
+            tree_sitter_tokens::CSHARP,
+            [include_str!("queries/csharp.scm"), common].concat(),
+        ),
+        (
+            "cpp",
+            tree_sitter_tokens::CPP,
+            [include_str!("queries/cpp.scm"), common].concat(),
+        ),
+        (
+            "dart",
+            tree_sitter_tokens::DART,
+            [include_str!("queries/dart.scm"), common].concat(),
+        ),
+        (
+            "sql",
+            tree_sitter_tokens::SQL,
+            include_str!("queries/sql.scm").into(),
+        ),
     ]
 }
 

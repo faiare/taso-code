@@ -1,4 +1,5 @@
 mod names;
+mod tokens;
 
 use std::path::Path;
 use std::sync::LazyLock;
@@ -205,7 +206,15 @@ fn picks_config_and_code_languages_from_the_added_extensions() {
         ("a.go", "go"),
         ("a.c", "c"),
         ("a.h", "c"),
-        ("a.cpp", "text"),
+        ("a.cpp", "cpp"),
+        ("a.hpp", "cpp"),
+        ("a.cs", "csharp"),
+        ("Main.java", "java"),
+        ("a.kt", "kotlin"),
+        ("build.gradle.kts", "kotlin"),
+        ("a.swift", "swift"),
+        ("a.dart", "dart"),
+        ("a.sql", "sql"),
         ("a.mk", "make"),
         ("a.tf", "hcl"),
         ("a.tfvars", "hcl"),
@@ -366,7 +375,10 @@ fn falls_back_to_text() {
 
 #[test]
 fn indents_by_four_or_two_depending_on_the_language() {
-    for language in ["rust", "c", "php", "blade", "python", "go", "make", "nginx"] {
+    for language in [
+        "rust", "c", "cpp", "csharp", "java", "kotlin", "swift", "php", "blade", "python", "go",
+        "make", "nginx",
+    ] {
         assert_eq!(indent_width(language), 4, "{language}");
     }
     for language in [
@@ -380,6 +392,8 @@ fn indents_by_four_or_two_depending_on_the_language() {
         "vue",
         "bash",
         "hcl",
+        "dart",
+        "sql",
         "text",
     ] {
         assert_eq!(indent_width(language), 2, "{language}");
@@ -418,6 +432,13 @@ fn every_language_has_a_grammar_that_colors_something() {
         ("gitattributes", "*.txt text\n"),
         ("nginx", "listen 80;\n"),
         ("blade", "@if($a)\n@endif\n"),
+        ("java", "class A {}\n"),
+        ("kotlin", "class A\n"),
+        ("swift", "struct A {}\n"),
+        ("csharp", "class A {}\n"),
+        ("cpp", "class A {};\n"),
+        ("dart", "class A {}\n"),
+        ("sql", "select 1;\n"),
     ];
     grammars::init();
     // 部品の登録は何度呼んでもよい。

@@ -1,0 +1,32 @@
+import 'package:flutter/material.dart' show Widget hide State;
+part of 'main.dart';
+
+/* 外 /* 入れ子 */ まだコメント */
+/// 説明
+@immutable
+abstract class HomePage<T extends Object> extends StatelessWidget with Mixin implements Shape {
+  const HomePage({super.key, required this.title, int? count = 0xFF});
+  factory HomePage.from(Map<String, dynamic> json) => HomePage(title: json['title'] as String);
+  static const int maxSize = 10, MAX = 1;
+  final String title;
+  late final List<int> _items;
+  int get total => _items.length;
+  set total(int value) { _items.length = value; }
+
+  @override
+  Widget build(BuildContext context) async {
+    var text = 'hello $title and ${items.map((e) => '${e.name}\$').join("}")} end\n';
+    var raw = r'raw $name \' + r"a${b}";
+    var multi = '''it's $title "quoted"
+    ${1 + 2.5e3} ''' """double '$text'""" 'a''b';
+    var price = "\u{1F600} $5";
+    await for (final item in stream) { yield item; }
+    paint..color = Colors.red..strokeWidth = 1.0;
+    if (value is! String || value == null) return null;
+    print(list.whereType<int>().toList());
+    try { throw Exception('x'); } on FormatException catch (e) { rethrow; }
+    return switch (shape) { Circle(:var radius) => true, _ => false };
+  }
+}
+enum Color { red, green }
+extension type Id(int value) {}
