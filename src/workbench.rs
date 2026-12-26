@@ -169,7 +169,7 @@ impl Workbench {
         // ファイルの名前を見るだけなので、制限モードでも使う。
         let exclusions = cx.new(|cx| Exclusions::new(root.clone(), cx));
         let file_tree = Self::new_file_tree(&root, &exclusions, cx);
-        let editor = cx.new(|cx| EditorTabs::new(cx).with_root(root.clone()));
+        let editor = cx.new(|cx| EditorTabs::new(cx).with_root(root.clone(), cx));
         let dependencies = Self::show_dependency_versions(&editor, trusted, cx);
         let open_file = cx.subscribe_in(&file_tree, window, Self::file_tree_event);
         let editor_events = cx.subscribe_in(&editor, window, Self::editor_event);

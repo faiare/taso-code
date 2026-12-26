@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use gpui_kit::App;
 
+use crate::editor_tabs::RecentFilesStore;
 use crate::exclusions::ExclusionStore;
 use crate::file_types::FileTypeStore;
 use crate::recent_projects::RecentProjectsStore;
@@ -41,6 +42,7 @@ pub fn init(data_dir: Option<PathBuf>, shell: Program, cx: &mut App) {
     SessionStore::init(cx);
     ExclusionStore::init(cx);
     FileTypeStore::init(cx);
+    RecentFilesStore::init(cx);
     RunConfigurationStore::init(cx);
     windows::init(shell, cx);
 }

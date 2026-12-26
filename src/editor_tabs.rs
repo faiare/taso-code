@@ -69,6 +69,7 @@ pub use go_to_line::prompt_for_line;
 use history::{History, Place};
 use preview::Shown;
 use recent::RecentFiles;
+pub use recent::RecentFilesStore;
 use revision::Revision;
 pub use saved_tabs::{EditorView, Layout, SavedTab, SavedTabs};
 use vim_input::{VimFile, VimWindow};
@@ -330,7 +331,9 @@ impl EditorTabs {
         }
     }
 
-    pub fn with_root(mut self, root: PathBuf) -> Self {
+    /// `root` のプロジェクトのタブにする。最近のファイルは、前に開いたときの続きになる。
+    pub fn with_root(mut self, root: PathBuf, cx: &App) -> Self {
+        self.recent = RecentFiles::load(&root, cx);
         self.root = Some(root);
         self
     }
@@ -864,6 +867,7 @@ impl EditorTabs {
         }
         if let Some(path) = self.active_path().map(Path::to_path_buf) {
             self.recent.used(path);
+            self.remember_recent(cx);
         }
         if let Some(ix) = self.tabs.active() {
             self.load_unloaded(ix, window, cx);
@@ -887,6 +891,13 @@ impl EditorTabs {
         }
         files.retain(|file| Some(file.as_path()) != active);
         files
+    }
+
+    /// 最近のファイルを覚える。単体のファイルのウィンドウには出すところがないので、覚えない。
+    fn remember_recent(&self, cx: &mut App) {
+        if let Some(root) = &self.root {
+            self.recent.remember(root, cx);
+        }
     }
 
     /// 開いているファイルのタブを、後で `restore` で戻せる形にしたもの。
@@ -1228,7 +1239,8 @@ impl EditorTabs {
     pub fn path_renamed(&mut self, from: &Path, to: &Path, cx: &mut Context<Self>) {
         let renamed = |path: &Path| rebase(path, from, to);
         self.history.rename(renamed);
-        self.recent.rename(renamed);
+        self.recent.rename(from, to);
+        self.remember_recent(cx);
         let root = self.root.clone();
         file_types::renamed(root.as_deref(), from, to, cx);
         let mut moved = Vec::new();
@@ -1291,7 +1303,9 @@ impl EditorTabs {
             place.starts_with(path) && tabs.position(|tab| tab.path() == Some(place)).is_none()
         };
         self.history.forget(gone);
+        self.recent.forget(gone);
         file_types::forget(self.root.as_deref(), gone, cx);
+        self.remember_recent(cx);
         cx.notify();
     }
 
