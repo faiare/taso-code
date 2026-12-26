@@ -1,0 +1,24 @@
+-- it's a comment
+/* block 'text' */
+CREATE TABLE IF NOT EXISTS public.users (
+    id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    name varchar(255) NOT NULL DEFAULT 'it''s',
+    price DECIMAL(10, 2) DEFAULT 1.5e3,
+    created_at timestamp without time zone,
+    "Order" text, `key` int, [group name] int
+);
+select u.name, COUNT(*) as total, max(p.price) Filter (WHERE p.active = true)
+from users u
+left join posts p on p.user_id = u.id and p.deleted_at IS null
+where u.name like '%\_%' escape '\' and u.id in (?, $1, :id, @total) -- trailing
+group by u.name having count(*) > 10 order by total desc limit 5;
+INSERT INTO logs (message, multi) VALUES ('it\'s', 'two
+lines -- not a comment'), (E'a\nb', N'x');
+SELECT left(name, 3), replace(name, 'a', 'b'), id::text, @@identity FROM #work;
+CREATE FUNCTION add_one(value integer) RETURNS integer AS $body$
+BEGIN
+    IF value > 0 THEN RETURN value + 1; END IF;
+END;
+$body$ LANGUAGE plpgsql;
+# mysql のコメント
+SELECT 名前 FROM 表;

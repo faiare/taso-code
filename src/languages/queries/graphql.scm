@@ -79,6 +79,11 @@
 
 (directive) @function
 
+(directive_definition
+  (name) @function)
+
+(directive_location) @constant
+
 (variable) @constant
 
 (enum_value) @constant

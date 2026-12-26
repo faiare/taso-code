@@ -3,7 +3,7 @@
 pub mod comments;
 pub mod grammars;
 #[cfg(test)]
-mod tests;
+pub mod tests;
 
 use std::ffi::OsStr;
 use std::path::Path;
@@ -69,8 +69,15 @@ fn language_for_extension(extension: &str) -> &'static str {
         "php" | "phtml" => "php",
         "py" | "pyi" => "python",
         "go" => "go",
-        // C++ の文法は大きいので入れていない。`.h` は C のヘッダーとして読む。
+        // `.h` は C のヘッダーとして読む。
         "c" | "h" => "c",
+        "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "ipp" => "cpp",
+        "cs" | "csx" => "csharp",
+        "java" => "java",
+        "kt" | "kts" => "kotlin",
+        "swift" => "swift",
+        "dart" => "dart",
+        "sql" => "sql",
         "sh" | "bash" | "zsh" | "command" => "bash",
         "mk" => "make",
         "graphql" | "gql" => "graphql",
@@ -104,9 +111,9 @@ fn is_containerfile(path: &Path) -> bool {
         "yaml", "yml", "toml", "xml", "csv", "log", "diff", "patch", "sh", "png", "svg", "zip",
         "gz",
     ];
-    const CODE: [&str; 21] = [
+    const CODE: [&str; 24] = [
         "rs", "ts", "mts", "cts", "tsx", "js", "mjs", "cjs", "jsx", "vue", "php", "py", "pyi",
-        "go", "c", "h", "rb", "java", "kt", "cs", "swift",
+        "go", "c", "h", "cpp", "rb", "java", "kt", "cs", "swift", "dart", "sql",
     ];
     let Some(name) = path.file_name().and_then(OsStr::to_str) else {
         return false;
@@ -147,7 +154,8 @@ fn is_nginx(name: &str, path: &Path) -> bool {
 /// 新しく字下げするときの幅。
 pub fn indent_width(language: &str) -> usize {
     match language {
-        "rust" | "c" | "php" | "blade" | "python" | "go" | "make" | "nginx" => 4,
+        "rust" | "c" | "cpp" | "csharp" | "java" | "kotlin" | "swift" | "php" | "blade"
+        | "python" | "go" | "make" | "nginx" => 4,
         _ => 2,
     }
 }

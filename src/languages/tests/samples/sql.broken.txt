@@ -1,0 +1,7 @@
+select u. from users where (a = 1
+select "not closed, b from t;
+insert into t values (1, 'ok', ;
+$body
+update t set a = @, b = : where c = $;
+/ - select 'never closed
+from t;

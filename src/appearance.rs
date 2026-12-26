@@ -41,7 +41,7 @@ impl Colors {
         }
     }
 
-    /// 部品のテーマ。既定のままなら、部品のものをそのまま使う。
+    /// 部品のテーマ。
     fn config(&self, dark: bool, cx: &App) -> Rc<ThemeConfig> {
         let registry = ThemeRegistry::global(cx);
         let base = if dark {
@@ -49,10 +49,13 @@ impl Colors {
         } else {
             registry.default_light_theme()
         };
-        if *self == Self::default() {
-            return base.clone();
-        }
-        match theme::config(self.scheme, dark, &self.overrides, base) {
+        let config = theme::default_config(dark, base).and_then(|base| {
+            if *self == Self::default() {
+                return Ok(base);
+            }
+            theme::config(self.scheme, dark, &self.overrides, &base)
+        });
+        match config {
             Ok(config) => Rc::new(config),
             Err(error) => {
                 eprintln!("配色を組み立てられません: {error}");
@@ -69,7 +72,13 @@ impl Global for Untold {}
 
 /// 設定を当て、以後の変更にも合わせる。`Settings::init` の後に呼ぶ。
 pub fn init(cx: &mut App) {
-    // 部品の既定。設定を変えていなければ、起動時には何もしない。
+    let [light, dark] = [false, true].map(|dark| Colors::default().config(dark, cx));
+    Theme::update(cx, |theme| {
+        theme.light_theme = light;
+        theme.dark_theme = dark;
+    });
+    Theme::change(cx.theme().mode, None, cx);
+    // 設定を変えていなければ、起動時にはこれより後は何もしない。
     cx.set_global(Applied {
         theme: ThemeChoice::System,
         light: Colors::default(),
@@ -343,6 +352,36 @@ mod tests {
                 let color = shown_color(role, theme);
                 for background in [base, added, removed] {
                     check(role.key(), color, background, TEXT);
+                }
+            }
+        });
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// 名前が本文の文字のまま残って見えないよう、クエリの使う名前のどれにも、見分けの付く色がある。
+    #[gpui_kit::test]
+    fn every_syntax_color_differs_from_the_text(cx: &mut TestAppContext) {
+        let mut failures = Vec::new();
+        each_scheme(cx, |scheme, theme| {
+            let channels = |color| {
+                let color = to_u32(blend(theme.background, color));
+                [16, 8, 0].map(|shift| f64::from(color >> shift & 0xff))
+            };
+            let text = channels(theme.foreground);
+            // コメントは、目立たせない灰色でよい。
+            let names = crate::languages::tests::COLORED.into_iter();
+            for name in names.filter(|name| *name != "comment") {
+                let style = theme.highlight_theme.style.syntax.style(name);
+                let Some(color) = style.and_then(|style| style.color) else {
+                    failures.push(format!("{scheme} {name}: なし"));
+                    continue;
+                };
+                let distance = std::iter::zip(channels(color), text)
+                    .map(|(a, b)| (a - b).powi(2))
+                    .sum::<f64>()
+                    .sqrt();
+                if distance < 40. {
+                    failures.push(format!("{scheme} {name}: {distance:.0}"));
                 }
             }
         });

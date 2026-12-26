@@ -60,6 +60,7 @@ tree-sitter-ini = "1"
 tree-sitter-language = "0.1"
 tree-sitter-nginx = "1"
 tree-sitter-properties = "0.3"
+tree-sitter-tokens = { path = "crates/tree-sitter-tokens" }
 tree-sitter-vue-next = "0.1"
 tree-sitter-xml = "0.7"
 # Compose のファイルと Dockerfile の中のパスを読む（どちらもハイライトですでに使っているもの）。

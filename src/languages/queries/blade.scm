@@ -27,7 +27,10 @@
     "'"
   ] @string)
 
-(variable) @property
+((variable) @keyword
+  (#eq? @keyword "$this"))
+
+(variable) @variable
 
 (string) @string
 
@@ -44,7 +47,19 @@
     "new" "or" "print" "private" "protected" "public" "readonly" "require" "return" "static"
     "switch" "throw" "try" "use" "while" "xor" "yield"))
 
-((name) @function . "(")
+; 関数かどうかは、続く `(` まで読んで初めて分かる。名前をほかの色で読んだ後に届くので、間に `(` を
+; 挟まないと、部品が捨ててしまう（同じ範囲が続くと、先のものだけを使う）。
+"(" @punctuation.bracket
+
+((name) @function . "("
+  (#not-any-of? @function
+    "and" "array" "catch" "echo" "elseif" "fn" "for" "foreach" "function" "if" "include" "isset"
+    "match" "or" "print" "require" "return" "switch" "use" "while" "xor"))
+
+((name) @constant
+  (#match? @constant "^_*[A-Z][A-Z0-9_]+$"))
 
 ((name) @type
   (#match? @type "^\\\\?[A-Z]"))
+
+(name) @property
