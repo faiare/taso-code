@@ -25,9 +25,6 @@
 ] @type
   (#any-of? @type "boolean" "byte" "char" "double" "float" "int" "long" "short" "void"))
 
-((name) @boolean
-  (#any-of? @boolean "false" "true"))
-
 ((name) @constant
   (#eq? @constant "null"))
 

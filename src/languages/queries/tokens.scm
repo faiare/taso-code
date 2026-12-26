@@ -12,6 +12,9 @@
 
 (directive) @keyword
 
+((name) @boolean
+  (#any-of? @boolean "false" "true"))
+
 (method) @function
 
 ([
