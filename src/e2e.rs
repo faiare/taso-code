@@ -8,6 +8,7 @@
 
 mod code_actions;
 mod completion;
+mod docker;
 mod editing;
 mod excluding;
 mod file_types;

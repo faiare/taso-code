@@ -14,7 +14,9 @@ use gpui_kit::{
 };
 
 use crate::app_data::home_dir;
-use crate::editor_tabs::{self, CloseTab, EditorTabs, GoBack, GoForward, GoToLine};
+use crate::editor_tabs::{
+    self, CloseTab, EditorTabs, EditorTabsEvent, GoBack, GoForward, GoToLine,
+};
 use crate::file_ops::display_name;
 use crate::file_watcher::{FileChanges, FileWatcher};
 use crate::lost_focus;
@@ -35,7 +37,7 @@ pub struct FileWindow {
     /// 変更で起こされ続けるので、ファイルを 1 つずつ見張る。
     watchers: HashMap<PathBuf, (Entity<FileWatcher>, Subscription)>,
     title: String,
-    _subscriptions: [Subscription; 3],
+    _subscriptions: [Subscription; 4],
 }
 
 impl FileWindow {
@@ -51,6 +53,12 @@ impl FileWindow {
         let notices = cx.subscribe_in(&editor, window, |_, _, notice: &Notice, window, cx| {
             notice.show_toast(window, cx);
         });
+        // ファイルツリーがないので、中のものも OS のファイルマネージャーで見せる。
+        let shown_paths = cx.subscribe(&editor, |_, _, event: &EditorTabsEvent, cx| {
+            if let EditorTabsEvent::ShowPath(location) = event {
+                cx.reveal_path(location.path());
+            }
+        });
         window_closing::save_before_closing(&editor, window, cx);
         let status_bar = cx.new(|cx| StatusBar::new(&editor, cx));
         editor.update(cx, |editor, cx| editor.open(path, window, cx));
@@ -61,7 +69,7 @@ impl FileWindow {
             status_bar,
             watchers: HashMap::new(),
             title: APP_NAME.to_owned(),
-            _subscriptions: [tabs_changed, notices, lost_focus],
+            _subscriptions: [tabs_changed, notices, shown_paths, lost_focus],
         }
     }
 
