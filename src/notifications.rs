@@ -6,6 +6,8 @@
 //! ウィンドウ（`FileWindow`）は、トーストだけを出す。
 
 use std::collections::VecDeque;
+use std::fmt;
+use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::notification::{Notification, NotificationType};
@@ -31,6 +33,33 @@ pub struct Notice {
     kind: NotificationType,
     title: Option<SharedString>,
     message: SharedString,
+    action: Option<NoticeAction>,
+}
+
+/// 知らせに付けるボタン。
+#[derive(Clone)]
+pub struct NoticeAction {
+    label: SharedString,
+    run: Rc<dyn Fn(&mut App)>,
+}
+
+impl NoticeAction {
+    pub fn new(label: impl Into<SharedString>, run: impl Fn(&mut App) + 'static) -> Self {
+        Self {
+            label: label.into(),
+            run: Rc::new(run),
+        }
+    }
+
+    pub fn run(&self, cx: &mut App) {
+        (self.run)(cx);
+    }
+}
+
+impl fmt::Debug for NoticeAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("NoticeAction").field(&self.label).finish()
+    }
 }
 
 impl Notice {
@@ -39,6 +68,7 @@ impl Notice {
             kind,
             title: None,
             message: message.into(),
+            action: None,
         }
     }
 
@@ -63,6 +93,18 @@ impl Notice {
         self
     }
 
+    /// ボタンを付ける。トーストは、閉じるかボタンを押すまで残る。
+    pub fn action(mut self, action: NoticeAction) -> Self {
+        self.action = Some(action);
+        self
+    }
+
+    /// 付いているボタンの操作。
+    #[cfg(test)]
+    pub fn button(&self) -> Option<NoticeAction> {
+        self.action.clone()
+    }
+
     /// 「題: 本文」。題がなければ本文だけ。
     #[cfg(test)]
     pub fn text(&self) -> String {
@@ -83,10 +125,24 @@ impl Notice {
             // 既定の右上では、通知のツールウィンドウのアイコンと、一覧の新しい行を覆ってしまう。
             .placement(Anchor::BottomRight)
             .message(self.message.clone());
-        match &self.title {
+        let toast = match &self.title {
             Some(title) => toast.title(title.clone()),
             None => toast,
-        }
+        };
+        let Some(action) = self.action.clone() else {
+            return toast;
+        };
+        toast.action(move |_, _, cx| {
+            let action = action.clone();
+            Button::new("notice-action")
+                .primary()
+                .small()
+                .label(action.label.clone())
+                .on_click(cx.listener(move |toast, _, window, cx| {
+                    toast.dismiss(window, cx);
+                    action.run(cx);
+                }))
+        })
     }
 
     /// 種類の名前。アイコンと色だけに頼らないよう、読み上げに使う。
@@ -196,6 +252,16 @@ impl Notifications {
                         this.child(div().font_semibold().child(title))
                     })
                     .child(div().child(notice.message.clone()))
+                    .when_some(notice.action.clone(), |this, action| {
+                        this.child(
+                            h_flex().py_1().child(
+                                Button::new("notice-action")
+                                    .small()
+                                    .label(action.label.clone())
+                                    .on_click(move |_, _, cx| action.run(cx)),
+                            ),
+                        )
+                    })
                     .child(
                         div()
                             .text_xs()
@@ -271,6 +337,10 @@ pub fn record_notices<T: gpui_kit::EventEmitter<Notice>>(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::time::Duration;
+
     use gpui_kit::component::WindowExt as _;
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
@@ -279,7 +349,7 @@ mod tests {
     };
     use jiff::ZonedDateTime;
 
-    use super::{HISTORY_LIMIT, Notice, Notifications};
+    use super::{HISTORY_LIMIT, Notice, NoticeAction, Notifications};
 
     async fn setup(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<Notifications>) {
         cx.update(gpui_kit::init);
@@ -428,5 +498,46 @@ mod tests {
         assert_eq!(label(cx, handle, 1), None);
         assert!(label(cx, handle, 0).is_some());
         assert!(label(cx, handle, 2).is_some());
+    }
+
+    #[gpui_kit::test]
+    async fn the_button_of_a_notice_runs_from_both_the_toast_and_the_list(cx: &mut TestAppContext) {
+        let (handle, notifications) = setup(cx).await;
+        let runs = Rc::new(Cell::new(0));
+        let action = NoticeAction::new("やる", {
+            let runs = runs.clone();
+            move |_| runs.set(runs.get() + 1)
+        });
+        push(
+            cx,
+            handle,
+            &notifications,
+            Notice::info("done").action(action),
+        );
+        // ボタンのあるトーストは、時間が経っても消えない。
+        cx.executor().advance_clock(Duration::from_secs(60));
+        cx.run_until_parked();
+        assert_eq!(toast_count(cx, handle), 1);
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.within("notification").click("notice-action", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(runs.get(), 1);
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(toast_count(cx, handle), 0);
+
+        // 一覧の行は残り、そのボタンも押せる。
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.within(row(0)).click("notice-action", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(runs.get(), 2);
+        assert!(label(cx, handle, 0).is_some());
     }
 }

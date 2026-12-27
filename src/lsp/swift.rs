@@ -24,6 +24,21 @@ pub fn has_build_settings(file: &Path, root: &Path) -> bool {
         .any(|dir| BUILD_SETTINGS.iter().any(|name| dir.join(name).is_file()))
 }
 
+/// `file` に効くビルドの設定が `buildServer.json` だけなら、それのある最も近いディレクトリ。
+pub fn only_build_server<'a>(file: &'a Path, root: &Path) -> Option<&'a Path> {
+    let dirs = || {
+        file.ancestors()
+            .skip(1)
+            .take_while(|dir| dir.starts_with(root))
+    };
+    let has_others = dirs().any(|dir| {
+        ["Package.swift", "compile_commands.json"]
+            .iter()
+            .any(|name| dir.join(name).is_file())
+    });
+    dirs().find(|dir| !has_others && dir.join("buildServer.json").is_file())
+}
+
 pub fn missing_notice() -> Notice {
     Notice::warning(tr!(
         "Swift の診断や補完などを使うには、Swift の開発ツールを入れてください（macOS では、Xcode に\

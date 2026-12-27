@@ -58,6 +58,9 @@ mod vue_tests;
 mod watch_registrations;
 mod watched_files;
 mod workspace_edit;
+mod xcode;
+#[cfg(test)]
+mod xcode_tests;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -128,6 +131,7 @@ pub use servers::ServerKind;
 pub use symbols::SymbolLocation;
 use watched_files::WatchedFiles;
 pub use workspace_edit::{Move, ProjectEdit};
+use xcode::XcodeSetup;
 
 /// 言語サーバーからウィンドウに頼むこと。
 pub enum LanguageServersEvent {
@@ -206,6 +210,7 @@ pub struct LanguageServers {
     dependencies: Option<(Entity<DependencyVersions>, Subscription)>,
     /// 利用者の取り込んだ、GraphQL のスキーマ。
     external_schemas: Vec<PathBuf>,
+    xcode: XcodeSetup,
     /// `pause` で止めている数。0 でなければ、サーバーを起動しない。
     pauses: usize,
     /// `pause` のたびに増やす。前の世代で始めた起動は、続きをしない。
@@ -452,6 +457,7 @@ impl LanguageServers {
             offers: Offers::default(),
             dependencies: None,
             external_schemas: Vec::new(),
+            xcode: XcodeSetup::default(),
             pauses: 0,
             generation: 0,
         }
@@ -505,6 +511,7 @@ impl LanguageServers {
         if self.embeds_graphql(&path, &editor, cx) {
             kinds.push(ServerKind::GraphQl);
         }
+        self.offer_xcode_setup(&path, &editor, cx);
         self.show_to(&kinds, path, editor, cx);
     }
 
@@ -695,6 +702,7 @@ impl LanguageServers {
 
     /// エディタで閉じたファイルを、サーバーから外す。
     pub fn close_document(&mut self, editor: &Entity<EditorState>, cx: &mut Context<Self>) {
+        self.xcode.forget(editor);
         let Some(ix) = self
             .documents
             .iter()
@@ -745,6 +753,7 @@ impl LanguageServers {
                 cx.notify();
             });
         }
+        self.xcode = XcodeSetup::default();
         self.unopened.clear();
         self.servers.clear();
         self.processes.clear();
