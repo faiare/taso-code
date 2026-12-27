@@ -453,7 +453,7 @@ impl Workbench {
             EditorTabsEvent::Opened { path, editor } => {
                 servers.open_document(path.clone(), editor.clone(), cx);
             }
-            EditorTabsEvent::Saved(editor) => servers.saved(editor),
+            EditorTabsEvent::Saved(editor) => servers.saved(editor, cx),
             EditorTabsEvent::Closed(editor) => servers.close_document(editor, cx),
             EditorTabsEvent::Renamed { path, editor }
             | EditorTabsEvent::TypeChanged { path, editor } => {

@@ -56,7 +56,7 @@ const SKIPPED: [&str; 4] = [".git", "node_modules", "target", "vendor"];
 /// エディタで名前を変えるか、使用箇所を探すもの。
 #[derive(Clone)]
 pub struct Symbol {
-    kind: ServerKind,
+    pub(super) kind: ServerKind,
     pub(super) editor: Entity<EditorState>,
     /// 名前の始まり（バイト）。
     start: usize,
@@ -127,10 +127,9 @@ impl LanguageServers {
             .documents
             .iter()
             .find(|document| document.editor == *editor)?;
-        let kind = document
-            .views
-            .iter()
-            .map(|view| view.kind)
+        let kind = self
+            .kinds_at_cursor(document, cx)
+            .into_iter()
             .find(|kind| renames_symbols(*kind))?;
         Symbol::at_cursor(kind, editor, cx)
     }

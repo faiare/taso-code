@@ -3,15 +3,19 @@
 use std::fs;
 use std::path::PathBuf;
 
-use gpui_kit::TestAppContext;
-use lsp_types::FormattingOptions;
+use gpui_kit::component::input::EditorState;
+use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, Task, TestAppContext};
+use lsp_types::{
+    CompletionContext, CompletionResponse, CompletionTextEdit, CompletionTriggerKind,
+    FormattingOptions, Position,
+};
 use serde_json::{Value, json};
 
 use super::multi_server_tests::{
-    Fixture, OPEN, Seen, arguments_file, diagnostic, diagnostics, opened, pulling, script,
+    Fixture, OPEN, Seen, Session, arguments_file, diagnostic, diagnostics, opened, pulling, script,
 };
-use super::tests::{logged, open_window, wait_until};
-use super::{Package, ServerKind};
+use super::tests::{Project, logged, open_window, project, wait_until};
+use super::{LanguageServers, Package, ServerKind};
 
 /// gopls がないという知らせか。
 fn is_missing_gopls(seen: &Seen) -> bool {
@@ -247,4 +251,362 @@ async fn a_null_formatting_answer_of_gql_taso_lsp_declines_to_format(cx: &mut Te
         ]
     );
     assert_eq!(logged(&graphql, "textDocument/formatting").len(), 2);
+}
+
+const DID_SAVE: &str = "textDocument/didSave";
+const COMPLETION: &str = "textDocument/completion";
+const RENAME: &str = "textDocument/rename";
+const REFERENCES: &str = "textDocument/references";
+
+/// GraphQL を埋め込んだ TypeScript。
+const EMBEDDED: &str = "const q = gql`{ user }`;\nlet count = 1;\n";
+
+/// 偽の TypeScript サーバーを `node_modules` に置いたプロジェクトと、そのルートを使う `Fixture`。
+/// TypeScript のサーバーのログは `Project::log`。
+fn typescript_project(config: &Value) -> (Project, Fixture) {
+    let project = project("7.1.2");
+    project.configure(config);
+    let mut fixture = Fixture::empty();
+    fixture.root.clone_from(&project.root);
+    (project, fixture)
+}
+
+/// `editor` の `line` 行目の `column` 文字目に、`text` を打つ。
+fn type_at(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    editor: &Entity<EditorState>,
+    (line, column): (u32, u32),
+    text: &str,
+) {
+    cx.update_window(window, |_, window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.set_cursor_position(Position::new(line, column), window, cx);
+            editor.insert(text, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+async fn a_typescript_file_with_embedded_graphql_is_shown_to_both_servers(cx: &mut TestAppContext) {
+    let (project, fixture) = typescript_project(&json!({}));
+    let graphql = install_graphql_server(&fixture, &json!({}));
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    session.open(cx, window, &fixture.root.join("main.ts"), EMBEDDED);
+    wait_until(cx, |_| {
+        !opened(&project.log).is_empty() && !opened(&graphql).is_empty()
+    });
+
+    assert_eq!(opened(&project.log), ["main.ts"]);
+    assert_eq!(opened(&graphql), ["main.ts"]);
+    let document = &logged(&graphql, OPEN)[0]["params"]["textDocument"];
+    assert_eq!(document["languageId"], "typescript");
+    assert_eq!(document["text"], EMBEDDED);
+}
+
+#[gpui_kit::test]
+async fn a_typescript_file_without_graphql_neither_starts_nor_offers_gql_taso_lsp(
+    cx: &mut TestAppContext,
+) {
+    let source = "import { gql } from \"@apollo/client\";\n";
+    // ダウンロード済みなら起動せず、未ダウンロードなら尋ねない。
+    for is_installed in [true, false] {
+        let (project, fixture) = typescript_project(&json!({}));
+        if is_installed {
+            install_graphql_server(&fixture, &json!({}));
+        }
+        let window = open_window(cx).await;
+        let session = fixture.start(cx);
+        let editor = session.open(cx, window, &fixture.root.join("plain.ts"), source);
+        wait_until(cx, |_| !opened(&project.log).is_empty());
+        session.saved(cx, &editor);
+        wait_until(cx, |_| !logged(&project.log, DID_SAVE).is_empty());
+
+        assert!(!session.uses(cx, ServerKind::GraphQl));
+        assert_eq!(*session.events.borrow(), [] as [Seen; 0]);
+    }
+}
+
+#[gpui_kit::test]
+async fn downloading_gql_taso_lsp_is_offered_once_for_embedded_graphql(cx: &mut TestAppContext) {
+    let (project, fixture) = typescript_project(&json!({}));
+    let offered = Seen::Offer(vec![Package::GqlTasoLsp]);
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    let first = session.open(cx, window, &fixture.root.join("a.ts"), EMBEDDED);
+    wait_until(cx, |_| session.count(|seen| *seen == offered) == 1);
+    let second = session.open(cx, window, &fixture.root.join("b.ts"), EMBEDDED);
+    wait_until(cx, |_| opened(&project.log).len() == 2);
+    session.saved(cx, &first);
+    session.saved(cx, &second);
+    wait_until(cx, |_| logged(&project.log, DID_SAVE).len() == 2);
+    cx.run_until_parked();
+
+    assert_eq!(*session.events.borrow(), [offered]);
+}
+
+/// 開いた後に埋め込みを書き足して保存し、gql-taso-lsp に 1 回だけ開かれることを確かめる。
+fn check_graphql_added_later(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    session: &Session,
+    graphql: &std::path::Path,
+    editor: &Entity<EditorState>,
+    position: (u32, u32),
+) {
+    assert!(!session.uses(cx, ServerKind::GraphQl));
+    type_at(cx, window, editor, position, "const q = gql`{ a }`;\n");
+    let text = cx.update(|cx| editor.read(cx).text().to_string());
+    session.saved(cx, editor);
+    wait_until(cx, |_| !opened(graphql).is_empty());
+
+    assert_eq!(
+        logged(graphql, OPEN)[0]["params"]["textDocument"]["text"],
+        text
+    );
+    session.saved(cx, editor);
+    // 2 回目の保存が届いた後でも、開き直していない。
+    wait_until(cx, |_| !logged(graphql, DID_SAVE).is_empty());
+    assert_eq!(logged(graphql, OPEN).len(), 1);
+}
+
+#[gpui_kit::test]
+async fn graphql_added_to_a_typescript_file_is_shown_when_it_is_saved(cx: &mut TestAppContext) {
+    let (project, fixture) = typescript_project(&json!({}));
+    let graphql = install_graphql_server(&fixture, &json!({}));
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    let editor = session.open(cx, window, &fixture.root.join("main.ts"), "let a = 1;\n");
+    wait_until(cx, |_| !opened(&project.log).is_empty());
+
+    check_graphql_added_later(cx, window, &session, &graphql, &editor, (1, 0));
+}
+
+#[gpui_kit::test]
+async fn graphql_added_to_a_vue_file_is_shown_when_it_is_saved(cx: &mut TestAppContext) {
+    let fixture = Fixture::empty();
+    let graphql = install_graphql_server(&fixture, &json!({}));
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    let source = "<script setup lang=\"ts\">\n</script>\n";
+    let editor = session.open(cx, window, &fixture.root.join("a.vue"), source);
+    cx.run_until_parked();
+
+    check_graphql_added_later(cx, window, &session, &graphql, &editor, (1, 0));
+}
+
+/// 名前の変更と使用箇所の検索に答えるサーバー。
+fn renaming_and_finding() -> Value {
+    json!({
+        "capabilities": {
+            "positionEncoding": "utf-16",
+            "textDocumentSync": 2,
+            "renameProvider": true,
+            "referencesProvider": true
+        },
+        "results": {RENAME: {"changes": {}}, REFERENCES: [], "textDocument/definition": null}
+    })
+}
+
+/// 答えが届くまで待つ。`await` すると、サーバーが答える前に時計だけが進んで打ち切られる。
+fn finish<T: 'static>(cx: &mut TestAppContext, task: Task<T>) -> T {
+    wait_until(cx, |_| task.is_ready());
+    cx.foreground_executor().block_on(task)
+}
+
+fn put_cursor(cx: &mut TestAppContext, editor: &Entity<EditorState>, offset: usize) {
+    cx.update(|cx| {
+        editor.update(cx, |state, cx| state.set_selected_range(offset..offset, cx));
+    });
+}
+
+fn rename_at(
+    cx: &mut TestAppContext,
+    session: &Session,
+    editor: &Entity<EditorState>,
+    offset: usize,
+) {
+    put_cursor(cx, editor, offset);
+    let task = cx.update(|cx| {
+        let symbol = session
+            .servers
+            .read(cx)
+            .symbol_at_cursor(editor, cx)
+            .expect("名前がある");
+        session.servers.update(cx, |_, cx| {
+            LanguageServers::rename_symbol(symbol, "total", cx)
+        })
+    });
+    finish(cx, task).unwrap();
+}
+
+fn find_at(
+    cx: &mut TestAppContext,
+    session: &Session,
+    editor: &Entity<EditorState>,
+    offset: usize,
+) {
+    put_cursor(cx, editor, offset);
+    let task = cx.update(|cx| {
+        let symbol = session
+            .servers
+            .read(cx)
+            .symbol_to_find(editor, cx)
+            .unwrap()
+            .expect("名前がある");
+        session
+            .servers
+            .update(cx, |_, cx| LanguageServers::find_references(symbol, cx))
+    });
+    finish(cx, task).unwrap();
+}
+
+/// `ask` で尋ねる `method` が、埋め込みの中では gql-taso-lsp だけに、外では TypeScript だけに
+/// 届くことを確かめる。
+async fn check_asked_at_cursor(
+    cx: &mut TestAppContext,
+    method: &str,
+    ask: fn(&mut TestAppContext, &Session, &Entity<EditorState>, usize),
+) {
+    let (project, fixture) = typescript_project(&renaming_and_finding());
+    let graphql = install_graphql_server(&fixture, &renaming_and_finding());
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    let editor = session.open(cx, window, &fixture.root.join("main.ts"), EMBEDDED);
+    wait_until(cx, |_| {
+        !opened(&project.log).is_empty() && !opened(&graphql).is_empty()
+    });
+    let asked = || {
+        (
+            logged(&project.log, method).len(),
+            logged(&graphql, method).len(),
+        )
+    };
+
+    ask(cx, &session, &editor, EMBEDDED.find("user").unwrap() + 1);
+    assert_eq!(asked(), (0, 1));
+
+    ask(cx, &session, &editor, EMBEDDED.find("count").unwrap() + 1);
+    assert_eq!(asked(), (1, 1));
+}
+
+#[gpui_kit::test]
+async fn a_name_is_renamed_by_the_server_of_the_code_at_the_cursor(cx: &mut TestAppContext) {
+    check_asked_at_cursor(cx, RENAME, rename_at).await;
+}
+
+#[gpui_kit::test]
+async fn usages_are_asked_of_the_server_of_the_code_at_the_cursor(cx: &mut TestAppContext) {
+    check_asked_at_cursor(cx, REFERENCES, find_at).await;
+}
+
+#[gpui_kit::test]
+async fn gql_taso_lsp_is_not_asked_about_names_outside_the_graphql_of_a_vue_file(
+    cx: &mut TestAppContext,
+) {
+    let fixture = Fixture::empty();
+    let graphql = install_graphql_server(&fixture, &renaming_and_finding());
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    let editor = session.open(cx, window, &fixture.root.join("a.vue"), EMBEDDED);
+    wait_until(cx, |_| !opened(&graphql).is_empty());
+    put_cursor(cx, &editor, EMBEDDED.find("count").unwrap() + 1);
+
+    // Vue には TypeScript のサーバーがないので、どのサーバーにも尋ねない。
+    cx.update(|cx| {
+        let servers = session.servers.read(cx);
+        assert!(servers.symbol_at_cursor(&editor, cx).is_none());
+        assert!(!matches!(servers.symbol_to_find(&editor, cx), Ok(Some(_))));
+    });
+}
+
+#[gpui_kit::test]
+async fn typescript_and_vue_files_are_not_formatted_by_gql_taso_lsp(cx: &mut TestAppContext) {
+    let (project, fixture) = typescript_project(&json!({}));
+    let graphql = install_graphql_server(
+        &fixture,
+        &json!({"capabilities": {
+            "textDocumentSync": 2,
+            "documentFormattingProvider": true,
+            "documentRangeFormattingProvider": true
+        }}),
+    );
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    let typescript = session.open(cx, window, &fixture.root.join("main.ts"), EMBEDDED);
+    let vue = session.open(cx, window, &fixture.root.join("a.vue"), EMBEDDED);
+    // 同じサーバーでも、GraphQL のファイルは整形する。
+    let query = session.open(cx, window, &fixture.root.join("q.graphql"), "{ a }\n");
+    wait_until(cx, |_| {
+        !opened(&project.log).is_empty() && opened(&graphql).len() == 3
+    });
+
+    let options = FormattingOptions {
+        tab_size: 2,
+        insert_spaces: true,
+        ..Default::default()
+    };
+    let part = 0..1;
+    cx.update(|cx| {
+        session.servers.update(cx, |servers, cx| {
+            for editor in [&typescript, &vue] {
+                for parts in [None, Some(std::slice::from_ref(&part))] {
+                    let task = servers.format(editor, parts, options.clone(), cx);
+                    assert!(task.is_none());
+                }
+            }
+            assert!(servers.format(&query, None, options, cx).is_some());
+        });
+    });
+}
+
+#[gpui_kit::test]
+async fn candidates_of_embedded_graphql_are_not_called_like_typescript_functions(
+    cx: &mut TestAppContext,
+) {
+    // 3 は FUNCTION。
+    let completing = |label: &str| json!({"results": {COMPLETION: [{"label": label, "kind": 3}]}});
+    let (project, fixture) = typescript_project(&completing("fromTypeScript"));
+    let graphql = install_graphql_server(&fixture, &completing("include"));
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    let source = "const q = gql`{ user @ }`;\n";
+    let editor = session.open(cx, window, &fixture.root.join("main.ts"), source);
+    wait_until(cx, |_| {
+        !opened(&project.log).is_empty() && !opened(&graphql).is_empty()
+    });
+
+    let offset = source.find('@').unwrap() + 1;
+    let answer = cx
+        .update_window(window, |_, window, cx| {
+            let editor = editor.read(cx);
+            let text = editor.text().clone();
+            let provider = editor.lsp().completion_provider.clone().unwrap();
+            let context = CompletionContext {
+                trigger_kind: CompletionTriggerKind::INVOKED,
+                trigger_character: None,
+            };
+            provider.completions(&text, offset, context, window, cx)
+        })
+        .unwrap();
+    let Ok(CompletionResponse::Array(items)) = finish(cx, answer) else {
+        panic!("補完の候補がない");
+    };
+    // 確定すると入る文字。カーソルより後ろの分（`)`）は、別の編集になる。
+    let inserted = |label: &str| {
+        let item = items.iter().find(|item| item.label == label).unwrap();
+        let Some(CompletionTextEdit::Edit(edit)) = &item.text_edit else {
+            panic!("置き換える範囲がない");
+        };
+        let after = item.additional_text_edits.iter().flatten();
+        let after: String = after.map(|edit| edit.new_text.as_str()).collect();
+        format!("{}{after}", edit.new_text)
+    };
+
+    // 同じ位置でも、TypeScript の候補には `()` を足す。
+    assert!(inserted("fromTypeScript").ends_with("fromTypeScript()"));
+    assert_eq!(inserted("include"), "include");
 }
