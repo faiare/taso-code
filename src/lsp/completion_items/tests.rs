@@ -271,6 +271,14 @@ fn a_leading_character_that_is_not_part_of_a_word_is_ignored() {
 }
 
 #[test]
+fn a_word_before_the_dot_typed_with_the_menu_open_is_ignored() {
+    assert_eq!(highlighted("Console.Wri", "Write"), ranges([(0, 3)]));
+    assert_eq!(highlighted("Console.", "Write"), ranges([]));
+    // 語でない文字を含む名前。
+    assert_eq!(highlighted("align-it", "align-items"), ranges([(0, 8)]));
+}
+
+#[test]
 fn the_painted_ranges_are_byte_ranges_of_the_label() {
     assert_eq!(highlighted("na", "値_name"), ranges([(4, 6)]));
 }
