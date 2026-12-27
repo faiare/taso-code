@@ -1,7 +1,10 @@
 mod app;
 mod app_data;
 mod appearance;
+// 接続するまでの間だけ。
 mod assets;
+#[allow(dead_code, clippy::unused_self)]
+mod assist;
 mod child_process;
 mod command_line_tool;
 mod commit_panel;
