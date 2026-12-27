@@ -9,6 +9,8 @@ mod tests;
 mod tokens;
 mod words;
 
+pub use place::place_at;
+
 use std::collections::HashSet;
 use std::ops::Range;
 
@@ -83,6 +85,7 @@ impl Outline {
         let tokens = tokens::Tokens::read(source, language);
         let mut outline = reader::read(&tokens);
         outline.skipped = tokens.skipped;
+        outline.skipped.shrink_to_fit();
         outline
     }
 
@@ -142,18 +145,13 @@ impl Outline {
         found.retain(|declaration| declaration.name == name);
         // `name(` なら関数を、ほかは関数でないものを先に選ぶ。
         let is_call = after.starts_with('(') && !ends_with_word(before, "new");
-        if found
-            .iter()
-            .any(|declaration| declaration.is_function() == is_call)
-        {
-            found.retain(|declaration| declaration.is_function() == is_call);
-        }
-        let Some(first) = found.first().copied() else {
-            return Vec::new();
-        };
-        found.retain(|declaration| first.is_function() && declaration.scope == first.scope);
-        if found.is_empty() {
-            found.push(first);
+        prefer(&mut found, is_call);
+        if let Some(first) = found.first().copied() {
+            // 多重定義は、同じ所に宣言された関数だけ。
+            found.retain(|declaration| {
+                std::ptr::eq(*declaration, first)
+                    || first.is_function() && declaration.scope == first.scope
+            });
         }
         found
     }
@@ -165,12 +163,7 @@ impl Outline {
             .iter()
             .filter(|declaration| declaration.name == name && declaration.is_member())
             .collect();
-        if found
-            .iter()
-            .any(|declaration| declaration.is_function() == is_call)
-        {
-            found.retain(|declaration| declaration.is_function() == is_call);
-        }
+        prefer(&mut found, is_call);
         found
     }
 
@@ -199,6 +192,13 @@ impl Declaration {
     }
 }
 
+/// 関数（`is_function` でなければ、関数でないもの）が 1 つでもあれば、それだけにする。
+fn prefer(found: &mut Vec<&Declaration>, is_function: bool) {
+    if found.iter().any(|it| it.is_function() == is_function) {
+        found.retain(|it| it.is_function() == is_function);
+    }
+}
+
 fn is_name_char(char: char) -> bool {
     char == '_' || char.is_alphanumeric()
 }
@@ -224,19 +224,8 @@ fn quoted_name_at(source: &str, offset: usize) -> Option<Range<usize>> {
 /// `offset` にある名前の範囲。C# の `@名前` は `@` を含む。
 fn name_at(source: &str, offset: usize) -> Option<Range<usize>> {
     let (before, after) = (source.get(..offset)?, source.get(offset..)?);
-    let start = offset
-        - before
-            .chars()
-            .rev()
-            .take_while(|char| is_name_char(*char))
-            .map(char::len_utf8)
-            .sum::<usize>();
-    let end = offset
-        + after
-            .chars()
-            .take_while(|char| is_name_char(*char))
-            .map(char::len_utf8)
-            .sum::<usize>();
+    let start = before.trim_end_matches(is_name_char).len();
+    let end = source.len() - after.trim_start_matches(is_name_char).len();
     let first = source[start..end].chars().next()?;
     if first.is_numeric() {
         return None;
@@ -245,9 +234,4 @@ fn name_at(source: &str, offset: usize) -> Option<Range<usize>> {
     let is_verbatim = source[..start].ends_with('@')
         && words::is_reserved(AssistLanguage::CSharp, &source[start..end]);
     Some(start - usize::from(is_verbatim)..end)
-}
-
-/// `offset`（打ちかけの語の終わり）で、何を補えるか。時間は `Outline::read` と同じだけかかる。
-pub fn place_at(source: &str, offset: usize, language: AssistLanguage) -> Place {
-    place::place_at(source, offset, language)
 }

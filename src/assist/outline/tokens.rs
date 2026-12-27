@@ -218,9 +218,14 @@ impl<'a> Tokens<'a> {
         self.is(index, "=") && !self.is_pair(index, [b'='; 2]) && !self.is_pair(index, *b"=>")
     }
 
+    /// `.` か `::` か。
+    pub fn is_dot(&self, index: usize) -> bool {
+        self.is(index, ".") || self.is(index, "::")
+    }
+
     /// `.` か `::` の後か。
     pub fn follows_dot(&self, index: usize) -> bool {
-        index > 0 && (self.is(index - 1, ".") || self.is(index - 1, "::"))
+        index > 0 && self.is_dot(index - 1)
     }
 
     pub fn opens(&self, index: usize) -> bool {
@@ -256,6 +261,11 @@ impl<'a> Tokens<'a> {
         } else {
             index + 1
         }
+    }
+
+    /// 型の引数か括弧ならその後、ほかは次の番号。
+    pub fn after_nested(&self, index: usize) -> usize {
+        self.after_angle(index).unwrap_or_else(|| self.after(index))
     }
 
     /// `<` から型の引数を読んだ後の番号。型の引数に見えなければ `None`。
@@ -303,8 +313,10 @@ impl<'a> Tokens<'a> {
             if let Some(after) = self.after_angle(index) {
                 index = after;
             }
-            let is_dot = self.is(index, ".") || self.is(index, "::");
-            if !is_dot || self.kind(index + 1) != Some(Kind::Name) || self.is_reserved(index + 1) {
+            if !self.is_dot(index)
+                || self.kind(index + 1) != Some(Kind::Name)
+                || self.is_reserved(index + 1)
+            {
                 break;
             }
             index += 2;

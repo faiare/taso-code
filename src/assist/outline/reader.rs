@@ -29,12 +29,25 @@ enum FrameKind {
     /// 矢印の前がラムダの引数でなく、場合分けの条件になる本体（C# の `switch` 式と、Kotlin の `when`）。
     Switch,
     /// `(...)`・`[...]`・文字列の中の式。
-    Group {
-        /// `for (...)` のように、中で宣言した名前を、後ろの本体で使うか。
-        is_header: bool,
-        /// パターンの変数を、囲むブロックの終わりまで使えるか（Java の `if (!(x instanceof A a))`）。
-        leaks: bool,
-    },
+    Group(Group),
+}
+
+impl FrameKind {
+    /// 名前のない型の本体。
+    const ANONYMOUS: Self = Self::Type {
+        name: None,
+        is_enum: false,
+    };
+}
+
+/// 括弧の中で宣言した名前の扱い。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Group {
+    Plain,
+    /// `for (...)` のように、後ろの本体でも使う。
+    Header,
+    /// パターンの変数を、囲むブロックの終わりまで使える（Java の `if (!(x instanceof A a))`）。
+    Leaking,
 }
 
 struct Frame {
@@ -52,12 +65,8 @@ struct Frame {
     in_pattern: bool,
     /// `int a = 1, b` のように、`,` の後に続けて宣言できるもの。
     declaring: Option<DeclarationKind>,
-    /// 初期化の式が終わってから見える宣言。
-    unsettled: Vec<usize>,
-    /// 文の終わりまで見える宣言。
-    in_statement: Vec<usize>,
-    /// 次の `case` か、`switch` 式の次の場合まで見える宣言。
-    in_arm: Vec<usize>,
+    /// 見える範囲が、まだ決まっていない宣言。
+    unsettled: Vec<(usize, Until)>,
 }
 
 /// 宣言の後に続く本体。
@@ -71,61 +80,47 @@ enum Body {
     Expression(usize),
 }
 
-/// 引数の並びの読み方。
+/// 宣言の見える範囲が、いつ決まるか。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Parameters {
-    Function,
-    /// 型を省ける。
-    Lambda,
-    /// Java・C# のレコード。引数がプロパティになる。
-    Record,
-    /// Kotlin の主コンストラクター。`val` か `var` の付いた引数がプロパティになる。
-    KotlinClass,
+enum Until {
+    /// 初期化の式の終わりから見える。
+    Initialized,
+    /// 文の終わりまで見える。
+    StatementEnd,
+    /// 次の `case` か、`switch` 式の次の場合まで見える。
+    ArmEnd,
 }
 
-/// 関数の宣言の、読み終えた所。
-struct Function {
+/// 関数の名前。
+struct FunctionName {
+    index: usize,
     /// 宣言の始まり。型引数は、ここから見える。
     start: usize,
-    name: Option<usize>,
     /// 修飾せずに呼べるか。
     is_callable: bool,
     /// 名前の前（Java・Kotlin）か後（C#）の `<`。
     type_parameters: Option<usize>,
-    /// 引数の `(` か `[`。
-    open: usize,
-    body: Body,
 }
 
 pub fn read(tokens: &Tokens) -> Outline {
     let mut reader = Reader {
         tokens,
         outline: Outline::default(),
-        frames: vec![Frame {
-            kind: FrameKind::Top,
-            close: tokens.len(),
-            resume: tokens.len(),
-            owner: 0,
-            scope: 0..tokens.source.len(),
-            in_entries: false,
-            expects_entry: false,
-            in_pattern: false,
-            declaring: None,
-            unsettled: Vec::new(),
-            in_statement: Vec::new(),
-            in_arm: Vec::new(),
-        }],
+        frames: Vec::new(),
         bodies: HashMap::new(),
         header: None,
         body_arrow: None,
         import_frame: None,
     };
+    // 番号が範囲の外なので、閉じる位置は字句の終わりになる。
+    reader.enter(tokens.len(), FrameKind::Top, 0..tokens.source.len());
     reader.outline.import_position = reader.first_import_position();
     reader.run();
     let mut outline = reader.outline;
     outline
         .declarations
         .sort_by_key(|declaration| declaration.range.start);
+    outline.declarations.shrink_to_fit();
     outline
 }
 
@@ -135,8 +130,8 @@ struct Reader<'a> {
     frames: Vec<Frame>,
     /// 先に種類の決まった `{`。
     bodies: HashMap<usize, FrameKind>,
-    /// 次の `(` の中で宣言した名前が見える範囲の終わりと、パターンの変数が外でも見えるか。
-    header: Option<(usize, bool)>,
+    /// 次の `(` の中で宣言した名前が見える範囲の終わりと、その扱い。
+    header: Option<(usize, Group)>,
     /// 関数の本体の始まりの矢印。ラムダの矢印と取り違えない。
     body_arrow: Option<usize>,
     /// `import` を足す位置を決めた `Frame` の、始まりの位置。
@@ -223,19 +218,13 @@ impl Reader<'_> {
     }
 
     fn comma(&mut self, index: usize) -> usize {
-        let end = self.tokens.end(index);
-        let start = self.tokens.start(index);
         let frame = self.frame_mut();
         frame.expects_entry = frame.in_entries;
-        let unsettled = std::mem::take(&mut frame.unsettled);
-        let arm = if frame.kind == FrameKind::Switch {
-            std::mem::take(&mut frame.in_arm)
-        } else {
-            Vec::new()
-        };
         let declaring = frame.declaring;
-        self.start_scopes(&unsettled, end);
-        self.end_scopes(&arm, start);
+        self.resolve(Until::Initialized, self.tokens.end(index));
+        if self.frame().kind == FrameKind::Switch {
+            self.resolve(Until::ArmEnd, self.tokens.start(index));
+        }
         if let Some(kind) = declaring
             && self.tokens.is_free(index + 1)
             && self.ends_declarator(index + 2)
@@ -262,7 +251,7 @@ impl Reader<'_> {
     }
 
     fn enter(&mut self, index: usize, kind: FrameKind, scope: Range<usize>) {
-        let is_group = matches!(kind, FrameKind::Group { .. });
+        let is_group = matches!(kind, FrameKind::Group(_));
         let owner = if is_group {
             self.frame().owner
         } else {
@@ -280,41 +269,27 @@ impl Reader<'_> {
             in_pattern: false,
             declaring: None,
             unsettled: Vec::new(),
-            in_statement: Vec::new(),
-            in_arm: Vec::new(),
         });
     }
 
     fn enter_group(&mut self, index: usize) {
-        let header = self.header.take();
         let parent = self.frame();
-        let mut scope = self.tokens.end(index)..parent.scope.end;
-        let mut kind = match parent.kind {
+        let inherited = match parent.kind {
             // `if ((x instanceof A a) && ...)`
-            kind @ FrameKind::Group { .. } => kind,
-            _ => FrameKind::Group {
-                is_header: false,
-                leaks: false,
-            },
+            FrameKind::Group(group) => group,
+            _ => Group::Plain,
         };
-        if let Some((end, leaks)) = header {
-            scope.end = end;
-            kind = FrameKind::Group {
-                is_header: true,
-                leaks,
-            };
-        }
-        self.enter(index, kind, scope);
+        let outer = (parent.scope.end, inherited);
+        let (end, group) = self.header.take().unwrap_or(outer);
+        let scope = self.tokens.end(index)..end;
+        self.enter(index, FrameKind::Group(group), scope);
     }
 
     fn enter_block(&mut self, index: usize) {
         let kind = self.bodies.remove(&index).unwrap_or_else(|| {
             if self.frame().in_entries {
                 // 列挙の値ごとの本体。
-                FrameKind::Type {
-                    name: None,
-                    is_enum: false,
-                }
+                FrameKind::ANONYMOUS
             } else if self.tokens.language == AssistLanguage::CSharp
                 && index > 0
                 && self.tokens.is_word(index - 1, "switch")
@@ -345,7 +320,7 @@ impl Reader<'_> {
     fn leave(&mut self, index: usize) {
         let end = self.frame().scope.end;
         let close = self.frame().close;
-        let start = if matches!(self.frame().kind, FrameKind::Group { .. }) {
+        let start = if matches!(self.frame().kind, FrameKind::Group(_)) {
             // `for (var x in items)` の `x` は、括弧の後から見える。
             self.tokens.start(close).min(end)
         } else {
@@ -393,40 +368,62 @@ impl Reader<'_> {
             self.declare(name, kind, scope, false);
         } else {
             let declaration = self.declare_until(name, kind, scope.end);
-            self.frame_mut().unsettled.push(declaration);
+            self.frame_mut()
+                .unsettled
+                .push((declaration, Until::Initialized));
         }
         let can_continue = !matches!(
             self.frame().kind,
-            FrameKind::Group {
-                is_header: false,
-                ..
-            } | FrameKind::Switch
+            FrameKind::Group(Group::Plain) | FrameKind::Switch
         );
         self.frame_mut().declaring = can_continue.then_some(kind);
     }
 
+    /// `var (a, (b, c))`・`val (a, b: Int)` の分割代入。
+    fn destructure(&mut self, open: usize) -> usize {
+        let tokens = self.tokens;
+        let is_kotlin = tokens.language == AssistLanguage::Kotlin;
+        let is_pattern = !is_kotlin && self.is_pattern(open - 1);
+        for index in open + 1..tokens.close(open) {
+            let is_first = matches!(tokens.symbol(index - 1), b'(' | b',')
+                || is_kotlin && matches!(tokens.text(index - 1), "val" | "var");
+            if !is_first || !tokens.is_free(index) {
+                continue;
+            }
+            if is_pattern {
+                self.pattern_variable(index);
+            } else {
+                self.variable(index, DeclarationKind::Variable);
+            }
+        }
+        self.frame_mut().declaring = None;
+        tokens.after(open)
+    }
+
     /// 文が終わった。`start` は、次の文の始まり。
     fn settle(&mut self, start: usize) {
-        let frame = self.frame_mut();
-        frame.declaring = None;
-        let unsettled = std::mem::take(&mut frame.unsettled);
-        let in_statement = std::mem::take(&mut frame.in_statement);
-        self.start_scopes(&unsettled, start);
-        self.end_scopes(&in_statement, start);
+        self.frame_mut().declaring = None;
+        self.resolve(Until::Initialized, start);
+        self.resolve(Until::StatementEnd, start);
     }
 
-    fn start_scopes(&mut self, declarations: &[usize], start: usize) {
-        for index in declarations {
-            let scope = &mut self.outline.declarations[*index].scope;
-            scope.start = start.clamp(scope.start, scope.end);
-        }
-    }
-
-    fn end_scopes(&mut self, declarations: &[usize], end: usize) {
-        for index in declarations {
-            let scope = &mut self.outline.declarations[*index].scope;
-            scope.end = end.clamp(scope.start, scope.end);
-        }
+    /// `until` を待つ宣言の、見える範囲の端を `offset` に決める。
+    fn resolve(&mut self, until: Until, offset: usize) {
+        let declarations = &mut self.outline.declarations;
+        let last = self.frames.len() - 1;
+        self.frames[last].unsettled.retain(|(index, awaited)| {
+            if *awaited != until {
+                return true;
+            }
+            let scope = &mut declarations[*index].scope;
+            let offset = offset.clamp(scope.start, scope.end);
+            if until == Until::Initialized {
+                scope.start = offset;
+            } else {
+                scope.end = offset;
+            }
+            false
+        });
     }
 
     /// `<T, R : Any>` の型引数。
@@ -449,76 +446,67 @@ impl Reader<'_> {
             {
                 self.declare(index, DeclarationKind::TypeParameter, scope.clone(), false);
             }
-            index = match self.tokens.after_angle(index) {
-                Some(after) => after,
-                None => self.tokens.after(index),
-            };
+            index = self.tokens.after_nested(index);
         }
     }
 
-    /// `open` の括弧の中の引数。`end` まで見える。
-    fn parameters(&mut self, open: usize, style: Parameters, end: usize) {
+    /// `open` の括弧の中の引数。`end` まで見える。`kind` が `Variable` なら、型を省けるラムダの引数。
+    /// Kotlin では、`val` か `var` の付いたものだけがプロパティになる。
+    fn parameters(&mut self, open: usize, kind: DeclarationKind, end: usize) {
         let close = self.tokens.close(open);
         let mut index = open + 1;
         while index < close {
             let parameter = if self.tokens.language == AssistLanguage::Kotlin {
                 self.kotlin_parameter(index, close)
             } else {
-                self.curly_parameter(index, close, style)
-                    .map(|name| (name, false))
+                self.curly_parameter(index, close, kind == DeclarationKind::Variable)
+                    .map(|name| (name, kind))
             };
-            if let Some((name, is_property)) = parameter {
-                let kind = match style {
-                    Parameters::Record => DeclarationKind::Property,
-                    Parameters::KotlinClass if is_property => DeclarationKind::Property,
-                    Parameters::Lambda => DeclarationKind::Variable,
-                    _ => DeclarationKind::Parameter,
-                };
+            if let Some((name, kind)) = parameter {
                 self.declare_until(name, kind, end);
                 index = name + 1;
             }
             // 次の `,` まで。既定値と型の中は読まない。
             while index < close && !self.tokens.is(index, ",") {
-                index = match self.tokens.after_angle(index) {
-                    Some(after) => after,
-                    None => self.tokens.after(index),
-                };
+                index = self.tokens.after_nested(index);
             }
             index += 1;
         }
     }
 
-    fn function(&mut self, function: &Function) -> usize {
+    /// 関数の、引数の `(` か `[` から後。
+    fn function(&mut self, open: usize, name: Option<FunctionName>) -> usize {
         let tokens = self.tokens;
-        let open = function.open;
-        let end = match function.body {
+        let after = tokens.after(open);
+        let end = match self.body(after, false) {
             Body::Block(block) => self.block_scope(block).end,
             Body::Expression(sign) => {
                 let is_arrow = tokens.is_arrow(sign);
                 self.body_arrow = is_arrow.then_some(sign);
-                self.statement_end(sign + 1 + usize::from(is_arrow))
+                self.end_after(sign + 1 + usize::from(is_arrow), false)
             }
             Body::None => tokens.end(tokens.close(open)),
         };
-        if let Some(name) = function.name {
-            let frame = self.frame().scope.clone();
-            let is_local = matches!(self.frame().kind, FrameKind::Code | FrameKind::Switch);
+        if let Some(function) = name {
+            let name = function.index;
+            let frame = self.frame();
+            let is_local = matches!(frame.kind, FrameKind::Code | FrameKind::Switch);
             let scope = if !function.is_callable {
                 tokens.end(name)..tokens.end(name)
             } else if is_local && tokens.language != AssistLanguage::CSharp {
-                tokens.end(name)..frame.end
+                tokens.end(name)..frame.scope.end
             } else {
-                frame
+                frame.scope.clone()
             };
             let takes_arguments = tokens.close(open) > open + 1;
             self.declare(name, DeclarationKind::Function, scope, takes_arguments);
+            if let Some(angle) = function.type_parameters {
+                self.type_parameters(angle, &(tokens.start(function.start)..end));
+            }
         }
-        if let Some(angle) = function.type_parameters {
-            self.type_parameters(angle, &(tokens.start(function.start)..end));
-        }
-        self.parameters(open, Parameters::Function, end);
+        self.parameters(open, DeclarationKind::Parameter, end);
         self.frame_mut().declaring = None;
-        tokens.after(open)
+        after
     }
 
     /// 型の宣言。`keyword` は `class` などの語、`name` は名前の番号。
@@ -539,7 +527,7 @@ impl Reader<'_> {
         }
         let open = tokens.is(index, "(").then_some(index);
         let next = open.map_or(index, |open| tokens.after(open));
-        let body = self.type_body(next);
+        let body = self.body(next, true);
         let end = match body {
             Body::Block(block) => {
                 let is_enum = tokens.is_word(keyword, "enum")
@@ -558,7 +546,7 @@ impl Reader<'_> {
         let mut scope = self.frame().scope.clone();
         if matches!(
             self.frame().kind,
-            FrameKind::Code | FrameKind::Switch | FrameKind::Group { .. }
+            FrameKind::Code | FrameKind::Switch | FrameKind::Group(_)
         ) {
             scope.start = tokens.end(name);
         }
@@ -567,40 +555,55 @@ impl Reader<'_> {
             self.type_parameters(angle, &(tokens.end(name)..end));
         }
         if let Some(open) = open {
-            let style = if is_kotlin {
-                Parameters::KotlinClass
-            } else if is_record {
-                Parameters::Record
+            let kind = if is_record {
+                DeclarationKind::Property
             } else {
-                Parameters::Function
+                DeclarationKind::Parameter
             };
-            self.parameters(open, style, end);
+            self.parameters(open, kind, end);
         }
         self.frame_mut().declaring = None;
         next
     }
 
-    /// 型の名前と引数の後から、本体を探す。
-    fn type_body(&self, start: usize) -> Body {
+    /// 名前と引数の後から、型か関数の本体を探す。
+    fn body(&self, start: usize, is_type: bool) -> Body {
         let tokens = self.tokens;
+        let is_kotlin = tokens.language == AssistLanguage::Kotlin;
+        let has_header = is_type
+            || matches!(tokens.symbol(start), b':' | b'[')
+            || matches!(tokens.text(start), "throws" | "where");
         let limit = self.frame().close.min(start + MAX_STEPS);
         let mut index = start;
         while index < limit {
             if tokens.is(index, "{") {
                 return Body::Block(index);
             }
-            let is_next = tokens.is(index, ";")
+            let is_expression = match tokens.language {
+                AssistLanguage::Java => false,
+                AssistLanguage::Kotlin => tokens.is_assignment(index),
+                AssistLanguage::CSharp => tokens.is_arrow(index),
+            };
+            if is_expression && !is_type {
+                return Body::Expression(index);
+            }
+            let starts_next = if is_kotlin {
+                self.starts_kotlin_line(index)
+            } else {
+                tokens.leads_line(index)
+                    && (tokens.kind(index) == Some(Kind::Annotation)
+                        || tokens.is_reserved(index)
+                            && !matches!(
+                                tokens.text(index),
+                                "extends" | "implements" | "throws" | "base" | "this"
+                            ))
+            };
+            if !has_header
+                || starts_next
+                || tokens.is(index, ";")
                 || tokens.closes(index)
                 || tokens.is_assignment(index)
-                || if tokens.language == AssistLanguage::Kotlin {
-                    self.starts_kotlin_line(index) && !tokens.is_word(index, "where")
-                } else {
-                    tokens.leads_line(index)
-                        && (tokens.kind(index) == Some(Kind::Annotation)
-                            || tokens.is_reserved(index)
-                                && !matches!(tokens.text(index), "extends" | "implements"))
-                };
-            if is_next {
+            {
                 break;
             }
             index = tokens.after(index);
@@ -637,25 +640,16 @@ impl Reader<'_> {
         Some(start + gap.find('\n')? + 1)
     }
 
-    /// `last` の行の終わり。後ろに改行がなければ `None`。
-    fn line_end(&self, last: usize) -> Option<usize> {
-        Some(self.next_line(last)? - 1)
-    }
-
-    /// `start` から始まる文の終わりの位置。
-    fn statement_end(&self, start: usize) -> usize {
-        self.end_after(start, false)
-    }
-
-    /// `start` から始まるラムダの本体の終わりの位置。
-    fn lambda_end(&self, start: usize) -> usize {
+    /// `start` から始まる本体の終わりの位置。`{` で始まるなら、その中身の終わり。
+    fn body_end(&self, start: usize, at_comma: bool) -> usize {
         if self.tokens.is(start, "{") {
             self.block_scope(start).end
         } else {
-            self.end_after(start, true)
+            self.end_after(start, at_comma)
         }
     }
 
+    /// `start` から始まる文の終わりの位置。`at_comma` なら、`,` でも終わる。
     fn end_after(&self, start: usize, at_comma: bool) -> usize {
         let tokens = self.tokens;
         let is_kotlin = tokens.language == AssistLanguage::Kotlin;
@@ -670,19 +664,16 @@ impl Reader<'_> {
                 break;
             }
             let is_block = tokens.is(index, "{");
-            index = match tokens.after_angle(index) {
-                Some(after) => after,
-                None => tokens.after(index),
-            };
+            index = tokens.after_nested(index);
             if is_block && !is_kotlin && !self.continues_after_block(index) {
                 return tokens.end(index - 1);
             }
         }
         // Kotlin では、改行で文が終わる。
-        let line = (is_kotlin && index > start)
-            .then(|| self.line_end(index - 1))
-            .flatten();
-        line.unwrap_or(tokens.start(index))
+        match self.next_line(index.saturating_sub(1)) {
+            Some(line) if is_kotlin && index > start => line - 1,
+            _ => tokens.start(index),
+        }
     }
 
     /// `}` の後に、同じ文が続くか。
@@ -763,7 +754,7 @@ impl Reader<'_> {
             let fits = if expects_name {
                 tokens.kind(index) == Some(Kind::Name) || tokens.is(index, "*")
             } else {
-                tokens.is(index, ".") || tokens.is(index, "::")
+                tokens.is_dot(index)
             };
             if !fits || index > start && tokens.leads_line(index) {
                 return index;

@@ -9,6 +9,12 @@ use super::words;
 
 const MAX_BACK: usize = 128;
 
+/// Java と C# で、宣言の型の前に書く語。
+const BEFORE_TYPE: &str = "public private protected internal static final abstract const readonly \
+    volatile transient synchronized native default override virtual sealed extern unsafe partial \
+    async required event delegate ref out params scoped is instanceof case using";
+
+/// `offset`（打ちかけの語の終わり）で、何を補えるか。カーソルまでの本文を、毎回読み直す。
 pub fn place_at(source: &str, offset: usize, language: AssistLanguage) -> Place {
     let mut end = offset.min(source.len());
     while !source.is_char_boundary(end) {
@@ -150,7 +156,6 @@ impl Finder<'_> {
         self.tokens
             .open
             .iter()
-            .filter(|open| **open < self.last)
             .all(|open| self.header_word(*open, &["namespace"]).is_some())
     }
 
@@ -166,14 +171,9 @@ impl Finder<'_> {
             })
     }
 
-    /// `last` を囲む、いちばん内側の括弧。
+    /// 打ちかけの語を囲む、いちばん内側の括弧。
     fn opener(&self) -> Option<usize> {
-        self.tokens
-            .open
-            .iter()
-            .rev()
-            .copied()
-            .find(|open| *open < self.last)
+        self.tokens.open.last().copied()
     }
 
     /// Kotlin の `fun String.|`・`val <T> |`。拡張の対象の型と名前は見分けられない。
@@ -355,13 +355,15 @@ impl Finder<'_> {
             return false;
         }
         let open = self.opener();
-        if let Some(open) = open {
-            let is_for = tokens.is(open, "(") && open > 0 && tokens.is_word(open - 1, "for");
-            let is_var = tokens.is(open, "(") && open > 0 && tokens.is_word(open - 1, "var");
-            if is_var {
+        if let Some(open) = open
+            && !tokens.is(open, "{")
+        {
+            let is_after =
+                |word| tokens.is(open, "(") && open > 0 && tokens.is_word(open - 1, word);
+            if is_after("var") {
                 return true;
             }
-            if !is_for && !tokens.is(open, "{") {
+            if !is_after("for") {
                 return false;
             }
         }
@@ -415,41 +417,10 @@ impl Finder<'_> {
         match tokens.kind(previous) {
             Some(Kind::Annotation) => true,
             Some(Kind::Name) => {
-                matches!(
-                    tokens.text(previous),
-                    "public"
-                        | "private"
-                        | "protected"
-                        | "internal"
-                        | "static"
-                        | "final"
-                        | "abstract"
-                        | "const"
-                        | "readonly"
-                        | "volatile"
-                        | "transient"
-                        | "synchronized"
-                        | "native"
-                        | "default"
-                        | "override"
-                        | "virtual"
-                        | "sealed"
-                        | "extern"
-                        | "unsafe"
-                        | "partial"
-                        | "async"
-                        | "required"
-                        | "event"
-                        | "delegate"
-                        | "ref"
-                        | "out"
-                        | "params"
-                        | "scoped"
-                        | "is"
-                        | "instanceof"
-                        | "case"
-                        | "using"
-                ) || tokens.leads_line(start) && !tokens.is_reserved(previous)
+                BEFORE_TYPE
+                    .split_whitespace()
+                    .any(|word| word == tokens.text(previous))
+                    || tokens.leads_line(start) && !tokens.is_reserved(previous)
             }
             Some(Kind::Symbol) => match tokens.symbol(previous) {
                 b';' | b'{' | b'}' => true,

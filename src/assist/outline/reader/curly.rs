@@ -1,6 +1,6 @@
 //! Java と C# の宣言。どちらも `型 名前` の並びで宣言する。
 
-use super::{AssistLanguage, Body, FrameKind, Function, Kind, MAX_STEPS, Parameters, Reader};
+use super::{AssistLanguage, Body, FrameKind, FunctionName, Group, Kind, MAX_STEPS, Reader, Until};
 use crate::assist::outline::DeclarationKind;
 
 impl Reader<'_> {
@@ -51,10 +51,10 @@ impl Reader<'_> {
             }
             "operator" if !is_java && self.in_type() => {
                 let open = (next..next + 8).find(|open| tokens.is(*open, "("));
-                return open.map_or(next, |open| self.nameless(index, open));
+                return open.map_or(next, |open| self.function(open, None));
             }
             "this" if !is_java && self.in_type() && tokens.is(next, "[") => {
-                return self.nameless(index, next);
+                return self.function(next, None);
             }
             "from" | "join" | "let" | "into" if !is_java => {
                 if let Some(next) = self.query_variable(index) {
@@ -62,7 +62,7 @@ impl Reader<'_> {
                 }
             }
             "var" if !is_java && tokens.is(next, "(") => {
-                return self.curly_destructure(next);
+                return self.destructure(next);
             }
             _ => {}
         }
@@ -77,7 +77,13 @@ impl Reader<'_> {
             } = self.frame().kind
             && tokens.text(name) == tokens.text(index)
         {
-            return self.constructor(index);
+            let name = FunctionName {
+                index,
+                start: index,
+                is_callable: false,
+                type_parameters: None,
+            };
+            return self.function(next, Some(name));
         }
         match tokens.after_type(index) {
             Some(name) if tokens.is_free(name) && !tokens.leads_line(name) => {
@@ -89,59 +95,6 @@ impl Reader<'_> {
     }
 
     // ---- 関数
-
-    fn constructor(&mut self, name: usize) -> usize {
-        let open = name + 1;
-        let body = self.curly_body(self.tokens.after(open));
-        self.function(&Function {
-            start: name,
-            name: Some(name),
-            is_callable: false,
-            type_parameters: None,
-            open,
-            body,
-        })
-    }
-
-    /// 演算子とインデクサー。
-    fn nameless(&mut self, start: usize, open: usize) -> usize {
-        let body = self.curly_body(self.tokens.after(open));
-        self.function(&Function {
-            start,
-            name: None,
-            is_callable: false,
-            type_parameters: None,
-            open,
-            body,
-        })
-    }
-
-    /// 引数の後から、関数の本体を探す。
-    fn curly_body(&self, start: usize) -> Body {
-        let tokens = self.tokens;
-        let has_header = tokens.is_word(start, "throws")
-            || tokens.is_word(start, "where")
-            || tokens.is(start, ":")
-            || tokens.is(start, "[");
-        let limit = self.frame().close.min(start + MAX_STEPS);
-        let mut index = start;
-        while index < limit {
-            if tokens.is(index, "{") {
-                return Body::Block(index);
-            }
-            if !self.is_java() && tokens.is_arrow(index) {
-                return Body::Expression(index);
-            }
-            let is_next = tokens.leads_line(index)
-                && tokens.is_reserved(index)
-                && !matches!(tokens.text(index), "throws" | "base" | "this");
-            if !has_header || tokens.is(index, ";") || tokens.closes(index) || is_next {
-                break;
-            }
-            index = tokens.after(index);
-        }
-        Body::None
-    }
 
     /// `public <T> T name(...)` の `<`。
     pub(super) fn java_generic_method(&mut self, angle: usize) -> usize {
@@ -162,16 +115,13 @@ impl Reader<'_> {
         else {
             return start;
         };
-        let open = name + 1;
-        let body = self.curly_body(tokens.after(open));
-        self.function(&Function {
+        let function = FunctionName {
+            index: name,
             start: angle,
-            name: Some(name),
             is_callable: name != start,
             type_parameters: Some(angle),
-            open,
-            body,
-        })
+        };
+        self.function(name + 1, Some(function))
     }
 
     /// `delegate int Name(int x);` か、`delegate (int x) { ... }`。
@@ -179,7 +129,7 @@ impl Reader<'_> {
         let tokens = self.tokens;
         let next = keyword + 1;
         if tokens.is(next, "(") {
-            return self.nameless(keyword, next);
+            return self.function(next, None);
         }
         match tokens.after_type(next) {
             Some(name) if tokens.is_free(name) => self.type_declaration(name - 1, name, false),
@@ -210,18 +160,16 @@ impl Reader<'_> {
             if !self.in_type() && !is_statement {
                 return first;
             }
-            let body = self.curly_body(tokens.after(open));
-            if !self.in_type() && matches!(body, Body::None) {
+            if !self.in_type() && matches!(self.body(tokens.after(open), false), Body::None) {
                 return first;
             }
-            return self.function(&Function {
+            let function = FunctionName {
+                index: name,
                 start,
-                name: Some(name),
                 is_callable,
                 type_parameters: after_angle.map(|_| name + 1),
-                open,
-                body,
-            });
+            };
+            return self.function(open, Some(function));
         }
         if !self.ends_declarator(name + 1) {
             return first;
@@ -280,7 +228,7 @@ impl Reader<'_> {
     // ---- 変数
 
     /// `start` から始まる `型 名前` が、パターンの変数か。
-    fn is_pattern(&self, start: usize) -> bool {
+    pub(super) fn is_pattern(&self, start: usize) -> bool {
         let tokens = self.tokens;
         let word = |index: usize| {
             start.checked_sub(index).map_or("", |index| {
@@ -301,32 +249,23 @@ impl Reader<'_> {
             || word(1) == "final" && marks(word(2))
             || self.owner().in_pattern
             || self.frame().kind == FrameKind::Switch
-            || matches!(
-                self.frame().kind,
-                FrameKind::Group {
-                    is_header: false,
-                    ..
-                }
-            )
+            || matches!(self.frame().kind, FrameKind::Group(Group::Plain))
     }
 
-    fn pattern_variable(&mut self, name: usize) {
+    pub(super) fn pattern_variable(&mut self, name: usize) {
         let frame = self.frame();
         let end = frame.scope.end;
-        let (is_header, leaks) = match frame.kind {
-            FrameKind::Group { is_header, leaks } => (is_header, leaks),
-            _ => (false, false),
-        };
+        let is_settled = matches!(frame.kind, FrameKind::Group(Group::Header | Group::Leaking));
         let owner = frame.owner;
         let declaration = self.declare_until(name, DeclarationKind::Variable, end);
         let is_java = self.is_java();
         let owner = &mut self.frames[owner];
         if owner.in_pattern || owner.kind == FrameKind::Switch {
-            owner.in_arm.push(declaration);
-        } else if is_header || leaks {
+            owner.unsettled.push((declaration, Until::ArmEnd));
+        } else if is_settled {
             // 見える範囲は、括弧に入ったときに決めてある。
         } else if is_java || matches!(owner.kind, FrameKind::Type { .. }) {
-            owner.in_statement.push(declaration);
+            owner.unsettled.push((declaration, Until::StatementEnd));
         }
     }
 
@@ -346,13 +285,15 @@ impl Reader<'_> {
             return None;
         }
         let end = self.frame().scope.end;
-        let is_group = matches!(self.frame().kind, FrameKind::Group { .. });
+        let is_group = matches!(self.frame().kind, FrameKind::Group(_));
         if is_group {
             let close = tokens.start(self.frame().close);
             self.declare_until(name, DeclarationKind::Variable, close.min(end));
         } else {
             let declaration = self.declare_until(name, DeclarationKind::Variable, end);
-            self.frame_mut().in_statement.push(declaration);
+            self.frame_mut()
+                .unsettled
+                .push((declaration, Until::StatementEnd));
         }
         Some(name + 1)
     }
@@ -379,25 +320,6 @@ impl Reader<'_> {
         }
     }
 
-    /// `var (a, (b, c))`。
-    fn curly_destructure(&mut self, open: usize) -> usize {
-        let tokens = self.tokens;
-        let is_pattern = self.is_pattern(open - 1);
-        for index in open + 1..tokens.close(open) {
-            let is_first = tokens.is(index - 1, "(") || tokens.is(index - 1, ",");
-            if !is_first || !tokens.is_free(index) {
-                continue;
-            }
-            if is_pattern {
-                self.pattern_variable(index);
-            } else {
-                self.variable(index, DeclarationKind::Variable);
-            }
-        }
-        self.frame_mut().declaring = None;
-        tokens.after(open)
-    }
-
     // ---- 式と文
 
     /// `(`。ラムダの引数か、C# の組の型なら、中を読み終える。
@@ -409,8 +331,8 @@ impl Reader<'_> {
         }
         let is_condition = self.frame().kind == FrameKind::Switch || self.frame().in_pattern;
         if tokens.is_arrow(after) && self.body_arrow != Some(after) && !is_condition {
-            let end = self.lambda_end(after + 2);
-            self.parameters(open, Parameters::Lambda, end);
+            let end = self.body_end(after + 2, true);
+            self.parameters(open, DeclarationKind::Variable, end);
             return Some(after + 2);
         }
         // `(int Start, int End)? range`
@@ -456,7 +378,7 @@ impl Reader<'_> {
             return None;
         }
         if tokens.is_free(name) {
-            let end = self.lambda_end(arrow + 2);
+            let end = self.body_end(arrow + 2, true);
             self.declare_until(name, DeclarationKind::Variable, end);
         }
         Some(arrow + 2)
@@ -475,11 +397,7 @@ impl Reader<'_> {
         if self.is_java() && tokens.is(after, "(") {
             let block = tokens.after(after);
             if tokens.is(block, "{") {
-                let kind = FrameKind::Type {
-                    name: None,
-                    is_enum: false,
-                };
-                self.bodies.insert(block, kind);
+                self.bodies.insert(block, FrameKind::ANONYMOUS);
             }
         }
         after
@@ -496,11 +414,8 @@ impl Reader<'_> {
         if !is_label || self.frame().kind != FrameKind::Code {
             return;
         }
-        let end = tokens.start(index);
-        let frame = self.frame_mut();
-        frame.in_pattern = true;
-        let arm = std::mem::take(&mut frame.in_arm);
-        self.end_scopes(&arm, end);
+        self.frame_mut().in_pattern = true;
+        self.resolve(Until::ArmEnd, tokens.start(index));
     }
 
     /// `for (...)` などの、後ろの本体でも使う名前を宣言する括弧。
@@ -520,12 +435,11 @@ impl Reader<'_> {
         let after = tokens.after(open);
         let end = if leaks {
             self.frame().scope.end
-        } else if tokens.is(after, "{") {
-            self.block_scope(after).end
         } else {
-            self.statement_end(after)
+            self.body_end(after, false)
         };
-        self.header = Some((end, leaks));
+        let group = if leaks { Group::Leaking } else { Group::Header };
+        self.header = Some((end, group));
     }
 
     /// 引数の名前の番号。
@@ -533,7 +447,7 @@ impl Reader<'_> {
         &self,
         start: usize,
         close: usize,
-        style: Parameters,
+        is_lambda: bool,
     ) -> Option<usize> {
         let tokens = self.tokens;
         let mut index = start;
@@ -554,7 +468,7 @@ impl Reader<'_> {
             }
         }
         let is_last = |name: usize| name + 1 >= close || tokens.is(name + 1, ",");
-        if style == Parameters::Lambda && tokens.is_free(index) && is_last(index) {
+        if is_lambda && tokens.is_free(index) && is_last(index) {
             return (index < close).then_some(index);
         }
         let name = if tokens.is(index, "(") {
