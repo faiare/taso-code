@@ -9,6 +9,12 @@ use super::words;
 
 const MAX_BACK: usize = 128;
 
+/// Java と C# で、宣言の型の前に書く語。
+const BEFORE_TYPE: &str = "public private protected internal static final abstract const readonly \
+    volatile transient synchronized native default override virtual sealed extern unsafe partial \
+    async required event delegate ref out params scoped is instanceof case using";
+
+/// `offset`（打ちかけの語の終わり）で、何を補えるか。カーソルまでの本文を、毎回読み直す。
 pub fn place_at(source: &str, offset: usize, language: AssistLanguage) -> Place {
     let mut end = offset.min(source.len());
     while !source.is_char_boundary(end) {
@@ -18,9 +24,7 @@ pub fn place_at(source: &str, offset: usize, language: AssistLanguage) -> Place 
     let mut prefix = String::with_capacity(end + 1);
     prefix.push_str(&source[..end]);
     prefix.push('a');
-    let Some(tokens) = Tokens::read(&prefix, language) else {
-        return Place::Nothing;
-    };
+    let tokens = Tokens::read(&prefix, language);
     let is_skipped = tokens
         .skipped
         .last()
@@ -152,7 +156,6 @@ impl Finder<'_> {
         self.tokens
             .open
             .iter()
-            .filter(|open| **open < self.last)
             .all(|open| self.header_word(*open, &["namespace"]).is_some())
     }
 
@@ -168,14 +171,9 @@ impl Finder<'_> {
             })
     }
 
-    /// `last` を囲む、いちばん内側の括弧。
+    /// 打ちかけの語を囲む、いちばん内側の括弧。
     fn opener(&self) -> Option<usize> {
-        self.tokens
-            .open
-            .iter()
-            .rev()
-            .copied()
-            .find(|open| *open < self.last)
+        self.tokens.open.last().copied()
     }
 
     /// Kotlin の `fun String.|`・`val <T> |`。拡張の対象の型と名前は見分けられない。
@@ -230,7 +228,12 @@ impl Finder<'_> {
         if self.is_kotlin() {
             return self.is_kotlin_parameter(before);
         }
-        self.is_declarator(before) || self.follows_type(before)
+        // C# の `var (a, |`。
+        let is_destructured = tokens.is(before, ",")
+            && self.opener().is_some_and(|open| {
+                open > 0 && tokens.is(open, "(") && tokens.is_word(open - 1, "var")
+            });
+        is_destructured || self.follows_type(before)
     }
 
     /// 後ろに新しい名前の続く語か。
@@ -350,51 +353,6 @@ impl Finder<'_> {
 
     // ---- Java と C#
 
-    /// `int a = 1, |`。
-    fn is_declarator(&self, before: usize) -> bool {
-        let tokens = self.tokens;
-        if !tokens.is(before, ",") {
-            return false;
-        }
-        let open = self.opener();
-        if let Some(open) = open {
-            let is_for = tokens.is(open, "(") && open > 0 && tokens.is_word(open - 1, "for");
-            let is_var = tokens.is(open, "(") && open > 0 && tokens.is_word(open - 1, "var");
-            if is_var {
-                return true;
-            }
-            if !is_for && !tokens.is(open, "{") {
-                return false;
-            }
-        }
-        // 文の始まりまで戻る。
-        let floor = open.map_or(0, |open| open + 1);
-        let mut depth = 0_usize;
-        let mut start = before;
-        while start > floor {
-            if before - start > MAX_BACK {
-                return false;
-            }
-            if tokens.closes(start - 1) {
-                if depth == 0 && tokens.is(start - 1, "}") && tokens.leads_line(start) {
-                    break;
-                }
-                depth += 1;
-            } else if tokens.opens(start - 1) {
-                depth = depth.saturating_sub(1);
-            } else if depth == 0 && tokens.is(start - 1, ";") {
-                break;
-            }
-            start -= 1;
-        }
-        while start < before && tokens.is_reserved(start) {
-            start += 1;
-        }
-        tokens
-            .after_type(start)
-            .is_some_and(|name| name < before && tokens.is_free(name) && !tokens.is(name + 1, "("))
-    }
-
     /// `String |`・`List<String> |`・`foo(int |`。
     fn follows_type(&self, before: usize) -> bool {
         let tokens = self.tokens;
@@ -417,46 +375,14 @@ impl Finder<'_> {
         match tokens.kind(previous) {
             Some(Kind::Annotation) => true,
             Some(Kind::Name) => {
-                matches!(
-                    tokens.text(previous),
-                    "public"
-                        | "private"
-                        | "protected"
-                        | "internal"
-                        | "static"
-                        | "final"
-                        | "abstract"
-                        | "const"
-                        | "readonly"
-                        | "volatile"
-                        | "transient"
-                        | "synchronized"
-                        | "native"
-                        | "default"
-                        | "override"
-                        | "virtual"
-                        | "sealed"
-                        | "extern"
-                        | "unsafe"
-                        | "partial"
-                        | "async"
-                        | "required"
-                        | "event"
-                        | "delegate"
-                        | "ref"
-                        | "out"
-                        | "params"
-                        | "scoped"
-                        | "is"
-                        | "instanceof"
-                        | "case"
-                        | "using"
-                ) || tokens.leads_line(start) && !tokens.is_reserved(previous)
+                BEFORE_TYPE
+                    .split_whitespace()
+                    .any(|word| word == tokens.text(previous))
+                    || tokens.leads_line(start) && !tokens.is_reserved(previous)
             }
             Some(Kind::Symbol) => match tokens.symbol(previous) {
-                b';' | b'{' | b'}' => true,
                 // `if (...) Foo |`・`@Named("a") Foo |`・`[Key] Foo |`
-                b')' | b']' => tokens.leads_line(start) || !self.is_cast(previous),
+                b';' | b'{' | b'}' | b')' | b']' => true,
                 // Java の型引数の後（`public <T> List<T> |`）。
                 b'>' => language == AssistLanguage::Java,
                 b'(' => self.is_parameter_list(previous),
@@ -467,20 +393,6 @@ impl Finder<'_> {
             },
             _ => false,
         }
-    }
-
-    /// `(Foo) bar` の `)` か。
-    fn is_cast(&self, close: usize) -> bool {
-        let tokens = self.tokens;
-        let open = (close.saturating_sub(MAX_BACK)..close)
-            .rev()
-            .find(|open| tokens.opens(*open) && tokens.close(*open) == close);
-        open.is_none_or(|open| {
-            tokens.is(open, "(")
-                && !(open > 0
-                    && (matches!(tokens.text(open - 1), "if" | "for" | "foreach" | "while")
-                        || tokens.kind(open - 1) == Some(Kind::Annotation)))
-        })
     }
 
     /// `end` で終わる型の始まり。型に見えなければ `None`。

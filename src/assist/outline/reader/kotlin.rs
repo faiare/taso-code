@@ -1,6 +1,6 @@
 //! Kotlin の宣言。
 
-use super::{Body, FrameKind, Function, Kind, MAX_STEPS, Reader};
+use super::{Body, FrameKind, FunctionName, Group, Kind, MAX_STEPS, Reader};
 use crate::assist::outline::DeclarationKind;
 
 impl Reader<'_> {
@@ -51,9 +51,9 @@ impl Reader<'_> {
             "object" => self.kotlin_object(index),
             "fun" => self.kotlin_function(index),
             "val" | "var" => self.kotlin_property(index),
-            "constructor" if in_type && tokens.is(next, "(") => self.nameless_function(index),
+            "constructor" if in_type && tokens.is(next, "(") => self.function(next, None),
             "set" if in_type && tokens.is(next, "(") && self.starts_setter(index) => {
-                self.nameless_function(index)
+                self.function(next, None)
             }
             "for" | "catch" if tokens.is(next, "(") => self.kotlin_header(next),
             "when" => {
@@ -66,7 +66,7 @@ impl Reader<'_> {
                 if tokens.is(block, "{") {
                     self.bodies.insert(block, FrameKind::Switch);
                     if has_subject {
-                        self.header = Some((self.block_scope(block).end, false));
+                        self.header = Some((self.block_scope(block).end, Group::Header));
                     }
                 }
                 next
@@ -81,12 +81,8 @@ impl Reader<'_> {
         if self.tokens.is_free(next) && !self.tokens.leads_line(next) {
             return self.type_declaration(keyword, next, false);
         }
-        if let Body::Block(block) = self.type_body(next) {
-            let kind = FrameKind::Type {
-                name: None,
-                is_enum: false,
-            };
-            self.bodies.insert(block, kind);
+        if let Body::Block(block) = self.body(next, true) {
+            self.bodies.insert(block, FrameKind::ANONYMOUS);
         }
         next
     }
@@ -103,13 +99,8 @@ impl Reader<'_> {
     /// `for (item in items)`・`catch (error: Error)` の括弧。
     fn kotlin_header(&mut self, open: usize) -> usize {
         let tokens = self.tokens;
-        let after = tokens.after(open);
-        let end = if tokens.is(after, "{") {
-            self.block_scope(after).end
-        } else {
-            self.statement_end(after)
-        };
-        self.header = Some((end, false));
+        let end = self.body_end(tokens.after(open), false);
+        self.header = Some((end, Group::Header));
         self.enter_group(open);
         let name = open + 1;
         if tokens.is(name, "(") {
@@ -122,25 +113,11 @@ impl Reader<'_> {
         name
     }
 
-    /// `constructor(...)`・`set(value)`・`fun(...)`。
-    fn nameless_function(&mut self, keyword: usize) -> usize {
-        let open = keyword + 1;
-        let body = self.kotlin_body(self.tokens.after(open));
-        self.function(&Function {
-            start: keyword,
-            name: None,
-            is_callable: false,
-            type_parameters: None,
-            open,
-            body,
-        })
-    }
-
     fn kotlin_function(&mut self, keyword: usize) -> usize {
         let tokens = self.tokens;
         let start = keyword + 1;
         if tokens.is(start, "(") {
-            return self.nameless_function(keyword);
+            return self.function(start, None);
         }
         let after_angle = tokens.after_angle(start);
         let Some(name) = self.after_receiver(after_angle.unwrap_or(start)) else {
@@ -150,40 +127,13 @@ impl Reader<'_> {
         if !tokens.is(open, "(") {
             return start;
         }
-        let body = self.kotlin_body(tokens.after(open));
-        self.function(&Function {
+        let function = FunctionName {
+            index: name,
             start: keyword,
-            name: Some(name),
             is_callable: true,
             type_parameters: after_angle.map(|_| start),
-            open,
-            body,
-        })
-    }
-
-    /// 引数の後から、関数の本体を探す。
-    fn kotlin_body(&self, start: usize) -> Body {
-        let tokens = self.tokens;
-        let limit = self.frame().close.min(start + MAX_STEPS);
-        let mut index = start;
-        while index < limit {
-            if tokens.is(index, "{") {
-                return Body::Block(index);
-            }
-            if tokens.is_assignment(index) {
-                return Body::Expression(index);
-            }
-            let has_header = tokens.is(start, ":") || tokens.is_word(start, "where");
-            if !has_header
-                || tokens.is(index, ";")
-                || tokens.closes(index)
-                || self.starts_kotlin_line(index)
-            {
-                break;
-            }
-            index = tokens.after(index);
-        }
-        Body::None
+        };
+        self.function(open, Some(function))
     }
 
     fn kotlin_property(&mut self, keyword: usize) -> usize {
@@ -197,7 +147,7 @@ impl Reader<'_> {
             return start;
         };
         if after_angle.is_some() {
-            let end = self.statement_end(name + 1);
+            let end = self.end_after(name + 1, false);
             self.type_parameters(start, &(tokens.start(keyword)..end));
         }
         let is_property = matches!(self.frame().kind, FrameKind::Type { .. } | FrameKind::Top);
@@ -230,21 +180,6 @@ impl Reader<'_> {
             index = next + 1;
         }
         None
-    }
-
-    /// `(a, b: Int)` の分割代入。
-    fn destructure(&mut self, open: usize) -> usize {
-        let tokens = self.tokens;
-        for index in open + 1..tokens.close(open) {
-            let is_first = tokens.is(index - 1, "(")
-                || tokens.is(index - 1, ",")
-                || matches!(tokens.text(index - 1), "val" | "var");
-            if is_first && tokens.is_free(index) {
-                self.variable(index, DeclarationKind::Variable);
-            }
-        }
-        self.frame_mut().declaring = None;
-        tokens.after(open)
     }
 
     /// `{ a, (b, c), d: Int -> ... }` の引数。
@@ -337,21 +272,27 @@ impl Reader<'_> {
         start
     }
 
-    /// 引数の名前と、`val` か `var` が付いているか。
-    pub(super) fn kotlin_parameter(&self, start: usize, close: usize) -> Option<(usize, bool)> {
+    /// 引数の名前と種類。`val` か `var` が付いていれば、プロパティ。
+    pub(super) fn kotlin_parameter(
+        &self,
+        start: usize,
+        close: usize,
+    ) -> Option<(usize, DeclarationKind)> {
         let tokens = self.tokens;
         // `set(value)` の引数だけは、型を書かない。
         let is_setter = start > 1 && tokens.is_word(start - 2, "set") && start + 1 == close;
         if is_setter && tokens.is_free(start) {
-            return Some((start, false));
+            return Some((start, DeclarationKind::Parameter));
         }
-        let mut is_property = false;
+        let mut kind = DeclarationKind::Parameter;
         let mut index = start;
         while index < close && !matches!(tokens.symbol(index), b',' | b':' | b'=') {
             if tokens.is_free(index) && tokens.is(index + 1, ":") {
-                return Some((index, is_property));
+                return Some((index, kind));
             }
-            is_property |= matches!(tokens.text(index), "val" | "var");
+            if matches!(tokens.text(index), "val" | "var") {
+                kind = DeclarationKind::Property;
+            }
             index = tokens.after(index);
         }
         None

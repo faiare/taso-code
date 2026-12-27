@@ -2,9 +2,10 @@
 
 use std::ops::Range;
 
+use tree_sitter_tokens::{Dialect, TokenKind};
+
 use super::super::AssistLanguage;
 use super::words;
-use crate::docker_paths;
 
 /// 型の引数（`<...>`）として読む長さの上限。比較の `<` のたびに、遠くまで読まない。
 const MAX_ANGLE: usize = 128;
@@ -29,12 +30,12 @@ struct Token {
     kind: Kind,
     /// 行の最初の字句か。
     leads_line: bool,
+    /// 閉じた、開く括弧か。
+    is_closed: bool,
     start: u32,
     end: u32,
     /// 開く括弧なら、中身の終わり（閉じる括弧か、閉じていなければ次の字句）の番号。
     close: u32,
-    /// 開く括弧なら、括弧の後の番号。閉じていなければ `close` と同じ。
-    resume: u32,
 }
 
 /// コメントと、`#if` などの行を除いた字句の列。番号が範囲の外なら、どの問いにも「違う」と答える。
@@ -52,16 +53,17 @@ fn narrow(value: usize) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
 }
 
+fn wide(range: Range<u32>) -> Range<usize> {
+    range.start as usize..range.end as usize
+}
+
 impl<'a> Tokens<'a> {
-    /// 時間がかかりすぎれば `None`。
-    pub fn read(source: &'a str, language: AssistLanguage) -> Option<Self> {
-        let grammar = match language {
-            AssistLanguage::Java => tree_sitter_tokens::JAVA,
-            AssistLanguage::Kotlin => tree_sitter_tokens::KOTLIN,
-            AssistLanguage::CSharp => tree_sitter_tokens::CSHARP,
+    pub fn read(source: &'a str, language: AssistLanguage) -> Self {
+        let dialect = match language {
+            AssistLanguage::Java => Dialect::Java,
+            AssistLanguage::Kotlin => Dialect::Kotlin,
+            AssistLanguage::CSharp => Dialect::CSharp,
         };
-        let grammar = tree_sitter::Language::from(grammar);
-        let tree = docker_paths::parse(source, &grammar)?;
         let mut tokens = Self {
             source,
             language,
@@ -69,92 +71,69 @@ impl<'a> Tokens<'a> {
             skipped: Vec::new(),
             open: Vec::new(),
         };
-        let kinds: Vec<&str> = (0..grammar.node_kind_count())
-            .map(|id| {
-                u16::try_from(id)
-                    .ok()
-                    .and_then(|id| grammar.node_kind_for_id(id))
-                    .unwrap_or_default()
-            })
-            .collect();
-        let mut cursor = tree.walk();
-        let mut more = cursor.goto_first_child();
         let mut end = 0;
         let mut leads_line = true;
         let mut in_directive = false;
-        while more {
-            let node = cursor.node();
-            let range = node.byte_range();
-            if source
-                .get(end..range.start)
-                .is_some_and(|gap| gap.contains('\n'))
-            {
+        tree_sitter_tokens::read(source, dialect, |kind, range| {
+            if source[end..range.start as usize].contains('\n') {
                 leads_line = true;
                 in_directive = false;
             }
-            end = range.end;
-            let kind = kinds
-                .get(usize::from(node.kind_id()))
-                .copied()
-                .unwrap_or_default();
-            match kind {
-                "comment" => {
-                    leads_line |= source[range.clone()].contains('\n');
-                    tokens.skip(range);
-                }
-                "directive" => {
-                    in_directive = true;
-                    tokens.skip(range);
-                }
-                _ if in_directive => tokens.skip(range),
-                _ => {
-                    tokens.push(kind, range, leads_line);
-                    leads_line = false;
-                }
+            end = range.end as usize;
+            in_directive |= kind == TokenKind::Directive;
+            if in_directive {
+                tokens.skip(range);
+            } else if kind == TokenKind::Comment {
+                leads_line |= source[wide(range.clone())].contains('\n');
+                tokens.skip(range);
+            } else {
+                tokens.push(kind, range, leads_line);
+                leads_line = false;
             }
-            more = cursor.goto_next_sibling();
-        }
-        if tokens.match_brackets(false) {
-            tokens.open.clear();
+        });
+        if !tokens.match_brackets(false) {
             tokens.match_brackets(true);
         }
-        Some(tokens)
+        tokens
     }
 
-    fn skip(&mut self, range: Range<usize>) {
+    fn skip(&mut self, range: Range<u32>) {
+        let range = wide(range);
         match self.skipped.last_mut() {
             Some(last) if last.end == range.start => last.end = range.end,
             _ => self.skipped.push(range),
         }
     }
 
-    fn push(&mut self, kind: &str, range: Range<usize>, leads_line: bool) {
+    fn push(&mut self, kind: TokenKind, range: Range<u32>, leads_line: bool) {
         let kind = match kind {
-            "string" | "escape" => {
+            TokenKind::String => {
                 self.skip(range.clone());
                 if let Some(last) = self.list.last_mut()
                     && last.kind == Kind::Literal
-                    && last.end == narrow(range.start)
+                    && last.end == range.start
                 {
-                    last.end = narrow(range.end);
+                    last.end = range.end;
                     return;
                 }
                 Kind::Literal
             }
-            "interpolation" if self.source[range.clone()].starts_with('}') => Kind::HoleEnd,
-            "interpolation" => Kind::HoleStart,
-            "number" => Kind::Number,
-            "annotation" => Kind::Annotation,
-            "punctuation" => Kind::Symbol,
+            TokenKind::Interpolation if self.source[range.start as usize..].starts_with('}') => {
+                Kind::HoleEnd
+            }
+            TokenKind::Interpolation => Kind::HoleStart,
+            TokenKind::Number => Kind::Number,
+            TokenKind::Annotation => Kind::Annotation,
+            TokenKind::Punctuation => Kind::Symbol,
             _ => Kind::Name,
         };
         self.list.push(Token {
             kind,
             leads_line,
-            start: narrow(range.start),
-            end: narrow(range.end),
+            is_closed: false,
+            start: range.start,
+            end: range.end,
             close: 0,
-            resume: 0,
         });
     }
 
@@ -239,9 +218,14 @@ impl<'a> Tokens<'a> {
         self.is(index, "=") && !self.is_pair(index, [b'='; 2]) && !self.is_pair(index, *b"=>")
     }
 
+    /// `.` か `::` か。
+    pub fn is_dot(&self, index: usize) -> bool {
+        self.is(index, ".") || self.is(index, "::")
+    }
+
     /// `.` か `::` の後か。
     pub fn follows_dot(&self, index: usize) -> bool {
-        index > 0 && (self.is(index - 1, ".") || self.is(index - 1, "::"))
+        index > 0 && self.is_dot(index - 1)
     }
 
     pub fn opens(&self, index: usize) -> bool {
@@ -260,11 +244,14 @@ impl<'a> Tokens<'a> {
             .map_or(self.len(), |token| token.close as usize)
     }
 
-    /// 開く括弧の、括弧の後の番号。
+    /// 閉じた、開く括弧か。
+    pub fn is_closed(&self, index: usize) -> bool {
+        self.list.get(index).is_some_and(|token| token.is_closed)
+    }
+
+    /// 開く括弧の、括弧の後の番号。閉じていなければ `close` と同じ。
     pub fn resume(&self, index: usize) -> usize {
-        self.list
-            .get(index)
-            .map_or(self.len(), |token| token.resume as usize)
+        self.close(index) + usize::from(self.is_closed(index))
     }
 
     /// 括弧なら括弧の後、ほかは次の番号。
@@ -274,6 +261,11 @@ impl<'a> Tokens<'a> {
         } else {
             index + 1
         }
+    }
+
+    /// 型の引数か括弧ならその後、ほかは次の番号。
+    pub fn after_nested(&self, index: usize) -> usize {
+        self.after_angle(index).unwrap_or_else(|| self.after(index))
     }
 
     /// `<` から型の引数を読んだ後の番号。型の引数に見えなければ `None`。
@@ -297,7 +289,7 @@ impl<'a> Tokens<'a> {
                     }
                     b'&' if self.is_pair(index, [b'&'; 2]) => return None,
                     b'-' if self.is_pair(index, *b"->") => index += 1,
-                    b'(' | b'[' if self.resume(index) > self.close(index) => {
+                    b'(' | b'[' if self.is_closed(index) => {
                         index = self.close(index);
                     }
                     b',' | b'.' | b'?' | b':' | b'*' | b'&' => {}
@@ -321,8 +313,10 @@ impl<'a> Tokens<'a> {
             if let Some(after) = self.after_angle(index) {
                 index = after;
             }
-            let is_dot = self.is(index, ".") || self.is(index, "::");
-            if !is_dot || self.kind(index + 1) != Some(Kind::Name) || self.is_reserved(index + 1) {
+            if !self.is_dot(index)
+                || self.kind(index + 1) != Some(Kind::Name)
+                || self.is_reserved(index + 1)
+            {
                 break;
             }
             index += 2;
@@ -336,7 +330,7 @@ impl<'a> Tokens<'a> {
         let mut index = start;
         loop {
             let is_array = self.is(index, "[")
-                && self.resume(index) > self.close(index)
+                && self.is_closed(index)
                 && (index + 1..self.close(index)).all(|inner| self.is(inner, ","));
             if is_array {
                 index = self.resume(index);
@@ -370,7 +364,7 @@ impl<'a> Tokens<'a> {
             .sum()
     }
 
-    /// 括弧を対応させる。波括弧が過不足なく対応していなければ `true`。
+    /// 括弧を対応させる。波括弧が過不足なく対応していれば `true`。
     ///
     /// `by_indent` なら、足りない波括弧と余った波括弧を、字下げから推し量る。
     fn match_brackets(&mut self, by_indent: bool) -> bool {
@@ -379,6 +373,7 @@ impl<'a> Tokens<'a> {
             ..Matching::default()
         };
         for index in 0..self.len() {
+            self.list[index].is_closed = false;
             if self.leads_line(index) {
                 matching.start_line(self, index);
             }
@@ -396,12 +391,12 @@ impl<'a> Tokens<'a> {
                 }
             }
         }
-        let is_broken = matching.is_broken || !matching.braces.is_empty();
+        let is_balanced = !matching.has_extra && matching.braces.is_empty();
         self.open = matching.stack.iter().map(|entry| entry.index).collect();
         let len = self.len();
         matching.leave(self, 0, len);
         self.end_groups_with_lines();
-        is_broken
+        is_balanced
     }
 
     /// 閉じていない `(`・`[`・文字列の中の式を、行の終わりまでにする。
@@ -409,10 +404,8 @@ impl<'a> Tokens<'a> {
         let mut next_line = self.len();
         for index in (0..self.len()).rev() {
             let token = self.list[index];
-            if self.opens(index) && token.close == token.resume && !self.is(index, "{") {
-                let close = token.close.min(narrow(next_line));
-                self.list[index].close = close;
-                self.list[index].resume = close;
+            if self.opens(index) && !token.is_closed && !self.is(index, "{") {
+                self.list[index].close = token.close.min(narrow(next_line));
             }
             if token.leads_line {
                 next_line = index;
@@ -426,14 +419,15 @@ struct Entry {
     index: usize,
     /// 括弧を開いた文の字下げ。
     indent: usize,
-    /// 中身が、開いた行より深く字下げされているか。最初の行で決まる。
-    is_indented: Option<bool>,
+    /// 中身の行の、いちばん浅い字下げ。最初の行が、開いた文より深いかで決まる。
+    floor: Option<usize>,
 }
 
 #[derive(Default)]
 struct Matching {
     by_indent: bool,
-    is_broken: bool,
+    /// 余った `}` があるか。
+    has_extra: bool,
     line_indent: usize,
     /// 行をまたぐ引数の並びの後（`int b) {`）では、並びを開いた行の字下げ。
     statement_indent: usize,
@@ -450,16 +444,14 @@ impl Matching {
         self.stack.push(Entry {
             index,
             indent: self.statement_indent,
-            is_indented: None,
+            floor: None,
         });
     }
 
     /// `depth` より内側を、閉じていないまま `end` で終える。
     fn leave(&mut self, tokens: &mut Tokens, depth: usize, end: usize) {
         for entry in self.stack.drain(depth..) {
-            let token = &mut tokens.list[entry.index];
-            token.close = narrow(end);
-            token.resume = narrow(end);
+            tokens.list[entry.index].close = narrow(end);
         }
         while self.braces.last().is_some_and(|brace| *brace >= depth) {
             self.braces.pop();
@@ -471,7 +463,7 @@ impl Matching {
         self.leave(tokens, depth + 1, close);
         let index = self.stack[depth].index;
         self.leave(tokens, depth, close);
-        tokens.list[index].resume = narrow(close + 1);
+        tokens.list[index].is_closed = true;
     }
 
     /// いちばん内側の波括弧か、文字列の中の式。
@@ -482,23 +474,22 @@ impl Matching {
     }
 
     fn start_line(&mut self, tokens: &mut Tokens, index: usize) {
+        if !self.by_indent {
+            return;
+        }
         self.line_indent = tokens.indent(index);
         self.statement_indent = self.line_indent;
-        if !self.by_indent || matches!(tokens.symbol(index), b'{' | b'}') {
+        if matches!(tokens.symbol(index), b'{' | b'}') {
             return;
         }
         // 字下げが、開いた行まで戻っていれば、閉じ忘れている。
         while let Some((depth, false)) = self.innermost(tokens) {
             let entry = &mut self.stack[depth];
-            let is_indented = *entry
-                .is_indented
-                .get_or_insert(self.line_indent > entry.indent);
-            let is_inside = if is_indented {
-                self.line_indent > entry.indent
-            } else {
-                self.line_indent >= entry.indent
-            };
-            if is_inside {
+            let is_deeper = self.line_indent > entry.indent;
+            let floor = *entry
+                .floor
+                .get_or_insert(entry.indent + usize::from(is_deeper));
+            if self.line_indent >= floor {
                 break;
             }
             self.leave(tokens, depth, index);
@@ -536,7 +527,7 @@ impl Matching {
             self.leave(tokens, depth, index);
         }
         let Some((innermost, _)) = self.innermost(tokens) else {
-            self.is_broken = true;
+            self.has_extra = true;
             return;
         };
         if !self.by_indent || !tokens.leads_line(index) {
