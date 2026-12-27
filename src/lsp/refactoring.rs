@@ -562,6 +562,7 @@ fn renames_symbols(kind: ServerKind) -> bool {
         | ServerKind::Php
         | ServerKind::Bash
         | ServerKind::Ty
+        | ServerKind::GraphQl
         | ServerKind::Gopls
         | ServerKind::SourceKit
         | ServerKind::Dart => true,

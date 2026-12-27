@@ -80,7 +80,7 @@ fn language_for_extension(extension: &str) -> &'static str {
         "sql" => "sql",
         "sh" | "bash" | "zsh" | "command" => "bash",
         "mk" => "make",
-        "graphql" | "gql" => "graphql",
+        "graphql" | "graphqls" | "gql" => "graphql",
         "tf" | "tfvars" | "hcl" => "hcl",
         // `Dockerfile` ごとの除外（`Dockerfile.dockerignore`・`dev.Dockerfile.dockerignore`）。
         "dockerignore" | "containerignore" => "gitignore",

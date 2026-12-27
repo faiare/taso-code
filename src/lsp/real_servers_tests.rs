@@ -190,6 +190,24 @@ async fn terraform_is_checked(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+#[ignore = "ネットワークを使う"]
+async fn graphql_is_checked_against_the_schema_of_the_project(cx: &mut TestAppContext) {
+    let schema =
+        "type Query {\n  user(id: ID!): User\n}\n\ntype User {\n  id: ID!\n  name: String\n}\n";
+    let query = "query Find($id: ID!) {\n  user(id: $id) {\n    nam\n    name\n    \n  }\n}\n";
+    check(
+        cx,
+        Case {
+            files: &[("schema.graphqls", schema), ("q.graphql", query)],
+            package: Some(Package::GqlTasoLsp),
+            diagnostic: (2, "`User` にフィールド `nam` はない。もしかして `name`"),
+            completion: ("name\n    ", "id"),
+        },
+    )
+    .await;
+}
+
+#[gpui_kit::test]
 #[ignore = "gopls を使う"]
 async fn go_is_checked_by_the_users_gopls(cx: &mut TestAppContext) {
     let source = "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tvar x int = \"a\"\n\t\
