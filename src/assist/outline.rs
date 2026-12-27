@@ -80,9 +80,7 @@ pub enum Place {
 impl Outline {
     /// 時間がかかりうるので、大きなファイルではバックグラウンドで呼ぶ。
     pub fn read(source: &str, language: AssistLanguage) -> Self {
-        let Some(tokens) = tokens::Tokens::read(source, language) else {
-            return Self::default();
-        };
+        let tokens = tokens::Tokens::read(source, language);
         let mut outline = reader::read(&tokens);
         outline.skipped = tokens.skipped;
         outline

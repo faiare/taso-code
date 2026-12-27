@@ -18,9 +18,7 @@ pub fn place_at(source: &str, offset: usize, language: AssistLanguage) -> Place 
     let mut prefix = String::with_capacity(end + 1);
     prefix.push_str(&source[..end]);
     prefix.push('a');
-    let Some(tokens) = Tokens::read(&prefix, language) else {
-        return Place::Nothing;
-    };
+    let tokens = Tokens::read(&prefix, language);
     let is_skipped = tokens
         .skipped
         .last()

@@ -1,5 +1,5 @@
 fn main() {
-    let sources = ["src/parser.c", "src/scanner.c"];
+    let sources = ["src/parser.c", "src/scanner.c", "src/stream.c"];
     cc::Build::new()
         .std("c11")
         .include("src")
