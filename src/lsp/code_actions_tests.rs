@@ -13,7 +13,7 @@ use lsp_types::CodeAction;
 use serde_json::{Value, json};
 
 use super::code_actions::ActionPlan;
-use super::multi_server_tests::{Fixture, Seen, Session, diagnostics, script};
+use super::multi_server_tests::{Fixture, Seen, Session, begin, diagnostics, publish, script};
 use super::tests::{logged, open_window, wait_until};
 use super::{LanguageServers, LanguageServersEvent, OfferedAction, uri};
 use crate::file_ops::{FileOperation, run_all};
@@ -868,4 +868,205 @@ async fn why_imports_of_rust_were_not_organized_is_told(cx: &mut TestAppContext)
         ["言語サーバーを準備しています。終わってから、もう一度行ってください。"]
     );
     std::fs::remove_file(hold).unwrap();
+}
+
+const OUTDATED: &str = "編集する前の cargo check による修正しかないため、使えません。保存した後の cargo check が終わってから、もう一度行ってください。";
+
+const RUSTC_FIX: &str = "remove the unused import";
+
+const OWN_FIX: &str = "own fix";
+
+/// 保存した後に届き直す警告の文。届いたことを見分けられるように変える。
+const CHECKED_AGAIN: &str = "unused import: `BTreeMap` (checked again)";
+
+impl RustCase {
+    /// rustc の修正（`changes`）と、rust-analyzer 自身の修正（`documentChanges`）を答える。
+    fn with_both_fixes() -> Self {
+        let mut case = Self::new();
+        let rustc = case.config["results"][ASK][0].clone();
+        let own = json!({
+            "title": OWN_FIX,
+            "kind": "quickfix",
+            "edit": {"documentChanges": [{
+                "textDocument": {
+                    "uri": uri::from_path(&case.path).unwrap().as_str(),
+                    "version": null
+                },
+                "edits": [{
+                    "range": {
+                        "start": {"line": 0, "character": 0},
+                        "end": {"line": 0, "character": 0}
+                    },
+                    "newText": "// own\n"
+                }]
+            }]}
+        });
+        case.config["results"][ASK] = json!([rustc, own]);
+        case
+    }
+
+    /// 1 回目の `didSave` を受けたら、`messages` を順に送る。
+    fn on_save(mut self, messages: &Value) -> Self {
+        self.config["send"]["textDocument/didSave"] = json!([messages]);
+        self
+    }
+}
+
+/// `cargo check` の始まりと、その結果。
+fn cargo_check() -> Value {
+    json!([
+        begin("rust-analyzer/flycheck/0", "cargo check"),
+        publish(&[warning("unused_imports", CHECKED_AGAIN)])
+    ])
+}
+
+impl Opened {
+    /// `range`（バイト）を `text` に置き換える。
+    fn replace(&self, cx: &mut TestAppContext, range: std::ops::Range<usize>, text: &str) {
+        cx.update_window(self.window, |_, window, cx| {
+            self.editor.update(cx, |editor, cx| {
+                editor.set_selected_range(range, cx);
+                editor.replace(text.to_owned(), window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn offered(&self, cx: &mut TestAppContext) -> Vec<String> {
+        let actions = self.list(cx, 0..0);
+        actions.into_iter().map(|action| action.title).collect()
+    }
+
+    /// ディスクは別に読むので、候補が揃うまで尋ね直す。
+    fn wait_for_both_fixes(&self, cx: &mut TestAppContext) {
+        wait_until(cx, |cx| self.offered(cx) == [RUSTC_FIX, OWN_FIX]);
+    }
+
+    fn wait_for_the_new_diagnostics(&self, cx: &mut TestAppContext) {
+        wait_until(cx, |cx| {
+            diagnostics(cx, &self.editor)
+                .iter()
+                .any(|(_, message)| message == CHECKED_AGAIN)
+        });
+    }
+}
+
+#[gpui_kit::test]
+async fn rustc_fixes_are_dropped_once_the_text_differs_from_what_cargo_checked(
+    cx: &mut TestAppContext,
+) {
+    let (opened, _) = RustCase::with_both_fixes().open(cx).await;
+    assert_eq!(opened.offered(cx), [RUSTC_FIX, OWN_FIX]);
+
+    opened.replace(cx, 0..0, "\n");
+
+    assert_eq!(opened.offered(cx), [OWN_FIX]);
+    // ほかの候補が残るので、知らせない。
+    assert_eq!(opened.notices(), [] as [String; 0]);
+}
+
+#[gpui_kit::test]
+async fn having_only_outdated_rustc_fixes_is_told(cx: &mut TestAppContext) {
+    let mut case = RustCase::with_both_fixes();
+    case.config["results"][ASK].as_array_mut().unwrap().pop();
+    let (opened, _) = case.open(cx).await;
+
+    opened.replace(cx, 0..0, "\n");
+
+    assert_eq!(opened.offered(cx), [] as [String; 0]);
+    assert_eq!(opened.notices(), [OUTDATED]);
+}
+
+#[gpui_kit::test]
+async fn rustc_fixes_return_after_cargo_check_reads_the_saved_file(cx: &mut TestAppContext) {
+    let case = RustCase::with_both_fixes().on_save(&cargo_check());
+    let path = case.path.clone();
+    let (opened, _) = case.open(cx).await;
+    opened.replace(cx, 0..0, "\n");
+    assert_eq!(opened.offered(cx), [OWN_FIX]);
+
+    std::fs::write(&path, format!("\n{UNUSED}")).unwrap();
+    opened.session.saved(cx, &opened.editor);
+
+    opened.wait_for_both_fixes(cx);
+}
+
+#[gpui_kit::test]
+async fn cargo_check_describes_the_file_as_saved_when_it_began(cx: &mut TestAppContext) {
+    let case = RustCase::with_both_fixes().on_save(&cargo_check());
+    let path = case.path.clone();
+    let (opened, _) = case.open(cx).await;
+    // 保存した後、知らせる前に、さらに編集している。
+    opened.replace(cx, 0..0, "\n");
+    std::fs::write(&path, format!("\n{UNUSED}")).unwrap();
+    opened.replace(cx, 0..0, "\n");
+
+    opened.session.saved(cx, &opened.editor);
+    opened.wait_for_the_new_diagnostics(cx);
+
+    assert_eq!(opened.offered(cx), [OWN_FIX]);
+    // 調べた中身に戻せば使える。
+    opened.replace(cx, 0..1, "");
+    opened.wait_for_both_fixes(cx);
+}
+
+#[gpui_kit::test]
+async fn cargo_check_without_a_result_keeps_what_was_checked_before(cx: &mut TestAppContext) {
+    // 始まりの後の知らせで、始まりが届いたことを待つ。
+    let case = RustCase::with_both_fixes().on_save(&json!([
+        begin("rust-analyzer/flycheck/0", "cargo check"),
+        {"method": "window/showMessage", "params": {"type": 1, "message": "began"}}
+    ]));
+    let path = case.path.clone();
+    let (opened, _) = case.open(cx).await;
+    opened.replace(cx, 0..0, "\n");
+    std::fs::write(&path, format!("\n{UNUSED}")).unwrap();
+
+    opened.session.saved(cx, &opened.editor);
+    wait_until(cx, |_| {
+        opened.notices().iter().any(|text| text.contains("began"))
+    });
+
+    assert_eq!(opened.offered(cx), [OWN_FIX]);
+    // 前に調べた中身に戻せば使える。
+    opened.replace(cx, 0..1, "");
+    assert_eq!(opened.offered(cx), [RUSTC_FIX, OWN_FIX]);
+}
+
+#[gpui_kit::test]
+async fn reopening_a_file_does_not_make_old_rustc_fixes_usable(cx: &mut TestAppContext) {
+    let case = RustCase::with_both_fixes();
+    let path = case.path.clone();
+    let (mut opened, _) = case.open(cx).await;
+    let changed = format!("\n{UNUSED}");
+    opened.replace(cx, 0..0, "\n");
+    std::fs::write(&path, &changed).unwrap();
+
+    cx.update(|cx| {
+        opened
+            .session
+            .servers
+            .update(cx, |servers, cx| servers.close_document(&opened.editor, cx));
+    });
+    opened.editor = opened.session.open(cx, opened.window, &path, &changed);
+    opened.wait_ready(cx);
+    wait_until(cx, |cx| !diagnostics(cx, &opened.editor).is_empty());
+
+    assert_eq!(opened.offered(cx), [OWN_FIX]);
+    // 閉じる前に調べた中身は、覚えている。
+    opened.replace(cx, 0..1, "");
+    assert_eq!(opened.offered(cx), [RUSTC_FIX, OWN_FIX]);
+}
+
+#[gpui_kit::test]
+async fn edits_of_other_servers_are_offered_after_editing(cx: &mut TestAppContext) {
+    let path = Fixture::empty().root;
+    let fix = json!([{"title": "fix", "kind": "quickfix", "edit": edit(&path, "x")}]);
+    let opened = Opened::php(cx, &answering(&fix), "<?php\n").await;
+
+    opened.insert(cx, "\n");
+
+    assert_eq!(titles(&opened.list(cx, 0..0)), ["fix"]);
+    assert_eq!(opened.notices(), [] as [String; 0]);
 }

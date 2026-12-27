@@ -17,8 +17,8 @@ use lsp_types::request::CodeActionResolveRequest;
 use lsp_types::{CodeAction, CodeActionKind, Diagnostic, NumberOrString, TextEdit, WorkspaceEdit};
 
 use super::{
-    ActionSupport, Candidate, OfferedAction, cannot_organize, edited_while_organizing, file_edit,
-    gathered, nothing_to_organize,
+    ActionSupport, Candidate, Gathered, OfferedAction, cannot_organize, edited_while_organizing,
+    file_edit, gathered, nothing_to_organize,
 };
 use crate::localization::tr;
 use crate::lsp::LanguageServers;
@@ -51,8 +51,11 @@ impl LanguageServers {
         let editor = editor.clone();
         cx.spawn(async move |this, cx| {
             let found = match gathered(join_all(asking.answers).await) {
-                (offered, None) => remove_unused(&this, &editor, &text, offered, cx).await,
-                (_, Some(error)) => Err(error),
+                Gathered {
+                    failure: Some(error),
+                    ..
+                } => Err(error),
+                Gathered { offered, .. } => remove_unused(&this, &editor, &text, offered, cx).await,
             };
             this.update(cx, |_, cx| {
                 if *editor.read(cx).text() != text {
@@ -160,7 +163,9 @@ async fn removed_by_analyzer(
         let answers: fn(&ActionSupport) -> bool = |support| support.answers;
         this.ask_actions(editor, &(at..at), Some(&quick_fix), answers, cx)
     })?;
-    let (offered, failure) = gathered(join_all(asking.answers).await);
+    let Gathered {
+        offered, failure, ..
+    } = gathered(join_all(asking.answers).await);
     if let Some(error) = failure {
         return Err(error);
     }

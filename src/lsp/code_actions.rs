@@ -26,6 +26,7 @@ use lsp_types::{
 };
 use serde_json::{Value, json};
 
+use super::cargo_checks::files_fixed;
 use super::client::{AcceptedEdits, EditRequest, LanguageServer, exited};
 use super::position::{self, Encoding};
 use super::problems::EDITOR_ENCODING;
@@ -225,6 +226,8 @@ pub struct OfferedAction {
     /// 尋ねたファイルと、尋ねたときの、サーバーに見せているファイルの版。
     path: PathBuf,
     versions: HashMap<PathBuf, i32>,
+    /// 位置が古く、使えない（[`LanguageServers::outdated_files`]）。
+    outdated: bool,
     candidate: Candidate,
 }
 
@@ -374,8 +377,16 @@ struct Asking<F> {
     preparing: bool,
 }
 
-/// 届いた候補と、最初の失敗。
-fn gathered(answers: Vec<Result<Vec<OfferedAction>>>) -> (Vec<OfferedAction>, Option<Error>) {
+/// サーバーの答えをまとめたもの。
+struct Gathered {
+    offered: Vec<OfferedAction>,
+    /// 位置が古いので除いた候補があった。
+    outdated: bool,
+    /// 最初の失敗。
+    failure: Option<Error>,
+}
+
+fn gathered(answers: Vec<Result<Vec<OfferedAction>>>) -> Gathered {
     let mut offered = Vec::new();
     let mut failure = None;
     for answer in answers {
@@ -384,10 +395,33 @@ fn gathered(answers: Vec<Result<Vec<OfferedAction>>>) -> (Vec<OfferedAction>, Op
             Err(error) => failure = failure.or(Some(error)),
         }
     }
-    (offered, failure)
+    let answered = offered.len();
+    offered.retain(|action| !action.outdated);
+    Gathered {
+        outdated: offered.len() < answered,
+        offered,
+        failure,
+    }
 }
 
 impl LanguageServers {
+    /// `kind` のサーバーに見せているファイルのうち、`cargo check` が調べた後に本文が変わったもの。
+    /// これを書き換える rustc の修正は、別の行を壊しうる。
+    fn outdated_files(&self, kind: ServerKind, cx: &App) -> Vec<PathBuf> {
+        if kind != ServerKind::RustAnalyzer {
+            return Vec::new();
+        }
+        self.documents
+            .iter()
+            .filter(|document| document.is_shown_to(kind))
+            .filter(|document| {
+                let text = document.editor.read(cx).value();
+                !self.cargo_checks.describe(&document.path, &text)
+            })
+            .map(|document| document.path.clone())
+            .collect()
+    }
+
     /// `editor` の `range`（バイト）で使える候補を、見せているサーバーのうち `asks` に合うものに
     /// 尋ねる。`only` があれば、その種類だけを求める。
     fn ask_actions(
@@ -447,15 +481,21 @@ impl LanguageServers {
             let (kind, support) = (view.kind, running.actions.clone());
             let (server, versions) = (running.server.clone(), self.versions(kind));
             let path = document.path.clone();
+            // 待つ間に新しい結果が届いても、答えは前のものかもしれないので、尋ねる前に調べる。
+            let outdated = self.outdated_files(kind, cx);
             let cx = cx.to_async();
             answers.push(async move {
                 let answer = ask::<CodeActionRequest>(&server, &params, &cx).await?;
                 let offered = answer.unwrap_or_default().into_iter().filter_map(|answer| {
+                    let candidate = support.candidate(answer)?;
+                    let is_outdated =
+                        files_fixed(&candidate.action).any(|path| outdated.contains(&path));
                     Some(OfferedAction {
                         kind,
                         server: server.clone(),
                         encoding,
-                        candidate: support.candidate(answer)?,
+                        outdated: is_outdated,
+                        candidate,
                         support: support.clone(),
                         path: path.clone(),
                         versions: versions.clone(),
@@ -493,9 +533,16 @@ impl LanguageServers {
                 if *state.text() != text || state.selected_range() != range {
                     return Vec::new();
                 }
-                let (mut offered, failure) = gathered(answers);
+                let Gathered {
+                    mut offered,
+                    outdated,
+                    failure,
+                } = gathered(answers);
                 if offered.is_empty() {
-                    cx.emit(nothing_offered(failure));
+                    cx.emit(match failure {
+                        None if outdated => only_outdated(),
+                        failure => nothing_offered(failure),
+                    });
                 }
                 offered.sort_by_key(|action| action.candidate.rank());
                 this.offers.replace(offered)
@@ -534,7 +581,9 @@ impl LanguageServers {
                     cx.emit(edited_while_organizing());
                     return None;
                 }
-                let (offered, failure) = gathered(answers);
+                let Gathered {
+                    offered, failure, ..
+                } = gathered(answers);
                 // `only` を見ずに、ほかの種類も答えるサーバーがある。
                 let found = offered.into_iter().find(|action| {
                     let kind = action.candidate.action.kind.as_ref();
@@ -692,6 +741,18 @@ fn nothing_offered(failure: Option<Error>) -> Notice {
             "여기에서 사용할 수 있는 코드 작업이 없습니다."
         )),
     }
+}
+
+/// 候補が、位置の古い rustc の修正だけだったことの知らせ。
+fn only_outdated() -> Notice {
+    Notice::info(tr!(
+        "編集する前の cargo check による修正しかないため、使えません。保存した後の cargo check が\
+         終わってから、もう一度行ってください。",
+        "The only fixes here come from a cargo check that ran before your edits. Save the file \
+         and try again when cargo check is done.",
+        "편집하기 전의 cargo check에서 나온 수정만 있어 사용할 수 없습니다. 저장 후 cargo \
+         check가 완료되면 다시 시도하세요."
+    ))
 }
 
 /// インポートの整理を尋ねられるサーバーがないことの知らせ。

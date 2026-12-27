@@ -8,6 +8,7 @@ paths:
   - "src/lsp/refactoring.rs"
   - "src/lsp/refactoring_tests.rs"
   - "src/lsp/workspace_edit.rs"
+  - "src/lsp/cargo_checks.rs"
   - "src/lsp/code_actions.rs"
   - "src/lsp/code_actions/**"
   - "src/lsp/code_actions_tests.rs"
@@ -30,11 +31,15 @@ paths:
 - 尋ねるのは利用者が求めたとき（⌥Enter と、インポートの整理）だけにする。カーソルの動きに合わせて尋ねない（電球も出さない）。
 - メニューは部品のもの（`ToggleCodeActions`・`CodeActionProvider`）を使う。部品は、尋ねる先や候補がなくても何も言わないので、`Workbench::before_code_actions`（受け口がないとき）と `lsp/code_actions.rs`（候補がないとき）が知らせる。
 - 部品には番号だけを渡し、サーバーの答えは `Offers` に持つ。診断と候補の `data` は、変えずに返す。
+- rustc の修正の位置は、最後の `cargo check` のときのまま動かない。調べた中身（`lsp/cargo_checks.rs`）がいまの本文と違う間は、候補から除く。
+  - rust-analyzer は、rustc の修正と自分の修正を区別する印を付けない。自分の編集は `documentChanges`、rustc の修正は `changes` で返すことで見分ける。
+  - 調べた中身は、`cargo check` が始まったときにディスクから読む（保存を知らせる時点のエディタは、もう編集されているかもしれない）。結果が届くまでは、前の中身のものとして扱う。
+  - ディスクだけの変更（適用した修正も）では `cargo check` は走らず、閉じて開き直しても古い診断が残る。なので、ファイルを閉じても忘れない。
 - コマンドは、サーバーが `executeCommandProvider` で宣言したものだけを実行する。ほかはクライアントが実装するものなので、候補から除く（CSS の `_css.applyCodeAction` だけは、編集に直す）。
 - サーバーの求める `workspace/applyEdit` は、選ばれたコマンドを実行している間（`AcceptedEdits` を持つ間）だけ受け入れる。答えるのは、エディタに反映し終えてから。反映する前に届いていた編集は、古い本文に対するものとして版を確かめる。
 - インポートの整理（`organize_imports`）は、メニューを出さずに `source.organizeImports` を適用する。TypeScript 7 は下位の種類（`source.organizeImports.ts`）で宣言し、答える。
   - rust-analyzer はこの種類を持たないので、`code_actions/rust_imports.rs` が、rustc の警告を直すものと `remove_unused_imports` の両方が同じように直す `use` だけを消す。どちらも単独では使わない（前者はテストだけで使うものを、後者はマクロの中で使うものと `pub use` を消す）。
-  - rustc の警告と修正の位置は、最後の `cargo check` のときのまま動かない。警告の名前が、いまの本文のその位置にあるものだけを使う。
+  - 警告の位置も `cargo check` のときのままなので、警告の名前が、いまの本文のその位置にあるものだけを使う。
 
 ## サーバーごとの違い
 
