@@ -42,7 +42,8 @@ pub enum ServerKind {
     Tombi,
     /// Terraform（terraform-ls）。
     Terraform,
-    /// GraphQL（gql-taso-lsp）。スキーマは、プロジェクトのファイルからだけ集める。
+    /// GraphQL（gql-taso-lsp）。スキーマは、プロジェクトのファイルと、利用者の取り込んだ
+    /// 外部ファイル（`external_files`）から集める。
     GraphQl,
     /// Go。利用者の gopls だけを使う。
     Gopls,

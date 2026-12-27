@@ -45,10 +45,10 @@ paths:
 - ハイライトの言語が同じでも扱えないファイル（zsh・Terraform でない HCL など）は、`ServerKind::accepts` で除く。
 - Node.js（vtsls・HTML/CSS/JSON・YAML・Dockerfile・シェル）と PHP（Laravel LSP）は利用者のものを使う。見つからなければ、ダウンロードを尋ねずに知らせる。
 - ダウンロードは、取得先・バージョン・ハッシュをアプリに組み込んで固定する。1 つのファイルは利用者の `curl`（https のみ）で取り（進み具合は `--progress-bar` の出力から読む。npm は割合を出さない）、ハッシュを確かめてから `gunzip`・`tar`・`unzip` で展開する。npm のパッケージは、依存まで固定した `lsp/packages/<名前>/package-lock.json` を組み込み、`npm ci --ignore-scripts` で入れる（ハッシュは npm が確かめる。`resolved` は registry.npmjs.org だけで、テストで確かめている）。置き場所はアプリのデータディレクトリの `servers/<名前>/<バージョン>/`。インストールが済んだら、同じ名前のほかのバージョンを消す（失敗したら残すが、起動には使わない）。途中でアプリが終わって残った作りかけは、次のインストールで消す。サーバーを上げるときは、全 OS・CPU 分の URL とハッシュ、または lockfile を差し替え、`cargo test -- --ignored` で実際に入れて確かめる（診断と補完が出るかは `lsp/real_servers_tests.rs`。gopls なども要る）。テストは `LanguageServers::new` に `None` を渡し、ダウンロードを使わない。
-- サーバーに渡す設定（`workspace/configuration` への答え）は `servers::installed_launch` で決める。HTML/CSS/JSON は、検証を有効にする設定を渡さないと診断を出さず、`provideFormatter` を渡さないと整形できることを宣言しない。YAML は、CloudFormation などの独自のタグも渡さないと誤りにする。
+- サーバーに渡す設定（`workspace/configuration` への答え）は `servers::installed_launch` で決める（GraphQL だけは、動いている間に変わる外部スキーマを `lsp/external_schemas.rs` が渡す）。HTML/CSS/JSON は、検証を有効にする設定を渡さないと診断を出さず、`provideFormatter` を渡さないと整形できることを宣言しない。YAML は、CloudFormation などの独自のタグも渡さないと誤りにする。
 - YAML と TOML のサーバーは、スキーマを外（schemastore.org など）から取る。どちらも、信頼したプロジェクトだけで動く。yaml-language-server は、途中に隠しディレクトリのあるファイルのスキーマを見つけない。
 - 整形できると宣言していても使わないものがある（`ServerKind::can_format`）。Tombi は `Cargo.toml` などの表とキーの順番まで変え、シェルは `shfmt`、Terraform は `terraform` がないと整形できない。
-- GraphQL のスキーマは、gql-taso-lsp がプロジェクトのファイルと設定（`.graphqlrc` など）から集める。サーバーはネットワークを使わないので、URL だけで指定されたスキーマは読まない。
+- GraphQL のスキーマは、gql-taso-lsp がプロジェクトのファイルと設定（`.graphqlrc` など）と、利用者の足した外部ファイル（`external-files.md`）から集める。サーバーはネットワークを使わないので、URL だけで指定されたスキーマは読まない。
   - TypeScript・JavaScript・Vue に埋め込んだ GraphQL（`` gql`…` `` など）は、開いたときと保存したときに本文を調べ（`lsp/embedded_graphql.rs`）、あるファイルだけを gql-taso-lsp にも見せる（ないプロジェクトで、ダウンロードを尋ねないため）。見つける書き方は、サーバーに合わせる。
   - 埋め込んだファイルでは、名前の変更と使用箇所を、カーソルが GraphQL の中なら gql-taso-lsp だけに、外ならそれ以外に尋ねる（`LanguageServers::kinds_at_cursor`）。整形には gql-taso-lsp を使わない。
 

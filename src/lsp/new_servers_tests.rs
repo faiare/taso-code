@@ -610,3 +610,173 @@ async fn candidates_of_embedded_graphql_are_not_called_like_typescript_functions
     assert!(inserted("fromTypeScript").ends_with("fromTypeScript()"));
     assert_eq!(inserted("include"), "include");
 }
+
+const SETTINGS_CHANGED: &str = "workspace/didChangeConfiguration";
+
+/// gql-taso-lsp の役が、設定の `section` を尋ねる要求。
+fn configuration_request(id: &str, section: &str) -> Value {
+    json!({
+        "id": id,
+        "method": "workspace/configuration",
+        "params": {"items": [{"section": section}]}
+    })
+}
+
+/// `log` のサーバーの、`id` の要求への答え。
+fn answered(cx: &mut TestAppContext, log: &std::path::Path, id: &str) -> Value {
+    let find = || {
+        logged(log, "$response")
+            .into_iter()
+            .find(|response| response["id"] == id)
+    };
+    wait_until(cx, |_| find().is_some());
+    find().unwrap()["result"].clone()
+}
+
+fn set_schemas(cx: &mut TestAppContext, session: &Session, schemas: &[&PathBuf]) {
+    let schemas = schemas.iter().map(|path| (*path).clone()).collect();
+    cx.update(|cx| {
+        session.servers.update(cx, |servers, cx| {
+            servers.set_external_schemas(schemas, cx);
+        });
+    });
+}
+
+fn schemas_written(cx: &mut TestAppContext, session: &Session, written: &[&PathBuf]) {
+    let written: Vec<_> = written.iter().map(|path| (*path).clone()).collect();
+    cx.update(|cx| session.servers.read(cx).external_files_written(&written));
+}
+
+/// 保存を知らせて、サーバーが受け取るのを待つ。それより前に送った知らせは、すべて届いている。
+fn save_and_wait(
+    cx: &mut TestAppContext,
+    session: &Session,
+    editor: &Entity<EditorState>,
+    log: &std::path::Path,
+) {
+    let saved = logged(log, DID_SAVE).len();
+    session.saved(cx, editor);
+    wait_until(cx, |_| logged(log, DID_SAVE).len() > saved);
+}
+
+#[gpui_kit::test]
+async fn gql_taso_lsp_is_answered_with_the_external_schemas_and_told_when_they_change(
+    cx: &mut TestAppContext,
+) {
+    let fixture = Fixture::empty();
+    let first = fixture.root.join("../external/first.graphql");
+    let second = fixture.root.join("../external/second.json");
+    let log = install_graphql_server(
+        &fixture,
+        &json!({"send": {
+            "textDocument/didOpen": [[configuration_request("opened", "gql-taso-lsp")]],
+            SETTINGS_CHANGED: [
+                [configuration_request("changed", "gql-taso-lsp")],
+                [configuration_request("emptied", "")]
+            ]
+        }}),
+    );
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    // 起動する前に決めたものも、答える。
+    set_schemas(cx, &session, &[&first]);
+    let editor = session.open(cx, window, &fixture.root.join("q.graphql"), "{ a }\n");
+
+    assert_eq!(answered(cx, &log, "opened"), json!([{"schemas": [first]}]));
+
+    set_schemas(cx, &session, &[&first, &second]);
+    assert_eq!(
+        answered(cx, &log, "changed"),
+        json!([{"schemas": [first, second]}])
+    );
+    // 同じものでは知らせない。
+    set_schemas(cx, &session, &[&first, &second]);
+    save_and_wait(cx, &session, &editor, &log);
+    assert_eq!(logged(&log, SETTINGS_CHANGED).len(), 1);
+
+    set_schemas(cx, &session, &[]);
+    assert_eq!(
+        answered(cx, &log, "emptied"),
+        json!([{"gql-taso-lsp": {"schemas": []}}])
+    );
+    assert_eq!(logged(&log, SETTINGS_CHANGED).len(), 2);
+}
+
+#[gpui_kit::test]
+async fn schemas_set_while_gql_taso_lsp_is_starting_are_answered(cx: &mut TestAppContext) {
+    let fixture = Fixture::empty();
+    let schema = fixture.root.join("../external/schema.graphql");
+    let log = install_graphql_server(
+        &fixture,
+        &json!({"send": {
+            "textDocument/didOpen": [[configuration_request("opened", "gql-taso-lsp")]]
+        }}),
+    );
+    fs::write(super::tests::hold(&log), "").unwrap();
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    session.open(cx, window, &fixture.root.join("q.graphql"), "{ a }\n");
+    cx.run_until_parked();
+    assert!(session.uses(cx, ServerKind::GraphQl));
+
+    set_schemas(cx, &session, &[&schema]);
+    fs::remove_file(super::tests::hold(&log)).unwrap();
+
+    assert_eq!(answered(cx, &log, "opened"), json!([{"schemas": [schema]}]));
+}
+
+#[gpui_kit::test]
+async fn gql_taso_lsp_is_told_only_about_written_files_it_uses_as_schemas(cx: &mut TestAppContext) {
+    const WATCHED: &str = "workspace/didChangeWatchedFiles";
+    let fixture = Fixture::empty();
+    let schema = fixture.root.join("../external/schema.graphql");
+    let other = fixture.root.join("../external/notes.txt");
+    let log = install_graphql_server(&fixture, &json!({}));
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    let editor = session.open(cx, window, &fixture.root.join("q.graphql"), "{ a }\n");
+    wait_until(cx, |_| !opened(&log).is_empty());
+    set_schemas(cx, &session, &[&schema]);
+
+    schemas_written(cx, &session, &[&other]);
+    save_and_wait(cx, &session, &editor, &log);
+    assert_eq!(logged(&log, WATCHED), [] as [Value; 0]);
+
+    schemas_written(cx, &session, &[&other, &schema]);
+    wait_until(cx, |_| !logged(&log, WATCHED).is_empty());
+    let changes = logged(&log, WATCHED)[0]["params"]["changes"].clone();
+    assert_eq!(changes.as_array().unwrap().len(), 1, "{changes}");
+    assert_eq!(changes[0]["type"], 2);
+    let uri = changes[0]["uri"].as_str().unwrap();
+    assert!(uri.ends_with("/external/schema.graphql"), "{uri}");
+}
+
+#[gpui_kit::test]
+async fn external_schemas_are_not_told_to_other_servers(cx: &mut TestAppContext) {
+    let fixture = Fixture::empty();
+    let schema = fixture.root.join("../external/schema.graphql");
+    let log = fixture.root.join("gopls.log");
+    script(
+        &fixture.bin.join("gopls"),
+        &log,
+        &json!({"send": {
+            "textDocument/didSave": [[configuration_request("saved", "")]]
+        }}),
+    );
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    let editor = session.open(cx, window, &fixture.root.join("a.go"), "package a\n");
+    wait_until(cx, |_| !opened(&log).is_empty());
+
+    set_schemas(cx, &session, &[&schema]);
+    schemas_written(cx, &session, &[&schema]);
+    save_and_wait(cx, &session, &editor, &log);
+
+    let settings = answered(cx, &log, "saved");
+    assert!(!settings.to_string().contains("schema"), "{settings}");
+    assert_eq!(logged(&log, SETTINGS_CHANGED), [] as [Value; 0]);
+    assert_eq!(
+        logged(&log, "workspace/didChangeWatchedFiles"),
+        [] as [Value; 0]
+    );
+}

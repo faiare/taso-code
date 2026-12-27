@@ -9,6 +9,7 @@ use crate::localization::tr;
 pub enum ToolWindow {
     Project,
     Commit,
+    ExternalFiles,
     Notifications,
     Git,
     Terminal,
@@ -20,9 +21,10 @@ pub enum ToolWindow {
 
 impl ToolWindow {
     /// 起動時のアイコンの並びと置き場所。
-    pub const DEFAULT_PLACEMENT: [(Self, DockSide); 9] = [
+    pub const DEFAULT_PLACEMENT: [(Self, DockSide); 10] = [
         (Self::Project, DockSide::Left),
         (Self::Commit, DockSide::Left),
+        (Self::ExternalFiles, DockSide::Left),
         (Self::Notifications, DockSide::Right),
         (Self::Git, DockSide::Bottom),
         (Self::Terminal, DockSide::Bottom),
@@ -36,6 +38,7 @@ impl ToolWindow {
         match self {
             Self::Project => tr!("プロジェクト", "Project", "프로젝트"),
             Self::Commit => tr!("コミット", "Commit", "커밋"),
+            Self::ExternalFiles => tr!("外部ファイル", "External files", "외부 파일"),
             Self::Notifications => tr!("通知", "Notifications", "알림"),
             Self::Git => "Git",
             Self::Terminal => tr!("ターミナル", "Terminal", "터미널"),
@@ -51,6 +54,7 @@ impl ToolWindow {
         match self {
             Self::Project => IconName::Folder,
             Self::Commit => IconName::GitCommitHorizontal,
+            Self::ExternalFiles => IconName::FolderInput,
             Self::Notifications => IconName::Bell,
             Self::Git => IconName::GitGraph,
             Self::Terminal => IconName::SquareTerminal,
@@ -66,6 +70,7 @@ impl ToolWindow {
         match self {
             Self::Project => "project",
             Self::Commit => "commit",
+            Self::ExternalFiles => "external-files",
             Self::Notifications => "notifications",
             Self::Git => "git",
             Self::Terminal => "terminal",
