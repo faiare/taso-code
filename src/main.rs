@@ -1,9 +1,12 @@
 mod app;
 mod app_data;
 mod appearance;
-// 接続するまでの間だけ。
 mod assets;
-#[allow(dead_code, clippy::unused_self)]
+#[expect(
+    dead_code,
+    clippy::unused_self,
+    reason = "outline and vocabulary are not filled in yet"
+)]
 mod assist;
 mod child_process;
 mod command_line_tool;

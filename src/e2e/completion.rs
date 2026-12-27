@@ -67,7 +67,7 @@ fn php_editor_with(
 }
 
 /// 1 文字ずつ打つ。
-fn type_chars(cx: &mut TestAppContext, window: Win, text: &str) {
+pub(super) fn type_chars(cx: &mut TestAppContext, window: Win, text: &str) {
     for ch in text.chars() {
         window.input(cx, &ch.to_string());
     }
@@ -75,7 +75,7 @@ fn type_chars(cx: &mut TestAppContext, window: Win, text: &str) {
 
 /// フォーカスのあるエディタの、開いている補完の候補。前に打った文字への答えが残っている間は
 /// `None`（置き換える範囲の終わりが、カーソルに追いついていない）。
-fn menu(cx: &mut TestAppContext, window: Win) -> Option<Vec<String>> {
+pub(super) fn menu(cx: &mut TestAppContext, window: Win) -> Option<Vec<String>> {
     window.frame(cx, |window, cx| match window.focused_input(cx) {
         Some(AnyInputState::Editor(state)) => {
             let state = state.read(cx);

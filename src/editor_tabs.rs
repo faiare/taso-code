@@ -3,12 +3,14 @@
 //! 画像（`ImageView`）と、ファイルの新旧の比較（`DiffView`）も、同じ並びのタブに出す。
 
 mod annotations;
+mod code_assist;
 mod commands;
 mod completed_call;
 mod content;
 mod file_links;
 mod go_to_line;
 mod history;
+mod latest;
 mod preview;
 mod recent;
 mod revision;
@@ -22,7 +24,6 @@ mod vim_keys;
 use std::collections::HashSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -66,6 +67,7 @@ use crate::{
     document, external_files, file_types, languages, shutdown, unopenable, unsaved_dialog,
 };
 use annotations::Annotations;
+use code_assist::ListFiles;
 pub use commands::{
     AcceptCompletion, CompleteStatement, DeleteLine, DuplicateLine, ExpandSelection, FindUsages,
     GoToLine, JoinLines, MoveLineDown, MoveLineUp, OrganizeImports, ReformatCode, ShrinkSelection,
@@ -73,7 +75,7 @@ pub use commands::{
     parse_position,
 };
 use content::{Content, OpenError};
-use file_links::FileLinks;
+use file_links::Links;
 pub use go_to_line::prompt_for_line;
 use history::{History, Place};
 use preview::Shown;
@@ -175,8 +177,10 @@ pub struct EditorTabs {
     recent: RecentFiles,
     /// 次にエディタとプレビューを並べるときの、エディタの幅の割合。
     split_ratio: f32,
-    /// ファイルの中のパスの、指す先を調べている移動。
+    /// ファイルの中のパスか名前の、指す先を調べている移動。
     following: Option<Task<()>>,
+    /// 型の宣言を探すときに、プロジェクトのファイルを調べる。
+    list_files: Option<ListFiles>,
     focus_handle: FocusHandle,
     vim: VimWindow,
     _vim: [Subscription; 2],
@@ -299,8 +303,8 @@ struct OpenFile {
     /// 補完で `()` まで入れた直後の、カーソルの位置。次の編集かキーで捨てる。
     completed_call: Option<usize>,
     vim: Box<VimFile>,
-    /// Compose のファイルか Dockerfile の、パスを指す所。
-    links: Option<Rc<FileLinks>>,
+    /// 言語サーバーを使わずに付けた、補完と定義の受け口。
+    links: Option<Box<Links>>,
     /// 行の左に出す、最後に変えたコミット。
     annotations: Option<Annotations>,
     _changes: Subscription,
@@ -353,6 +357,7 @@ impl EditorTabs {
             recent: RecentFiles::default(),
             split_ratio: 0.5,
             following: None,
+            list_files: None,
             focus_handle: cx.focus_handle(),
             vim: VimWindow::default(),
             _vim: Self::watch_vim(cx),

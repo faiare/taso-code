@@ -4,51 +4,49 @@
 //! 受け口（[`DefinitionProvider`]）に答えて出す。移動は、部品では開けないもの（ディレクトリなど）が
 //! あるので、[`GoToDefinition`] を部品より先に受けて行う。
 
-use std::cell::RefCell;
 use std::future::Future;
+use std::ops::Range as ByteRange;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::Result;
-use futures::FutureExt as _;
-use futures::future::Shared;
 use gpui_kit::component::input::{
     DefinitionProvider, EditorState, GoToDefinition, Rope, RopeExt as _,
 };
 use gpui_kit::{App, AppContext as _, Context, Entity, Focusable as _, Task, Window};
 use lsp_types::{LocationLink, Range};
 
+use super::code_assist::CodeAssist;
+use super::latest::{Answer, Latest};
 use super::{Arrival, EditorTabs, EditorTabsEvent, OpenFile, Tenure};
 use crate::app_data::home_dir;
+use crate::assist::AssistLanguage;
 use crate::docker_paths::{Destination, DockerFile, Reference};
 use crate::localization::{tr, tr_format};
+use crate::lsp::completion_items;
 use crate::notifications::Notice;
 use crate::welcome::display_path;
+
+/// 言語サーバーを使わずに、エディタに付けた受け口。
+#[derive(Clone)]
+pub(super) enum Links {
+    Paths(Rc<FileLinks>),
+    Code(Rc<CodeAssist>),
+}
 
 /// 1 つのファイルの、パスを指す所。
 pub(super) struct FileLinks {
     file: Arc<DockerFile>,
-    /// 最後に読んだ本文と、その中の指す所。マウスが動くたびに尋ねられるので、使い回す。
-    read: RefCell<Option<(Rope, References)>>,
+    references: Latest<Rope, Vec<Reference>>,
 }
 
-type References = Shared<Task<Arc<Vec<Reference>>>>;
-
 impl FileLinks {
-    fn references(&self, text: &Rope, cx: &App) -> References {
-        let mut read = self.read.borrow_mut();
-        if let Some((known, references)) = read.as_ref()
-            && known == text
-        {
-            return references.clone();
-        }
-        let file = self.file.clone();
-        let source = text.clone();
-        let references = cx
-            .background_spawn(async move { Arc::new(file.references(&source.to_string())) })
-            .shared();
-        *read = Some((text.clone(), references.clone()));
-        references
+    fn references(&self, text: &Rope, cx: &App) -> Answer<Vec<Reference>> {
+        self.references.get(text.clone(), || {
+            let file = self.file.clone();
+            let source = text.clone();
+            cx.background_spawn(async move { Arc::new(file.references(&source.to_string())) })
+        })
     }
 
     /// `offset` にあるパスと、その指す先。
@@ -100,19 +98,23 @@ impl DefinitionProvider for Underline {
             if matches!(destination, Destination::Missing(_)) {
                 return Ok(Vec::new());
             }
-            let written = Range::new(
-                text.offset_to_position(reference.range.start),
-                text.offset_to_position(reference.range.end),
-            );
-            Ok(vec![LocationLink {
-                origin_selection_range: Some(written),
-                // 移動は `follow_link` が行うので、行き先は使われない。
-                target_uri: "file:///".parse()?,
-                target_range: Range::default(),
-                target_selection_range: Range::default(),
-            }])
+            underline(&text, &reference.range)
         })
     }
+}
+
+/// `written` に下線を引かせる答え。移動は [`EditorTabs::follow_link`] が行うので、行き先は使われない。
+pub(super) fn underline(text: &Rope, written: &ByteRange<usize>) -> Result<Vec<LocationLink>> {
+    let written = Range::new(
+        text.offset_to_position(written.start),
+        text.offset_to_position(written.end),
+    );
+    Ok(vec![LocationLink {
+        origin_selection_range: Some(written),
+        target_uri: "file:///".parse()?,
+        target_range: Range::default(),
+        target_selection_range: Range::default(),
+    }])
 }
 
 impl OpenFile {
@@ -120,8 +122,10 @@ impl OpenFile {
     fn remove_links(&mut self, cx: &mut App) {
         if self.links.take().is_some() {
             self.state.update(cx, |state, cx| {
-                state.lsp_mut().definition_provider = None;
-                state.lsp_mut().show_document = None;
+                let lsp = state.lsp_mut();
+                lsp.completion_provider = None;
+                lsp.definition_provider = None;
+                lsp.show_document = None;
                 cx.notify();
             });
         }
@@ -129,7 +133,7 @@ impl OpenFile {
 }
 
 impl EditorTabs {
-    /// `state` のファイルのパスか種類が変わったので、定義の受け口を付け直す。
+    /// `state` のファイルのパスか種類が変わったので、受け口を付け直す。
     pub(super) fn refresh_links(&mut self, state: &Entity<EditorState>, cx: &mut Context<Self>) {
         if let Some(file) = self.file_of(state) {
             file.remove_links(cx);
@@ -137,7 +141,7 @@ impl EditorTabs {
         Self::connect_links(state.clone(), cx);
     }
 
-    /// `state` のファイルが Compose のファイルか Dockerfile なら、定義の受け口を付ける。
+    /// `state` のファイルが、パスか名前を自分でたどれるものなら、受け口を付ける。
     ///
     /// 開いたことや変化を [`EditorTabsEvent`] で知らせた後に呼ぶ。言語サーバーは、その知らせを
     /// 受けて自分の受け口を外すので、付けるのはそれより後にする。
@@ -150,19 +154,34 @@ impl EditorTabs {
                     return;
                 };
                 file.remove_links(cx);
-                let Some(docker) = DockerFile::new(&file.path, file.language, root.as_deref())
-                    .filter(|_| !file.light)
-                else {
+                if file.light {
+                    return;
+                }
+                let links = if let Some(language) = AssistLanguage::of(file.language) {
+                    Links::Code(Rc::new(CodeAssist::new(language)))
+                } else if let Some(docker) =
+                    DockerFile::new(&file.path, file.language, root.as_deref())
+                {
+                    Links::Paths(Rc::new(FileLinks {
+                        file: Arc::new(docker),
+                        references: Latest::default(),
+                    }))
+                } else {
                     return;
                 };
-                let links = Rc::new(FileLinks {
-                    file: Arc::new(docker),
-                    read: RefCell::default(),
-                });
-                file.links = Some(links.clone());
+                file.links = Some(Box::new(links.clone()));
                 state.update(cx, |state, cx| {
                     let lsp = state.lsp_mut();
-                    lsp.definition_provider = Some(Rc::new(Underline(links)));
+                    match links {
+                        Links::Paths(links) => {
+                            lsp.definition_provider = Some(Rc::new(Underline(links)));
+                        }
+                        Links::Code(assist) => {
+                            lsp.set_completion_highlighter(Rc::new(completion_items::highlight));
+                            lsp.completion_provider = Some(assist.clone());
+                            lsp.definition_provider = Some(assist);
+                        }
+                    }
                     // 部品が自分で移動しようとしても（⇧⌘ クリック）、本文の先頭へ移さない。
                     lsp.show_document = Some(Rc::new(|_, _, _| true));
                     cx.notify();
@@ -172,8 +191,7 @@ impl EditorTabs {
         });
     }
 
-    /// 前面のファイルの、カーソルの位置のパスが指すものへ移動する。待っている間にカーソルか
-    /// 本文かフォーカスが変われば、取りやめる。
+    /// 前面のファイルの、カーソルの位置のパスか名前が指すものへ移動する。
     pub(super) fn follow_link(
         &mut self,
         _: &GoToDefinition,
@@ -182,27 +200,55 @@ impl EditorTabs {
     ) {
         let Some((state, links)) = self
             .active_file()
-            .and_then(|file| Some((file.state.clone(), file.links.clone()?)))
+            .and_then(|file| Some((file.state.clone(), file.links.as_deref()?.clone())))
         else {
             return;
         };
         cx.stop_propagation();
+        let editor = state.read(cx);
+        let text = editor.text().clone();
+        let offset = editor.cursor();
+        match links {
+            Links::Paths(links) => {
+                let found = links.at(&text, offset, cx);
+                self.follow(&state, found, window, cx, move |this, found, window, cx| {
+                    let (reference, destination) = found;
+                    let written = text.slice(reference.range).to_string();
+                    this.arrive_at_link(&written, destination, window, cx);
+                });
+            }
+            Links::Code(assist) => {
+                let found = Self::locate(&state, &assist, offset, cx);
+                self.follow(&state, found, window, cx, Self::arrive_at_definition);
+            }
+        }
+    }
+
+    /// 移動する先が `found` で見つかったら、`arrive` で移る。待っている間にカーソルか本文か
+    /// フォーカスが変われば、取りやめる。
+    fn follow<T: 'static>(
+        &mut self,
+        state: &Entity<EditorState>,
+        found: impl Future<Output = Option<T>> + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        arrive: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
+    ) {
         let focus = state.focus_handle(cx);
         focus.focus(window, cx);
         let editor = state.read(cx);
         let text = editor.text().clone();
         let offset = editor.cursor();
-        let found = links.at(&text, offset, cx);
+        let state = state.clone();
         self.following = Some(cx.spawn_in(window, async move |this, cx| {
-            let Some((reference, destination)) = found.await else {
+            let Some(found) = found.await else {
                 return;
             };
             this.update_in(cx, |this, window, cx| {
                 let editor = state.read(cx);
                 let unchanged = editor.cursor() == offset && *editor.text() == text;
                 if unchanged && focus.is_focused(window) {
-                    let written = text.slice(reference.range).to_string();
-                    this.arrive_at_link(&written, destination, window, cx);
+                    arrive(this, found, window, cx);
                 }
             })
             .ok();
