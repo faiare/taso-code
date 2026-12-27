@@ -2,7 +2,7 @@
 
 mod commands;
 mod matcher;
-mod project_files;
+pub mod project_files;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

@@ -4,6 +4,8 @@
 //! 分かることに絞る。プロジェクトの索引は作らず、型も推論しない（`foo.` の後のメンバーは出さない）。
 //! プログラムを動かさないので、制限モードでも、単体のファイルのウィンドウでも使える。
 
+pub mod completion;
+pub mod definition;
 pub mod outline;
 pub mod vocabulary;
 

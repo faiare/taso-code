@@ -322,7 +322,7 @@ fn new_text(item: &mut CompletionItem) -> Option<&mut String> {
 }
 
 /// `name` の呼び出し。引数がないと分かっていれば、カーソルを後ろに置く。
-fn call(name: &str, takes_arguments: Option<bool>) -> String {
+pub fn call(name: &str, takes_arguments: Option<bool>) -> String {
     if takes_arguments == Some(false) {
         format!("{name}()$0")
     } else {
@@ -331,7 +331,7 @@ fn call(name: &str, takes_arguments: Option<bool>) -> String {
 }
 
 /// スニペットの中で、そのままの文字になるようにする。
-fn escaped(text: &str) -> String {
+pub fn escaped(text: &str) -> String {
     text.replace('\\', "\\\\").replace('$', "\\$")
 }
 
