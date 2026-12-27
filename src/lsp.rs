@@ -17,6 +17,7 @@ mod dart;
 mod definitions;
 mod developer_tools;
 mod download;
+mod embedded_graphql;
 mod formatting;
 mod index_dirs;
 mod laravel;
@@ -317,7 +318,25 @@ impl Running {
     }
 }
 
+impl ServerView {
+    fn new(kind: ServerKind, synced: Rope) -> Self {
+        Self {
+            kind,
+            version: 0,
+            synced,
+            provider: None,
+            published: Vec::new(),
+            pulled: Vec::new(),
+        }
+    }
+}
+
 impl Document {
+    /// `kind` のサーバーに見せるファイルか。起動を待っているものも含む。
+    fn is_shown_to(&self, kind: ServerKind) -> bool {
+        self.views.iter().any(|view| view.kind == kind)
+    }
+
     fn view_mut(&mut self, kind: ServerKind) -> Option<&mut ServerView> {
         self.views.iter_mut().find(|view| view.kind == kind)
     }
@@ -465,8 +484,44 @@ impl LanguageServers {
         if editor.read(cx).text().len() > document::LIGHT_BYTES {
             return;
         }
-        let kinds = self.kinds_for(&path, cx);
+        let mut kinds = self.kinds_for(&path, cx);
+        if self.embeds_graphql(&path, &editor, cx) {
+            kinds.push(ServerKind::GraphQl);
+        }
         self.show_to(&kinds, path, editor, cx);
+    }
+
+    /// `document` のカーソルの位置の名前を尋ねるサーバー。ほかの言語に埋め込んだ GraphQL の中では
+    /// gql-taso-lsp だけ、外ではそれ以外（Vue では、なし）。
+    fn kinds_at_cursor(&self, document: &Document, cx: &App) -> Vec<ServerKind> {
+        let kinds = document.views.iter().map(|view| view.kind);
+        let language = file_types::language_of(Some(&self.root), &document.path, cx);
+        if !document.is_shown_to(ServerKind::GraphQl) || !embedded_graphql::is_host(language) {
+            return kinds.collect();
+        }
+        let state = document.editor.read(cx);
+        let is_inside = embedded_graphql::touches(&state.text().to_string(), state.cursor());
+        kinds
+            .filter(|kind| (*kind == ServerKind::GraphQl) == is_inside)
+            .collect()
+    }
+
+    /// `path` が、GraphQL を埋め込んだ TypeScript などか。
+    fn embeds_graphql(&self, path: &Path, editor: &Entity<EditorState>, cx: &App) -> bool {
+        self.may_embed_graphql(path, cx)
+            && embedded_graphql::is_in(&editor.read(cx).text().to_string())
+    }
+
+    /// `path` が、GraphQL を埋め込める言語のファイルか。
+    fn may_embed_graphql(&self, path: &Path, cx: &App) -> bool {
+        #[cfg(test)]
+        if cx
+            .try_global::<tests::OnlyServers>()
+            .is_some_and(|only| !only.0.contains(&ServerKind::GraphQl))
+        {
+            return false;
+        }
+        embedded_graphql::is_host(file_types::language_of(Some(&self.root), path, cx))
     }
 
     /// `path` を見せるサーバー。
@@ -512,7 +567,8 @@ impl LanguageServers {
         editor: Entity<EditorState>,
         cx: &mut Context<Self>,
     ) {
-        if kinds.is_empty() {
+        // Vue のように、いまはサーバーがなくても、GraphQL を書き足すと要るもの（`saved`）は覚えておく。
+        if kinds.is_empty() && !self.may_embed_graphql(&path, cx) {
             return;
         }
         let Some(uri) = uri::from_path(&path) else {
@@ -539,19 +595,16 @@ impl LanguageServers {
             editor,
             views: kinds
                 .iter()
-                .map(|kind| ServerView {
-                    kind: *kind,
-                    version: 0,
-                    synced: synced.clone(),
-                    provider: None,
-                    published: Vec::new(),
-                    pulled: Vec::new(),
-                })
+                .map(|kind| ServerView::new(*kind, synced.clone()))
                 .collect(),
             warnings,
             _edits: edits,
         });
-        let ix = self.documents.len() - 1;
+        self.request_servers(self.documents.len() - 1, kinds, cx);
+    }
+
+    /// `ix` のファイルを、`kinds` のサーバーに見せる。`views` には、先に足しておく。
+    fn request_servers(&mut self, ix: usize, kinds: &[ServerKind], cx: &mut Context<Self>) {
         let mut missing = Vec::new();
         for kind in kinds {
             match self.servers.get(kind) {
@@ -571,15 +624,16 @@ impl LanguageServers {
         }
     }
 
-    /// 保存したことを知らせる。
-    pub fn saved(&mut self, editor: &Entity<EditorState>) {
-        let Some(document) = self
+    /// 保存したことを知らせる。GraphQL を書き足していたら、そのサーバーにも見せる。
+    pub fn saved(&mut self, editor: &Entity<EditorState>, cx: &mut Context<Self>) {
+        let Some(ix) = self
             .documents
             .iter()
-            .find(|document| document.editor == *editor)
+            .position(|document| document.editor == *editor)
         else {
             return;
         };
+        let document = &self.documents[ix];
         for kind in document.opened() {
             let Some(Server::Running(running)) = self.servers.get(&kind) else {
                 continue;
@@ -592,6 +646,15 @@ impl LanguageServers {
                     },
                     text: None,
                 });
+        }
+        if !document.is_shown_to(ServerKind::GraphQl)
+            && self.embeds_graphql(&document.path, editor, cx)
+        {
+            let synced = editor.read(cx).text().clone();
+            self.documents[ix]
+                .views
+                .push(ServerView::new(ServerKind::GraphQl, synced));
+            self.request_servers(ix, &[ServerKind::GraphQl], cx);
         }
     }
 
@@ -1201,7 +1264,12 @@ impl LanguageServers {
             uri,
             running.encoding,
             running.trigger_characters.clone(),
-            language,
+            // 埋め込んだ GraphQL の候補に、TypeScript の関数の `()` などを足さない。
+            if kind == ServerKind::GraphQl {
+                "graphql"
+            } else {
+                language
+            },
             running.completion_support,
         )));
         // 開く前に届いていた診断。変わらない限り、サーバーは送り直してこない。

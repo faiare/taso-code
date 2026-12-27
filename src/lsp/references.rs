@@ -35,8 +35,7 @@ impl LanguageServers {
             .documents
             .iter()
             .find(|document| document.editor == *editor)
-            .and_then(|document| document.views.first())
-            .map(|view| view.kind)
+            .and_then(|document| self.kinds_at_cursor(document, cx).first().copied())
             .context(tr!(
                 "このファイルに対応する言語サーバーがありません",
                 "No language server supports this file",
@@ -45,15 +44,22 @@ impl LanguageServers {
         Ok(Symbol::at_cursor(kind, editor, cx))
     }
 
-    /// `symbol` の使用箇所と宣言を、そのファイルを見ているすべてのサーバーに尋ねる。準備中の
-    /// サーバーは、終わるまで待つ。同じ場所を複数のサーバーが答えることがある。
+    /// `symbol` の使用箇所と宣言を、そのファイルを見ているすべてのサーバーに尋ねる（埋め込んだ
+    /// GraphQL では gql-taso-lsp だけ、その外ではそれ以外）。準備中のサーバーは、終わるまで待つ。
+    /// 同じ場所を複数のサーバーが答えることがある。
     pub fn find_references(symbol: Symbol, cx: &mut Context<Self>) -> Task<Result<Vec<Reference>>> {
         cx.spawn(async move |this, cx| {
             let kinds: Vec<ServerKind> = this.update(cx, |this, _| {
                 this.documents
                     .iter()
                     .find(|document| document.editor == symbol.editor)
-                    .map(|document| document.views.iter().map(|view| view.kind).collect())
+                    .map(|document| {
+                        let kinds = document.views.iter().map(|view| view.kind);
+                        let asks_graphql = symbol.kind == ServerKind::GraphQl;
+                        kinds
+                            .filter(|kind| (*kind == ServerKind::GraphQl) == asks_graphql)
+                            .collect()
+                    })
                     .context(tr!(
                         "ファイルが閉じられました",
                         "The file was closed",

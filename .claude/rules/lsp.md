@@ -48,7 +48,9 @@ paths:
 - サーバーに渡す設定（`workspace/configuration` への答え）は `servers::installed_launch` で決める。HTML/CSS/JSON は、検証を有効にする設定を渡さないと診断を出さず、`provideFormatter` を渡さないと整形できることを宣言しない。YAML は、CloudFormation などの独自のタグも渡さないと誤りにする。
 - YAML と TOML のサーバーは、スキーマを外（schemastore.org など）から取る。どちらも、信頼したプロジェクトだけで動く。yaml-language-server は、途中に隠しディレクトリのあるファイルのスキーマを見つけない。
 - 整形できると宣言していても使わないものがある（`ServerKind::can_format`）。Tombi は `Cargo.toml` などの表とキーの順番まで変え、シェルは `shfmt`、Terraform は `terraform` がないと整形できない。
-- GraphQL のスキーマは、gql-taso-lsp がプロジェクトのファイルと設定（`.graphqlrc` など）から集める。サーバーはネットワークを使わないので、URL だけで指定されたスキーマは読まない。TypeScript などに埋め込んだ GraphQL は、サーバーは扱えるが、まだ見せていない。
+- GraphQL のスキーマは、gql-taso-lsp がプロジェクトのファイルと設定（`.graphqlrc` など）から集める。サーバーはネットワークを使わないので、URL だけで指定されたスキーマは読まない。
+  - TypeScript・JavaScript・Vue に埋め込んだ GraphQL（`` gql`…` `` など）は、開いたときと保存したときに本文を調べ（`lsp/embedded_graphql.rs`）、あるファイルだけを gql-taso-lsp にも見せる（ないプロジェクトで、ダウンロードを尋ねないため）。見つける書き方は、サーバーに合わせる。
+  - 埋め込んだファイルでは、名前の変更と使用箇所を、カーソルが GraphQL の中なら gql-taso-lsp だけに、外ならそれ以外に尋ねる（`LanguageServers::kinds_at_cursor`）。整形には gql-taso-lsp を使わない。
 
 ## TypeScript
 

@@ -226,7 +226,10 @@ impl Session {
     }
 
     pub(super) fn saved(&self, cx: &mut TestAppContext, editor: &Entity<EditorState>) {
-        cx.update(|cx| self.servers.update(cx, |servers, _| servers.saved(editor)));
+        cx.update(|cx| {
+            self.servers
+                .update(cx, |servers, cx| servers.saved(editor, cx));
+        });
     }
 
     pub(super) fn files_changed(&self, cx: &mut TestAppContext, changes: &FileChanges) {

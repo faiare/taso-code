@@ -14,7 +14,8 @@ use lsp_types::{
 
 use super::refactoring::ask;
 use super::workspace_edit::apply_edits;
-use super::{LanguageServers, Server, position};
+use super::{LanguageServers, Server, ServerKind, embedded_graphql, position};
+use crate::file_types;
 use crate::formatter::part_unsupported;
 use crate::localization::tr;
 
@@ -34,8 +35,15 @@ impl LanguageServers {
             .documents
             .iter()
             .find(|document| document.editor == *editor)?;
+        // GraphQL を埋め込んだファイルは、その言語のものとして整形する。
+        let is_host = embedded_graphql::is_host(file_types::language_of(
+            Some(&self.root),
+            &document.path,
+            cx,
+        ));
         let (kind, running) = document
             .opened()
+            .filter(|kind| !is_host || *kind != ServerKind::GraphQl)
             .find_map(|kind| match self.servers.get(&kind) {
                 Some(Server::Running(running))
                     if running.formats || (parts.is_some() && running.formats_ranges) =>
