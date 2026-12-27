@@ -49,6 +49,7 @@ use crate::editor_tabs::{
     self, CloseTab, EditorTabs, EditorTabsEvent, FindUsages, GoBack, GoForward, GoToLine, Tenure,
 };
 use crate::exclusions::Exclusions;
+use crate::external_files::{ExternalFiles, ExternalFilesEvent};
 use crate::file_tree::{FileTree, FileTreeEvent};
 use crate::file_watcher::{FileChanges, FileWatcher};
 use crate::git::{Head, HistoryTarget, Repository, UnmergedBranch};
@@ -128,6 +129,7 @@ pub struct Workbench {
     notifications: Entity<Notifications>,
     problems: Entity<Problems>,
     usages: Entity<Usages>,
+    external_files: Entity<ExternalFiles>,
     text_search: Entity<TextSearch>,
     dependencies: Entity<DependencyVersions>,
     git: GitIntegration,
@@ -144,7 +146,7 @@ pub struct Workbench {
     rename_check: Option<Task<()>>,
     /// プロジェクトのディレクトリの見張り。
     _watcher: Entity<FileWatcher>,
-    _subscriptions: [Subscription; 15],
+    _subscriptions: [Subscription; 16],
 }
 
 struct LanguageIntegration {
@@ -213,10 +215,8 @@ impl Workbench {
         let open_problem = cx.subscribe_in(&problems, window, Self::open_problem);
         let usages = cx.new(|_| Usages::new(root.clone(), editor.clone()));
         let open_usage = cx.subscribe_in(&usages, window, Self::open_usage);
-        let text_search = cx.new(|cx| {
-            let (editor, exclusions) = (editor.clone(), exclusions.clone());
-            TextSearch::new(root.clone(), trusted, editor, exclusions, window, cx)
-        });
+        let (external_files, external_files_events) = Self::new_external_files(&root, window, cx);
+        let text_search = Self::new_text_search(&root, trusted, &editor, &exclusions, window, cx);
         let text_search_events = Self::watch_text_search(&text_search, window, cx);
         let notices = (
             Self::show_notices(&file_tree, window, cx),
@@ -249,6 +249,7 @@ impl Workbench {
             notifications,
             problems,
             usages,
+            external_files,
             text_search,
             dependencies,
             git: if trusted {
@@ -274,6 +275,7 @@ impl Workbench {
                 notices.0,
                 notices.1,
                 notices.2,
+                external_files_events,
                 keystrokes,
                 open_problem,
                 open_usage,
@@ -295,6 +297,32 @@ impl Workbench {
                 Self::ask_trust(window, cx);
             });
         }
+    }
+
+    fn new_external_files(
+        root: &Path,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> (Entity<ExternalFiles>, Subscription) {
+        let files = cx.new(|cx| ExternalFiles::new(root, cx));
+        let events = Subscription::join(
+            cx.subscribe_in(&files, window, Self::external_files_event),
+            Self::show_notices(&files, window, cx),
+        );
+        (files, events)
+    }
+
+    /// 検索のツールウィンドウ。制限モードでは、信頼するまで検索しない。
+    fn new_text_search(
+        root: &Path,
+        trusted: bool,
+        editor: &Entity<EditorTabs>,
+        exclusions: &Entity<Exclusions>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<TextSearch> {
+        let (root, editor, exclusions) = (root.to_path_buf(), editor.clone(), exclusions.clone());
+        cx.new(|cx| TextSearch::new(root, trusted, editor, exclusions, window, cx))
     }
 
     fn new_file_tree(
@@ -583,6 +611,20 @@ impl Workbench {
                     .into_any_element(),
             );
         }
+        if tool == ToolWindow::ExternalFiles {
+            return Some(
+                Button::new("add-external-files")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Plus)
+                    .tooltip(tr!("ファイルを追加…", "Add files…", "파일 추가…"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.external_files
+                            .update(cx, |_, cx| ExternalFiles::choose(window, cx));
+                    }))
+                    .into_any_element(),
+            );
+        }
         if tool != ToolWindow::Project {
             return None;
         }
@@ -750,8 +792,10 @@ impl Workbench {
             .editors()
             .map(|(path, editor)| (path.to_path_buf(), editor.clone()))
             .collect();
+        let schemas = self.external_files.read(cx).schemas();
         servers.update(cx, |servers, cx| {
             servers.set_dependencies(self.dependencies.clone(), cx);
+            servers.set_external_schemas(schemas, cx);
             for (path, editor) in open {
                 servers.open_document(path, editor, cx);
             }
@@ -817,6 +861,43 @@ impl Workbench {
             tenure,
         } = event;
         self.jump_to(path, *position, *encoding, *tenure, window, cx);
+    }
+
+    fn external_files_event(
+        &mut self,
+        external_files: &Entity<ExternalFiles>,
+        event: &ExternalFilesEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            ExternalFilesEvent::Listed => {
+                if let Some(language) = &self.language_servers {
+                    let schemas = external_files.read(cx).schemas();
+                    language
+                        .servers
+                        .update(cx, |servers, cx| servers.set_external_schemas(schemas, cx));
+                }
+            }
+            ExternalFilesEvent::Written(paths) => {
+                let changes = FileChanges::of(paths.iter().cloned());
+                self.editor
+                    .update(cx, |editor, cx| editor.files_changed(&changes, window, cx));
+                if let Some(language) = &self.language_servers {
+                    language.servers.read(cx).external_files_written(paths);
+                }
+            }
+            ExternalFilesEvent::Removed(path) => self
+                .editor
+                .update(cx, |editor, cx| editor.path_removed(path, window, cx)),
+            ExternalFilesEvent::Open { path, focus } => self.editor.update(cx, |editor, cx| {
+                if *focus {
+                    editor.open(path.clone(), window, cx);
+                } else {
+                    editor.show(path.clone(), window, cx);
+                }
+            }),
+        }
     }
 
     /// ⌥F7。前面のエディタのカーソルの位置にある名前の使用箇所を、ツールウィンドウに一覧で出す。
@@ -1339,6 +1420,7 @@ impl Workbench {
                 cx,
             ),
             ToolWindow::Usages => unless_changed(&self.usages),
+            ToolWindow::ExternalFiles => unless_changed(&self.external_files),
             ToolWindow::Search if !self.trusted => text_search::message(
                 tr!(
                     "制限モードでは Git を使えないので、ファイルの中身を検索できません",
@@ -1400,6 +1482,9 @@ impl Workbench {
     ) {
         match (tool, &self.git) {
             (ToolWindow::Project, _) => self.file_tree.focus_handle(cx).focus(window, cx),
+            (ToolWindow::ExternalFiles, _) => {
+                self.external_files.focus_handle(cx).focus(window, cx);
+            }
             (ToolWindow::Git, GitIntegration::Repository { log, .. }) => {
                 log.focus_handle(cx).focus(window, cx);
             }

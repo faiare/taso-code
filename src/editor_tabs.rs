@@ -61,7 +61,9 @@ use crate::notifications::Notice;
 use crate::path_location::PathLocation;
 use crate::settings::Settings;
 use crate::tabs::Tabs;
-use crate::{document, file_types, languages, shutdown, unopenable, unsaved_dialog};
+use crate::{
+    document, external_files, file_types, languages, shutdown, unopenable, unsaved_dialog,
+};
 use annotations::Annotations;
 pub use commands::{
     AcceptCompletion, CompleteStatement, DeleteLine, DuplicateLine, ExpandSelection, FindUsages,
@@ -258,6 +260,10 @@ impl Arrival {
     }
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "それぞれ別の理由で決まり、組み合わせに制約がない"
+)]
 struct OpenFile {
     path: PathBuf,
     name: SharedString,
@@ -267,6 +273,8 @@ struct OpenFile {
     tab_size: TabSize,
     /// 大きいので、ハイライトと言語サーバーを使わずに開いているか。
     light: bool,
+    /// 外部ファイルなので、書き換えも保存もしないか。
+    readonly: bool,
     /// 折り返さないと重い行があるので、折り返しているか。
     wrapped: bool,
     revision: Revision,
@@ -725,12 +733,15 @@ impl EditorTabs {
         let on_disk = fingerprint(&text);
         let light = text.len() > document::LIGHT_BYTES;
         let wrapped = document::needs_wrap(&text);
+        let readonly = external_files::contains(&path, cx);
         let state = cx.new(|cx| {
-            EditorState::new(window, cx)
+            let mut state = EditorState::new(window, cx)
                 .language(if light { PLAIN_TEXT } else { language })
                 .tab_size(tab_size)
                 .soft_wrap(wrapped)
-                .default_value(text)
+                .default_value(text);
+            state.set_readonly(readonly, cx);
+            state
         });
         let changes = cx.subscribe_in(
             &state,
@@ -782,6 +793,7 @@ impl EditorTabs {
             language,
             tab_size,
             light,
+            readonly,
             wrapped,
             revision: Revision::default(),
             on_disk,
@@ -1102,6 +1114,9 @@ impl EditorTabs {
         let Some(file) = self.file(ix) else {
             return Task::ready(false);
         };
+        if file.readonly {
+            return Task::ready(true);
+        }
         let state = file.state.clone();
         let disk = file.disk.clone();
         if mode == SaveMode::Explicit {
@@ -1263,6 +1278,7 @@ impl EditorTabs {
             .child(
                 Editor::new(&file.state)
                     .bordered(false)
+                    .readonly(file.readonly)
                     .context_menu({
                         let state = file.state.clone();
                         let in_project = self.root.is_some();
@@ -1307,6 +1323,31 @@ impl EditorTabs {
                 "{limit} MB を超えるファイルなので、ハイライトと言語サーバーを使わずに開いています",
                 "This file is over {limit} MB, so highlighting and language servers are off",
                 "{limit} MB를 넘는 파일이므로 구문 강조와 언어 서버를 사용하지 않습니다"
+            ))
+    }
+
+    /// 前面のファイルを書き換えられないか。
+    pub fn is_active_readonly(&self) -> bool {
+        self.active_file().is_some_and(|file| file.readonly)
+    }
+
+    /// 外部ファイルなので、書き換えられないことを知らせる帯。
+    fn render_readonly_banner(cx: &Context<Self>) -> impl IntoElement {
+        div()
+            .id("readonly-file-banner")
+            .test_support()
+            .flex_none()
+            .px_3()
+            .py_1()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .truncate()
+            .child(tr!(
+                "外部ファイルは読み取り専用です。中身を変えるには、同じ名前のファイルを追加して置き換えます",
+                "External files are read-only. To change one, add a file with the same name to replace it",
+                "외부 파일은 읽기 전용입니다. 내용을 바꾸려면 같은 이름의 파일을 추가해 바꾸세요"
             ))
     }
 
@@ -1517,7 +1558,7 @@ impl EditorTabs {
             if wrap {
                 state.set_soft_wrap(true, window, cx);
             }
-            commands::apply(state, change, window, cx);
+            commands::rewrite(state, change, window, cx);
             // フォーカスを奪わないよう、`set_cursor_position` は使わない。
             let offset = state.text().position_to_offset(&cursor);
             state.set_selected_range(offset..offset, cx);
@@ -1557,7 +1598,7 @@ impl EditorTabs {
     /// できない、OS からの終了で使う。自動で保存できない変更は書かない。
     pub fn flush_now(&self, cx: &App) {
         for file in self.tabs.iter().filter_map(OpenTab::file) {
-            if !file.revision.is_dirty() || file.auto_save_paused {
+            if file.readonly || !file.revision.is_dirty() || file.auto_save_paused {
                 continue;
             }
             // 保存している途中なら、それに任せる。
@@ -1885,6 +1926,10 @@ impl Render for EditorTabs {
             .file()
             .filter(|file| file.light && file.shows_editor() && file.language != PLAIN_TEXT)
             .map(|_| Self::render_light_banner(cx));
+        let readonly = active
+            .file()
+            .filter(|file| file.readonly && file.shows_editor())
+            .map(|_| Self::render_readonly_banner(cx));
         let body = match active {
             OpenTab::File(file) => self.render_file(file, cx),
             // 読み終えるまでは、何も描かない。
@@ -1919,6 +1964,7 @@ impl Render for EditorTabs {
             )
             .children(switch)
             .children(light)
+            .children(readonly)
             .child(div().flex_1().min_h_0().child(body))
             .children(self.render_vim_bar(cx))
     }
@@ -4045,5 +4091,150 @@ pub(crate) mod tests {
         .unwrap();
 
         cx.update(|cx| assert_eq!(file_types::language_of(None, &paths[0], cx), "text"));
+    }
+
+    // ---- 外部ファイル（読み取り専用） ----
+
+    const LINES: &str = "const a = 1\nconst b = 2\n";
+
+    /// 置き場所の中の `note.ts` と、ふつうの `note.ts`。
+    async fn external_and_ordinary(
+        cx: &mut TestAppContext,
+    ) -> (
+        tempfile::TempDir,
+        PathBuf,
+        PathBuf,
+        AnyWindowHandle,
+        Entity<EditorTabs>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let external = data.join("external-files/hash/files/note.ts");
+        let ordinary = dir.path().join("note.ts");
+        fs::create_dir_all(external.parent().unwrap()).unwrap();
+        fs::write(&external, LINES).unwrap();
+        fs::write(&ordinary, LINES).unwrap();
+        let (handle, tabs) = setup(cx).await;
+        cx.update(|cx| crate::app_data::init(Some(data), cx));
+        (dir, external, ordinary, handle, tabs)
+    }
+
+    /// エディタに行う操作。
+    type Edit = Box<dyn Fn(&mut Window, &mut App)>;
+
+    /// 利用者の行う編集。2 行目の先頭の語を選んでから行う。
+    fn user_edits() -> Vec<(&'static str, Edit)> {
+        use gpui_kit::component::input::{Backspace, Cut, Enter, Paste};
+
+        fn act(action: impl gpui_kit::Action + Clone) -> Edit {
+            Box::new(move |window, cx| window.dispatch_action(Box::new(action.clone()), cx))
+        }
+        vec![
+            ("文字入力", Box::new(|window, cx| window.input("x", cx))),
+            (
+                "改行",
+                act(Enter {
+                    secondary: false,
+                    shift: false,
+                }),
+            ),
+            ("後ろを消す", act(Backspace)),
+            ("切り取り", act(Cut)),
+            ("貼り付け", act(Paste)),
+            ("行の複製", act(super::DuplicateLine)),
+            ("行の削除", act(super::DeleteLine)),
+            ("行を上へ", act(super::commands::MoveLineUp)),
+            ("行を下へ", act(super::commands::MoveLineDown)),
+            ("行の結合", act(super::commands::JoinLines)),
+            ("下に行を足す", act(super::commands::StartNewLine)),
+            ("上に行を足す", act(super::commands::StartNewLineBefore)),
+            ("大文字と小文字", act(super::commands::ToggleCase)),
+            ("行のコメント", act(super::commands::ToggleLineComment)),
+            ("範囲のコメント", act(super::commands::ToggleBlockComment)),
+            ("文の補完", act(super::CompleteStatement)),
+        ]
+    }
+
+    /// 前面のエディタで `edit` を行い、その後の中身を返す。
+    fn edited(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        tabs: &Entity<EditorTabs>,
+        edit: &dyn Fn(&mut Window, &mut App),
+    ) -> String {
+        let editor = active_editor(cx, tabs);
+        cx.update_window(handle, |_, window, cx| {
+            editor.update(cx, |state, cx| {
+                state.focus(window, cx);
+                state.set_selected_range(12..17, cx);
+            });
+            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("pasted".into()));
+            window.render_frame(cx);
+            edit(window, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.read(|cx| editor.read(cx).value().to_string())
+    }
+
+    #[gpui_kit::test]
+    async fn an_external_file_is_not_changed_by_any_edit(cx: &mut TestAppContext) {
+        let (_dir, external, ordinary, handle, tabs) = external_and_ordinary(cx).await;
+
+        // 同じ操作は、ふつうのファイルでは中身を変える。
+        open_file(cx, handle, &tabs, &ordinary);
+        assert!(!has(cx, handle, "readonly-file-banner"));
+        for (name, edit) in user_edits() {
+            let editor = active_editor(cx, &tabs);
+            cx.update_window(handle, |_, window, cx| {
+                editor.update(cx, |state, cx| state.set_value(LINES, window, cx));
+            })
+            .unwrap();
+            assert_ne!(edited(cx, handle, &tabs, &edit), LINES, "{name}");
+        }
+
+        open_file(cx, handle, &tabs, &external);
+        assert!(has(cx, handle, "readonly-file-banner"));
+        for (name, edit) in user_edits() {
+            assert_eq!(edited(cx, handle, &tabs, &edit), LINES, "{name}");
+        }
+        press(cx, handle, SAVE_KEY);
+        advance(cx, AUTO_SAVE_DELAY * 2);
+        cx.update(|cx| tabs.read(cx).flush_now(cx));
+        assert_eq!(fs::read_to_string(&external).unwrap(), LINES);
+    }
+
+    #[gpui_kit::test]
+    async fn saving_an_external_file_does_not_write_over_the_disk(cx: &mut TestAppContext) {
+        let (_dir, external, _ordinary, handle, tabs) = external_and_ordinary(cx).await;
+        open_file(cx, handle, &tabs, &external);
+        // 読み直しを知らせる前なので、エディタは前の中身のまま。
+        fs::write(&external, "replaced\n").unwrap();
+
+        press(cx, handle, SAVE_KEY);
+        cx.update(|cx| tabs.read(cx).flush_now(cx));
+
+        assert_eq!(fs::read_to_string(&external).unwrap(), "replaced\n");
+    }
+
+    #[gpui_kit::test]
+    async fn a_replaced_external_file_is_reloaded_as_saved_and_cannot_be_undone(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::component::input::Undo;
+
+        let (_dir, external, _ordinary, handle, tabs) = external_and_ordinary(cx).await;
+        open_file(cx, handle, &tabs, &external);
+
+        fs::write(&external, "const a = 100\n").unwrap();
+        files_changed(cx, handle, &tabs, &external);
+
+        wait_until(cx, |cx| active(cx, &tabs).unwrap().1 == "const a = 100\n");
+        assert_eq!(unsaved(cx, &tabs), 0);
+        let undo: &dyn Fn(&mut Window, &mut App) =
+            &|window, cx| window.dispatch_action(Box::new(Undo), cx);
+        assert_eq!(edited(cx, handle, &tabs, undo), "const a = 100\n");
+        assert_eq!(unsaved(cx, &tabs), 0);
+        assert!(has(cx, handle, "readonly-file-banner"));
     }
 }

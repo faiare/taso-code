@@ -7,7 +7,7 @@
 pub mod actions;
 pub mod file_icon;
 mod listing;
-mod menu;
+pub mod menu;
 mod nesting;
 mod rows;
 mod status_color;

@@ -18,6 +18,7 @@ mod definitions;
 mod developer_tools;
 mod download;
 mod embedded_graphql;
+mod external_schemas;
 mod formatting;
 mod index_dirs;
 mod laravel;
@@ -192,6 +193,8 @@ pub struct LanguageServers {
     offers: Offers,
     /// 依存の版。その警告と補完を、サーバーのものと一緒に出す。
     dependencies: Option<(Entity<DependencyVersions>, Subscription)>,
+    /// 利用者の取り込んだ、GraphQL のスキーマ。
+    external_schemas: Vec<PathBuf>,
     /// `pause` で止めている数。0 でなければ、サーバーを起動しない。
     pauses: usize,
     /// `pause` のたびに増やす。前の世代で始めた起動は、続きをしない。
@@ -435,6 +438,7 @@ impl LanguageServers {
             waiting: Vec::new(),
             offers: Offers::default(),
             dependencies: None,
+            external_schemas: Vec::new(),
             pauses: 0,
             generation: 0,
         }
@@ -957,6 +961,11 @@ impl LanguageServers {
             settings,
             initialization_options,
         } = launch;
+        let settings = if kind == ServerKind::GraphQl {
+            external_schemas::settings(&self.external_schemas)
+        } else {
+            settings
+        };
         let root = self.root_for(kind).to_path_buf();
         let search_path = self.search_path(cx);
         let can_format = kind.can_format(&search_path);
@@ -2286,6 +2295,34 @@ pub(crate) mod tests {
         pub(crate) fn serve(&self, servers: &mut LanguageServers) {
             servers.base_search_path = vec![self.0.bin.clone()];
             servers.servers_dir = Some(self.0.servers_dir.clone());
+        }
+    }
+
+    /// インストール先に偽の gql-taso-lsp を置いたもの。このモジュールの外（E2E）で使う。
+    pub(crate) struct FakeGraphQlServer {
+        fixture: super::multi_server_tests::Fixture,
+        log: PathBuf,
+    }
+
+    impl FakeGraphQlServer {
+        /// ふるまいは `config`（[`fake_language_server`]）で変える。
+        pub(crate) fn new(config: &Value) -> Self {
+            let fixture = super::multi_server_tests::Fixture::empty();
+            let log = fixture.root.join("gql-taso-lsp.log");
+            let program =
+                fixture.installed_file(super::Package::GqlTasoLsp, "gql-taso-lsp", "gql-taso-lsp");
+            super::multi_server_tests::script(&program, &log, config);
+            Self { fixture, log }
+        }
+
+        pub(crate) fn log(&self) -> &Path {
+            &self.log
+        }
+
+        /// [`FakePhpServer::serve`] と同じ。
+        pub(crate) fn serve(&self, servers: &mut LanguageServers) {
+            servers.base_search_path = vec![self.fixture.bin.clone()];
+            servers.servers_dir = Some(self.fixture.servers_dir.clone());
         }
     }
 

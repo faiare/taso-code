@@ -16,6 +16,7 @@ mod editing;
 mod editor_scroll;
 mod editor_tabs;
 mod exclusions;
+mod external_files;
 mod file_ops;
 mod file_tree;
 mod file_types;

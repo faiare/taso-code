@@ -13,6 +13,7 @@ mod dependencies;
 mod docker;
 mod editing;
 mod excluding;
+mod external_files;
 mod file_types;
 mod files;
 mod git_actions;

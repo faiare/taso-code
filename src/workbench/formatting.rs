@@ -49,6 +49,9 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let tabs = self.editor.read(cx);
+        if tabs.is_active_readonly() {
+            return;
+        }
         let (Some(editor), Some(path), Some(tab_size), Some((language, _))) = (
             tabs.active_editor().cloned(),
             tabs.active_path().map(std::path::Path::to_path_buf),

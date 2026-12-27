@@ -113,8 +113,8 @@ mod tests {
         let text = saved.serialize();
         assert_eq!(
             text,
-            "project:left:open,commit:left,notifications:right,problems:right,git:bottom,\
-             terminal:bottom:open,run:bottom,usages:bottom,search:bottom\t300.5\t200\t400\t150\t350.5"
+            "project:left:open,commit:left,external-files:left,notifications:right,\
+             problems:right,git:bottom,terminal:bottom:open,run:bottom,usages:bottom,search:bottom\t300.5\t200\t400\t150\t350.5"
         );
         assert_eq!(parse(&text), Some(saved));
     }

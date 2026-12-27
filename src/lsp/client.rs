@@ -204,6 +204,8 @@ pub struct LanguageServer {
     edits: EditSink,
     /// 知らせを送った回数。
     notified: AtomicU64,
+    /// `workspace/configuration` への答え。
+    settings: Arc<Mutex<Value>>,
     /// サーバーと、サーバーが起動したプロセス。止めるときに取り出す。
     processes: Cell<Option<ProcessGroup>>,
     shutdown: shutdown::Shutdown,
@@ -391,6 +393,7 @@ impl LanguageServer {
         let (outgoing, outgoing_rx) = mpsc::channel::<Vec<u8>>();
         let pending: Pending = Arc::default();
         let edits: EditSink = Arc::default();
+        let settings = Arc::new(Mutex::new(settings));
 
         thread::Builder::new()
             .name("lsp-writer".into())
@@ -428,6 +431,7 @@ impl LanguageServer {
             let pending = pending.clone();
             let outgoing = outgoing.clone();
             let edits = edits.clone();
+            let settings = settings.clone();
             move || {
                 let mut stdout = BufReader::new(stdout);
                 while let Ok(Some(body)) = read_message(&mut stdout) {
@@ -465,6 +469,7 @@ impl LanguageServer {
             },
             edits,
             notified: AtomicU64::new(0),
+            settings,
             processes: Cell::new(Some(processes)),
             shutdown,
         })
@@ -511,6 +516,14 @@ impl LanguageServer {
         }
     }
 
+    /// `workspace/configuration` への答えを替える。サーバーは、知らせるまで尋ね直さない。
+    pub fn set_settings(&self, settings: Value) {
+        *self
+            .settings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = settings;
+    }
+
     /// 知らせを送った回数。変わっていれば、ファイルの中身が変わって、前の応答が
     /// 古くなっているかもしれない。
     pub fn notified(&self) -> u64 {
@@ -534,7 +547,7 @@ fn without_nulls(params: &impl serde::Serialize) -> Value {
 /// 読んだメッセージを、応答・サーバーからの要求・知らせに振り分ける。
 fn dispatch(
     message: &Value,
-    settings: &Value,
+    settings: &Mutex<Value>,
     pending: &Pending,
     edits: &EditSink,
     outgoing: &mpsc::Sender<Vec<u8>>,
@@ -602,7 +615,12 @@ fn dispatch(
                     })
                     .ok();
             }
-            let result = answer_server_request(method, message.get("params"), settings);
+            let result = {
+                let settings = settings
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                answer_server_request(method, message.get("params"), &settings)
+            };
             if let Ok(body) =
                 serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": id, "result": result}))
             {

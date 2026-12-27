@@ -344,7 +344,20 @@ fn select(state: &Entity<EditorState>, selections: Selections, cx: &mut App) -> 
     })
 }
 
+/// 利用者の操作で `change` を行う。読み取り専用なら、何もしない。
 pub(super) fn apply(
+    state: &mut EditorState,
+    change: TextChange,
+    window: &mut Window,
+    cx: &mut Context<EditorState>,
+) {
+    if state.is_editable() {
+        rewrite(state, change, window, cx);
+    }
+}
+
+/// 読み取り専用でも `change` を行う。ディスクの中身に合わせるときに使う。
+pub(super) fn rewrite(
     state: &mut EditorState,
     change: TextChange,
     window: &mut Window,

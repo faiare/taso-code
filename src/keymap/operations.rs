@@ -27,7 +27,8 @@ use crate::workbench::git_actions::{
     ToggleBlame,
 };
 use crate::{
-    commit_panel, file_tree, file_window, git_log, run_tabs, settings, terminal, terminal_tabs,
+    commit_panel, external_files, file_tree, file_window, git_log, run_tabs, settings, terminal,
+    terminal_tabs,
 };
 use crate::{welcome, workbench};
 
@@ -1035,6 +1036,7 @@ fn file_tree_operations() -> Vec<Operation> {
 }
 
 /// 割り当てを変えられないもの。どの組でも同じ。
+#[expect(clippy::too_many_lines, reason = "操作を並べた表")]
 pub fn fixed() -> Vec<Fixed> {
     use file_tree::actions::{ExtendNext, ExtendPrevious, SelectOnlyCurrent};
 
@@ -1072,6 +1074,16 @@ pub fn fixed() -> Vec<Fixed> {
         "Row selection in the commit panel",
         "커밋 패널의 행 선택"
     );
+    let external = tr!(
+        "外部ファイルの行の操作",
+        "Row actions in external files",
+        "외부 파일의 행 작업"
+    );
+    let delete = if cfg!(target_os = "macos") {
+        "cmd-backspace"
+    } else {
+        "delete"
+    };
     let categories = tr!(
         "設定の分類の選択",
         "Settings category selection",
@@ -1099,6 +1111,30 @@ pub fn fixed() -> Vec<Fixed> {
         fixed(commit, commit_panel::LIST, "up", git_log::SelectPrevious),
         fixed(commit, commit_panel::LIST, "down", git_log::SelectNext),
         fixed(commit, commit_panel::LIST, "enter", git_log::Activate),
+        fixed(
+            external,
+            external_files::CONTEXT,
+            "up",
+            external_files::SelectPrevious,
+        ),
+        fixed(
+            external,
+            external_files::CONTEXT,
+            "down",
+            external_files::SelectNext,
+        ),
+        fixed(
+            external,
+            external_files::CONTEXT,
+            "enter",
+            external_files::OpenSelected,
+        ),
+        fixed(
+            external,
+            external_files::CONTEXT,
+            delete,
+            external_files::DeleteSelected,
+        ),
         fixed(
             tr!(
                 "変更のステージの切り替え",
