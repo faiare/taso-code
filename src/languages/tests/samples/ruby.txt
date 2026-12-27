@@ -42,6 +42,15 @@ module Shop
       items.each do |item|
         puts value unless item&.empty?
       end
+      pattern = /\A
+        it's (\d+) # "comment
+      /x
+      text = <<-eos.strip
+        it's #@name and #$1 at #home
+      eos
+      total = a./(2) + b \
+        / 2
+      [:-@, :`, ?\C-a, %r%/"%]
       case value
       in { name: String => found } then found
       when /^a/, 1..10 then :+

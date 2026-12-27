@@ -378,6 +378,11 @@ fn ruby() {
             ("== ?a", "?a", "string"),
             ("items.each do", "each", "function"),
             ("puts value unless", "unless", "keyword"),
+            ("it's (\\d+) # \"comment", "+) # \"comment", "string"),
+            ("it's #@name and", "#@name", "property"),
+            ("at #home", "at #home", "string"),
+            ("[:-@, :`, ?\\C-a", ":-@", "constant"),
+            ("[:-@, :`, ?\\C-a", "?\\C-a", "string"),
             ("data after end", "data after end", "comment"),
         ],
         &[("total / count", " / "), ("list << item", " << ")],
@@ -454,6 +459,43 @@ fn broken_lines_do_not_spill_over() {
         ],
         &[],
     );
+}
+
+/// 演算子にも文字列の始まりにもなる記号や、変わった区切りの文字列の後ろの行に、色が及ばない。
+#[test]
+fn ruby_literals_do_not_spill_over() {
+    for code in [
+        "x = a./(b)",
+        "x = a.%(b)",
+        "x = a / b / c",
+        "x = b \\\n  / 2",
+        "x = b ?\"\":\"c\"",
+        "x = [?\", ?', ?/, ?\\\"]",
+        "def `(command) = 1",
+        "def /(other) = 1",
+        "class <<self; end",
+        "x = %r#a/\"b#",
+        "x = %=a\"=",
+        "x = /a\n  it's \"/x",
+        "if /a\n  it's \"/x =~ b then end",
+        "x = /\"/ =~ a && !/'/.match(b)",
+        "x = <<a\nit's\na",
+        "puts <<-a, 1\n  it's\n  a",
+        // 文字列の途中に、前に書いたヒアドキュメントの中身が入る。
+        "puts <<~A, \"b\n  it's\nA\n c\"",
+        "x = <<~A\n  #{<<~B}\n    it's\n  B\nA",
+        "x = <<~A\n  #{\"}\"} it's\n  AB\nA",
+    ] {
+        assert_highlights(
+            "ruby",
+            &format!("{code}\nafter = nil # end\n"),
+            &[
+                ("after = nil", "after", "variable"),
+                ("after = nil", "nil", "constant"),
+                ("# end", "# end", "comment"),
+            ],
+        );
+    }
 }
 
 #[test]

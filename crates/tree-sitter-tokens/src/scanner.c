@@ -42,9 +42,9 @@ enum After {
   AFTER_TITLE,
   // C++ の `::` の後。
   AFTER_SCOPE,
-  // Ruby の値の後。`/` は割り算。
+  // Ruby の値の後。`/` は割り算。Ruby では、`AFTER_NONE` は式の始まる所。
   AFTER_VALUE,
-  // Ruby の名前の後。値か、括弧を省いた呼び出しか、キーワード。
+  // Ruby の名前の後。値か、括弧を省いた呼び出し。
   AFTER_WORD,
   // Ruby の `def` の後。名前はメソッド。
   AFTER_DEF,
@@ -718,6 +718,12 @@ static bool heredoc_end(TSLexer *lexer, const Frame *frame, bool *has_content) {
          (lexer->lookahead == '\r' || is_line_end(lexer));
 }
 
+// 改行の後。予約したヒアドキュメントの中身を、書いた順に読む。
+static void open_heredocs(State *state) {
+  while (state->pending > 0) push(state, state->heredocs[--state->pending]);
+  state->at_line_start = true;
+}
+
 // 文字列の中を、次の区切りまで読む。`string_part` の Ruby 版で、どの文字列も行をまたげる。
 static bool ruby_string_part(Scanner *scanner, TSLexer *lexer) {
   State *state = &scanner->state;
@@ -747,16 +753,29 @@ static bool ruby_string_part(Scanner *scanner, TSLexer *lexer) {
       if (!is_line_end(lexer)) advance(lexer);
       continue;
     }
-    if (c == '#' && (frame->marks & RUBY_INTERPOLATES)) {
+    // `%r#...#` の `#` は、閉じる区切り。
+    if (c == '#' && (frame->marks & RUBY_INTERPOLATES) && frame->quote != '#') {
       advance(lexer);
-      // `#` で閉じる `%q#...#` は、読まない。
-      if (lexer->lookahead != '{') continue;
+      int32_t sigil = lexer->lookahead;
+      if (sigil == frame->quote || !is_any(sigil, "{@$")) continue;
+      advance(lexer);
+      if (sigil == '@') accept(lexer, '@');
+      // `#@name`・`#$name` は、波括弧のない式。
+      if (sigil != '{' && !is_name_start(lexer->lookahead)) continue;
       if (has_content) return true;
-      advance(lexer);
-      frame->depth = 1;
-      return finish(lexer, INTERPOLATION);
+      if (sigil == '{') {
+        frame->depth = 1;
+        return finish(lexer, INTERPOLATION);
+      }
+      accept_name(lexer);
+      return finish(lexer, sigil == '@' ? MEMBER : NAME);
     }
     advance(lexer);
+    if (at_line_start && state->pending > 0) {
+      // この文字列より前に書いたヒアドキュメントの中身が、文字列の途中に入る。
+      open_heredocs(state);
+      return finish(lexer, STRING);
+    }
     if (is_heredoc) continue;
     if (c == frame->quote) {
       if (--frame->count > 0) continue;
@@ -774,23 +793,19 @@ static bool ruby_string_part(Scanner *scanner, TSLexer *lexer) {
 //
 // 名前の後では、`puts /a/` のように、前にだけ空白があるときに始まりとする（Ruby の警告と同じ考え方）。
 static bool opens_ruby_literal(const Scanner *scanner, uint8_t after, int32_t next) {
-  if (after == AFTER_VALUE) return false;
-  return after != AFTER_WORD || (scanner->after_space && !is_space(next) && next != '=');
+  if (after == AFTER_WORD) return scanner->after_space && !is_space(next) && next != '=';
+  return after == AFTER_NONE;
 }
 
 // `/`。
 static bool ruby_slash(Scanner *scanner, TSLexer *lexer, uint8_t after) {
   advance(lexer);
   lexer->mark_end(lexer);
-  if (!opens_ruby_literal(scanner, after, lexer->lookahead)) return finish(lexer, PUNCTUATION);
-  // 割り算を取り違えて後ろをすべて文字列にしないよう、同じ行で閉じるか、すぐに改行するものに限る。
-  bool is_regex = is_line_end(lexer);
-  for (unsigned length = 0; !is_regex && length < MAX_LOOKAHEAD && !is_line_end(lexer); length++) {
-    if (accept(lexer, '\\') && is_line_end(lexer)) break;
-    is_regex = lexer->lookahead == '/';
-    advance(lexer);
+  // 名前の後では、割り算を取り違えて後ろをすべて文字列にしないよう、同じ行で閉じるものに限る。
+  if (!opens_ruby_literal(scanner, after, lexer->lookahead) ||
+      (after == AFTER_WORD && !accept_within(lexer, '/', MAX_LOOKAHEAD))) {
+    return finish_marked(lexer, PUNCTUATION);
   }
-  if (!is_regex) return finish_marked(lexer, PUNCTUATION);
   push(&scanner->state,
        (Frame){.quote = '/', .count = 1, .marks = RUBY_INTERPOLATES | RUBY_REGEX});
   return finish_marked(lexer, STRING);
@@ -806,7 +821,10 @@ static bool ruby_percent(Scanner *scanner, TSLexer *lexer, uint8_t after) {
   int32_t kind = lexer->lookahead;
   bool has_kind = is_any(kind, "wWiIqQrsx");
   if (has_kind) advance(lexer);
-  if (!is_any(lexer->lookahead, has_kind ? "([{<|!/-~^,.:;+*'\"" : "([{<|!/")) {
+  int32_t open = lexer->lookahead;
+  // 名前の後の `%-` などは、演算子にする。
+  bool is_sure = has_kind || after == AFTER_NONE;
+  if (is_sure ? is_name(open) || is_space(open) || is_end(lexer) : !is_any(open, "([{<|!/")) {
     return finish_marked(lexer, PUNCTUATION);
   }
   uint8_t marks = is_any(kind, "wiqs") ? 0 : RUBY_INTERPOLATES;
@@ -824,11 +842,13 @@ static bool ruby_less(Scanner *scanner, TSLexer *lexer, uint8_t after) {
   Frame frame = {.marks = RUBY_INTERPOLATES};
   if (accept(lexer, '~') || accept(lexer, '-')) frame.marks |= RUBY_INDENTED;
   int32_t quote = is_any(lexer->lookahead, "'\"`") ? lexer->lookahead : 0;
-  if (quote != 0) advance(lexer);
-  if (quote == '\'') frame.marks &= ~RUBY_INTERPOLATES;
-  // `a <<b` は、多くが配列への追加。
-  if (quote == 0 && !(is_name_start(lexer->lookahead) &&
-                      !(lexer->lookahead >= 'a' && lexer->lookahead <= 'z'))) {
+  if (quote != 0) {
+    advance(lexer);
+    if (quote == '\'') frame.marks &= ~RUBY_INTERPOLATES;
+  } else if (!is_name_start(lexer->lookahead) ||
+             (after == AFTER_WORD && !(frame.marks & RUBY_INDENTED) && lexer->lookahead >= 'a' &&
+              lexer->lookahead <= 'z')) {
+    // `a <<b` は、多くが配列への追加。
     return finish_marked(lexer, PUNCTUATION);
   }
   while (quote != 0 ? lexer->lookahead != quote && !is_line_end(lexer)
@@ -840,13 +860,6 @@ static bool ruby_less(Scanner *scanner, TSLexer *lexer, uint8_t after) {
   if (state->pending < MAX_HEREDOCS) state->heredocs[state->pending++] = frame;
   state->after = AFTER_VALUE;
   return finish(lexer, STRING);
-}
-
-// 改行の後。予約したヒアドキュメントの中身を、書いた順に読む。
-static void open_heredocs(State *state) {
-  while (state->pending > 0) {
-    push(state, state->heredocs[--state->pending]);
-  }
 }
 
 // `:name`・`:"..."`・`:+`・`::`・`:`。
@@ -861,8 +874,8 @@ static bool ruby_colon(Scanner *scanner, TSLexer *lexer, uint8_t after) {
     return open_ruby_string(scanner, lexer, c == '"' ? RUBY_INTERPOLATES : 0);
   }
   accept_run(lexer, '@', 2);
-  accept(lexer, '$');
-  if (is_name_start(lexer->lookahead)) {
+  // `:$name`・`:$0`
+  if (accept(lexer, '$') ? is_name(lexer->lookahead) : is_name_start(lexer->lookahead)) {
     accept_name(lexer);
     lexer->mark_end(lexer);
     // `:name?`・`:name=`。`:a=>1` と `:a==b` の `=` は含めない。
@@ -876,33 +889,43 @@ static bool ruby_colon(Scanner *scanner, TSLexer *lexer, uint8_t after) {
     lexer->mark_end(lexer);
   } else {
     unsigned length = 0;
-    for (; length < 3 && is_any(lexer->lookahead, "+-*/<=>!~%&|^"); length++) advance(lexer);
+    for (; length < 3 && is_any(lexer->lookahead, "+-*/<=>!~%&|^`"); length++) advance(lexer);
     if (length == 0) return finish_marked(lexer, PUNCTUATION);
+    // `:-@`
+    if (length == 1 && is_any(c, "+-!~")) accept(lexer, '@');
     lexer->mark_end(lexer);
   }
   scanner->state.after = AFTER_VALUE;
   return finish_marked(lexer, DIRECTIVE);
 }
 
-// `?a`・`?\n` の 1 文字。ほかは条件の `?`。
+// `?a`・`?\n`・`?\C-a` の 1 文字。ほかは条件の `?`。
 static bool ruby_question(Scanner *scanner, TSLexer *lexer, uint8_t after) {
   advance(lexer);
   lexer->mark_end(lexer);
-  if (!opens_ruby_literal(scanner, after, lexer->lookahead) || is_space(lexer->lookahead) ||
-      is_end(lexer)) {
+  int32_t c = lexer->lookahead;
+  // 名前の後の引用符は、`a ?"b":"c"` の文字列。
+  if (!opens_ruby_literal(scanner, after, c) || is_space(c) || is_end(lexer) ||
+      (after == AFTER_WORD && is_any(c, "\"'"))) {
     return finish_marked(lexer, PUNCTUATION);
   }
-  accept(lexer, '\\');
+  while (accept(lexer, '\\') && is_any(lexer->lookahead, "CM")) {
+    advance(lexer);
+    accept(lexer, '-');
+  }
   advance(lexer);
+  // `?\u0041`
+  if (c == '\\') accept_name(lexer);
   if (is_name(lexer->lookahead)) return finish_marked(lexer, PUNCTUATION);
   scanner->state.after = AFTER_VALUE;
   return finish(lexer, STRING);
 }
 
-// 式の後ろに書くキーワードか。名前の後にあっても、引数ではない。
-static bool is_ruby_modifier(const char *word) {
-  static const char *const words[] = {"and", "do",   "end",    "if",    "in",   "or",
-                                      "rescue", "then", "unless", "until", "while"};
+// 後ろに式の始まるキーワードか。名前の後にあっても、引数ではない。
+static bool precedes_ruby_expression(const char *word) {
+  static const char *const words[] = {"and", "do",     "else", "elsif",  "if",    "in",   "not",
+                                      "or",  "rescue", "then", "return", "unless", "until", "when",
+                                      "while"};
   for (unsigned i = 0; i < sizeof(words) / sizeof(*words); i++) {
     if (strcmp(word, words[i]) == 0) return true;
   }
@@ -919,7 +942,8 @@ static bool has_ruby_arguments(TSLexer *lexer, bool is_member) {
   if (is_name_start(c)) {
     char word[WORD_SIZE];
     accept_word(lexer, word);
-    return strcmp(word, "do") == 0 || !is_ruby_modifier(word);
+    return strcmp(word, "do") == 0 ||
+           (strcmp(word, "end") != 0 && !precedes_ruby_expression(word));
   }
   if (is_member) return is_any(c, "\"'");
   if (accept(lexer, ':')) return !is_space(lexer->lookahead) && lexer->lookahead != ':';
@@ -966,6 +990,10 @@ static bool ruby_name(Scanner *scanner, TSLexer *lexer, uint8_t after, bool at_l
   }
   if (!is_member && strcmp(word, "def") == 0) {
     state->after = AFTER_DEF;
+    return finish_marked(lexer, NAME);
+  }
+  if (!is_member && precedes_ruby_expression(word)) {
+    state->after = AFTER_NONE;
     return finish_marked(lexer, NAME);
   }
   if (!is_constant && has_ruby_arguments(lexer, is_member)) {
@@ -1047,6 +1075,11 @@ static bool ruby_code(Scanner *scanner, TSLexer *lexer, uint8_t after, bool at_l
         advance(lexer);
       }
       return finish(lexer, c == '@' ? MEMBER : NAME);
+    case '\\':
+      // 行の終わりの `\` で、式が次の行に続く。
+      advance(lexer);
+      if (state->pending == 0 && accept(lexer, '\n')) state->after = after;
+      return finish(lexer, PUNCTUATION);
     default:
       break;
   }
