@@ -264,6 +264,22 @@ fn operations(edit: WorkspaceEdit) -> Vec<DocumentChangeOperation> {
     }
 }
 
+/// `edit` が `path` の本文だけを変えるなら、その編集。
+pub fn edits_of(edit: WorkspaceEdit, path: &Path) -> Option<Vec<TextEdit>> {
+    let mut edits = Vec::new();
+    for operation in operations(edit) {
+        match operation {
+            DocumentChangeOperation::Edit(edit)
+                if to_path(&edit.text_document.uri).is_ok_and(|it| it == path) =>
+            {
+                edits.extend(plain(edit.edits));
+            }
+            _ => return None,
+        }
+    }
+    Some(edits)
+}
+
 /// `text` に、1 つのファイルの `edits` を行ったもの。
 pub fn apply_edits(text: &Rope, edits: Vec<TextEdit>, encoding: Encoding) -> Result<String> {
     let replacements = edits

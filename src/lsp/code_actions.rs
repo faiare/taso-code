@@ -3,6 +3,8 @@
 //! 候補を並べるメニューと、キーを受けて尋ねるところは、エディタの部品が持つ。ここは候補を集め、
 //! 選ばれたものを編集とコマンドに直すまでを行う。ディスクへの反映は `Workbench` に頼む。
 
+mod rust_imports;
+
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range as ByteRange;
 use std::path::PathBuf;
@@ -177,7 +179,11 @@ fn css_edit(command: &Command) -> Option<WorkspaceEdit> {
     };
     let uri: Uri = serde_json::from_value(uri.clone()).ok()?;
     let edits: Vec<TextEdit> = serde_json::from_value(edits.clone()).ok()?;
-    // `Uri` をキーにする `changes` でなく、並びで持つ。
+    file_edit(&uri, &edits)
+}
+
+/// 1 つのファイルの編集。`Uri` をキーにする `changes` でなく、並びで持つ。
+fn file_edit(uri: &Uri, edits: &[TextEdit]) -> Option<WorkspaceEdit> {
     serde_json::from_value(json!({"documentChanges": [{
         "textDocument": {"uri": uri, "version": null},
         "edits": edits,
@@ -505,6 +511,12 @@ impl LanguageServers {
         editor: &Entity<EditorState>,
         cx: &mut Context<Self>,
     ) -> Task<Option<Rc<OfferedAction>>> {
+        if self.documents.iter().any(|document| {
+            let mut views = document.views.iter();
+            document.editor == *editor && views.any(|view| view.kind == ServerKind::RustAnalyzer)
+        }) {
+            return self.organize_rust_imports(editor, cx);
+        }
         let text = editor.read(cx).text().clone();
         let kind = CodeActionKind::SOURCE_ORGANIZE_IMPORTS;
         let organizes: fn(&ActionSupport) -> bool = |support| support.organizes;

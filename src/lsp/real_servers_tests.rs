@@ -9,9 +9,10 @@ use std::fs;
 use gpui_kit::{AppContext as _, TestAppContext};
 use lsp_types::{CompletionContext, CompletionResponse, CompletionTriggerKind};
 
-use super::multi_server_tests::{Fixture, Seen, diagnostics};
+use super::multi_server_tests::{Fixture, Seen, diagnostics, preparing};
 use super::tests::{open_window, wait_until};
 use super::{Package, servers};
+use crate::file_ops::run_all;
 
 /// 開くファイルと、出るはずのもの。
 struct Case<'a> {
@@ -384,4 +385,207 @@ async fn ruby_is_checked_by_the_server_of_the_users_ruby(cx: &mut TestAppContext
         },
     )
     .await;
+}
+
+/// 使っていない `use` と、使っていないように見えて消してはいけない `use` のある `src/main.rs`。
+const RUST_IMPORTS: &str = r#"use std::collections::{
+    BTreeMap,
+    HashMap,
+    HashSet,
+};
+use std::ffi::OsStr;
+use std::fmt::Debug;
+use std::fmt::Write as _;
+use std::fs;
+use std::io::{BufRead, Read as _};
+use std::path::Path;
+
+macro_rules! show {
+    ($value:expr) => {{
+        fn show(value: impl Debug) -> String {
+            format!("{value:?}")
+        }
+        show($value)
+    }};
+}
+
+mod inner {
+    use std::env;
+    // バイナリの中の非公開のモジュールなので、使う所がなければ rustc が警告する。
+    pub use std::rc::Rc;
+
+    pub fn one() -> u8 {
+        1
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_only(name: &OsStr) -> usize {
+    name.len()
+}
+
+fn main() {
+    let mut text = String::new();
+    write!(text, "{}", inner::one()).unwrap();
+    let map: HashMap<u8, u8> = HashMap::new();
+    let lines = std::io::Cursor::new("a").lines().count();
+    println!("{text} {} {lines} {}", map.len(), show!(1));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path() {
+        assert_eq!(Path::new("a").as_os_str(), "a");
+    }
+}
+"#;
+
+/// 消した後も残る `use`。
+const KEPT_IMPORTS: [&str; 5] = [
+    "use std::fmt::Write as _;",
+    "use std::fmt::Debug;",
+    "pub use std::rc::Rc;",
+    "use std::path::Path;",
+    "use std::ffi::OsStr;",
+];
+
+/// `RUST_IMPORTS` を開き、rustc の警告が出てから使っていない `use` を消して、残った本文を返す。
+/// `stale` なら、先に先頭へ空行を 2 つ入れて、警告の位置を古いままにする。
+async fn remove_rust_imports(cx: &mut TestAppContext, stale: bool) -> (Fixture, String) {
+    let fixture = Fixture::empty();
+    let manifest = fixture.root.join("Cargo.toml");
+    let path = fixture.root.join("src/main.rs");
+    let package = "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&manifest, package).unwrap();
+    fs::write(&path, RUST_IMPORTS).unwrap();
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    cx.update(|cx| {
+        session.servers.update(cx, |servers, _| {
+            servers.base_search_path = servers::search_path(
+                std::env::var_os("PATH").as_deref(),
+                crate::app_data::home_dir().as_deref(),
+            );
+        });
+    });
+    session.open(cx, window, &manifest, package);
+    let editor = session.open(cx, window, &path, RUST_IMPORTS);
+    let warned = [
+        "`std::fs`",
+        "Read",
+        "BTreeMap",
+        "`std::env`",
+        "`std::path::Path`",
+        "`std::ffi::OsStr`",
+        "`std::rc::Rc`",
+    ];
+    wait_until(cx, |cx| {
+        let shown = diagnostics(cx, &editor);
+        warned.iter().all(|name| {
+            shown
+                .iter()
+                .any(|(_, text)| text.contains("unused import") && text.contains(name))
+        }) && preparing(cx, &session).is_empty()
+    });
+
+    let mut text = RUST_IMPORTS.to_owned();
+    if stale {
+        cx.update_window(window, |_, window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.set_selected_range(0..0, cx);
+                editor.insert("\n\n", window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        text.insert_str(0, "\n\n");
+        // 保存はするが、サーバーには知らせず、`cargo check` をやり直させない。
+        fs::write(&path, &text).unwrap();
+    }
+
+    let task = cx.update(|cx| {
+        session
+            .servers
+            .update(cx, |servers, cx| servers.organize_imports(&editor, cx))
+    });
+    wait_until(cx, |_| task.is_ready());
+    let Some(action) = task.await else {
+        // 古い警告で何も消さないのはよいが、準備中や失敗で何もしなかったのでは確かめにならない。
+        let shown = format!("{:?}", session.shown.borrow());
+        assert!(stale && shown.contains("未使用と確かめられた"), "{shown}");
+        return (fixture, text);
+    };
+    let task = cx.update(|cx| {
+        session
+            .servers
+            .update(cx, |_, cx| super::LanguageServers::plan_action(action, cx))
+    });
+    wait_until(cx, |_| task.is_ready());
+    let plan = task.await.unwrap();
+    let (_, failed) = run_all(plan.edit.unwrap().into_operations().unwrap());
+    assert!(failed.is_empty(), "{failed:?}");
+    let text = fs::read_to_string(&path).unwrap();
+    (fixture, text)
+}
+
+/// `root` が `cargo check --all-targets` を通るか。
+fn assert_compiles(root: &std::path::Path) {
+    let log = root.with_file_name("check.log");
+    let mut child = std::process::Command::new(env!("CARGO"))
+        .args(["check", "--all-targets", "--offline"])
+        .current_dir(root)
+        .stdout(std::process::Stdio::null())
+        .stderr(fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("cargo check が終わりません");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    assert!(status.success(), "{}", fs::read_to_string(log).unwrap());
+}
+
+/// 消してはいけないものが残り、消すものが消えているか。違うものをまとめて示す。
+#[gpui_kit::test]
+#[ignore = "rust-analyzer と cargo を使う"]
+async fn only_the_unused_imports_of_rust_are_removed(cx: &mut TestAppContext) {
+    // 警告が古いままでは、何も消さなくてもよいが、使っているものは消さない。
+    let (fixture, text) = remove_rust_imports(cx, true).await;
+    for kept in KEPT_IMPORTS.iter().chain(&["HashMap,", "BufRead"]) {
+        assert!(text.contains(kept), "古い警告で {kept} が消えた:\n{text}");
+    }
+    assert_compiles(&fixture.root);
+
+    let (fixture, text) = remove_rust_imports(cx, false).await;
+    let mut wrong = Vec::new();
+    for kept in KEPT_IMPORTS.iter().chain(&["HashMap", "BufRead"]) {
+        if !text.contains(kept) {
+            wrong.push(format!("消えた: {kept}"));
+        }
+    }
+    for removed in [
+        "use std::fs;",
+        "Read as _",
+        "BTreeMap",
+        "HashSet",
+        "use std::env;",
+    ] {
+        if text.contains(removed) {
+            wrong.push(format!("残った: {removed}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}\n{text}");
+    assert_compiles(&fixture.root);
 }
