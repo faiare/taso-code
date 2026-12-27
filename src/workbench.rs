@@ -1508,10 +1508,22 @@ impl Workbench {
     }
 
     fn stash_changes(&mut self, _: &StashChanges, window: &mut Window, cx: &mut Context<Self>) {
-        if let GitIntegration::Repository { state, .. } = &self.git {
-            commit_panel::prompt_stash(&self.editor, &state.clone(), window, cx);
-        } else {
+        if !matches!(self.git, GitIntegration::Repository { .. }) {
             self.show_commit_panel(window, cx);
+            return;
+        }
+        let Some(state) = self.idle_git(window, cx) else {
+            return;
+        };
+        if git_popup::can_stash(state.read(cx).loaded().snapshot()) {
+            commit_panel::prompt_stash(&self.editor, &state, window, cx);
+        } else {
+            let reason = tr!(
+                "スタッシュできる変更がないか、競合が残っています。",
+                "There are no changes to stash, or conflicts remain.",
+                "스태시할 변경 사항이 없거나 충돌이 남아 있습니다."
+            );
+            self.show_notice(Notice::info(reason), window, cx);
         }
     }
 

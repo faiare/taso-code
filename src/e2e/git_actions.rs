@@ -20,6 +20,7 @@ const POPUP: &str = "git-popup";
 const ROLL_BACK: &str = "ロールバック…";
 const COMPARE: &str = "差分を表示";
 const PUSH: &str = "プッシュ…";
+const NO_CHANGES: &str = "対象のファイルに、コミットしていない変更はありません。";
 
 /// ポップアップを開き、`enabled` の項目が選べるようになるまで（Git を読み終えるまで）開き直す。
 #[track_caller]
@@ -29,19 +30,53 @@ fn open_popup(cx: &mut TestAppContext, window: Win, enabled: &str) {
             window.press(cx, "escape");
         }
         macos_key(cx, window, "ctrl-v", OpenGitPopup);
+        // できない操作の名前には「（使用できません）」が付くので、この名前では見つからない。
         window.frame(cx, |window, _| {
-            window
-                .find_all_by_label(enabled)
-                .first()
-                .is_some_and(|item| item.disabled() != Some(true))
+            !window.find_all_by_label(enabled).is_empty()
         })
     });
 }
 
 fn is_disabled(cx: &mut TestAppContext, window: Win, label: &str) -> bool {
-    window.frame(cx, |window, _| {
-        window.find_by_label(label).disabled() == Some(true)
-    })
+    let label = format!("{label}（使用できません）");
+    window.frame(cx, |window, _| !window.find_all_by_label(&label).is_empty())
+}
+
+/// 最初の項目が選ばれたポップアップで、「下」を `downs` 回押して選ぶ。
+fn choose_below(cx: &mut TestAppContext, window: Win, downs: usize) {
+    // ファイルの履歴が選べれば、Git と前面のファイルは読み終わっている。
+    open_popup(cx, window, "履歴を表示");
+    for _ in 0..2 {
+        window.frame(cx, gpui_kit::Window::simulate_next_frame);
+    }
+    for _ in 0..downs {
+        window.press(cx, "down");
+    }
+    window.press(cx, "enter");
+    window.wait_gone(cx, POPUP);
+}
+
+/// 変更のないファイルを前面にして、`downs` 回下の、いまできない操作を選ぶと、理由が知らされる。
+fn assert_unavailable_item_explains_why(cx: &mut TestAppContext, downs: usize) {
+    let (project, _data, window) = project(cx);
+    open_file(cx, window, &project, "a.txt");
+
+    choose_below(cx, window, downs);
+
+    wait_notice(cx, window, NO_CHANGES);
+    assert!(!window.has(cx, "ok"));
+    assert_eq!(git(&project.path, &["status", "--porcelain"]), "");
+    assert_eq!(project.read("a.txt"), "one\ntwo\n");
+}
+
+#[gpui_kit::test]
+fn the_down_key_stops_at_the_unavailable_commit_of_the_file(cx: &mut TestAppContext) {
+    assert_unavailable_item_explains_why(cx, 1);
+}
+
+#[gpui_kit::test]
+fn the_down_key_stops_at_the_unavailable_rollback(cx: &mut TestAppContext) {
+    assert_unavailable_item_explains_why(cx, 2);
 }
 
 fn project(cx: &mut TestAppContext) -> (Dir, Dir, Win) {
@@ -89,12 +124,18 @@ fn the_popup_acts_on_the_front_file_by_digits_and_by_enter(cx: &mut TestAppConte
         macos_key(cx, window, "ctrl-v", OpenGitPopup);
         is_disabled(cx, window, ROLL_BACK) && is_disabled(cx, window, COMPARE)
     });
-    window.press(cx, "3");
-    assert!(window.has(cx, POPUP));
     window.press(cx, "4");
     window.wait_gone(cx, POPUP);
     window.wait(cx, "close-history");
     window.wait_for_label(cx, "Add files");
+
+    // できない操作も数字で選べて、理由が知らされる。
+    open_popup(cx, window, "ブランチ…");
+    window.press(cx, "3");
+    window.wait_gone(cx, POPUP);
+    wait_notice(cx, window, NO_CHANGES);
+    assert!(!window.has(cx, "ok"));
+    assert_eq!(project.read("a.txt"), "one\ntwo\n");
 }
 
 /// ステージ済みのファイルのパス。
@@ -370,16 +411,10 @@ fn the_vim_keymap_keeps_ctrl_v_for_the_block_selection(cx: &mut TestAppContext) 
     macos_key(cx, window, "ctrl-shift-v", OpenGitPopup);
     assert!(window.has(cx, POPUP));
     window.press(cx, "escape");
-    window.frame(cx, |window, _| {
-        assert!(window.find_all_by_label(ROLL_BACK).is_empty());
-    });
+    assert!(!window.has(cx, POPUP));
 
     window.frame(cx, |window, cx| {
         window.dispatch_action(Box::new(RollBackChanges), cx);
     });
-    wait_notice(
-        cx,
-        window,
-        "対象のファイルに、コミットしていない変更はありません。",
-    );
+    wait_notice(cx, window, NO_CHANGES);
 }
