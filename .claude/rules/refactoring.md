@@ -9,6 +9,7 @@ paths:
   - "src/lsp/refactoring_tests.rs"
   - "src/lsp/workspace_edit.rs"
   - "src/lsp/code_actions.rs"
+  - "src/lsp/code_actions/**"
   - "src/lsp/code_actions_tests.rs"
   - "src/lsp/moved_imports.rs"
   - "src/e2e/refactoring.rs"
@@ -31,7 +32,9 @@ paths:
 - 部品には番号だけを渡し、サーバーの答えは `Offers` に持つ。診断と候補の `data` は、変えずに返す。
 - コマンドは、サーバーが `executeCommandProvider` で宣言したものだけを実行する。ほかはクライアントが実装するものなので、候補から除く（CSS の `_css.applyCodeAction` だけは、編集に直す）。
 - サーバーの求める `workspace/applyEdit` は、選ばれたコマンドを実行している間（`AcceptedEdits` を持つ間）だけ受け入れる。答えるのは、エディタに反映し終えてから。反映する前に届いていた編集は、古い本文に対するものとして版を確かめる。
-- インポートの整理（`organize_imports`）は、メニューを出さずに `source.organizeImports` を適用する。TypeScript 7 は下位の種類（`source.organizeImports.ts`）で宣言し、答える。rust-analyzer はこの種類を持たないので、対応していないと知らせる。
+- インポートの整理（`organize_imports`）は、メニューを出さずに `source.organizeImports` を適用する。TypeScript 7 は下位の種類（`source.organizeImports.ts`）で宣言し、答える。
+  - rust-analyzer はこの種類を持たないので、`code_actions/rust_imports.rs` が、rustc の警告を直すものと `remove_unused_imports` の両方が同じように直す `use` だけを消す。どちらも単独では使わない（前者はテストだけで使うものを、後者はマクロの中で使うものと `pub use` を消す）。
+  - rustc の警告と修正の位置は、最後の `cargo check` のときのまま動かない。警告の名前が、いまの本文のその位置にあるものだけを使う。
 
 ## サーバーごとの違い
 

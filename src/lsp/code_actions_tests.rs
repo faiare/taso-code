@@ -13,7 +13,7 @@ use lsp_types::CodeAction;
 use serde_json::{Value, json};
 
 use super::code_actions::ActionPlan;
-use super::multi_server_tests::{Fixture, Seen, Session, diagnostics};
+use super::multi_server_tests::{Fixture, Seen, Session, diagnostics, script};
 use super::tests::{logged, open_window, wait_until};
 use super::{LanguageServers, LanguageServersEvent, OfferedAction, uri};
 use crate::file_ops::{FileOperation, run_all};
@@ -626,4 +626,246 @@ async fn organizing_is_dropped_when_the_file_is_edited_while_asking(cx: &mut Tes
             "整理の方法を調べている間に編集されたため、何も変えませんでした。もう一度行ってください。"
         ]
     );
+}
+
+const NOTHING_UNUSED: &str = "未使用と確かめられた use はありません。保存した後の cargo check が終わっていなければ、終わってから、もう一度行ってください。";
+
+/// 3 行目の `BTreeMap` を使っていない、Rust のファイル。
+const UNUSED: &str =
+    "// 1\nuse std::collections::{\n    BTreeMap,\n    HashMap,\n};\nfn main() {}\n";
+
+/// `UNUSED` から `BTreeMap` を消したもの。残りの並びは rustc の修正のまま。
+const REMOVED: &str = "// 1\nuse std::collections::{\n    HashMap,\n};\nfn main() {}\n";
+
+fn replacing(path: &Path, start: (u32, u32), end: (u32, u32), new_text: &str) -> Value {
+    json!({"changes": {uri::from_path(path).unwrap().as_str(): [{
+        "range": {
+            "start": {"line": start.0, "character": start.1},
+            "end": {"line": end.0, "character": end.1}
+        },
+        "newText": new_text
+    }]}})
+}
+
+fn warning(code: &str, message: &str) -> Value {
+    json!({
+        "range": {"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 12}},
+        "severity": 2,
+        "code": code,
+        "source": "rustc",
+        "message": message
+    })
+}
+
+/// 偽の rust-analyzer の設定と、開くファイル。
+struct RustCase {
+    fixture: Fixture,
+    path: std::path::PathBuf,
+    config: Value,
+}
+
+impl RustCase {
+    /// `UNUSED` に警告を出し、rustc の修正（同じものを 2 つ）と `remove_unused_imports` を答える。
+    /// 本物と同じく、後者の編集は `codeAction/resolve` で返す。
+    fn new() -> Self {
+        let fixture = Fixture::empty();
+        let path = fixture.root.join("main.rs");
+        std::fs::write(&path, UNUSED).unwrap();
+        let rustc = json!({
+            "title": "remove the unused import",
+            "kind": "quickfix",
+            "edit": replacing(&path, (2, 0), (3, 0), "")
+        });
+        let assist = json!({
+            "title": "Remove all unused imports",
+            "kind": "quickfix",
+            "data": {"id": "remove_unused_imports:QuickFix:0"}
+        });
+        // 空白と末尾の `,` は rustc の修正と違う。
+        let mut resolved = assist.clone();
+        resolved["edit"] = replacing(&path, (1, 22), (4, 1), "{\n\n    HashMap\n}");
+        let config = json!({
+            "capabilities": capabilities(true, &[]),
+            // 読み込みを終えたと知らせる。届くまで、準備中とみなされる。
+            "send": {"textDocument/didOpen": [[
+                {"method": "experimental/serverStatus", "params": {"quiescent": true}}
+            ]]},
+            "publish": [warning("unused_imports", "unused import: `BTreeMap`")],
+            "results": {ASK: [rustc, rustc, assist], RESOLVE: resolved}
+        });
+        Self {
+            fixture,
+            path,
+            config,
+        }
+    }
+
+    fn log(&self) -> std::path::PathBuf {
+        self.fixture.root.with_file_name("rust.log")
+    }
+
+    async fn open(self, cx: &mut TestAppContext) -> (Opened, std::path::PathBuf) {
+        let log = self.log();
+        script(&self.fixture.bin.join("rust-analyzer"), &log, &self.config);
+        let window = open_window(cx).await;
+        let session = self.fixture.start(cx);
+        let editor = session.open(cx, window, &self.path, UNUSED);
+        let opened = Opened {
+            fixture: self.fixture,
+            session,
+            window,
+            editor,
+        };
+        opened.wait_ready(cx);
+        wait_until(cx, |cx| {
+            cx.update(|cx| {
+                let servers = opened.session.servers.read(cx);
+                !servers.documents[0].views[0].published.is_empty()
+                    && servers.preparing().is_empty()
+            })
+        });
+        (opened, log)
+    }
+}
+
+#[gpui_kit::test]
+async fn unused_imports_of_rust_that_both_fixes_agree_on_are_removed_once(cx: &mut TestAppContext) {
+    let case = RustCase::new();
+    let path = case.path.clone();
+    let (opened, log) = case.open(cx).await;
+
+    let task = opened.ask_to_organize(cx);
+    test_wait::wait_until(cx, |_| task.is_ready());
+    let action = cx.foreground_executor().block_on(task).unwrap();
+
+    assert_eq!(action.title(), "未使用の use を削除");
+    let plan = opened.plan(cx, action).unwrap();
+    assert!(plan.command.is_none());
+    let (_, failed) = run_all(plan.edit.unwrap().into_operations().unwrap());
+    assert_eq!(failed, [] as [(FileOperation, String); 0]);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), REMOVED);
+    assert_eq!(opened.notices(), [] as [String; 0]);
+
+    // ファイル全体を尋ねてから、警告の始まりの位置を尋ねる。
+    let asked = logged(&log, ASK);
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert_eq!(
+        asked[0]["params"]["range"],
+        json!({"start": {"line": 0, "character": 0}, "end": {"line": 6, "character": 0}})
+    );
+    assert_eq!(
+        asked[1]["params"]["range"],
+        json!({"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 4}})
+    );
+    for request in &asked {
+        assert_eq!(request["params"]["context"]["only"], json!(["quickfix"]));
+    }
+}
+
+#[gpui_kit::test]
+async fn imports_of_rust_are_kept_unless_confirmed_to_be_unused(cx: &mut TestAppContext) {
+    for reason in [
+        "rust-analyzer が違う直し方をする",
+        "rust-analyzer に操作がない",
+        "操作の種類が違う",
+        "rustc の修正がない",
+        "警告の位置が古い",
+        "警告の code が違う",
+    ] {
+        let mut case = RustCase::new();
+        let results = &mut case.config["results"];
+        match reason {
+            "rust-analyzer が違う直し方をする" => {
+                results[RESOLVE]["edit"] = replacing(&case.path, (1, 0), (5, 0), "");
+            }
+            "rust-analyzer に操作がない" => {
+                results[ASK].as_array_mut().unwrap().pop();
+            }
+            "操作の種類が違う" => {
+                results[ASK][2]["data"]["id"] = json!("merge_imports:RefactorRewrite:0");
+                results[RESOLVE]["data"]["id"] = json!("merge_imports:RefactorRewrite:0");
+            }
+            // 編集まで付いていても、自分自身とは比べない。
+            "rustc の修正がない" => {
+                let assist = results[RESOLVE].clone();
+                results[ASK] = json!([assist]);
+            }
+            "警告の位置が古い" => {
+                case.config["publish"] =
+                    json!([warning("unused_imports", "unused import: `HashSet`")]);
+            }
+            _ => {
+                case.config["publish"] =
+                    json!([warning("unused_variables", "unused variable: `BTreeMap`")]);
+            }
+        }
+        let (opened, _) = case.open(cx).await;
+
+        assert_eq!(opened.organize(cx), None, "{reason}");
+        assert_eq!(opened.notices(), [NOTHING_UNUSED], "{reason}");
+    }
+}
+
+#[gpui_kit::test]
+async fn why_imports_of_rust_were_not_organized_is_told(cx: &mut TestAppContext) {
+    let failure = json!({"error": {"code": -32603, "message": "broken"}});
+    // 1 回目の問い合わせの失敗と、比べる相手を得るときの失敗。
+    for method in [ASK, RESOLVE] {
+        let mut case = RustCase::new();
+        case.config["results"][method] = failure.clone();
+        let (opened, _) = case.open(cx).await;
+
+        assert_eq!(opened.organize(cx), None, "{method}");
+        assert_eq!(
+            opened.notices(),
+            ["インポートを整理できません: broken"],
+            "{method}"
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let hold = dir.path().join("hold");
+    std::fs::write(&hold, "").unwrap();
+    let mut case = RustCase::new();
+    case.config["holdAnswer"] = json!({ASK: hold});
+    let (opened, _) = case.open(cx).await;
+
+    let task = opened.ask_to_organize(cx);
+    opened.insert(cx, "x");
+    std::fs::remove_file(hold).unwrap();
+    test_wait::wait_until(cx, |_| task.is_ready());
+
+    assert!(cx.foreground_executor().block_on(task).is_none());
+    assert_eq!(
+        opened.notices(),
+        [
+            "整理の方法を調べている間に編集されたため、何も変えませんでした。もう一度行ってください。"
+        ]
+    );
+
+    // 準備中のサーバーは待たない。
+    let case = RustCase::new();
+    let hold = super::tests::hold(&case.log());
+    std::fs::write(&hold, "").unwrap();
+    script(
+        &case.fixture.bin.join("rust-analyzer"),
+        &case.log(),
+        &case.config,
+    );
+    let window = open_window(cx).await;
+    let session = case.fixture.start(cx);
+    let editor = session.open(cx, window, &case.path, UNUSED);
+    let opened = Opened {
+        fixture: case.fixture,
+        session,
+        window,
+        editor,
+    };
+
+    assert_eq!(opened.organize(cx), None);
+    assert_eq!(
+        opened.notices(),
+        ["言語サーバーを準備しています。終わってから、もう一度行ってください。"]
+    );
+    std::fs::remove_file(hold).unwrap();
 }
