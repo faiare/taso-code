@@ -49,8 +49,15 @@
   (#any-of? @variable
     "cerr" "cin" "clog" "cout" "endl" "flush" "ignore" "npos" "nullopt" "nothrow"))
 
-((name) @constant
+([
+  (name)
+  (leading)
+] @constant
   (#eq? @constant "nullptr"))
+
+; 下の、後ろに語が続く名前を型とみなすパターンより先に見る。
+((leading) @boolean
+  (#any-of? @boolean "false" "true"))
 
 ((leading) @keyword
   .

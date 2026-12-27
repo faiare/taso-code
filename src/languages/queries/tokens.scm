@@ -12,7 +12,10 @@
 
 (directive) @keyword
 
-((name) @boolean
+([
+  (name)
+  (leading)
+] @boolean
   (#any-of? @boolean "false" "true"))
 
 (method) @function
