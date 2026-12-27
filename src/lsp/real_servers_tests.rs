@@ -17,11 +17,17 @@ use super::{Package, servers};
 struct Case<'a> {
     /// プロジェクトに置くファイル。最後のものを開く。
     files: &'a [(&'a str, &'a str)],
-    package: Option<Package>,
+    /// ダウンロードするもの。利用者のものを使うなら、空。
+    packages: &'a [Package],
     /// 出るはずの診断の行と、文の一部。
     diagnostic: (u32, &'static str),
     /// 補完する位置の前の文字列（最初に見つかる所）と、出るはずの候補の名前の始まり。
     completion: (&'static str, &'static str),
+}
+
+/// `package` のダウンロードを尋ねているか。
+fn offers(seen: &Seen, package: Package) -> bool {
+    matches!(seen, Seen::Offer(packages) if packages.contains(&package))
 }
 
 async fn check(cx: &mut TestAppContext, case: Case<'_>) {
@@ -43,14 +49,16 @@ async fn check(cx: &mut TestAppContext, case: Case<'_>) {
     });
     let (name, text) = case.files.last().unwrap();
     let editor = session.open(cx, window, &fixture.root.join(name), text);
-    if let Some(package) = case.package {
-        wait_until(cx, |_| {
-            session.count(|seen| *seen == Seen::Offer(vec![package])) == 1
-        });
+    wait_until(cx, |_| {
+        case.packages
+            .iter()
+            .all(|package| session.count(|seen| offers(seen, *package)) == 1)
+    });
+    for package in case.packages {
         cx.update(|cx| {
             session
                 .servers
-                .update(cx, |servers, cx| servers.download(package, cx));
+                .update(cx, |servers, cx| servers.download(*package, cx));
         });
     }
     let (row, message) = case.diagnostic;
@@ -101,7 +109,7 @@ async fn yaml_is_checked_against_its_schema(cx: &mut TestAppContext) {
         cx,
         Case {
             files: &[(".github/workflows/ci.yml", workflow)],
-            package: Some(Package::YamlServer),
+            packages: &[Package::YamlServer],
             diagnostic: (4, "stepz"),
             completion: ("stepz: []\n    ", "steps"),
         },
@@ -116,7 +124,7 @@ async fn dockerfiles_are_checked(cx: &mut TestAppContext) {
         cx,
         Case {
             files: &[("Dockerfile", "FROM alpine:3.20\nRUNN echo hi\nCOP\n")],
-            package: Some(Package::DockerfileServer),
+            packages: &[Package::DockerfileServer],
             diagnostic: (1, "RUNN"),
             completion: ("\nCOP", "COPY"),
         },
@@ -132,7 +140,7 @@ async fn shell_scripts_are_checked(cx: &mut TestAppContext) {
         cx,
         Case {
             files: &[("a.sh", script)],
-            package: Some(Package::BashServer),
+            packages: &[Package::BashServer],
             diagnostic: (2, "Double quote"),
             completion: ("\ngre", "greet"),
         },
@@ -148,7 +156,7 @@ async fn python_types_are_checked(cx: &mut TestAppContext) {
         cx,
         Case {
             files: &[("a.py", source)],
-            package: Some(Package::Ty),
+            packages: &[Package::Ty],
             diagnostic: (4, "not assignable"),
             completion: ("\ngre", "greet"),
         },
@@ -164,7 +172,7 @@ async fn cargo_manifests_are_completed_from_the_schema(cx: &mut TestAppContext) 
         cx,
         Case {
             files: &[("Cargo.toml", manifest)],
-            package: Some(Package::Tombi),
+            packages: &[Package::Tombi],
             diagnostic: (4, ""),
             completion: ("version = 1\n", "edition"),
         },
@@ -181,7 +189,7 @@ async fn terraform_is_checked(cx: &mut TestAppContext) {
         cx,
         Case {
             files: &[("main.tf", source)],
-            package: Some(Package::TerraformLs),
+            packages: &[Package::TerraformLs],
             diagnostic: (6, "bogus"),
             completion: ("bogus = 1\n  ", "sensitive"),
         },
@@ -199,7 +207,7 @@ async fn graphql_is_checked_against_the_schema_of_the_project(cx: &mut TestAppCo
         cx,
         Case {
             files: &[("schema.graphqls", schema), ("q.graphql", query)],
-            package: Some(Package::GqlTasoLsp),
+            packages: &[Package::GqlTasoLsp],
             diagnostic: (2, "`User` にフィールド `nam` はない。もしかして `name`"),
             completion: ("name\n    ", "id"),
         },
@@ -220,9 +228,45 @@ async fn graphql_embedded_in_vue_is_checked_against_the_schema_of_the_project(
         cx,
         Case {
             files: &[("schema.graphqls", schema), ("a.vue", component)],
-            package: Some(Package::GqlTasoLsp),
+            packages: &[Package::VueServers, Package::GqlTasoLsp],
             diagnostic: (3, "`User` にフィールド `nam` はない"),
             completion: ("nam\n    ", "id"),
+        },
+    )
+    .await;
+}
+
+#[gpui_kit::test]
+#[ignore = "ネットワークを使う"]
+async fn the_script_of_a_vue_file_is_checked_as_typescript(cx: &mut TestAppContext) {
+    let component = "<script setup lang=\"ts\">\nconst bad: string = 1\nconst text = 'a'\ntext.\n\
+                     </script>\n";
+    check(
+        cx,
+        Case {
+            files: &[("a.vue", component)],
+            packages: &[Package::VueServers],
+            // テストは日本語で動くので、TypeScript の文も日本語になる。
+            diagnostic: (1, "割り当てることはできません"),
+            completion: ("\ntext.", "toUpperCase"),
+        },
+    )
+    .await;
+}
+
+/// Vue のサーバーは、vtsls への取り次ぎが動いていないと、CSS の診断にも答えない。
+#[gpui_kit::test]
+#[ignore = "ネットワークを使う"]
+async fn the_style_of_a_vue_file_is_checked_by_the_vue_server(cx: &mut TestAppContext) {
+    let component = "<template>\n  <p class=\"a\">a</p>\n</template>\n<style>\n.a {\n  \
+                     colr: red;\n  col\n}\n</style>\n";
+    check(
+        cx,
+        Case {
+            files: &[("a.vue", component)],
+            packages: &[Package::VueServers],
+            diagnostic: (5, "colr"),
+            completion: ("red;\n  col", "color"),
         },
     )
     .await;
@@ -240,7 +284,7 @@ async fn go_is_checked_by_the_users_gopls(cx: &mut TestAppContext) {
                 ("go.mod", "module example.com/a\n\ngo 1.24\n"),
                 ("main.go", source),
             ],
-            package: None,
+            packages: &[],
             diagnostic: (5, "cannot use"),
             completion: ("fmt.Prin", "Println"),
         },
@@ -263,7 +307,7 @@ async fn swift_packages_are_checked_by_the_developer_tools(cx: &mut TestAppConte
                     "let x: Int = \"a\"\nlet s = \"b\"\ns.upp\n",
                 ),
             ],
-            package: None,
+            packages: &[],
             diagnostic: (0, "Int"),
             completion: ("s.upp", "uppercased"),
         },
@@ -280,7 +324,7 @@ async fn cpp_and_c_headers_are_read_as_their_own_language(cx: &mut TestAppContex
         cx,
         Case {
             files: &[("a.cpp", source)],
-            package: None,
+            packages: &[],
             diagnostic: (2, "No viable conversion"),
             completion: ("s.siz", "size"),
         },
@@ -294,7 +338,7 @@ async fn cpp_and_c_headers_are_read_as_their_own_language(cx: &mut TestAppContex
                 "a.h",
                 "int class;\nint greet(void);\nint x = \"a\";\nint y = gre\n",
             )],
-            package: None,
+            packages: &[],
             diagnostic: (2, "Incompatible"),
             completion: ("int y = gre", "greet"),
         },
@@ -315,7 +359,7 @@ async fn dart_is_checked_by_the_users_sdk(cx: &mut TestAppContext) {
                     "int greet(String name) => 1;\n\nvoid main() {\n  int x = 'a';\n  gre\n}\n",
                 ),
             ],
-            package: None,
+            packages: &[],
             diagnostic: (3, "can't be assigned"),
             completion: ("  gre", "greet"),
         },

@@ -13,7 +13,7 @@ paths:
   - サーバーは、その言語のファイルを最初に開いたときに、言語の枠（`ServerKind`）ごとに 1 つ起動する。探す順は、プロジェクト・設定で足したディレクトリ・`PATH`（GUI から起動すると入らない `~/.cargo/bin`・`~/.volta/bin`・Homebrew も足す）→ ダウンロード済み → 利用者に確かめてからダウンロード（`lsp/servers.rs`・`lsp/download.rs`）。前にダウンロードしたものと版が違うだけなら、確かめずに入れ替える。断られたら、そのウィンドウでは尋ね直さない。一緒に使うサーバーは `start` にまとめて渡し、確認を 1 つのダイアログにする。
   - サーバーは、見張り（`child_process.rs` の `ProcessGroup`）をリーダーにしたプロセスグループで起動する。止めるときは `shutdown`・`exit` を送り、少し待ってからグループごと止める。`Rc<LanguageServer>` はエディタの受け口なども持つので、止めるのは `LanguageServers` の `processes` から除いたとき（すべての参照がなくなるのを待たない）。標準入力が閉じても終わらないサーバーや孫のプロセスがあり、残ると macOS が「バックグラウンドで実行中」と出す。アプリが強制終了されても、見張りがパイプの切断に気づいて止める。
   - 1 つのファイルを複数のサーバーに見せられる。送った内容・診断はサーバーごとに持ち（`ServerView`）、エディタの受け口は 1 つずつなので `lsp/combined.rs` でまとめる（補完は合わせて、前のサーバーと同じ名前の候補を後のものから除き、ホバーと定義は先に届いた中身のある答え）。診断は位置の順に並べてからエディタに渡す。依存の脆弱性の警告と版の補完（`dependencies.md`）もここでまとめ、サーバーがなくても出す。
-  - rust-analyzer・php-taso-lsp・ty・terraform-ls・gql-taso-lsp・gopls・sourcekit-lsp には、見張りを `client/registerCapability` で登録させ（`ServerKind::registers_watchers`）、合う変更を `files_changed` で知らせる（`lsp/watched_files.rs`。glob は `lsp/watch_registrations.rs`）。rust-analyzer に自分で見張らせると、ディレクトリの数に応じて準備が数十秒延びる。yaml-language-server には登録させない（作業フォルダーの対応を宣言せずに引き受けると、初期化の途中で止まる）。
+  - rust-analyzer・php-taso-lsp・Vue・ty・terraform-ls・gql-taso-lsp・gopls・sourcekit-lsp には、見張りを `client/registerCapability` で登録させ（`ServerKind::registers_watchers`）、合う変更を `files_changed` で知らせる（`lsp/watched_files.rs`。glob は `lsp/watch_registrations.rs`）。rust-analyzer に自分で見張らせると、ディレクトリの数に応じて準備が数十秒延びる。yaml-language-server には登録させない（作業フォルダーの対応を宣言せずに引き受けると、初期化の途中で止まる）。
     - 変更・登録は 1 つの列（`report_files`）に順に渡し、ディスクはバックグラウンドで読む。後から尋ねる要求が変更を追い越さないよう、`connect` は `changes_told` を待つ。
     - 登録したサーバーには、登録だけに従う。除くのは、`.git` の中（Git を使うたびに変わる）とプロジェクトの外だけ。登録してくるまでは、rust-analyzer と php-taso-lsp にだけ、決めたものを知らせる。
     - サーバーはファイルごとに頼んでくるので、移したディレクトリは中のファイルに直す。このとき、隠しディレクトリ・`node_modules`・cargo の出力先の中は調べない。
@@ -43,7 +43,7 @@ paths:
 - Dart は、プロジェクトが fvm で選んだ SDK → `PATH` などの `dart` → `flutter` に付いてくるものの順に探す（`lsp/dart.rs`）。Flutter の `bin/dart` は SDK の更新を始めることがあるので、中の本体（`cache/dart-sdk/bin/dart`）を起動する。
   - `onlyAnalyzeProjectsWithOpenFiles` を渡さない。渡すと、名前の変更と使用箇所の検索から、開いていないファイルが漏れる。
 - ハイライトの言語が同じでも扱えないファイル（zsh・Terraform でない HCL など）は、`ServerKind::accepts` で除く。
-- Node.js（vtsls・HTML/CSS/JSON・YAML・Dockerfile・シェル）と PHP（Laravel LSP）は利用者のものを使う。見つからなければ、ダウンロードを尋ねずに知らせる。
+- Node.js（vtsls・Vue・HTML/CSS/JSON・YAML・Dockerfile・シェル）と PHP（Laravel LSP）は利用者のものを使う。見つからなければ、ダウンロードを尋ねずに知らせる。
 - ダウンロードは、取得先・バージョン・ハッシュをアプリに組み込んで固定する。1 つのファイルは利用者の `curl`（https のみ）で取り（進み具合は `--progress-bar` の出力から読む。npm は割合を出さない）、ハッシュを確かめてから `gunzip`・`tar`・`unzip` で展開する。npm のパッケージは、依存まで固定した `lsp/packages/<名前>/package-lock.json` を組み込み、`npm ci --ignore-scripts` で入れる（ハッシュは npm が確かめる。`resolved` は registry.npmjs.org だけで、テストで確かめている）。置き場所はアプリのデータディレクトリの `servers/<名前>/<バージョン>/`。インストールが済んだら、同じ名前のほかのバージョンを消す（失敗したら残すが、起動には使わない）。途中でアプリが終わって残った作りかけは、次のインストールで消す。サーバーを上げるときは、全 OS・CPU 分の URL とハッシュ、または lockfile を差し替え、`cargo test -- --ignored` で実際に入れて確かめる（診断と補完が出るかは `lsp/real_servers_tests.rs`。gopls なども要る）。テストは `LanguageServers::new` に `None` を渡し、ダウンロードを使わない。
 - サーバーに渡す設定（`workspace/configuration` への答え）は `servers::installed_launch` で決める（GraphQL だけは、動いている間に変わる外部スキーマを `lsp/external_schemas.rs` が渡す）。HTML/CSS/JSON は、検証を有効にする設定を渡さないと診断を出さず、`provideFormatter` を渡さないと整形できることを宣言しない。YAML は、CloudFormation などの独自のタグも渡さないと誤りにする。
 - YAML と TOML のサーバーは、スキーマを外（schemastore.org など）から取る。どちらも、信頼したプロジェクトだけで動く。yaml-language-server は、途中に隠しディレクトリのあるファイルのスキーマを見つけない。
@@ -56,6 +56,14 @@ paths:
 
 - TypeScript は、ファイルから最も近い `node_modules/typescript` で決める。7 以降はそのネイティブの `tsc`、6 以前は vtsls（`vtsls.autoUseWorkspaceTsdk` でプロジェクトの TypeScript を使わせる）、なければダウンロードした TypeScript 7 の `tsc`。
 - TypeScript には `--runExternalCode` を渡さない（プロジェクトのプラグインを動かさない）。
+
+## Vue
+
+- `.vue` は、Vue の言語サーバー（`ServerKind::Vue`）と、`@vue/typescript-plugin` を入れた vtsls（`ServerKind::VueTypeScript`）の両方に見せる。1 つのパッケージ（`lsp/packages/vue`）で一緒に入れ、Vue のサーバーとプラグインの版を揃える。
+  - Vue のサーバーは、型の要ることを `tsserver/request` の知らせで尋ね、答えが届くまで、CSS の補完も含めてどの要求にも答えない。`lsp/vue.rs` が vtsls に取り次ぎ、尋ねられないときも必ず `null` を返す。答えは `[[番号, 中身]]` と 2 重の配列にする（1 重では、黙って無視される）。
+  - `<script>` とテンプレートの式は vtsls、テンプレートの構文・CSS・整形は Vue のサーバーが受け持つ。vtsls も整形を宣言するが、`.vue` には何もしないので使わない。
+- TypeScript 6 以前の Vue のプロジェクト（`package.json` に `vue` か `nuxt` がある）では、TypeScript のファイルも同じ vtsls に見せる（`servers::typescript_kind`）。7 以降では `tsc` に見せるので、`.ts` からの名前の変更や使用箇所に `.vue` の中は入らない（`tsc` は `.vue` を読めない）。
+- プラグインの作るコードは TypeScript 4.8 以前では読めないので、そのときは vtsls に同梱の TypeScript を使わせる。
 
 ## プロトコル
 
