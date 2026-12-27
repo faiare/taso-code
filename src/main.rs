@@ -28,6 +28,7 @@ mod git_dialogs;
 mod git_log;
 mod git_menus;
 mod git_state;
+mod graphql_schemas;
 mod grouped_rows;
 mod image_backdrop;
 mod image_file;

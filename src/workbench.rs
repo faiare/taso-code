@@ -58,6 +58,7 @@ use crate::git_log::change_list::ChangeListEvent;
 use crate::git_log::{GitLog, GitLogEvent, LogPaneSizes};
 use crate::git_menus;
 use crate::git_state::GitState;
+use crate::graphql_schemas::GraphqlSchemas;
 use crate::localization::tr;
 use crate::lost_focus;
 use crate::lsp::{self, LanguageServers, LanguageServersEvent};
@@ -130,6 +131,7 @@ pub struct Workbench {
     problems: Entity<Problems>,
     usages: Entity<Usages>,
     external_files: Entity<ExternalFiles>,
+    graphql_schemas: Entity<GraphqlSchemas>,
     text_search: Entity<TextSearch>,
     dependencies: Entity<DependencyVersions>,
     git: GitIntegration,
@@ -146,7 +148,7 @@ pub struct Workbench {
     rename_check: Option<Task<()>>,
     /// プロジェクトのディレクトリの見張り。
     _watcher: Entity<FileWatcher>,
-    _subscriptions: [Subscription; 16],
+    _subscriptions: [Subscription; 15],
 }
 
 struct LanguageIntegration {
@@ -215,15 +217,15 @@ impl Workbench {
         let open_problem = cx.subscribe_in(&problems, window, Self::open_problem);
         let usages = cx.new(|_| Usages::new(root.clone(), editor.clone()));
         let open_usage = cx.subscribe_in(&usages, window, Self::open_usage);
-        let (external_files, external_files_events) = Self::new_external_files(&root, window, cx);
+        let (external_files, graphql_schemas, external_files_events) =
+            Self::new_external_files(&root, &editor, trusted, window, cx);
         let text_search = Self::new_text_search(&root, trusted, &editor, &exclusions, window, cx);
         let text_search_events = Self::watch_text_search(&text_search, window, cx);
-        let notices = (
+        let notices = Subscription::join(
             Self::show_notices(&file_tree, window, cx),
             Self::show_notices(&editor, window, cx),
-            Self::show_notices(&terminal, window, cx),
         );
-        let keystrokes = Self::watch_keystrokes(cx);
+        let terminal_notices = Self::show_notices(&terminal, window, cx);
         let session = CurrentSession::new(&editor, &file_tree, cx);
         window_closing::save_before_closing(&editor, window, cx);
         let lost_focus = lost_focus::return_to_editor(&editor, &focus_handle, window, cx);
@@ -250,6 +252,7 @@ impl Workbench {
             problems,
             usages,
             external_files,
+            graphql_schemas,
             text_search,
             dependencies,
             git: if trusted {
@@ -272,11 +275,10 @@ impl Workbench {
                 file_changes,
                 remember_panes,
                 notifications_changed,
-                notices.0,
-                notices.1,
-                notices.2,
+                notices,
+                terminal_notices,
                 external_files_events,
-                keystrokes,
+                Self::watch_keystrokes(cx),
                 open_problem,
                 open_usage,
                 text_search_events,
@@ -299,17 +301,23 @@ impl Workbench {
         }
     }
 
+    /// 外部ファイルと、そこに置くスキーマの取得。GraphQL の設定を開くと、エディタの上に案内を出す。
     fn new_external_files(
         root: &Path,
+        editor: &Entity<EditorTabs>,
+        trusted: bool,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> (Entity<ExternalFiles>, Subscription) {
+    ) -> (Entity<ExternalFiles>, Entity<GraphqlSchemas>, Subscription) {
         let files = cx.new(|cx| ExternalFiles::new(root, cx));
-        let events = Subscription::join(
-            cx.subscribe_in(&files, window, Self::external_files_event),
+        let schemas = cx.new(|cx| GraphqlSchemas::new(files.clone(), trusted, cx));
+        editor.update(cx, |editor, cx| editor.show_schemas(schemas.clone(), cx));
+        let notices = Subscription::join(
             Self::show_notices(&files, window, cx),
+            Self::show_notices(&schemas, window, cx),
         );
-        (files, events)
+        let events = cx.subscribe_in(&files, window, Self::external_files_event);
+        (files, schemas, Subscription::join(events, notices))
     }
 
     /// 検索のツールウィンドウ。制限モードでは、信頼するまで検索しない。
@@ -460,6 +468,20 @@ impl Workbench {
         {
             state.update(cx, GitState::refresh);
         }
+        self.graphql_schemas.update(cx, |schemas, cx| match event {
+            EditorTabsEvent::Opened { path, editor } => {
+                schemas.open_document(path, editor.clone(), cx);
+            }
+            EditorTabsEvent::Closed(editor) => schemas.close_document(editor, cx),
+            EditorTabsEvent::Renamed { path, editor } => {
+                schemas.close_document(editor, cx);
+                schemas.open_document(path, editor.clone(), cx);
+            }
+            EditorTabsEvent::Saved(_)
+            | EditorTabsEvent::TypeChanged { .. }
+            | EditorTabsEvent::ShowPath(_)
+            | EditorTabsEvent::Reformat { .. } => {}
+        });
         self.dependencies.update(cx, |versions, cx| match event {
             EditorTabsEvent::Opened { path, editor } => {
                 versions.open_document(path.clone(), editor.clone(), cx);
@@ -743,6 +765,8 @@ impl Workbench {
         self.trusted = true;
         self.dependencies
             .update(cx, |versions, cx| versions.set_trusted(true, cx));
+        self.graphql_schemas
+            .update(cx, |schemas, cx| schemas.set_trusted(true, cx));
         self.git = GitIntegration::Discovering;
         Self::discover_git(self.root.clone(), window, cx);
         self.start_language_servers(window, cx);
@@ -943,6 +967,8 @@ impl Workbench {
         self.trusted = false;
         self.dependencies
             .update(cx, |versions, cx| versions.set_trusted(false, cx));
+        self.graphql_schemas
+            .update(cx, |schemas, cx| schemas.set_trusted(false, cx));
         // 消える欄に、フォーカスを残さない。
         if self.focused_tool(window, cx) == Some(ToolWindow::Commit) {
             self.focus_handle.focus(window, cx);

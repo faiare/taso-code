@@ -54,6 +54,7 @@ use crate::file_ops::{display_name, rebase};
 use crate::file_watcher::FileChanges;
 use crate::git::Comparison;
 use crate::git_state::GitState;
+use crate::graphql_schemas::GraphqlSchemas;
 use crate::image_view::ImageView;
 use crate::languages::PLAIN_TEXT;
 use crate::localization::{tr, tr_format};
@@ -180,6 +181,8 @@ pub struct EditorTabs {
     _vim: [Subscription; 2],
     /// 依存の行の右に重ねる版。
     versions: Option<(Entity<DependencyVersions>, Subscription)>,
+    /// 設定に書かれたリモートのスキーマ。取得の案内を、エディタの上に出す。
+    schemas: Option<(Entity<GraphqlSchemas>, Subscription)>,
 }
 
 /// 初めて開くので、読んでいるファイル。
@@ -353,6 +356,7 @@ impl EditorTabs {
             vim: VimWindow::default(),
             _vim: Self::watch_vim(cx),
             versions: None,
+            schemas: None,
         }
     }
 
@@ -367,6 +371,11 @@ impl EditorTabs {
     pub fn show_versions(&mut self, versions: Entity<DependencyVersions>, cx: &mut Context<Self>) {
         let changes = cx.observe(&versions, |_, _, cx| cx.notify());
         self.versions = Some((versions, changes));
+    }
+
+    pub fn show_schemas(&mut self, schemas: Entity<GraphqlSchemas>, cx: &mut Context<Self>) {
+        let changes = cx.observe(&schemas, |_, _, cx| cx.notify());
+        self.schemas = Some((schemas, changes));
     }
 
     /// `path` を開いて前面に出す。開いていればそのタブを前面に出す。
@@ -1930,6 +1939,11 @@ impl Render for EditorTabs {
             .file()
             .filter(|file| file.readonly && file.shows_editor())
             .map(|_| Self::render_readonly_banner(cx));
+        let schemas = active
+            .file()
+            .filter(|file| file.shows_editor())
+            .zip(self.schemas.as_ref())
+            .and_then(|(file, (schemas, _))| GraphqlSchemas::bar(schemas, &file.state, cx));
         let body = match active {
             OpenTab::File(file) => self.render_file(file, cx),
             // 読み終えるまでは、何も描かない。
@@ -1965,6 +1979,7 @@ impl Render for EditorTabs {
             .children(switch)
             .children(light)
             .children(readonly)
+            .children(schemas)
             .child(div().flex_1().min_h_0().child(body))
             .children(self.render_vim_bar(cx))
     }
