@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::rc::Rc;
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Error, Result, bail};
 use futures::FutureExt as _;
 use futures::future::{Either, join_all, select};
 use gpui_kit::component::input::{CodeActionProvider, EditorState, Rope};
@@ -71,22 +71,32 @@ pub(super) struct ActionSupport {
     answers: bool,
     /// 編集を後から尋ねられる（`codeAction/resolve`）。
     resolves: bool,
+    /// インポートの整理に答えるかもしれない。種類を宣言しないサーバーには、尋ねてみる。
+    organizes: bool,
     /// サーバーが実行するコマンド。これにないものは、クライアントが実装するもの。
     commands: Vec<String>,
 }
 
 impl ActionSupport {
     pub fn declared(capabilities: &ServerCapabilities) -> Self {
-        let (answers, resolves) = match &capabilities.code_action_provider {
-            None => (false, false),
-            Some(CodeActionProviderCapability::Simple(answers)) => (*answers, false),
-            Some(CodeActionProviderCapability::Options(options)) => {
-                (true, options.resolve_provider == Some(true))
-            }
+        let (answers, resolves, kinds) = match &capabilities.code_action_provider {
+            None => (false, false, None),
+            Some(CodeActionProviderCapability::Simple(answers)) => (*answers, false, None),
+            Some(CodeActionProviderCapability::Options(options)) => (
+                true,
+                options.resolve_provider == Some(true),
+                options.code_action_kinds.as_ref(),
+            ),
         };
+        let organizes = kinds.is_none_or(|kinds| {
+            kinds
+                .iter()
+                .any(|kind| *kind == CodeActionKind::SOURCE || organizes_imports(kind))
+        });
         Self {
             answers,
             resolves,
+            organizes: answers && organizes,
             commands: capabilities
                 .execute_command_provider
                 .as_ref()
@@ -256,6 +266,13 @@ pub struct ActionPlan {
     pub command: Option<Command>,
 }
 
+/// インポートの整理か。TypeScript 7 は、下位の種類（`source.organizeImports.ts`）で答える。
+fn organizes_imports(kind: &CodeActionKind) -> bool {
+    kind.as_str()
+        .strip_prefix(CodeActionKind::SOURCE_ORGANIZE_IMPORTS.as_str())
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+}
+
 /// サーバーが実行しているコマンド。これを持っている間だけ、サーバーの求める編集を受け入れる。
 pub struct RunningCommand {
     kind: ServerKind,
@@ -343,29 +360,54 @@ impl CodeActionProvider for ActionSource {
     }
 }
 
+/// サーバーに送った問い合わせ。
+struct Asking<F> {
+    /// 尋ねたサーバーごとの答え。
+    answers: Vec<F>,
+    /// 準備の終わっていないサーバーがあり、尋ねられなかった。
+    preparing: bool,
+}
+
+/// 届いた候補と、最初の失敗。
+fn gathered(answers: Vec<Result<Vec<OfferedAction>>>) -> (Vec<OfferedAction>, Option<Error>) {
+    let mut offered = Vec::new();
+    let mut failure = None;
+    for answer in answers {
+        match answer {
+            Ok(more) => offered.extend(more),
+            Err(error) => failure = failure.or(Some(error)),
+        }
+    }
+    (offered, failure)
+}
+
 impl LanguageServers {
-    /// `editor` の `range`（バイト）で使える候補を、見せているすべてのサーバーに尋ねる。候補が
-    /// なければ、理由を知らせて空を返す。
-    fn list_actions(
-        &mut self,
+    /// `editor` の `range`（バイト）で使える候補を、見せているサーバーのうち `asks` に合うものに
+    /// 尋ねる。`only` があれば、その種類だけを求める。
+    fn ask_actions(
+        &self,
         editor: &Entity<EditorState>,
-        range: ByteRange<usize>,
-        cx: &mut Context<Self>,
-    ) -> Task<Result<Vec<CodeAction>>> {
-        let nothing = Task::ready(Ok(Vec::new()));
+        range: &ByteRange<usize>,
+        only: Option<&CodeActionKind>,
+        asks: fn(&ActionSupport) -> bool,
+        cx: &Context<Self>,
+    ) -> Asking<impl Future<Output = Result<Vec<OfferedAction>>> + use<>> {
         let Some(document) = self
             .documents
             .iter()
             .find(|document| document.editor == *editor)
         else {
-            return nothing;
+            return Asking {
+                answers: Vec::new(),
+                preparing: false,
+            };
         };
         let text = editor.read(cx).text().clone();
         let shown = Range::new(
             position::to_lsp(&text, range.start, EDITOR_ENCODING),
             position::to_lsp(&text, range.end, EDITOR_ENCODING),
         );
-        let mut asked = Vec::new();
+        let mut answers = Vec::new();
         let mut preparing = false;
         for view in &document.views {
             let running = match self.servers.get(&view.kind) {
@@ -376,7 +418,7 @@ impl LanguageServers {
                 }
                 _ => continue,
             };
-            if view.provider.is_none() || !running.actions.answers {
+            if view.provider.is_none() || !asks(&running.actions) {
                 continue;
             }
             let encoding = running.encoding;
@@ -390,7 +432,7 @@ impl LanguageServers {
                 ),
                 context: CodeActionContext {
                     diagnostics: overlapping(view, &text, shown, encoding),
-                    only: None,
+                    only: only.map(|kind| vec![kind.clone()]),
                     trigger_kind: Some(CodeActionTriggerKind::INVOKED),
                 },
                 work_done_progress_params: WorkDoneProgressParams::default(),
@@ -400,7 +442,7 @@ impl LanguageServers {
             let (server, versions) = (running.server.clone(), self.versions(kind));
             let path = document.path.clone();
             let cx = cx.to_async();
-            asked.push(async move {
+            answers.push(async move {
                 let answer = ask::<CodeActionRequest>(&server, &params, &cx).await?;
                 let offered = answer.unwrap_or_default().into_iter().filter_map(|answer| {
                     Some(OfferedAction {
@@ -416,33 +458,86 @@ impl LanguageServers {
                 anyhow::Ok(offered.collect::<Vec<_>>())
             });
         }
-        if asked.is_empty() {
-            cx.emit(nothing_to_ask(preparing));
-            return nothing;
+        Asking { answers, preparing }
+    }
+
+    /// `editor` の `range`（バイト）で使える候補を、見せているすべてのサーバーに尋ねる。候補が
+    /// なければ、理由を知らせて空を返す。
+    fn list_actions(
+        &mut self,
+        editor: &Entity<EditorState>,
+        range: ByteRange<usize>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Vec<CodeAction>>> {
+        if !self.documents.iter().any(|it| it.editor == *editor) {
+            return Task::ready(Ok(Vec::new()));
         }
+        let asking = self.ask_actions(editor, &range, None, |support| support.answers, cx);
+        if asking.answers.is_empty() {
+            cx.emit(nothing_to_ask(asking.preparing));
+            return Task::ready(Ok(Vec::new()));
+        }
+        let text = editor.read(cx).text().clone();
         let editor = editor.clone();
         cx.spawn(async move |this, cx| {
-            let answers = join_all(asked).await;
+            let answers = join_all(asking.answers).await;
             this.update(cx, |this, cx| {
                 // 待っている間に編集するかカーソルを動かしたら、もう要らない。
                 let state = editor.read(cx);
                 if *state.text() != text || state.selected_range() != range {
                     return Vec::new();
                 }
-                let mut offered = Vec::new();
-                let mut failure = None;
-                for answer in answers {
-                    match answer {
-                        Ok(more) => offered.extend(more),
-                        Err(error) => failure = failure.or(Some(error)),
-                    }
-                }
+                let (mut offered, failure) = gathered(answers);
                 if offered.is_empty() {
                     cx.emit(nothing_offered(failure));
                 }
                 offered.sort_by_key(|action| action.candidate.rank());
                 this.offers.replace(offered)
             })
+        })
+    }
+
+    /// `editor` のファイルのインポートを整理する操作を尋ねる。なければ、理由を知らせて `None`。
+    ///
+    /// 複数のサーバーが答えたら、先に並ぶサーバーのものを使う（同じ所を重ねて書き換えないため）。
+    pub fn organize_imports(
+        &mut self,
+        editor: &Entity<EditorState>,
+        cx: &mut Context<Self>,
+    ) -> Task<Option<Rc<OfferedAction>>> {
+        let text = editor.read(cx).text().clone();
+        let kind = CodeActionKind::SOURCE_ORGANIZE_IMPORTS;
+        let organizes: fn(&ActionSupport) -> bool = |support| support.organizes;
+        let asking = self.ask_actions(editor, &(0..text.len()), Some(&kind), organizes, cx);
+        let preparing = asking.preparing;
+        if asking.answers.is_empty() {
+            cx.emit(cannot_organize(preparing));
+            return Task::ready(None);
+        }
+        let editor = editor.clone();
+        cx.spawn(async move |this, cx| {
+            let answers = join_all(asking.answers).await;
+            this.update(cx, |_, cx| {
+                if *editor.read(cx).text() != text {
+                    cx.emit(edited_while_organizing());
+                    return None;
+                }
+                let (offered, failure) = gathered(answers);
+                // `only` を見ずに、ほかの種類も答えるサーバーがある。
+                let found = offered.into_iter().find(|action| {
+                    let kind = action.candidate.action.kind.as_ref();
+                    kind.is_some_and(organizes_imports)
+                });
+                if found.is_none() {
+                    cx.emit(match failure {
+                        None if preparing => cannot_organize(true),
+                        failure => nothing_to_organize(failure),
+                    });
+                }
+                found.map(Rc::new)
+            })
+            .ok()
+            .flatten()
         })
     }
 
@@ -550,14 +645,18 @@ impl LanguageServers {
     }
 }
 
+fn still_preparing() -> &'static str {
+    tr!(
+        "言語サーバーを準備しています。終わってから、もう一度行ってください。",
+        "The language server is still getting ready. Try again when it's done.",
+        "언어 서버를 준비하고 있습니다. 완료된 후 다시 시도하세요."
+    )
+}
+
 /// 候補を尋ねられるサーバーがないことの知らせ。
 fn nothing_to_ask(preparing: bool) -> Notice {
     Notice::info(if preparing {
-        tr!(
-            "言語サーバーを準備しています。終わってから、もう一度行ってください。",
-            "The language server is still getting ready. Try again when it's done.",
-            "언어 서버를 준비하고 있습니다. 완료된 후 다시 시도하세요."
-        )
+        still_preparing()
     } else {
         tr!(
             "このファイルの言語サーバーは、修正や変換の候補を出せません。",
@@ -568,7 +667,7 @@ fn nothing_to_ask(preparing: bool) -> Notice {
 }
 
 /// 候補がなかったことの知らせ。`failure` は、尋ねるのに失敗した理由。
-fn nothing_offered(failure: Option<anyhow::Error>) -> Notice {
+fn nothing_offered(failure: Option<Error>) -> Notice {
     match failure {
         Some(error) => Notice::error(error.to_string()).title(tr!(
             "修正や変換の候補を調べられません",
@@ -581,4 +680,41 @@ fn nothing_offered(failure: Option<anyhow::Error>) -> Notice {
             "여기에서 사용할 수 있는 코드 작업이 없습니다."
         )),
     }
+}
+
+/// インポートの整理を尋ねられるサーバーがないことの知らせ。
+fn cannot_organize(preparing: bool) -> Notice {
+    Notice::info(if preparing {
+        still_preparing()
+    } else {
+        tr!(
+            "このファイルの言語サーバーは、インポートの整理に対応していません。",
+            "The language server for this file can't organize imports.",
+            "이 파일의 언어 서버는 import 정리를 지원하지 않습니다."
+        )
+    })
+}
+
+/// 整理の操作が返ってこなかったことの知らせ。`failure` は、尋ねるのに失敗した理由。
+fn nothing_to_organize(failure: Option<Error>) -> Notice {
+    match failure {
+        Some(error) => Notice::error(error.to_string()).title(tr!(
+            "インポートを整理できません",
+            "Couldn't organize imports",
+            "import를 정리할 수 없습니다"
+        )),
+        None => Notice::info(tr!(
+            "整理するインポートはありません。",
+            "There are no imports to organize.",
+            "정리할 import가 없습니다."
+        )),
+    }
+}
+
+fn edited_while_organizing() -> Notice {
+    Notice::warning(tr!(
+        "整理の方法を調べている間に編集されたため、何も変えませんでした。もう一度行ってください。",
+        "The file was edited in the meantime, so its imports weren't organized. Try again.",
+        "그동안 파일이 편집되어 import를 정리하지 않았습니다. 다시 시도하세요."
+    ))
 }

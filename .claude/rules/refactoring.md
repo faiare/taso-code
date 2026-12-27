@@ -26,11 +26,12 @@ paths:
 
 ## コードアクション
 
-- 尋ねるのは利用者が求めたとき（⌥Enter）だけにする。カーソルの動きに合わせて尋ねない（電球も出さない）。
+- 尋ねるのは利用者が求めたとき（⌥Enter と、インポートの整理）だけにする。カーソルの動きに合わせて尋ねない（電球も出さない）。
 - メニューは部品のもの（`ToggleCodeActions`・`CodeActionProvider`）を使う。部品は、尋ねる先や候補がなくても何も言わないので、`Workbench::before_code_actions`（受け口がないとき）と `lsp/code_actions.rs`（候補がないとき）が知らせる。
 - 部品には番号だけを渡し、サーバーの答えは `Offers` に持つ。診断と候補の `data` は、変えずに返す。
 - コマンドは、サーバーが `executeCommandProvider` で宣言したものだけを実行する。ほかはクライアントが実装するものなので、候補から除く（CSS の `_css.applyCodeAction` だけは、編集に直す）。
 - サーバーの求める `workspace/applyEdit` は、選ばれたコマンドを実行している間（`AcceptedEdits` を持つ間）だけ受け入れる。答えるのは、エディタに反映し終えてから。反映する前に届いていた編集は、古い本文に対するものとして版を確かめる。
+- インポートの整理（`organize_imports`）は、メニューを出さずに `source.organizeImports` を適用する。TypeScript 7 は下位の種類（`source.organizeImports.ts`）で宣言し、答える。rust-analyzer はこの種類を持たないので、対応していないと知らせる。
 
 ## サーバーごとの違い
 

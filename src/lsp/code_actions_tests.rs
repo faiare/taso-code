@@ -427,3 +427,203 @@ async fn edits_are_refused_while_no_chosen_command_is_running(cx: &mut TestAppCo
             })
     });
 }
+
+const ORGANIZE: &str = "source.organizeImports";
+
+impl Opened {
+    /// インポートの整理を尋ねる。
+    fn ask_to_organize(
+        &self,
+        cx: &mut TestAppContext,
+    ) -> gpui_kit::Task<Option<Rc<OfferedAction>>> {
+        cx.update(|cx| {
+            self.session
+                .servers
+                .update(cx, |servers, cx| servers.organize_imports(&self.editor, cx))
+        })
+    }
+
+    /// 尋ねて、返ってきた操作の名前を待つ。
+    fn organize(&self, cx: &mut TestAppContext) -> Option<String> {
+        let task = self.ask_to_organize(cx);
+        test_wait::wait_until(cx, |_| task.is_ready());
+        let action = cx.foreground_executor().block_on(task);
+        action.map(|action| action.title().to_owned())
+    }
+}
+
+/// `provider` を `codeActionProvider` として宣言し、整理の操作を 1 つ答えるサーバー。
+fn organizing(provider: &Value) -> Value {
+    let mut config = answering(&json!([
+        {"title": "organize", "kind": ORGANIZE, "edit": {"changes": {}}}
+    ]));
+    config["capabilities"]["codeActionProvider"] = provider.clone();
+    config
+}
+
+#[gpui_kit::test]
+async fn organizing_asks_about_the_whole_file_and_takes_the_first_action_of_that_kind(
+    cx: &mut TestAppContext,
+) {
+    // `only` を見ないサーバー。「😀」は UTF-16 で 2。
+    let change = json!({"changes": {}});
+    let opened = Opened::php(
+        cx,
+        &answering(&json!([
+            {"title": "preferred fix", "kind": "quickfix", "edit": change, "isPreferred": true},
+            {"title": "all", "kind": "source.fixAll", "edit": change},
+            {"title": "parent", "kind": "source", "edit": change},
+            {"title": "similar", "kind": "source.organizeImportsLater", "edit": change},
+            {"title": "no kind", "edit": change},
+            {"title": "command", "command": "run"},
+            {"title": "first", "kind": "source.organizeImports.ts", "edit": change},
+            {"title": "second", "kind": ORGANIZE, "edit": change, "isPreferred": true}
+        ])),
+        "<?php\nuse B;\nuse A; // 😀",
+    )
+    .await;
+    // 選択やカーソルの位置には関わらない。
+    cx.update(|cx| {
+        opened
+            .editor
+            .update(cx, |editor, cx| editor.set_selected_range(6..9, cx));
+    });
+
+    assert_eq!(opened.organize(cx).as_deref(), Some("first"));
+
+    let asked = logged(&opened.fixture.php_log, ASK);
+    assert_eq!(asked.len(), 1);
+    let params = &asked[0]["params"];
+    assert_eq!(
+        params["range"],
+        json!({"start": {"line": 0, "character": 0}, "end": {"line": 2, "character": 12}})
+    );
+    assert_eq!(params["context"]["only"], json!([ORGANIZE]));
+    assert_eq!(opened.notices(), [] as [String; 0]);
+}
+
+#[gpui_kit::test]
+async fn only_servers_that_may_organize_imports_are_asked(cx: &mut TestAppContext) {
+    for provider in [
+        json!(true),
+        json!({}),
+        json!({"codeActionKinds": ["source"]}),
+        json!({"codeActionKinds": ["quickfix", ORGANIZE]}),
+        // TypeScript 7 の宣言。
+        json!({"codeActionKinds": ["quickfix", "source.organizeImports.ts"]}),
+    ] {
+        let opened = Opened::php(cx, &organizing(&provider), "<?php\n").await;
+
+        assert_eq!(
+            opened.organize(cx).as_deref(),
+            Some("organize"),
+            "{provider}"
+        );
+        assert_eq!(logged(&opened.fixture.php_log, ASK).len(), 1, "{provider}");
+    }
+
+    for provider in [
+        json!(null),
+        json!(false),
+        json!({"codeActionKinds": []}),
+        json!({"codeActionKinds": ["quickfix", "source.fixAll"]}),
+    ] {
+        let opened = Opened::php(cx, &organizing(&provider), "<?php\n").await;
+
+        assert_eq!(opened.organize(cx), None, "{provider}");
+        assert_eq!(
+            opened.notices(),
+            ["このファイルの言語サーバーは、インポートの整理に対応していません。"],
+            "{provider}"
+        );
+        assert_eq!(
+            logged(&opened.fixture.php_log, ASK),
+            [] as [Value; 0],
+            "{provider}"
+        );
+    }
+}
+
+#[gpui_kit::test]
+async fn organizing_skips_the_server_that_declares_other_kinds(cx: &mut TestAppContext) {
+    let other = organizing(&json!({"codeActionKinds": ["quickfix"]}));
+    let able = organizing(&json!({"codeActionKinds": [ORGANIZE]}));
+    let opened = Opened::new(cx, Fixture::laravel(&other, &able), "<?php\n").await;
+
+    assert_eq!(opened.organize(cx).as_deref(), Some("organize"));
+
+    assert_eq!(logged(&opened.fixture.php_log, ASK), [] as [Value; 0]);
+    assert_eq!(logged(&opened.fixture.laravel_log, ASK).len(), 1);
+}
+
+#[gpui_kit::test]
+async fn why_imports_were_not_organized_is_told(cx: &mut TestAppContext) {
+    let failure = json!({"error": {"code": -32603, "message": "broken"}});
+    let mut failing = answering(&json!([]));
+    failing["results"][ASK] = failure;
+    let others = json!([{"title": "fix", "kind": "quickfix", "edit": {"changes": {}}}]);
+    for (answer, notice) in [
+        (answering(&Value::Null), "整理するインポートはありません。"),
+        (answering(&others), "整理するインポートはありません。"),
+        (failing.clone(), "インポートを整理できません: broken"),
+    ] {
+        let opened = Opened::php(cx, &answer, "<?php\n").await;
+
+        assert_eq!(opened.organize(cx), None);
+        assert_eq!(opened.notices(), [notice]);
+    }
+
+    // ほかのサーバーが答えれば、失敗は知らせない。
+    let able = organizing(&json!(true));
+    let opened = Opened::new(cx, Fixture::laravel(&failing, &able), "<?php\n").await;
+    assert_eq!(opened.organize(cx).as_deref(), Some("organize"));
+    assert_eq!(opened.notices(), [] as [String; 0]);
+}
+
+#[gpui_kit::test]
+async fn organizing_does_not_wait_for_a_server_that_is_still_starting(cx: &mut TestAppContext) {
+    let fixture = Fixture::empty();
+    fixture.install_php_server(&organizing(&json!(true)));
+    let hold = super::tests::hold(&fixture.php_log);
+    std::fs::write(&hold, "").unwrap();
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    let editor = session.open(cx, window, &fixture.root.join("a.php"), "<?php\n");
+    let opened = Opened {
+        fixture,
+        session,
+        window,
+        editor,
+    };
+
+    assert_eq!(opened.organize(cx), None);
+
+    assert_eq!(
+        opened.notices(),
+        ["言語サーバーを準備しています。終わってから、もう一度行ってください。"]
+    );
+    std::fs::remove_file(hold).unwrap();
+}
+
+#[gpui_kit::test]
+async fn organizing_is_dropped_when_the_file_is_edited_while_asking(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let hold = dir.path().join("hold");
+    std::fs::write(&hold, "").unwrap();
+    let mut config = organizing(&json!(true));
+    config["holdAnswer"] = json!({ASK: hold});
+    let opened = Opened::php(cx, &config, "<?php\n").await;
+
+    let task = opened.ask_to_organize(cx);
+    opened.insert(cx, "x");
+    std::fs::remove_file(hold).unwrap();
+    test_wait::wait_until(cx, |_| task.is_ready());
+
+    assert!(cx.foreground_executor().block_on(task).is_none());
+    assert_eq!(
+        opened.notices(),
+        [
+            "整理の方法を調べている間に編集されたため、何も変えませんでした。もう一度行ってください。"
+        ]
+    );
+}

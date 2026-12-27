@@ -68,8 +68,9 @@ use crate::{
 use annotations::Annotations;
 pub use commands::{
     AcceptCompletion, CompleteStatement, DeleteLine, DuplicateLine, ExpandSelection, FindUsages,
-    GoToLine, JoinLines, MoveLineDown, MoveLineUp, ReformatCode, ShrinkSelection, StartNewLine,
-    StartNewLineBefore, ToggleBlockComment, ToggleCase, ToggleLineComment, parse_position,
+    GoToLine, JoinLines, MoveLineDown, MoveLineUp, OrganizeImports, ReformatCode, ShrinkSelection,
+    StartNewLine, StartNewLineBefore, ToggleBlockComment, ToggleCase, ToggleLineComment,
+    parse_position,
 };
 use content::{Content, OpenError};
 use file_links::FileLinks;

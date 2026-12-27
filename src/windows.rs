@@ -31,9 +31,9 @@ use crate::appearance;
 use crate::command_line_tool;
 use crate::editor_tabs::{
     CompleteStatement, DeleteLine, DuplicateLine, EditorTabs, ExpandSelection, FindUsages, GoBack,
-    GoForward, GoToLine, JoinLines, MoveLineDown, MoveLineUp, ReformatCode, RenameSymbol,
-    ShrinkSelection, StartNewLine, StartNewLineBefore, ToggleBlockComment, ToggleCase,
-    ToggleLineComment, TogglePreview, ToggleSplitPreview,
+    GoForward, GoToLine, JoinLines, MoveLineDown, MoveLineUp, OrganizeImports, ReformatCode,
+    RenameSymbol, ShrinkSelection, StartNewLine, StartNewLineBefore, ToggleBlockComment,
+    ToggleCase, ToggleLineComment, TogglePreview, ToggleSplitPreview,
 };
 use crate::file_window::FileWindow;
 use crate::keymap::{self, Keymap};
@@ -333,6 +333,10 @@ fn menus() -> [Menu; 8] {
             MenuItem::action(
                 tr!("コードを整形", "Reformat code", "코드 서식 지정"),
                 ReformatCode,
+            ),
+            MenuItem::action(
+                tr!("インポートを整理", "Organize imports", "import 정리"),
+                OrganizeImports,
             ),
             MenuItem::separator(),
             MenuItem::action(

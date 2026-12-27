@@ -1867,6 +1867,7 @@ impl Render for Workbench {
             }))
             .on_action(cx.listener(Self::find_usages))
             .on_action(cx.listener(Self::reformat_code))
+            .on_action(cx.listener(Self::organize_imports))
             .child(self.render_title_bar(cx))
             .children(self.render_restricted_banner(cx))
             .child(body)
