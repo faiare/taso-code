@@ -722,7 +722,6 @@ fn java_places_without_names() {
             "class A { A(String ¦",
             "class A { void f() { String ¦",
             "class A { void f() { var ¦",
-            "class A { void f() { int a = 1, ¦",
             "class A { void f() { for (String ¦",
             "class A { void f() { try { } catch (IOException ¦",
             "class A { void f() { if (o instanceof Foo ¦",
@@ -898,6 +897,8 @@ fn places_with_names() {
             "class A { void F() { if (o is ¦",
             "class A { string s = $\"{¦}\"",
             "class A { void F() { using ¦",
+            "class A { P p = new P { X = 1, ¦",
+            "class A { E[] a = { E.Red, ¦",
             "class A { int a = b ? ¦",
             "enum E { Red = ¦",
             "class A { void F() { var q = from x in ¦",
@@ -1077,6 +1078,33 @@ fn every_prefix_and_position_is_safe() {
         .collect();
     for thread in threads {
         thread.join().unwrap();
+    }
+}
+
+/// 構文木を作らずに読んだ語が、色を付けるときの語と同じ。
+#[test]
+fn tokens_match_the_grammar() {
+    use tree_sitter_tokens::{CSHARP, Dialect, JAVA, KOTLIN};
+    for (language, source) in samples() {
+        let (dialect, grammar) = match language {
+            Java => (Dialect::Java, JAVA),
+            Kotlin => (Dialect::Kotlin, KOTLIN),
+            CSharp => (Dialect::CSharp, CSHARP),
+        };
+        // 途中で切れた文字列や、続く日本語も読む。
+        for source in [&source, &format!("{source}\n// 名前\nval 名前 = \"値 ${{")] {
+            let mut read = Vec::new();
+            tree_sitter_tokens::read(source, dialect, |_, range| {
+                read.push(range.start as usize..range.end as usize);
+            });
+            let tree = crate::docker_paths::parse(source, &grammar.into()).unwrap();
+            let root = tree.root_node();
+            let parsed: Vec<_> = root
+                .children(&mut root.walk())
+                .map(|node| node.byte_range())
+                .collect();
+            assert_eq!(read, parsed);
+        }
     }
 }
 

@@ -228,7 +228,12 @@ impl Finder<'_> {
         if self.is_kotlin() {
             return self.is_kotlin_parameter(before);
         }
-        self.is_declarator(before) || self.follows_type(before)
+        // C# の `var (a, |`。
+        let is_destructured = tokens.is(before, ",")
+            && self.opener().is_some_and(|open| {
+                open > 0 && tokens.is(open, "(") && tokens.is_word(open - 1, "var")
+            });
+        is_destructured || self.follows_type(before)
     }
 
     /// 後ろに新しい名前の続く語か。
@@ -348,53 +353,6 @@ impl Finder<'_> {
 
     // ---- Java と C#
 
-    /// `int a = 1, |`。
-    fn is_declarator(&self, before: usize) -> bool {
-        let tokens = self.tokens;
-        if !tokens.is(before, ",") {
-            return false;
-        }
-        let open = self.opener();
-        if let Some(open) = open
-            && !tokens.is(open, "{")
-        {
-            let is_after =
-                |word| tokens.is(open, "(") && open > 0 && tokens.is_word(open - 1, word);
-            if is_after("var") {
-                return true;
-            }
-            if !is_after("for") {
-                return false;
-            }
-        }
-        // 文の始まりまで戻る。
-        let floor = open.map_or(0, |open| open + 1);
-        let mut depth = 0_usize;
-        let mut start = before;
-        while start > floor {
-            if before - start > MAX_BACK {
-                return false;
-            }
-            if tokens.closes(start - 1) {
-                if depth == 0 && tokens.is(start - 1, "}") && tokens.leads_line(start) {
-                    break;
-                }
-                depth += 1;
-            } else if tokens.opens(start - 1) {
-                depth = depth.saturating_sub(1);
-            } else if depth == 0 && tokens.is(start - 1, ";") {
-                break;
-            }
-            start -= 1;
-        }
-        while start < before && tokens.is_reserved(start) {
-            start += 1;
-        }
-        tokens
-            .after_type(start)
-            .is_some_and(|name| name < before && tokens.is_free(name) && !tokens.is(name + 1, "("))
-    }
-
     /// `String |`・`List<String> |`・`foo(int |`。
     fn follows_type(&self, before: usize) -> bool {
         let tokens = self.tokens;
@@ -423,9 +381,8 @@ impl Finder<'_> {
                     || tokens.leads_line(start) && !tokens.is_reserved(previous)
             }
             Some(Kind::Symbol) => match tokens.symbol(previous) {
-                b';' | b'{' | b'}' => true,
                 // `if (...) Foo |`・`@Named("a") Foo |`・`[Key] Foo |`
-                b')' | b']' => tokens.leads_line(start) || !self.is_cast(previous),
+                b';' | b'{' | b'}' | b')' | b']' => true,
                 // Java の型引数の後（`public <T> List<T> |`）。
                 b'>' => language == AssistLanguage::Java,
                 b'(' => self.is_parameter_list(previous),
@@ -436,20 +393,6 @@ impl Finder<'_> {
             },
             _ => false,
         }
-    }
-
-    /// `(Foo) bar` の `)` か。
-    fn is_cast(&self, close: usize) -> bool {
-        let tokens = self.tokens;
-        let open = (close.saturating_sub(MAX_BACK)..close)
-            .rev()
-            .find(|open| tokens.opens(*open) && tokens.close(*open) == close);
-        open.is_none_or(|open| {
-            tokens.is(open, "(")
-                && !(open > 0
-                    && (matches!(tokens.text(open - 1), "if" | "for" | "foreach" | "while")
-                        || tokens.kind(open - 1) == Some(Kind::Annotation)))
-        })
     }
 
     /// `end` で終わる型の始まり。型に見えなければ `None`。
