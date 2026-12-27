@@ -40,6 +40,7 @@ paths:
 - clangd・sourcekit-lsp・gopls・Dart・ruby-lsp は利用者のものだけを使い、ダウンロードしない。macOS の `/usr/bin` にある clangd と sourcekit-lsp は、開発ツールがないとインストールのダイアログを出すので使わず、開発ツールの中を直接探す（`lsp/developer_tools.rs`）。
 - clangd には、`compile_commands.json` に書かれたコンパイラを動かさないよう、`--query-driver` を付けない。コンパイルの指定がないファイルは、`languageId` でなく拡張子で C か C++ かを決める（`.h` は C++）ので、開く前に `compilationDatabaseChanges` で言語を伝える（`lsp/clangd.rs`）。1 つの clangd で両方を扱う。
 - sourcekit-lsp は、`Package.swift` などのあるプロジェクトだけで使う（`lsp/swift.rs`）。Xcode だけのプロジェクトは設定を読めず、正しい `import` まで誤りにする。
+  - Xcode だけのプロジェクトでは、`buildServer.json` の作り方をボタン付きの知らせで案内する（`lsp/xcode.rs`）。作るのは利用者の xcode-build-server で、ボタンを押したときだけ（プロジェクトにファイルを足し、`xcodebuild` も動く）。新しく作るときはスキームを渡さず、Xcode で最後にビルドしたものに従わせる。書かれたパスがなくなっていれば作り直しを案内し、元のスキームなどを引き継ぐ。ほかの道具の作った `buildServer.json` には触らない。
 - Dart は、プロジェクトが fvm で選んだ SDK → `PATH` などの `dart` → `flutter` に付いてくるものの順に探す（`lsp/dart.rs`）。Flutter の `bin/dart` は SDK の更新を始めることがあるので、中の本体（`cache/dart-sdk/bin/dart`）を起動する。
   - `onlyAnalyzeProjectsWithOpenFiles` を渡さない。渡すと、名前の変更と使用箇所の検索から、開いていないファイルが漏れる。
 - ruby-lsp は、プロジェクトの Ruby に入っているものを使う（`lsp/ruby.rs`）。動かす場所は、最初に開いた Ruby のファイルから最も近い `Gemfile` のディレクトリ（`LanguageServers::root_for`）で、1 つのプロジェクトで 1 つだけ。
