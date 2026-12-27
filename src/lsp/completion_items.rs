@@ -166,6 +166,11 @@ fn replaced_text(item: &CompletionItem, text: &Rope, offset: usize) -> Option<St
     (start <= offset).then(|| text.slice(start..offset).to_string())
 }
 
+/// 打ちかけの語 `typed` に、`name` の候補が合うか。[`arrange`] に渡す前に、候補を減らすのに使う。
+pub fn fits(typed: &str, name: &str) -> bool {
+    fit(typed, name).is_some()
+}
+
 fn fit(typed: &str, name: &str) -> Option<Fit> {
     if name.starts_with(typed) {
         Some(Fit::Prefix)
@@ -209,9 +214,15 @@ fn starts_word(name: &[char], ix: usize) -> bool {
         || (name[ix].is_uppercase() && name[ix - 1].is_lowercase())
 }
 
-/// 候補の名前のうち、打った文字に合うところ。`query` は、補完を始めた `.` などを含むことがある。
+/// 候補の名前のうち、打った文字に合うところ。`query` は補完を始めた所からなので、`.` などや、一覧を
+/// 開いたまま打った前の語（`Console.Wri`）を含むことがある。
 pub fn highlight(query: &str, item: &CompletionItem) -> Vec<ByteRange<usize>> {
-    highlight_characters(query.trim_start_matches(|ch| !is_word(ch)), item)
+    let whole = highlight_characters(query.trim_start_matches(|ch| !is_word(ch)), item);
+    if whole.is_empty() {
+        highlight_characters(&query[word_start(query)..], item)
+    } else {
+        whole
+    }
 }
 
 #[cfg(test)]

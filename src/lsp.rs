@@ -3,7 +3,7 @@
 //! プロジェクトを信頼したときだけ使う。サーバーは言語ごとに、その言語のファイルを
 //! 初めて開いたときに起動し、プロジェクトのウィンドウを閉じると止める。
 
-mod calls;
+pub mod calls;
 mod cargo_checks;
 mod clangd;
 #[cfg(test)]
@@ -13,7 +13,7 @@ mod code_actions;
 #[cfg(test)]
 mod code_actions_tests;
 mod combined;
-mod completion_items;
+pub mod completion_items;
 mod dart;
 mod definitions;
 mod developer_tools;

@@ -1,12 +1,17 @@
 //! どこでも検索と最近のファイルを、画面に重ねて出す。
 
+use std::path::Path;
+
 use gpui_kit::component::input::Rope;
-use gpui_kit::{Action, AppContext as _, Context, Entity, FocusHandle, Subscription, Window};
+use gpui_kit::{
+    Action, App, AppContext as _, Context, Entity, FocusHandle, Subscription, Task, Window,
+};
 
 use super::{GitIntegration, Workbench};
-use crate::editor_tabs::Tenure;
+use crate::editor_tabs::{EditorTabs, Tenure};
+use crate::git::Repository;
 use crate::lsp;
-use crate::quick_search::{QuickSearch, QuickSearchEvent, Scope, Sources};
+use crate::quick_search::{QuickSearch, QuickSearchEvent, Scope, Sources, project_files};
 use crate::windows::RecentFiles;
 
 /// 開いている検索。
@@ -37,12 +42,7 @@ impl Workbench {
             root: self.root.clone(),
             excluded,
             recent: tabs.recent_files(),
-            repository: match &self.git {
-                GitIntegration::Repository { state, .. } => {
-                    Some(state.read(cx).repository().clone())
-                }
-                _ => None,
-            },
+            repository: self.repository(cx),
             servers: self.servers(),
             editor: tabs.active_focus(cx),
         };
@@ -54,6 +54,40 @@ impl Workbench {
             _events: events,
         });
         cx.notify();
+    }
+
+    /// 使ってよいリポジトリ。制限モードでは `None`。
+    fn repository(&self, cx: &App) -> Option<Repository> {
+        match &self.git {
+            GitIntegration::Repository { state, .. } => Some(state.read(cx).repository().clone()),
+            _ => None,
+        }
+    }
+
+    /// 中央のペイン。定義へ移動で型の宣言を探すときは、プロジェクトのファイルを調べる。
+    pub(super) fn new_editor(root: &Path, cx: &mut Context<Self>) -> Entity<EditorTabs> {
+        let this = cx.weak_entity();
+        let list = move |cx: &mut App| {
+            this.update(cx, |this, cx| this.list_files(cx))
+                .unwrap_or_else(|_| Task::ready(Vec::new()))
+        };
+        cx.new(|cx| {
+            let mut editor = EditorTabs::new(cx).with_root(root.to_path_buf(), cx);
+            editor.find_types_in(Box::new(list));
+            editor
+        })
+    }
+
+    /// プロジェクトのファイルの、プロジェクトのディレクトリからのパス。
+    fn list_files(&self, cx: &mut Context<Self>) -> Task<Vec<String>> {
+        let excluded = self
+            .exclusions
+            .update(cx, |exclusions, cx| exclusions.settled(cx));
+        let repository = self.repository(cx);
+        let root = self.root.clone();
+        cx.background_spawn(async move {
+            project_files::list(&root, repository.as_ref(), &excluded.await)
+        })
     }
 
     pub(super) fn recent_files(
