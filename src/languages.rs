@@ -43,6 +43,8 @@ fn language_for_name(name: &str) -> Option<&'static str> {
         ".htaccess" => "properties",
         "makefile" | "gnumakefile" => "make",
         "cargo.lock" | "poetry.lock" | "uv.lock" | "pipfile" => "toml",
+        "gemfile" | "rakefile" | "guardfile" | "capfile" | "vagrantfile" | "podfile"
+        | "fastfile" | "appfile" | "brewfile" | "dangerfile" | ".irbrc" | ".pryrc" => "ruby",
         "composer.lock" | "package.resolved" | ".babelrc" | ".swcrc" => "json",
         // `.prettierrc` などは JSON でも YAML でも書ける（JSON は YAML としても読める）。
         ".prettierrc" | ".eslintrc" | ".stylelintrc" | ".clang-format" | ".clang-tidy"
@@ -68,6 +70,7 @@ fn language_for_extension(extension: &str) -> &'static str {
         "css" | "scss" | "less" => "css",
         "php" | "phtml" => "php",
         "py" | "pyi" => "python",
+        "rb" | "rake" | "gemspec" | "podspec" | "ru" | "rbi" | "jbuilder" => "ruby",
         "go" => "go",
         // `.h` は C のヘッダーとして読む。
         "c" | "h" => "c",

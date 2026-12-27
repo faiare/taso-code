@@ -93,6 +93,7 @@ fn languages_without_line_comments_wrap_each_line() {
 fn toggling_twice_restores_the_text() {
     let cases = [
         ("rust", "  fn f() {\n\n      g();\n  }\n"),
+        ("ruby", "def f\n  g\nend\n"),
         ("python", "if x:\n    y = 'あ'\n"),
         ("css", ".a {\n  color: red;\n}\n"),
         ("html", "<div>\n  <p>日本語</p>\n</div>"),

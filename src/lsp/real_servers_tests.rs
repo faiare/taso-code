@@ -1,7 +1,7 @@
 //! 本物の言語サーバーを通すテスト。サーバーの版を上げるときに、診断と補完が出るかを確かめる。
 //!
 //! ダウンロードするものはネットワークから入れる（npm のパッケージには Node.js が要る）。
-//! gopls・clangd・sourcekit-lsp・Dart の SDK と `shellcheck` は、`PATH` か開発ツールにあるものを使う。
+//! gopls・clangd・sourcekit-lsp・Dart の SDK・ruby-lsp と `shellcheck` は、`PATH` か開発ツールにあるものを使う。
 //! `cargo test real_servers -- --ignored` で実行する。
 
 use std::fs;
@@ -362,6 +362,25 @@ async fn dart_is_checked_by_the_users_sdk(cx: &mut TestAppContext) {
             packages: &[],
             diagnostic: (3, "can't be assigned"),
             completion: ("  gre", "greet"),
+        },
+    )
+    .await;
+}
+
+/// `Gemfile` がなければ、ruby-lsp は `.ruby-lsp` に自分の `Gemfile` を作り、gem を取ってくる。
+#[gpui_kit::test]
+#[ignore = "ruby-lsp とネットワークを使う"]
+async fn ruby_is_checked_by_the_server_of_the_users_ruby(cx: &mut TestAppContext) {
+    check(
+        cx,
+        Case {
+            files: &[(
+                "a.rb",
+                "class Greeter\n  def greet_all; end\n\n  def run\n    gre\n  end\nend\nx = )\n",
+            )],
+            packages: &[],
+            diagnostic: (7, "unexpected"),
+            completion: ("    gre", "greet_all"),
         },
     )
     .await;

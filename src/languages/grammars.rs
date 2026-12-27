@@ -79,8 +79,8 @@ fn replaced_highlights() -> [(&'static str, String); 12] {
 
 /// 字句だけの文法（`crates/tree-sitter-tokens`）で読む言語。公開されている文法は、多くが 1 つで
 /// 3〜26 MB ある。
-fn token_languages() -> [(&'static str, LanguageFn, String); 7] {
-    use tree_sitter_tokens::{CPP, CSHARP, DART, JAVA, KOTLIN, SQL, SWIFT};
+fn token_languages() -> [(&'static str, LanguageFn, String); 8] {
+    use tree_sitter_tokens::{CPP, CSHARP, DART, JAVA, KOTLIN, RUBY, SQL, SWIFT};
     let shared = |name, grammar, highlights: &str| {
         let highlights = [highlights, include_str!("queries/tokens.scm")].concat();
         (name, grammar, highlights)
@@ -92,6 +92,7 @@ fn token_languages() -> [(&'static str, LanguageFn, String); 7] {
         shared("csharp", CSHARP, include_str!("queries/csharp.scm")),
         shared("cpp", CPP, include_str!("queries/cpp.scm")),
         shared("dart", DART, include_str!("queries/dart.scm")),
+        shared("ruby", RUBY, include_str!("queries/ruby.scm")),
         ("sql", SQL, include_str!("queries/sql.scm").into()),
     ]
 }

@@ -1,0 +1,14 @@
+a = b /
+c = 1
+d = total /2
+e = foo(
+f = :
+g = x ?
+h = %
+i = list <<
+j = [1, 2
+k = @
+def
+l = "#{
+m = 1
+n = "

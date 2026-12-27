@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 
 use super::{THEME, assert_highlights, assert_uncolored, highlighted, name_of};
 
-const LANGUAGES: [&str; 7] = ["java", "kotlin", "swift", "csharp", "cpp", "dart", "sql"];
+const LANGUAGES: [&str; 8] = [
+    "java", "kotlin", "swift", "csharp", "cpp", "dart", "sql", "ruby",
+];
 
 /// 色の付いた範囲を、`行:桁 色の名前 本文` の形で 1 行ずつ並べる。桁は文字で数える。
 fn describe(language: &str, code: &str) -> String {
@@ -341,6 +343,52 @@ fn sql() {
     );
 }
 
+#[test]
+fn ruby() {
+    assert_sample(
+        "ruby",
+        &[
+            ("=begin\nblock", "block", "comment"),
+            ("require \"json\"", "require", "function"),
+            ("class User <", "class", "keyword"),
+            ("class User <", "User", "type"),
+            ("MAX_SIZE = ", "MAX_SIZE", "constant"),
+            ("attr_reader :name", ":name", "constant"),
+            ("def self.build(", "self", "keyword"),
+            ("def self.build(", "build", "function"),
+            ("def name=(", "name=", "function"),
+            ("def ==(other)", "==", "function"),
+            ("def class_name", "class_name", "function"),
+            ("@name = name", "@name", "property"),
+            ("if: :ready?", "if", "property"),
+            ("if: :ready?", ":ready?", "constant"),
+            ("total / count", "count", "variable"),
+            ("split(/,\\s*/i)", "*/i", "string"),
+            ("#{user.name.map", "user", "variable"),
+            (" end\\n", " end", "string"),
+            ("'raw #{no} \\''", "'raw #{no} \\''", "string"),
+            ("%w[a [b] c]", "%w[a [b] c]", "string"),
+            ("%r{^/a/#{id}}x", "id", "variable"),
+            ("where id = #{id}", "where id = ", "string"),
+            ("<<~ONE, <<~'TWO'", "<<~'TWO'", "string"),
+            ("two #{raw}", "two #{raw}", "string"),
+            ("after_heredoc = 1", "after_heredoc", "variable"),
+            ("list << item", "item", "variable"),
+            ("x.nil? ? 1 : 2", "nil?", "property"),
+            ("== ?a", "?a", "string"),
+            ("items.each do", "each", "function"),
+            ("puts value unless", "unless", "keyword"),
+            ("it's (\\d+) # \"comment", "+) # \"comment", "string"),
+            ("it's #@name and", "#@name", "property"),
+            ("at #home", "at #home", "string"),
+            ("[:-@, :`, ?\\C-a", ":-@", "constant"),
+            ("[:-@, :`, ?\\C-a", "?\\C-a", "string"),
+            ("data after end", "data after end", "comment"),
+        ],
+        &[("total / count", " / "), ("list << item", " << ")],
+    );
+}
+
 /// 閉じていない文字列や式があっても、次の行の色は崩れない。
 #[test]
 fn broken_lines_do_not_spill_over() {
@@ -413,6 +461,43 @@ fn broken_lines_do_not_spill_over() {
     );
 }
 
+/// 演算子にも文字列の始まりにもなる記号や、変わった区切りの文字列の後ろの行に、色が及ばない。
+#[test]
+fn ruby_literals_do_not_spill_over() {
+    for code in [
+        "x = a./(b)",
+        "x = a.%(b)",
+        "x = a / b / c",
+        "x = b \\\n  / 2",
+        "x = b ?\"\":\"c\"",
+        "x = [?\", ?', ?/, ?\\\"]",
+        "def `(command) = 1",
+        "def /(other) = 1",
+        "class <<self; end",
+        "x = %r#a/\"b#",
+        "x = %=a\"=",
+        "x = /a\n  it's \"/x",
+        "if /a\n  it's \"/x =~ b then end",
+        "x = /\"/ =~ a && !/'/.match(b)",
+        "x = <<a\nit's\na",
+        "puts <<-a, 1\n  it's\n  a",
+        // 文字列の途中に、前に書いたヒアドキュメントの中身が入る。
+        "puts <<~A, \"b\n  it's\nA\n c\"",
+        "x = <<~A\n  #{<<~B}\n    it's\n  B\nA",
+        "x = <<~A\n  #{\"}\"} it's\n  AB\nA",
+    ] {
+        assert_highlights(
+            "ruby",
+            &format!("{code}\nafter = nil # end\n"),
+            &[
+                ("after = nil", "after", "variable"),
+                ("after = nil", "nil", "constant"),
+                ("# end", "# end", "comment"),
+            ],
+        );
+    }
+}
+
 #[test]
 fn literals_followed_by_a_word_keep_their_color() {
     let code = "x = if (b) true else c;\ny = if (b) false else d;\n";
@@ -476,6 +561,9 @@ fn repeating_an_unfinished_piece_on_one_line_is_read_in_linear_time() {
         ("swift", "f { "),
         ("sql", "[a "),
         ("csharp", "@$"),
+        ("ruby", "a /b "),
+        ("ruby", "a <<\"b "),
+        ("ruby", "a <<A "),
         ("blade", "{{-- "),
         ("blade", "<!-- "),
         ("blade", "<!a "),

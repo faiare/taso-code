@@ -10,7 +10,8 @@ use serde_json::{Value, json};
 
 use super::download::{self, Package};
 use super::position::Encoding;
-use super::{clangd, dart, developer_tools, swift, vue};
+use super::{clangd, dart, developer_tools, ruby, swift, vue};
+use crate::app_data::home_dir;
 use crate::languages;
 
 /// 言語ごとのサーバーの枠。1 つのプロジェクトで、枠ごとに 1 つのサーバーを起動する。
@@ -56,6 +57,8 @@ pub enum ServerKind {
     SourceKit,
     /// Dart。利用者の SDK に入っているものだけを使う。
     Dart,
+    /// Ruby。プロジェクトの Ruby に入っている ruby-lsp だけを使う。
+    Ruby,
 }
 
 /// サーバーを起動するコマンド。
@@ -79,7 +82,7 @@ pub enum Located {
     Update(Package),
     /// 動かすのに要るもの（Node.js・PHP）が見つからない。
     NeedsRuntime(&'static str),
-    /// 利用者が入れるもの（clangd・gopls・sourcekit-lsp・Dart の SDK）が見つからない。
+    /// 利用者が入れるもの（clangd・gopls・sourcekit-lsp・Dart の SDK・ruby-lsp）が見つからない。
     NotInstalled,
     /// この OS・CPU では使えない。
     Unavailable,
@@ -107,6 +110,7 @@ impl ServerKind {
             "go" => Some(Self::Gopls),
             "swift" => Some(Self::SourceKit),
             "dart" => Some(Self::Dart),
+            "ruby" => Some(Self::Ruby),
             _ => None,
         }
     }
@@ -128,6 +132,7 @@ impl ServerKind {
             // Packer や Nomad などの設定で、Terraform の構文ではない。
             Self::Terraform => !has_extension("hcl"),
             Self::SourceKit => swift::has_build_settings(path, root),
+            Self::Ruby => ruby::accepts(path),
             _ => true,
         }
     }
@@ -154,6 +159,7 @@ impl ServerKind {
             Self::Gopls => "gopls",
             Self::SourceKit => "sourcekit-lsp",
             Self::Dart => "Dart",
+            Self::Ruby => "ruby-lsp",
         }
     }
 
@@ -181,6 +187,7 @@ impl ServerKind {
                 | Self::GraphQl
                 | Self::Gopls
                 | Self::SourceKit
+                | Self::Ruby
         )
     }
 
@@ -226,6 +233,12 @@ impl ServerKind {
             && self
                 .formatting_program()
                 .is_none_or(|program| find_executable(program, search_path).is_some())
+    }
+
+    /// 一部だけの整形を宣言していれば、使うか。
+    pub fn formats_ranges(self) -> bool {
+        // ruby-lsp は、いつも宣言するが、RuboCop では何もしない。
+        self != Self::Ruby
     }
 
     /// 補完の候補を、スニペットで求めるか。求めると、rust-analyzer・clangd・gopls・Dart は
@@ -291,7 +304,7 @@ fn plain_id(language: &'static str) -> &'static str {
 /// `file` を開くのに使うサーバーを探す。
 ///
 /// `search_path` は実行ファイルを探すディレクトリ（`PATH` と、GUI から起動したときに
-/// `PATH` に入っていないことが多い場所）。`servers_dir` はダウンロードしたサーバーの置き場所。
+/// `PATH` に入っていないことが多い場所）。`root` は `LanguageServers::root_for`。`servers_dir` はダウンロードしたサーバーの置き場所。
 pub fn locate(
     kind: ServerKind,
     file: &Path,
@@ -319,11 +332,13 @@ pub fn locate(
             );
         }
         ServerKind::Dart => {
-            let home = crate::app_data::home_dir();
             return installed_by_user(
-                dart::find(file, root, search_path, home.as_deref()),
+                dart::find(file, root, search_path, home_dir().as_deref()),
                 dart::launch,
             );
+        }
+        ServerKind::Ruby => {
+            return ruby::locate(root, &ruby::search_path(search_path, home_dir().as_deref()));
         }
         ServerKind::TypeScript => match project_typescript(file, root) {
             Some(ProjectTypeScript::Native(program)) => {
@@ -1220,6 +1235,7 @@ mod tests {
             ("swift", ServerKind::SourceKit),
             ("c", ServerKind::Clangd),
             ("cpp", ServerKind::Clangd),
+            ("ruby", ServerKind::Ruby),
         ] {
             assert_eq!(ServerKind::for_language(language), Some(kind), "{language}");
         }
@@ -1276,6 +1292,7 @@ mod tests {
             ("a.cpp", "cpp"),
             ("a.py", "python"),
             ("a.go", "go"),
+            ("Gemfile", "ruby"),
         ] {
             assert_eq!(id(Path::new(path)), expected, "{path}");
         }
@@ -1440,6 +1457,7 @@ mod tests {
             ServerKind::Terraform,
             ServerKind::Gopls,
             ServerKind::SourceKit,
+            ServerKind::Ruby,
         ] {
             assert!(kind.registers_watchers(), "{kind:?}");
         }

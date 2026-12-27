@@ -612,7 +612,8 @@ fn renames_symbols(kind: ServerKind) -> bool {
         | ServerKind::GraphQl
         | ServerKind::Gopls
         | ServerKind::SourceKit
-        | ServerKind::Dart => true,
+        | ServerKind::Dart
+        | ServerKind::Ruby => true,
         ServerKind::Json
         | ServerKind::Laravel
         | ServerKind::Yaml

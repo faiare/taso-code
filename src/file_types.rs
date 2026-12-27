@@ -25,7 +25,7 @@ const NO_PROJECT: &str = "/";
 const LIMIT: usize = 200;
 
 /// 選べる種類の、言語の名前・画面での名前・検索で探せるほかの名前。
-const FILE_TYPES: [(&str, &str, &[&str]); 36] = [
+const FILE_TYPES: [(&str, &str, &[&str]); 37] = [
     ("dotenv", ".env", &["dotenv"]),
     ("gitattributes", ".gitattributes", &["codeowners"]),
     ("gitignore", ".gitignore", &["dockerignore"]),
@@ -52,6 +52,7 @@ const FILE_TYPES: [(&str, &str, &[&str]); 36] = [
     ("php", "PHP", &[]),
     ("properties", "Properties", &["conf"]),
     ("python", "Python", &["py"]),
+    ("ruby", "Ruby", &["rb", "rails"]),
     ("rust", "Rust", &["rs"]),
     ("bash", "Shell", &["bash", "sh", "zsh"]),
     ("sql", "SQL", &["mysql", "postgresql", "sqlite"]),

@@ -203,6 +203,10 @@ fn picks_config_and_code_languages_from_the_added_extensions() {
         ("a.command", "bash"),
         ("a.py", "python"),
         ("a.pyi", "python"),
+        ("a.rb", "ruby"),
+        ("lib/tasks/a.rake", "ruby"),
+        ("a.gemspec", "ruby"),
+        ("config.ru", "ruby"),
         ("a.go", "go"),
         ("a.c", "c"),
         ("a.h", "c"),
@@ -277,6 +281,9 @@ fn picks_the_language_of_well_known_files_from_the_name() {
         ("Podfile.lock", "yaml"),
         ("pubspec.lock", "yaml"),
         ("artisan", "php"),
+        ("Gemfile", "ruby"),
+        ("Rakefile", "ruby"),
+        ("Gemfile.lock", "text"),
     ]);
 }
 
@@ -315,9 +322,9 @@ fn leaves_other_files_that_mention_dockerfiles_alone() {
         ("Dockerfile.sh", "bash"),
         ("dockerfile.go", "go"),
         ("dockerfile.py", "python"),
-        ("dockerfile.rb", "text"),
+        ("dockerfile.rb", "ruby"),
         ("dockerfile-parser.js", "javascript"),
-        ("dockerfile_test.rb", "text"),
+        ("dockerfile_test.rb", "ruby"),
         ("Dockerfiles", "text"),
         ("my-dockerfile", "text"),
         ("Dockerfile.dockerignore", "gitignore"),
@@ -395,6 +402,7 @@ fn indents_by_four_or_two_depending_on_the_language() {
         "hcl",
         "dart",
         "sql",
+        "ruby",
         "text",
     ] {
         assert_eq!(indent_width(language), 2, "{language}");
@@ -440,6 +448,7 @@ fn every_language_has_a_grammar_that_colors_something() {
         ("cpp", "class A {};\n"),
         ("dart", "class A {}\n"),
         ("sql", "select 1;\n"),
+        ("ruby", "class A\nend\n"),
     ];
     grammars::init();
     // 部品の登録は何度呼んでもよい。

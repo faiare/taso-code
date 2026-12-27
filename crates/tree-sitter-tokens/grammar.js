@@ -1,5 +1,5 @@
 /**
- * Java・Kotlin・Swift・C#・C++・Dart・SQL で共有する、字句だけの文法。色を付けるのに要る分だけを読む。
+ * Java・Kotlin・Swift・C#・C++・Dart・SQL・Ruby で共有する、字句だけの文法。色を付けるのに要る分だけを読む。
  *
  * - 構文は組み立てず、語・文字列・コメントなどを平らに並べる。どの並びも正しいので、書きかけのコードでも
  *   誤りの節ができず、後ろの色が崩れない。
@@ -17,7 +17,7 @@ const tokens = [
   'number',
   // `@Override`
   'annotation',
-  // `#if`
+  // `#if`。Ruby の `:name`。
   'directive',
   'name',
   // 同じ行で、後ろに語が続く名前（`String name` の `String`）。

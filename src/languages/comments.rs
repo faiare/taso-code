@@ -24,8 +24,8 @@ pub fn comment_syntax(language: &str) -> CommentSyntax {
         "blade" => (None, Some(("{{--", "--}}"))),
         "hcl" => (Some("#"), C_BLOCK),
         "ini" => (Some(";"), None),
-        "python" | "bash" | "make" | "graphql" | "containerfile" | "toml" | "yaml" | "nginx"
-        | "dotenv" | "gitignore" | "gitattributes" | "properties" => (Some("#"), None),
+        "python" | "ruby" | "bash" | "make" | "graphql" | "containerfile" | "toml" | "yaml"
+        | "nginx" | "dotenv" | "gitignore" | "gitattributes" | "properties" => (Some("#"), None),
         _ => (None, None),
     };
     CommentSyntax { line, block }

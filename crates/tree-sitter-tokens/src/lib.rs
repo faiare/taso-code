@@ -42,4 +42,5 @@ languages! {
     CPP = 4,
     DART = 5,
     SQL = 6,
+    RUBY = 7,
 }
