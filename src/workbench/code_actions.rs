@@ -1,4 +1,4 @@
-//! コードアクション（⌥Enter）。候補を尋ねてメニューに出すのは、エディタの部品と `lsp` が行う。
+//! コードアクション（⌥Enter）と、そのうちのインポートの整理。候補を尋ねてメニューに出すのは、エディタの部品と `lsp` が行う。
 //! ここは、選ばれたものを、名前の変更と同じくファイルツリーの操作としてディスクに行う。
 
 use std::path::PathBuf;
@@ -11,6 +11,7 @@ use gpui_kit::{AsyncWindowContext, Context, Entity, Focusable as _, WeakEntity, 
 
 use super::Workbench;
 use super::refactoring::{first_line, rewritten, undo_hint};
+use crate::editor_tabs::OrganizeImports;
 use crate::file_ops::{Done, FileOperation};
 use crate::file_tree::FileTree;
 use crate::file_watcher::FileChanges;
@@ -61,7 +62,57 @@ impl Workbench {
         self.notify_user(Notice::info(message), window, cx);
     }
 
-    /// メニューで選ばれた `action` を適用する。
+    /// 前面のファイルのインポートを、メニューを出さずに整理する。
+    pub(super) fn organize_imports(
+        &mut self,
+        _: &OrganizeImports,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tabs = self.editor.read(cx);
+        if tabs.is_active_readonly() {
+            return;
+        }
+        let Some(editor) = tabs.active_editor().cloned() else {
+            return;
+        };
+        let Some(servers) = self.servers() else {
+            self.notify_user(
+                Notice::info(tr!(
+                    "インポートの整理には言語サーバーを使うため、制限モードでは使えません。",
+                    "Organizing imports needs a language server, so it's unavailable in \
+                     restricted mode.",
+                    "import 정리에는 언어 서버가 필요하므로 제한 모드에서는 사용할 수 없습니다."
+                )),
+                window,
+                cx,
+            );
+            return;
+        };
+        let waiting = Self::tell_when_slow(
+            tr!(
+                "インポートを整理しています…",
+                "Organizing imports…",
+                "import를 정리하는 중…"
+            ),
+            window,
+            cx,
+        );
+        let asked = servers.update(cx, |servers, cx| servers.organize_imports(&editor, cx));
+        cx.spawn_in(window, async move |this, cx| {
+            let action = asked.await;
+            drop(waiting);
+            if let Some(action) = action {
+                this.update_in(cx, |this, window, cx| {
+                    this.apply_code_action(action, window, cx);
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    /// `action`（メニューで選ばれたものか、インポートの整理）を適用する。
     pub(super) fn apply_code_action(
         &mut self,
         action: Rc<OfferedAction>,

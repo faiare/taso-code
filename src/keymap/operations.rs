@@ -9,9 +9,9 @@ use gpui_kit::component::input::{GoToDefinition, ShowCompletions, ShowHover, Tog
 
 use crate::editor_tabs::{
     self, AcceptCompletion, CompleteStatement, DeleteLine, DuplicateLine, ExpandSelection,
-    FindUsages, GoBack, GoForward, GoToLine, JoinLines, MoveLineDown, MoveLineUp, ReformatCode,
-    RenameSymbol, Save, ShrinkSelection, StartNewLine, StartNewLineBefore, ToggleBlockComment,
-    ToggleCase, ToggleLineComment, TogglePreview, ToggleSplitPreview,
+    FindUsages, GoBack, GoForward, GoToLine, JoinLines, MoveLineDown, MoveLineUp, OrganizeImports,
+    ReformatCode, RenameSymbol, Save, ShrinkSelection, StartNewLine, StartNewLineBefore,
+    ToggleBlockComment, ToggleCase, ToggleLineComment, TogglePreview, ToggleSplitPreview,
 };
 use crate::localization::tr;
 use crate::settings::KeymapScheme;
@@ -214,6 +214,13 @@ fn editing() -> Vec<Operation> {
             ReformatCode,
             os(&["cmd-alt-l"], &["ctrl-alt-l"]),
             os(&["alt-shift-f"], &["ctrl-shift-i"]),
+        ),
+        edit(
+            "organizeImports",
+            tr!("インポートを整理", "Organize imports", "import 정리"),
+            OrganizeImports,
+            &["ctrl-alt-o"],
+            &["alt-shift-o"],
         ),
         edit(
             "toggleLineComment",

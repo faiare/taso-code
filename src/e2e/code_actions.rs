@@ -227,3 +227,53 @@ fn in_restricted_mode_the_key_only_tells_why_nothing_is_offered(cx: &mut TestApp
     assert_eq!(menu(cx, window), [] as [String; 0]);
     assert_eq!(window.editor_text(cx).as_deref(), Some(SOURCE));
 }
+
+#[gpui_kit::test]
+fn the_key_organizes_imports_without_a_menu_and_keeps_unsaved_text(cx: &mut TestAppContext) {
+    let project = project();
+    let (_data, _php, window) = open(
+        cx,
+        &project,
+        json!({"results": {
+            "textDocument/codeAction": [
+                {"title": "整理", "kind": "source.organizeImports", "data": 1}
+            ],
+            "codeAction/resolve": {"title": "整理", "edit": {"documentChanges": [
+                insert(&project, "a.php", "1")
+            ]}}
+        }}),
+    );
+    window.input(cx, "x");
+
+    window.press(cx, "ctrl-alt-o");
+
+    window.wait_editor(cx, "1xone\ntwo\n");
+    wait_for(cx, "保存", |_| project.read("a.php") == "1xone\ntwo\n");
+    assert_eq!(menu(cx, window), [] as [String; 0]);
+
+    // エディタの中でも取り消せる。
+    window.press(cx, &secondary("z"));
+    window.wait_editor(cx, "xone\ntwo\n");
+}
+
+#[gpui_kit::test]
+fn in_restricted_mode_organizing_imports_only_tells_why_it_cannot(cx: &mut TestAppContext) {
+    let project = project();
+    let data = Dir::empty();
+    start(cx, &data.path);
+    cx.update(|cx| windows::open_project(&project.path, cx))
+        .expect("open project");
+    let window = wait_for_project_window(cx, &[]);
+    keep_restricted(cx, window);
+    open_file(cx, window, &project, "a.php");
+
+    window.press(cx, "ctrl-alt-o");
+
+    wait_notice(
+        cx,
+        window,
+        "インポートの整理には言語サーバーを使うため、制限モードでは使えません。",
+    );
+    assert_eq!(window.editor_text(cx).as_deref(), Some(SOURCE));
+    assert_eq!(project.read("a.php"), SOURCE);
+}
