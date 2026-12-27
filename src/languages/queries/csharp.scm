@@ -33,9 +33,6 @@
     "bool" "byte" "char" "decimal" "double" "dynamic" "float" "int" "long" "nint" "nuint" "object"
     "sbyte" "short" "string" "uint" "ulong" "ushort" "void"))
 
-((leading) @boolean
-  (#any-of? @boolean "false" "true"))
-
 ([
   (name)
   (leading)

@@ -25,7 +25,10 @@
 ] @type
   (#any-of? @type "bool" "double" "dynamic" "int" "num" "void"))
 
-((name) @constant
+([
+  (name)
+  (leading)
+] @constant
   (#eq? @constant "null"))
 
 ; コンストラクター。

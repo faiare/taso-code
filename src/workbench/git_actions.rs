@@ -103,7 +103,11 @@ impl Workbench {
     }
 
     /// リポジトリを変える操作を始められる Git の状態。使えないか、ほかの操作の実行中なら、知らせる。
-    fn idle_git(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<GitState>> {
+    pub(super) fn idle_git(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<GitState>> {
         let state = self.usable_git(window, cx)?;
         if state.read(cx).running().is_some() {
             self.show_notice(Notice::info(commit_panel::busy()), window, cx);
@@ -371,8 +375,17 @@ impl Workbench {
             return;
         };
         let branch = state.read(cx).loaded().snapshot().head().branch();
-        if let Some(branch) = branch.map(str::to_owned) {
-            cx.write_to_clipboard(ClipboardItem::new_string(branch));
+        match branch.filter(|name| !name.is_empty()).map(str::to_owned) {
+            Some(branch) => cx.write_to_clipboard(ClipboardItem::new_string(branch)),
+            None => self.show_notice(
+                Notice::info(tr!(
+                    "ブランチを離れているため、コピーする名前がありません。",
+                    "There is no branch name to copy because no branch is checked out.",
+                    "브랜치를 벗어나 있어 복사할 이름이 없습니다."
+                )),
+                window,
+                cx,
+            ),
         }
     }
 }

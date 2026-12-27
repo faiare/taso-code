@@ -1255,6 +1255,7 @@ impl EditorTabs {
             .size_full()
             .when(blame.is_some(), |this| this.pl(annotations::WIDTH))
             .capture_action(cx.listener(Self::follow_link))
+            .capture_action(cx.listener(Self::break_line))
             .capture_any_mouse_down({
                 let state = file.state.clone();
                 move |event, window, cx| go_to_clicked_definition(&state, event, window, cx)
@@ -2395,6 +2396,52 @@ pub(crate) mod tests {
         assert!(content.contains('X'), "{content:?}");
         assert_eq!(fs::read_to_string(&path).unwrap(), content);
         drop(dir);
+    }
+
+    #[gpui_kit::test]
+    async fn enter_after_a_method_chain_returns_to_the_indent_of_the_statement(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::Focusable as _;
+        use gpui_kit::component::input::Undo;
+
+        const CHAIN: &str = "<?php\n$parentPosts = Post::query()\n    ->with('comments')\n    \
+                             ->orderBy('position')\n    ->published()\n    \
+                             ->whereIn('id', $ids->keys())\n    ->get();";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.php");
+        let text = format!("{CHAIN}\n");
+        fs::write(&path, &text).unwrap();
+        let (handle, tabs) = setup(cx).await;
+        open_file(cx, handle, &tabs, &path);
+        let editor = cx.read(|cx| tabs.read(cx).active_file().unwrap().state.clone());
+        cx.update_window(handle, |_, window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.focus(window, cx);
+                editor.set_selections(vec![(CHAIN.len()..CHAIN.len(), false)], cx);
+            });
+        })
+        .unwrap();
+        render(cx, handle);
+
+        press(cx, handle, "enter");
+
+        assert_eq!(active(cx, &tabs).unwrap().1, format!("{CHAIN}\n\n"));
+        // 字下げのない新しい行の先頭に、カーソルがある。
+        let cursors: Vec<_> = cx.read(|cx| {
+            let selections = editor.read(cx).selections().into_iter();
+            selections.map(|(range, _)| range).collect()
+        });
+        let cursor = CHAIN.len() + 1;
+        assert_eq!(cursors, vec![cursor..cursor; 1]);
+
+        cx.update_window(handle, |_, window, cx| {
+            editor.focus_handle(cx).dispatch_action(&Undo, window, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        render(cx, handle);
+        assert_eq!(active(cx, &tabs).unwrap().1, text);
     }
 
     #[gpui_kit::test]

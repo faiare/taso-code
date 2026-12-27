@@ -8,6 +8,7 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use super::{THEME, assert_highlights, assert_uncolored, highlighted, name_of};
 
@@ -410,4 +411,82 @@ fn broken_lines_do_not_spill_over() {
         ],
         &[],
     );
+}
+
+#[test]
+fn literals_followed_by_a_word_keep_their_color() {
+    let code = "x = if (b) true else c;\ny = if (b) false else d;\n";
+    for language in ["kotlin", "java", "swift", "cpp", "dart", "csharp"] {
+        assert_highlights(
+            language,
+            code,
+            &[
+                ("true else", "true", "boolean"),
+                ("false else", "false", "boolean"),
+            ],
+        );
+    }
+    for (language, code) in [
+        ("java", "boolean x = null instanceof String;"),
+        ("dart", "var y = null as String;"),
+        ("cpp", "bool z = nullptr or x;"),
+    ] {
+        let token = if language == "cpp" { "nullptr" } else { "null" };
+        assert_highlights(language, code, &[(code, token, "constant")]);
+    }
+}
+
+#[test]
+fn a_lowercase_name_after_a_scope_in_a_struct_definition_is_a_type() {
+    assert_highlights(
+        "cpp",
+        "struct A::type {\n};\n",
+        &[("A::type {", "type", "type")],
+    );
+}
+
+#[test]
+fn a_non_ascii_name_before_a_quote_is_not_part_of_the_string() {
+    assert_highlights(
+        "cpp",
+        "auto s = é\"abc\";",
+        &[("é", "é", "variable"), ("\"abc\"", "\"abc\"", "string")],
+    );
+}
+
+#[test]
+fn a_directive_word_followed_by_a_non_ascii_letter_is_another_word() {
+    for language in ["cpp", "csharp"] {
+        assert_uncolored(
+            language,
+            "#includeé <a b>\n",
+            &[("<a b>", "<"), ("<a b>", ">")],
+        );
+    }
+    assert_highlights("csharp", "#regioné a + 1\n", &[("+ 1", "1", "number")]);
+}
+
+/// 1 行に同じ書きかけが何万回も続いても、長さの二乗の時間はかからない。
+#[test]
+fn repeating_an_unfinished_piece_on_one_line_is_read_in_linear_time() {
+    // 負荷の高い CI でも超えず、二乗のとき（デバッグビルドで 20 秒前後）は超える。
+    const LIMIT: Duration = Duration::from_secs(5);
+    let mut slow = Vec::new();
+    for (language, piece) in [
+        ("swift", "f { "),
+        ("sql", "[a "),
+        ("csharp", "@$"),
+        ("blade", "{{-- "),
+        ("blade", "<!-- "),
+        ("blade", "<!a "),
+    ] {
+        let code = piece.repeat(40_000);
+        let start = Instant::now();
+        highlighted(language, &code);
+        let elapsed = start.elapsed();
+        if elapsed > LIMIT {
+            slow.push(format!("{language} の {piece:?}: {elapsed:?}"));
+        }
+    }
+    assert!(slow.is_empty(), "{slow:#?}");
 }

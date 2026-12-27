@@ -6,9 +6,10 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::base::actions::SelectDown;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
-use gpui_kit::component::{ActiveTheme as _, h_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, h_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Action, AnyElement, Context, DismissEvent, Entity, FocusHandle, Focusable as _,
+    Action, AnyElement, Context, DismissEvent, Div, Entity, FocusHandle, Focusable as _,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, SharedString,
     Styled as _, Subscription, TestSupportExt as _, Window, div, px,
 };
@@ -19,8 +20,9 @@ use super::git_actions::{
 };
 use super::{OpenCommitPanel, ShowStashes, StashChanges, Workbench};
 use crate::app_data::home_dir;
+use crate::git::Snapshot;
 use crate::keymap;
-use crate::localization::tr;
+use crate::localization::{tr, tr_format};
 use crate::notifications::Notice;
 use crate::{git_menus, welcome, windows};
 
@@ -79,14 +81,13 @@ impl Workbench {
         let digits = groups
             .iter()
             .flatten()
-            .filter(|item| item.is_enabled)
             .filter_map(|item| Some((item.digit?, item.action.boxed_clone())))
             .collect();
         let this = cx.entity().downgrade();
         self.open_git_menu(digits, window, cx, move |menu, _, cx| {
             let mut menu =
                 menu.min_w(px(360.))
-                    .label(tr!("VCS 操作", "VCS operations", "VCS 작업"));
+                    .label(tr!("Git 操作", "Git operations", "Git 작업"));
             for group in groups {
                 menu = menu.separator();
                 for item in group {
@@ -94,13 +95,27 @@ impl Workbench {
                     let action = item.action.boxed_clone();
                     let (digit, label) = (item.digit.unwrap_or_default(), item.label);
                     let key = keymap::label(item.operation, cx);
+                    let is_enabled = item.is_enabled;
+                    let icon = Icon::new(item.icon);
+                    let (icon, name) = if is_enabled {
+                        (icon, SharedString::from(label))
+                    } else {
+                        let name = tr_format!(
+                            "{label}（使用できません）",
+                            "{label} (unavailable)",
+                            "{label} (사용할 수 없음)"
+                        );
+                        (icon.text_color(cx.theme().muted_foreground), name.into())
+                    };
+                    // 部品の `disabled` にすると、矢印キーが飛ばすので、使わない。
                     menu = menu.item(
                         PopupMenuItem::element(move |_, cx| {
-                            row(digit, label, key.clone(), cx.theme().muted_foreground)
+                            let muted = cx.theme().muted_foreground;
+                            row(digit, label, key.clone(), muted)
+                                .when(!is_enabled, |this| this.text_color(muted))
                         })
-                        .icon(item.icon)
-                        .accessibility_label(label)
-                        .disabled(!item.is_enabled)
+                        .icon(icon)
+                        .accessibility_label(name)
                         .on_click(move |_, window, cx| {
                             this.update(cx, |this, cx| {
                                 this.choose_git_action(action.as_ref(), window, cx);
@@ -114,7 +129,7 @@ impl Workbench {
         });
     }
 
-    /// 並べる操作。いまできないものは薄くする。
+    /// 並べる操作。いまできないものは薄くするが、選べる（操作が、できない理由を知らせる）。
     #[expect(clippy::too_many_lines, reason = "項目を並べた表")]
     fn git_popup_items(&self, window: &Window, cx: &Context<Self>) -> [Vec<Item>; 3] {
         let Some(state) = self.git_state() else {
@@ -124,10 +139,6 @@ impl Workbench {
         let snapshot = git.loaded().snapshot();
         let is_idle = git.running().is_none();
         let is_annotated = self.editor.read(cx).is_annotated();
-        let changes = snapshot.changes();
-        let can_stash = snapshot.head().oid().is_some()
-            && !changes.has_conflicts()
-            && !(changes.staged().is_empty() && changes.unstaged().is_empty());
         [
             vec![
                 Item::new(
@@ -214,7 +225,7 @@ impl Workbench {
                     IconName::Inbox,
                     tr!("変更のスタッシュ…", "Stash changes…", "변경 사항 스태시…"),
                     StashChanges,
-                    is_idle && can_stash,
+                    is_idle && can_stash(snapshot),
                 ),
                 Item::new(
                     Some("0"),
@@ -438,13 +449,21 @@ impl Workbench {
     }
 }
 
+/// スタッシュできる変更があるか。
+pub(super) fn can_stash(snapshot: &Snapshot) -> bool {
+    let changes = snapshot.changes();
+    snapshot.head().oid().is_some()
+        && !changes.has_conflicts()
+        && !(changes.staged().is_empty() && changes.unstaged().is_empty())
+}
+
 /// 数字・名前・キーの順に並べた行。
 fn row(
     digit: &'static str,
     label: &'static str,
     key: Option<String>,
     muted: gpui_kit::Hsla,
-) -> impl IntoElement {
+) -> Div {
     h_flex()
         .flex_1()
         .gap_2()

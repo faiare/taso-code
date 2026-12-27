@@ -2,6 +2,7 @@
 //
 // 言語による違いは `Dialect` で切り替える。構文の表は 1 組だけで、言語ごとの `TSLanguage` は、
 // スキャナの `create` だけを替えた写し（`tree_sitter_tokens_init`）。
+#include <limits.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -63,6 +64,10 @@ typedef struct {
 
 #define MAX_FRAMES 32
 
+// 語の種類を決めるために、後ろを見る長さの上限。語ごとに行の終わりまで見ると、長い行を読む時間が、
+// 長さの二乗で増える。
+#define MAX_LOOKAHEAD 1000
+
 typedef struct {
   uint8_t after;
   // 前の語から改行を挟んだか、ファイルの始まりか。
@@ -90,6 +95,9 @@ static bool is_name_start(int32_t c) {
 }
 
 static bool is_name(int32_t c) { return is_name_start(c) || is_digit(c); }
+
+// 綴りを比べるための文字。ASCII でなければ、名前に使えない文字にする。
+static char ascii(int32_t c) { return c < 0x80 ? (char)c : '?'; }
 
 static bool is_any(int32_t c, const char *chars) {
   while (*chars && c != *chars) chars++;
@@ -119,14 +127,17 @@ static void accept_name(TSLexer *lexer) {
   while (is_name(lexer->lookahead)) advance(lexer);
 }
 
-// 同じ行の `c` までを読む。なければ、行の終わりまで読んで `false`。
-static bool accept_through(TSLexer *lexer, int32_t c) {
-  while (!is_line_end(lexer)) {
+// 同じ行の `c` までを、`limit` 文字まで読む。なければ `false`。
+static bool accept_within(TSLexer *lexer, int32_t c, unsigned limit) {
+  while (limit-- > 0 && !is_line_end(lexer)) {
     if (accept(lexer, c)) return true;
     advance(lexer);
   }
   return false;
 }
+
+// 同じ行の `c` までを読む。なければ、行の終わりまで読む。
+static void accept_through(TSLexer *lexer, int32_t c) { accept_within(lexer, c, UINT_MAX); }
 
 static void skip_blanks(TSLexer *lexer) {
   while (is_space(lexer->lookahead) && lexer->lookahead != '\n') advance(lexer);
@@ -371,7 +382,7 @@ static bool type_arguments(Dialect dialect, TSLexer *lexer) {
 
 // `{` の後が、引数に渡すクロージャに見えるか（`{ $0 }`・`{ x in`）。
 static bool swift_closure(TSLexer *lexer) {
-  while (!is_line_end(lexer)) {
+  for (unsigned length = 0; length < MAX_LOOKAHEAD && !is_line_end(lexer); length++) {
     if (accept(lexer, '$')) {
       if (is_digit(lexer->lookahead)) return true;
     } else if (accept(lexer, ' ')) {
@@ -414,7 +425,7 @@ static bool classify_name(Dialect dialect, TSLexer *lexer, uint8_t after, int32_
   if (is_name_start(c)) return finish_marked(lexer, LEADING);
   if (accept(lexer, ':')) return finish_marked(lexer, lexer->lookahead == ':' ? SCOPE : NAME);
   // C++ の `std::string` のように、`::` の後の小文字の名前が型か。
-  bool is_scoped_type = after == AFTER_SCOPE && is_any(c, "&*>),;\n");
+  bool is_scoped_type = after == AFTER_SCOPE && is_any(c, "&*>),;{\n");
   return finish_marked(lexer, is_scoped_type ? SCOPE : NAME);
 }
 
@@ -435,7 +446,7 @@ static bool name(Scanner *scanner, TSLexer *lexer, uint8_t after) {
   char start[3] = {0};
   unsigned length = 0;
   while (is_name(lexer->lookahead) || (lexer->lookahead == '$' && dialect != SQL)) {
-    if (length < 3 && lexer->lookahead < 0x80) start[length] = (char)lexer->lookahead;
+    if (length < 3) start[length] = ascii(lexer->lookahead);
     length++;
     advance(lexer);
   }
@@ -482,14 +493,14 @@ static bool hash(Scanner *scanner, TSLexer *lexer) {
     skip_blanks(lexer);
   }
   if (!is_name(lexer->lookahead)) return finish_marked(lexer, PUNCTUATION);
-  char word[9] = {0};
+  char word[11] = {0};
   for (unsigned length = 0; is_name(lexer->lookahead); length++) {
-    if (length < 8 && lexer->lookahead < 0x80) word[length] = (char)lexer->lookahead;
+    if (length < 10) word[length] = ascii(lexer->lookahead);
     advance(lexer);
   }
   if (scanner->dialect != SWIFT) {
     if (strcmp(word, "include") == 0) scanner->state.after = AFTER_INCLUDE;
-    if (strcmp(word, "region") == 0 || strcmp(word, "endregio") == 0 ||
+    if (strcmp(word, "region") == 0 || strcmp(word, "endregion") == 0 ||
         strcmp(word, "error") == 0 || strcmp(word, "warning") == 0) {
       scanner->state.after = AFTER_TITLE;
     }
@@ -501,14 +512,14 @@ static bool hash(Scanner *scanner, TSLexer *lexer) {
 static bool csharp_prefix(Scanner *scanner, TSLexer *lexer, uint8_t after) {
   bool is_verbatim = false;
   uint8_t dollars = 0;
-  for (bool is_first = true; is_any(lexer->lookahead, "@$"); is_first = false) {
+  for (unsigned length = 0; length < MAX_LOOKAHEAD && is_any(lexer->lookahead, "@$"); length++) {
     if (lexer->lookahead == '@') {
       is_verbatim = true;
     } else if (dollars < 255) {
       dollars++;
     }
     advance(lexer);
-    if (is_first) lexer->mark_end(lexer);
+    if (length == 0) lexer->mark_end(lexer);
   }
   if (lexer->lookahead == '"') {
     Frame frame = {.marks = dollars, .escapes = !is_verbatim, .doubled = is_verbatim};
@@ -590,7 +601,7 @@ static bool sql_symbol(Scanner *scanner, TSLexer *lexer, uint8_t after, bool at_
       advance(lexer);
       lexer->mark_end(lexer);
       if ((scanner->after_space || at_line_start || after == AFTER_DOT) &&
-          is_name_start(lexer->lookahead) && accept_through(lexer, ']')) {
+          is_name_start(lexer->lookahead) && accept_within(lexer, ']', MAX_LOOKAHEAD)) {
         return finish(lexer, after == AFTER_DOT ? MEMBER : NAME);
       }
       return finish_marked(lexer, PUNCTUATION);

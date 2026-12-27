@@ -746,6 +746,19 @@ fn highlights_blade_and_html_comments() {
 }
 
 #[test]
+fn an_unclosed_comment_in_blade_lasts_to_the_end_of_the_file() {
+    for open in ["{{--", "<!--"] {
+        let code = format!("{open} a\n<p>\n");
+        assert_highlights("blade", &code, &[("<p>", "<p>", "comment")]);
+    }
+    assert_highlights(
+        "blade",
+        "{{-- a --}}\n<!-- b -->\n<p>\n",
+        &[("<p>", "p", "tag")],
+    );
+}
+
+#[test]
 fn highlights_php_in_blade_echoes_and_directive_arguments() {
     let code = r"<p>{{ route('home', 42) }}</p>
 <p>{!! $body !!}</p>

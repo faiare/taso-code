@@ -25,7 +25,10 @@
 ] @type
   (#any-of? @type "boolean" "byte" "char" "double" "float" "int" "long" "short" "void"))
 
-((name) @constant
+([
+  (name)
+  (leading)
+] @constant
   (#eq? @constant "null"))
 
 ; コンストラクター。
