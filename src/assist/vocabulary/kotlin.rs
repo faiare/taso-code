@@ -1,7 +1,9 @@
 //! Kotlin の語。標準ライブラリと、よく使う Java の型（書き方は `Package`・`Statics`）。
 //!
 //! 最上位の関数は、レシーバーなしで呼べるものだけを置く（`let`・`map` などの拡張関数は、`.` の後に
-//! 書くので出さない）。Java の型の静的なメンバーは `java.rs` のものを使う。
+//! 書くので出さない）。`run{` と書くのは、ラムダのほかに要る引数のない形を、ふだん使うもの
+//! （`repeat(3) { }` や、初めの値も渡す `generateSequence` は `(`）。Java の型の静的な
+//! メンバーは `java.rs` のものを使う。
 
 use super::{Package, Statics};
 
@@ -39,8 +41,8 @@ pub const PACKAGES: &[Package] = &[
             UByte UByteArray UInt UIntArray ULong ULongArray UShort UShortArray Unit \
             UnsupportedOperationException",
         members: "TODO( arrayOf( arrayOfNulls( booleanArrayOf( byteArrayOf( charArrayOf( check( \
-            checkNotNull( doubleArrayOf( emptyArray() error( floatArrayOf( intArrayOf( lazy( \
-            lazyOf( longArrayOf( repeat( require( requireNotNull( run( runCatching( shortArrayOf( \
+            checkNotNull( doubleArrayOf( emptyArray() error( floatArrayOf( intArrayOf( lazy{ \
+            lazyOf( longArrayOf( repeat( require( requireNotNull( run{ runCatching{ shortArrayOf( \
             with(",
     },
     Package {
@@ -54,20 +56,20 @@ pub const PACKAGES: &[Package] = &[
             IndexedValue Iterable Iterator LinkedHashMap LinkedHashSet List ListIterator Map \
             MutableCollection MutableIterable MutableIterator MutableList MutableMap MutableSet \
             RandomAccess Set",
-        members: "arrayListOf( buildList( buildMap( buildSet( emptyList() emptyMap() emptySet() \
+        members: "arrayListOf( buildList{ buildMap{ buildSet{ emptyList() emptyMap() emptySet() \
             hashMapOf( hashSetOf( linkedMapOf( linkedSetOf( listOf( listOfNotNull( mapOf( \
             mutableListOf( mutableMapOf( mutableSetOf( setOf( setOfNotNull(",
     },
     Package {
         name: "kotlin.comparisons",
         types: "",
-        members: "compareBy( compareByDescending( compareValues( compareValuesBy( maxOf( minOf( \
+        members: "compareBy{ compareByDescending{ compareValues( compareValuesBy( maxOf( minOf( \
             naturalOrder() nullsFirst( nullsLast( reverseOrder()",
     },
     Package {
         name: "kotlin.concurrent",
         types: "",
-        members: "fixedRateTimer( thread( timer(",
+        members: "fixedRateTimer( thread{ timer(",
     },
     Package {
         name: "kotlin.io",
@@ -115,23 +117,23 @@ pub const PACKAGES: &[Package] = &[
     Package {
         name: "kotlin.sequences",
         types: "Sequence SequenceScope",
-        members: "emptySequence() generateSequence( sequence( sequenceOf(",
+        members: "emptySequence() generateSequence( sequence{ sequenceOf(",
     },
     Package {
         name: "kotlin.system",
         types: "",
-        members: "exitProcess( measureNanoTime( measureTimeMillis(",
+        members: "exitProcess( measureNanoTime{ measureTimeMillis{",
     },
     Package {
         name: "kotlin.text",
         types: "Appendable CharCategory Charsets MatchGroup MatchResult Regex RegexOption \
             StringBuilder Typography",
-        members: "buildString(",
+        members: "buildString{",
     },
     Package {
         name: "kotlin.time",
         types: "Duration DurationUnit TimeMark TimeSource TimedValue",
-        members: "measureTime( measureTimedValue(",
+        members: "measureTime{ measureTimedValue{",
     },
     Package {
         name: "java.io",

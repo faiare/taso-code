@@ -6,6 +6,11 @@
 
 pub mod completion;
 pub mod definition;
+#[expect(
+    dead_code,
+    clippy::unused_self,
+    reason = "outline is not filled in yet"
+)]
 pub mod outline;
 pub mod vocabulary;
 

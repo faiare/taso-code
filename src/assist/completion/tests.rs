@@ -1,12 +1,12 @@
-//! 候補の選び方・並べ方と、入れる文字のテスト。`Outline` と語彙は、手で組み立てて渡す。
+//! 候補の選び方・並べ方と、入れる文字のテスト。`Outline` は、手で組み立てて渡す。
 
 use gpui_kit::component::input::Rope;
 use lsp_types::{CompletionItemKind, CompletionTextEdit, Position, Range, TextEdit};
 
-use super::{Candidate, arranged, members, names};
+use super::{Call, Candidate, arranged, completions, members, names};
 use crate::assist::AssistLanguage;
 use crate::assist::outline::{Declaration, DeclarationKind, Import, Outline};
-use crate::assist::vocabulary::{LibraryKind, LibraryName, StaticMember};
+use crate::assist::vocabulary::{LibraryKind, LibraryName};
 
 const LIST: LibraryName = LibraryName {
     name: "List",
@@ -40,7 +40,13 @@ fn outline(declarations: Vec<Declaration>, imports: &[&str]) -> Outline {
 
 fn offered(outline: &Outline, keywords: &[&'static str]) -> Vec<Candidate> {
     let visible: Vec<_> = outline.declarations.iter().collect();
-    names(&visible, outline, keywords.iter().copied(), &[LIST], 0)
+    names(
+        &visible,
+        outline,
+        keywords.iter().copied(),
+        [LIST].into_iter(),
+        0,
+    )
 }
 
 fn labels(candidates: &[Candidate]) -> Vec<&str> {
@@ -81,26 +87,48 @@ fn declarations_come_before_keywords_and_the_library() {
     );
 }
 
+/// `source` の `import` を 1 つだけ読んだもの。
+fn importing(source: &str, path: &str) -> Outline {
+    let mut outline = outline(vec![], &[path]);
+    outline.imports[0].range = 0..source.find('\n').unwrap();
+    outline
+}
+
 #[test]
 fn a_library_name_that_means_something_else_here_is_not_offered() {
+    let found = |source: &str, outline: &Outline| {
+        let text = Rope::from(source);
+        let items = completions(
+            source,
+            &text,
+            source.len(),
+            outline,
+            AssistLanguage::Java,
+            true,
+        );
+        items
+            .iter()
+            .any(|it| it.label == "List" && it.detail.as_deref() == Some("java.util"))
+    };
     let declared = outline(vec![declaration("List", DeclarationKind::Type)], &[]);
-    let candidates = offered(&declared, &[]);
-    assert_eq!(labels(&candidates), ["List"]);
-    assert_eq!(candidates[0].library, None);
-
-    let taken = offered(&outline(vec![], &["java.awt.List"]), &[]);
-    assert_eq!(labels(&taken), [""; 0]);
-    assert_eq!(
-        labels(&offered(&outline(vec![], &["java.util.List"]), &[])),
-        ["List"]
-    );
+    assert!(!found("Lis", &declared));
+    let source = "import java.awt.List;\nLis";
+    assert!(!found(source, &importing(source, "java.awt.List")));
+    let source = "import java.util.List;\nLis";
+    assert!(found(source, &importing(source, "java.util.List")));
 }
 
 #[test]
 fn the_word_being_typed_is_not_offered_as_a_declaration() {
     let outline = outline(vec![declaration("tot", DeclarationKind::Variable)], &[]);
     let visible: Vec<_> = outline.declarations.iter().collect();
-    let found = names(&visible, &outline, std::iter::empty(), &[], 1001);
+    let found = names(
+        &visible,
+        &outline,
+        std::iter::empty(),
+        std::iter::empty(),
+        1001,
+    );
     assert_eq!(labels(&found), [""; 0]);
 }
 
@@ -120,26 +148,53 @@ fn constructors_are_offered_as_types_and_overloads_take_arguments_if_any_does() 
     let candidates = offered(&outline, &[]);
     assert_eq!(labels(&candidates), ["Foo", "add", "List"]);
     assert_eq!(candidates[0].kind, CompletionItemKind::CLASS);
-    assert_eq!(candidates[0].takes_arguments, None);
-    assert_eq!(candidates[1].takes_arguments, Some(true));
+    assert_eq!(candidates[0].call, None);
+    assert_eq!(
+        candidates[1].call,
+        Some(Call::Parentheses {
+            takes_arguments: true
+        })
+    );
 }
 
 #[test]
 fn static_members_are_offered_only_for_the_library_type() {
-    const OF: StaticMember = StaticMember {
-        name: "of",
-        kind: LibraryKind::Function {
-            takes_arguments: true,
-        },
-    };
-    let found = |outline: &Outline| {
+    let offers = |source: &str, qualifier: &str, outline: &Outline| {
         let visible: Vec<_> = outline.declarations.iter().collect();
-        members("List", &visible, outline, &[LIST], [OF].into_iter()).len()
+        !members(source, qualifier, &visible, outline, AssistLanguage::Java).is_empty()
     };
-    assert_eq!(found(&outline(vec![], &["java.util.List"])), 1);
-    assert_eq!(found(&outline(vec![], &["java.awt.List"])), 0);
-    let declared = declaration("List", DeclarationKind::Type);
-    assert_eq!(found(&outline(vec![declared], &[])), 0);
+    let source = "import java.util.List;\n";
+    assert!(offers(source, "List", &importing(source, "java.util.List")));
+    let source = "import java.awt.List;\n";
+    assert!(!offers(source, "List", &importing(source, "java.awt.List")));
+    // `import` は、ほかの名前には関わらない。
+    assert!(offers(source, "Math", &importing(source, "java.awt.List")));
+    for kind in [DeclarationKind::Type, DeclarationKind::Variable] {
+        assert!(!offers(
+            "",
+            "List",
+            &outline(vec![declaration("List", kind)], &[])
+        ));
+    }
+}
+
+#[test]
+fn a_function_taking_only_a_lambda_is_completed_with_braces() {
+    let run = [Candidate::of_library("run", LibraryKind::LambdaFunction)];
+    for (source, expected) in [
+        ("ru|", "run { | }"),
+        ("val x = ru|", "val x = run { | }"),
+        // すでに続きがある所と、名前だけを書く所。
+        ("ru| { }", "run| { }"),
+        ("ru|(block)", "run|(block)"),
+        ("f(::ru|)", "f(::run|)"),
+    ] {
+        assert_eq!(
+            accepted(source, &run, AssistLanguage::Kotlin),
+            expected,
+            "{source}"
+        );
+    }
 }
 
 #[test]

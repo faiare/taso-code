@@ -196,6 +196,16 @@ fn members_tell_functions_properties_and_types_apart() {
         }
     );
     assert_eq!(
+        find(Kotlin, "kotlin", "run").kind,
+        LibraryKind::LambdaFunction
+    );
+    assert_eq!(
+        find(Kotlin, "kotlin", "repeat").kind,
+        LibraryKind::Function {
+            takes_arguments: true
+        }
+    );
+    assert_eq!(
         find(Kotlin, "kotlin.math", "PI").kind,
         LibraryKind::Property
     );

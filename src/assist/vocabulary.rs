@@ -7,8 +7,6 @@ mod kotlin;
 #[cfg(test)]
 mod tests;
 
-// 接続するまでの間だけ。
-#[allow(unused_imports)]
 pub use imports::{import_edit, is_shadowed};
 
 use super::AssistLanguage;
@@ -29,6 +27,8 @@ pub enum LibraryKind {
     Function {
         takes_arguments: bool,
     },
+    /// ふつうラムダだけを渡す、Kotlin の関数（`run { … }`）。
+    LambdaFunction,
     Property,
 }
 
@@ -53,7 +53,7 @@ struct Statics {
     members: &'static str,
 }
 
-/// `max(`（引数のある関数）・`now()`（引数のない関数）・`PI`（プロパティ・定数）・`*Entry`（中の型）を読む。
+/// `max(`（引数のある関数）・`now()`（引数のない関数）・`run{`（ラムダだけを渡す関数）・`PI`（プロパティ・定数）・`*Entry`（中の型）を読む。
 fn member(written: &'static str) -> StaticMember {
     let function = |name, takes_arguments| StaticMember {
         name,
@@ -63,6 +63,11 @@ fn member(written: &'static str) -> StaticMember {
         function(name, false)
     } else if let Some(name) = written.strip_suffix('(') {
         function(name, true)
+    } else if let Some(name) = written.strip_suffix('{') {
+        StaticMember {
+            name,
+            kind: LibraryKind::LambdaFunction,
+        }
     } else if let Some(name) = written.strip_prefix('*') {
         StaticMember {
             name,

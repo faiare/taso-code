@@ -2,11 +2,6 @@ mod app;
 mod app_data;
 mod appearance;
 mod assets;
-#[expect(
-    dead_code,
-    clippy::unused_self,
-    reason = "outline and vocabulary are not filled in yet"
-)]
 mod assist;
 mod child_process;
 mod command_line_tool;

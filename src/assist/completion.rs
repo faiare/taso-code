@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use super::AssistLanguage;
 use super::outline::{Declaration, DeclarationKind, Outline, Place, place_at};
-use super::vocabulary::{self, LibraryKind, LibraryName, StaticMember};
+use super::vocabulary::{self, LibraryKind, LibraryName};
 use crate::lsp::calls::{call, escaped};
 use crate::lsp::completion_items::{arrange, is_word, with_edit, without_snippet, word_before};
 
@@ -17,10 +17,30 @@ use crate::lsp::completion_items::{arrange, is_word, with_edit, without_snippet,
 struct Candidate {
     name: String,
     kind: CompletionItemKind,
-    /// 呼び出すものなら、引数があるか。
-    takes_arguments: Option<bool>,
+    /// 呼び出すものなら、その形。
+    call: Option<Call>,
     /// 標準ライブラリの名前。確定すると、要る `import` も足す。
     library: Option<LibraryName>,
+}
+
+/// 関数の名前の後に入れるもの。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Call {
+    Parentheses {
+        takes_arguments: bool,
+    },
+    /// Kotlin の `run { … }`。
+    Lambda,
+}
+
+impl Call {
+    fn snippet(self, name: &str) -> String {
+        let name = escaped(name);
+        match self {
+            Self::Parentheses { takes_arguments } => call(&name, Some(takes_arguments)),
+            Self::Lambda => format!("{name} {{ $0 }}"),
+        }
+    }
 }
 
 impl Candidate {
@@ -28,21 +48,23 @@ impl Candidate {
         Self {
             name: name.to_owned(),
             kind,
-            takes_arguments: None,
+            call: None,
             library: None,
         }
     }
 
     fn of_library(name: &str, kind: LibraryKind) -> Self {
-        let (kind, takes_arguments) = match kind {
+        let (kind, call) = match kind {
             LibraryKind::Type => (CompletionItemKind::CLASS, None),
-            LibraryKind::Function { takes_arguments } => {
-                (CompletionItemKind::FUNCTION, Some(takes_arguments))
-            }
+            LibraryKind::Function { takes_arguments } => (
+                CompletionItemKind::FUNCTION,
+                Some(Call::Parentheses { takes_arguments }),
+            ),
+            LibraryKind::LambdaFunction => (CompletionItemKind::FUNCTION, Some(Call::Lambda)),
             LibraryKind::Property => (CompletionItemKind::PROPERTY, None),
         };
         Self {
-            takes_arguments,
+            call,
             ..Self::new(name, kind)
         }
     }
@@ -63,18 +85,19 @@ pub fn completions(
         Place::Member {
             qualifier: Some(qualifier),
         } => members(
+            source,
             &qualifier,
             &outline.visible_at(offset),
             outline,
-            &vocabulary::library(language).collect::<Vec<_>>(),
-            vocabulary::static_members(language, &qualifier),
+            language,
         ),
         Place::Name if !invoked && word_before(text, offset).is_empty() => return Vec::new(),
         Place::Name => names(
             &outline.visible_at(offset),
             outline,
             vocabulary::keywords(language),
-            &vocabulary::library(language).collect::<Vec<_>>(),
+            vocabulary::library(language)
+                .filter(|name| !vocabulary::is_shadowed(language, source, outline, name)),
             offset,
         ),
     };
@@ -83,12 +106,12 @@ pub fn completions(
     })
 }
 
-/// ファイルの宣言・キーワード・標準ライブラリの順の候補。`visible` は、その場で見える宣言。
+/// ファイルの宣言・キーワード・標準ライブラリの順の候補。`visible` は、その場で見える宣言、`library` は、その名前のまま使えるもの。
 fn names(
     visible: &[&Declaration],
     outline: &Outline,
     keywords: impl Iterator<Item = &'static str>,
-    library: &[LibraryName],
+    library: impl Iterator<Item = LibraryName>,
     offset: usize,
 ) -> Vec<Candidate> {
     let mut known = HashSet::new();
@@ -103,10 +126,9 @@ fn names(
         .collect();
     candidates.extend(
         library
-            .iter()
-            .filter(|name| !known.contains(name.name) && !is_taken(name.name, outline, library))
+            .filter(|name| !known.contains(name.name))
             .map(|name| Candidate {
-                library: Some(*name),
+                library: Some(name),
                 ..Candidate::of_library(name.name, name.kind)
             }),
     );
@@ -139,8 +161,9 @@ fn declared(declaration: &Declaration, outline: &Outline) -> Candidate {
     };
     Candidate {
         // 多重定義のどれかに引数があれば、括弧の中から書けるようにする。
-        takes_arguments: (kind == CompletionItemKind::FUNCTION).then(|| {
-            same_name().any(|it| it.kind == DeclarationKind::Function && it.takes_arguments)
+        call: (kind == CompletionItemKind::FUNCTION).then(|| Call::Parentheses {
+            takes_arguments: same_name()
+                .any(|it| it.kind == DeclarationKind::Function && it.takes_arguments),
         }),
         ..Candidate::new(name, kind)
     }
@@ -148,32 +171,22 @@ fn declared(declaration: &Declaration, outline: &Outline) -> Candidate {
 
 /// 標準ライブラリの型 `qualifier` の、静的なメンバー。同じ名前の別のものを指すなら空。
 fn members(
+    source: &str,
     qualifier: &str,
     visible: &[&Declaration],
     outline: &Outline,
-    library: &[LibraryName],
-    members: impl Iterator<Item = StaticMember>,
+    language: AssistLanguage,
 ) -> Vec<Candidate> {
-    if visible.iter().any(|it| it.name == qualifier) || is_taken(qualifier, outline, library) {
+    let is_shadowed = vocabulary::library(language)
+        .filter(|name| name.kind == LibraryKind::Type && name.name == qualifier)
+        .any(|name| vocabulary::is_shadowed(language, source, outline, &name));
+    // 型でない宣言（同じ名前の変数など）も、その場ではそちらを指す。
+    if is_shadowed || visible.iter().any(|it| it.name == qualifier) {
         return Vec::new();
     }
-    members
+    vocabulary::static_members(language, qualifier)
         .map(|member| Candidate::of_library(member.name, member.kind))
         .collect()
-}
-
-/// `name` が、標準ライブラリでない同じ名前のものとして `import` されているか。
-fn is_taken(name: &str, outline: &Outline, library: &[LibraryName]) -> bool {
-    outline
-        .imports
-        .iter()
-        .filter_map(|import| import.path.rsplit_once('.'))
-        .any(|(package, imported)| {
-            imported == name
-                && !library
-                    .iter()
-                    .any(|known| known.name == name && known.package == package)
-        })
 }
 
 /// 打ちかけの語に合う候補だけを並べ、入れる文字と `import` を付ける。
@@ -202,8 +215,8 @@ fn arranged(
                 data: Some(Value::from(ix)),
                 ..CompletionItem::default()
             };
-            if candidate.takes_arguments.is_some() && callable {
-                item.insert_text = Some(call(&escaped(&candidate.name), candidate.takes_arguments));
+            if let Some(call) = candidate.call.filter(|_| callable) {
+                item.insert_text = Some(call.snippet(&candidate.name));
                 item.insert_text_format = Some(InsertTextFormat::SNIPPET);
             }
             with_edit(item, text, offset)
@@ -225,7 +238,7 @@ fn arranged(
         .collect()
 }
 
-/// 関数の名前の後に `()` を足してよいか。`before` は打ちかけの語より前、`after` はカーソルより後ろ。
+/// 関数の名前の後に `()` か `{ }` を足してよいか。`before` は打ちかけの語より前、`after` はカーソルより後ろ。
 fn can_call(before: &str, after: &str, language: AssistLanguage) -> bool {
     let next = after.trim_start_matches(' ');
     let is_called = next.starts_with('(')
