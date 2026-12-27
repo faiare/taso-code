@@ -1,0 +1,56 @@
+# frozen_string_literal: true
+=begin
+block "comment
+=end
+require "json"
+
+module Shop
+  class User < ApplicationRecord
+    MAX_SIZE = 1_000
+    attr_reader :name, :"quoted #{MAX_SIZE}"
+    validates :name, presence: true, if: :ready?
+
+    def self.build(name:, size: 0x1F, **options) = new(name, size)
+    def name=(value)
+      @name = name || $default
+      @@count += 1.5e-3
+    end
+    def ==(other) = other.class == self.class && Shop::User === other
+    def class_name; end
+
+    def average(total, count)
+      return nil if count.zero? && !total
+      half = total / count / 2
+      parts = text.split(/,\s*/i)
+      puts "a \n #{user.name.map { |n| "<#{n}>" }.join(", ")} end\n"
+      raw = 'raw #{no} \''
+      words = %w[a [b] c] + %i(x y)
+      path =~ %r{^/a/#{id}}x
+      sql = User.find_by_sql(<<~SQL.squish, id)
+        select * from users -- it's
+        where id = #{id}
+      SQL
+      pair(<<~ONE, <<~'TWO')
+        one #{raw}
+      ONE
+        two #{raw}
+      TWO
+      after_heredoc = 1
+      list << item
+      x.nil? ? 1 : 2
+      char == ?a
+      items.each do |item|
+        puts value unless item&.empty?
+      end
+      case value
+      in { name: String => found } then found
+      when /^a/, 1..10 then :+
+      else raise ArgumentError, "bad: #{value}"
+      end
+    rescue StandardError => e
+      `ls #{e}`
+    end
+  end
+end
+__END__
+data after end

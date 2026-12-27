@@ -51,11 +51,11 @@ fn icon_for_name(name: &str) -> Option<IconName> {
 /// 拡張子 `extension`（小文字）から決まるアイコン。
 fn icon_for_extension(extension: &str) -> Option<IconName> {
     let icon = match extension {
-        "rs" | "js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx" | "py" | "rb" | "go"
-        | "java" | "kt" | "kts" | "swift" | "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh"
-        | "hxx" | "ipp" | "csx" | "m" | "mm" | "cs" | "php" | "vue" | "svelte" | "html" | "htm"
-        | "css" | "scss" | "sass" | "less" | "lua" | "dart" | "scala" | "ex" | "exs" | "zig"
-        | "sql" | "wasm" | "wat" => IconName::FileCode,
+        "rs" | "js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx" | "py" | "rb"
+        | "rake" | "gemspec" | "go" | "java" | "kt" | "kts" | "swift" | "c" | "h" | "cc"
+        | "cpp" | "cxx" | "hpp" | "hh" | "hxx" | "ipp" | "csx" | "m" | "mm" | "cs" | "php"
+        | "vue" | "svelte" | "html" | "htm" | "css" | "scss" | "sass" | "less" | "lua" | "dart"
+        | "scala" | "ex" | "exs" | "zig" | "sql" | "wasm" | "wat" => IconName::FileCode,
         "json" | "jsonc" | "json5" => IconName::FileBraces,
         "toml" | "yaml" | "yml" | "ini" | "cfg" | "conf" | "xml" | "plist" | "properties"
         | "dockerignore" | "containerignore" => IconName::FileCog,
