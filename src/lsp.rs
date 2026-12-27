@@ -44,6 +44,7 @@ mod refactoring_tests;
 mod references;
 #[cfg(test)]
 mod references_tests;
+mod ruby;
 mod servers;
 mod snippet;
 mod swift;
@@ -66,7 +67,8 @@ use futures::StreamExt as _;
 use futures::channel::{mpsc as async_mpsc, oneshot};
 use gpui_kit::component::input::{EditorState, InputEditsEvent, Rope, RopeExt as _};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, EntityId, EventEmitter, Subscription, Task, Window,
+    App, AppContext as _, AsyncApp, Context, Entity, EntityId, EventEmitter, Subscription, Task,
+    WeakEntity, Window,
 };
 use lsp_types::notification::{
     DidChangeConfiguration, DidChangeTextDocument, DidChangeWatchedFiles, DidCloseTextDocument,
@@ -178,6 +180,8 @@ pub struct LanguageServers {
     /// Laravel LSP に見せるアプリのディレクトリ。最初に見つけたものにし、ほかのアプリの
     /// ファイルは見せない（1 つのサーバーは 1 つのアプリしか扱えない）。
     laravel_app: Option<PathBuf>,
+    /// ruby-lsp を動かすディレクトリ。最初に開いた Ruby のファイルで決める。
+    ruby_project: Option<PathBuf>,
     /// Laravel LSP が次に起動したら、使えるようになったことを知らせる。初めてダウンロードした
     /// 直後だけ立てる（プロジェクトを開くたびや、更新・起動し直したときには知らせない）。
     announce_laravel: bool,
@@ -431,6 +435,7 @@ impl LanguageServers {
             base_search_path,
             servers_dir,
             laravel_app: None,
+            ruby_project: None,
             announce_laravel: false,
             restarts: HashMap::new(),
             servers: HashMap::new(),
@@ -559,6 +564,11 @@ impl LanguageServers {
             // 型のことは vtsls が先に答える。Vue のサーバーは、そこに尋ねながら答える。
             ServerKind::Vue => return vec![ServerKind::VueTypeScript, kind],
             ServerKind::Php => {}
+            ServerKind::Ruby => {
+                self.ruby_project
+                    .get_or_insert_with(|| ruby::project_dir(path, &self.root));
+                return vec![kind];
+            }
             _ => return vec![kind],
         }
         let mut kinds = vec![kind];
@@ -572,10 +582,12 @@ impl LanguageServers {
 
     /// `kind` のサーバーに見せるディレクトリ。
     fn root_for(&self, kind: ServerKind) -> &Path {
-        match (kind, &self.laravel_app) {
-            (ServerKind::Laravel, Some(app)) => app,
-            _ => &self.root,
-        }
+        let chosen = match kind {
+            ServerKind::Laravel => &self.laravel_app,
+            ServerKind::Ruby => &self.ruby_project,
+            _ => &None,
+        };
+        chosen.as_ref().unwrap_or(&self.root)
     }
 
     /// `path` を、`kinds` のサーバーに見せる。起動していなければ起動する。
@@ -748,7 +760,10 @@ impl LanguageServers {
             return;
         }
         let generation = self.generation;
-        let root = self.root.clone();
+        let kinds: Vec<_> = kinds
+            .into_iter()
+            .map(|kind| (kind, self.root_for(kind).to_path_buf()))
+            .collect();
         let search_path = self.search_path(cx);
         let servers_dir = self.servers_dir.clone();
         cx.spawn(async move |this, cx| {
@@ -756,7 +771,7 @@ impl LanguageServers {
                 .background_spawn(async move {
                     kinds
                         .into_iter()
-                        .map(|kind| {
+                        .map(|(kind, root)| {
                             let located = servers::locate(
                                 kind,
                                 &file,
@@ -986,8 +1001,11 @@ impl LanguageServers {
             settings
         };
         let root = self.root_for(kind).to_path_buf();
-        let search_path = self.search_path(cx);
+        let mut search_path = self.search_path(cx);
         let can_format = kind.can_format(&search_path);
+        if kind == ServerKind::Ruby {
+            search_path = ruby::search_path(&search_path, crate::app_data::home_dir().as_deref());
+        }
         let (incoming, mut messages) = async_mpsc::unbounded();
         let server = match LanguageServer::spawn(
             &program,
@@ -1013,12 +1031,7 @@ impl LanguageServers {
             let result = match initialized {
                 Ok(result) => result,
                 Err(error) => {
-                    this.update(cx, |this, cx| {
-                        if this.generation == generation {
-                            this.unavailable(kind, Some(error.to_string()), cx);
-                        }
-                    })
-                    .ok();
+                    Self::start_failed(&this, kind, generation, &error, messages, cx).await;
                     return;
                 }
             };
@@ -1042,7 +1055,7 @@ impl LanguageServers {
                 }
                 let mut running = running(kind, server, &result, receive);
                 running.formats &= can_format;
-                running.formats_ranges &= can_format;
+                running.formats_ranges &= can_format && kind.formats_ranges();
                 this.servers.insert(kind, Server::Running(running));
                 this.report_files(kind, cx);
                 this.await_loading(kind, cx);
@@ -1070,6 +1083,38 @@ impl LanguageServers {
             .ok();
         })
         .detach();
+    }
+
+    /// 初期化の答えが `error` だったサーバーを外し、理由を知らせる。
+    async fn start_failed(
+        this: &WeakEntity<Self>,
+        kind: ServerKind,
+        generation: usize,
+        error: &anyhow::Error,
+        mut messages: async_mpsc::UnboundedReceiver<ServerMessage>,
+        cx: &mut AsyncApp,
+    ) {
+        let mut message = error.to_string();
+        if error.is::<client::Exited>() {
+            // 残った子プロセスが標準エラーをつかんでいると、理由が届かない。
+            this.update(cx, |this, _| {
+                if this.generation == generation {
+                    this.processes.remove(&kind);
+                }
+            })
+            .ok();
+            while let Some(received) = messages.next().await {
+                if let ServerMessage::Exited { stderr } = received {
+                    message = exit_message(&stderr);
+                }
+            }
+        }
+        this.update(cx, |this, cx| {
+            if this.generation == generation {
+                this.unavailable(kind, Some(message), cx);
+            }
+        })
+        .ok();
     }
 
     /// 見張りを登録するサーバーに、渡された変更を順に知らせ続ける。サーバーを外すと終わる。
@@ -1499,21 +1544,7 @@ impl LanguageServers {
                 _ => {}
             },
             ServerMessage::Exited { stderr } => {
-                let detail = stderr.lines().rev().find(|line| !line.trim().is_empty());
-                let message = match detail {
-                    Some(line) => tr_format!(
-                        "言語サーバーが終了しました：{line}",
-                        "The language server exited: {line}",
-                        "언어 서버가 종료되었습니다: {line}"
-                    ),
-                    None => tr!(
-                        "言語サーバーが終了しました",
-                        "The language server exited",
-                        "언어 서버가 종료되었습니다"
-                    )
-                    .to_owned(),
-                };
-                self.unavailable(kind, Some(message), cx);
+                self.unavailable(kind, Some(exit_message(&stderr)), cx);
             }
         }
     }
@@ -1878,6 +1909,18 @@ fn show_message(kind: ServerKind, params: Value, cx: &mut Context<LanguageServer
     cx.emit(notice.title(kind.name()));
 }
 
+/// `stderr` を残してサーバーが終わったという知らせの文。
+fn exit_message(stderr: &str) -> String {
+    match stderr.lines().rev().find(|line| !line.trim().is_empty()) {
+        Some(line) => tr_format!(
+            "言語サーバーが終了しました：{line}",
+            "The language server exited: {line}",
+            "언어 서버가 종료되었습니다: {line}"
+        ),
+        None => client::Exited.to_string(),
+    }
+}
+
 /// 一緒に使えなくなった `kinds` のうち、`kind` を知らせるか。Vue の vtsls は Vue のサーバーと同じ
 /// パッケージなので、重ねて知らせない。
 fn is_reported_with(kind: ServerKind, kinds: &[ServerKind]) -> bool {
@@ -1890,6 +1933,7 @@ fn not_installed_notice(kind: ServerKind) -> Notice {
         ServerKind::Clangd => clangd::missing_notice(),
         ServerKind::SourceKit => swift::missing_notice(),
         ServerKind::Dart => dart::missing_notice(),
+        ServerKind::Ruby => ruby::missing_notice(),
         _ => {
             let name = kind.name();
             Notice::warning(tr!(

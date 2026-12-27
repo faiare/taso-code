@@ -1,4 +1,4 @@
-//! 利用者の gopls・sourcekit-lsp・ty・Dart の SDK と gql-taso-lsp を使う流れの、偽のサーバーを通すテスト。
+//! 利用者の gopls・sourcekit-lsp・ty・Dart の SDK・ruby-lsp と gql-taso-lsp を使う流れの、偽のサーバーを通すテスト。
 
 use std::fs;
 use std::path::PathBuf;
@@ -50,6 +50,72 @@ async fn a_missing_dart_sdk_is_reported_once(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     assert_eq!(session.count(is_missing), 1);
+    assert_eq!(session.events.borrow().len(), 1);
+}
+
+/// `backend` に、ruby-lsp の入った `Gemfile.lock` を置く。
+fn add_ruby_project(fixture: &Fixture) -> PathBuf {
+    let backend = fixture.root.join("backend");
+    fs::create_dir_all(&backend).unwrap();
+    fs::write(backend.join("Gemfile"), "").unwrap();
+    let lock = "GEM\n  specs:\n    ruby-lsp (0.26.11)\n";
+    fs::write(backend.join("Gemfile.lock"), lock).unwrap();
+    backend
+}
+
+#[gpui_kit::test]
+async fn ruby_lsp_runs_through_bundler_in_the_directory_of_the_gemfile(cx: &mut TestAppContext) {
+    let fixture = Fixture::empty();
+    let backend = add_ruby_project(&fixture);
+    let log = fixture.root.join("ruby.log");
+    // ruby-lsp は、使えなくても一部だけの整形を宣言する。
+    let config = json!({"capabilities": {
+        "textDocumentSync": 2,
+        "documentRangeFormattingProvider": true
+    }});
+    script(&fixture.bin.join("bundle"), &log, &config);
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    session.open(cx, window, &fixture.root.join("Podfile"), "pod 'A'\n");
+    let editor = session.open(cx, window, &backend.join("a.rb"), "a = 1\n");
+    wait_until(cx, |_| !opened(&log).is_empty());
+
+    assert_eq!(opened(&log), ["a.rb"]);
+    assert_eq!(
+        fs::read_to_string(arguments_file(&log)).unwrap(),
+        "exec\nruby-lsp\n"
+    );
+    let folder = &logged(&log, "initialize")[0]["params"]["workspaceFolders"][0]["uri"];
+    assert!(folder.as_str().unwrap().ends_with("/project/backend"));
+    let part = 0..1;
+    let options = FormattingOptions::default();
+    cx.update(|cx| {
+        session.servers.update(cx, |servers, cx| {
+            let parts = Some(std::slice::from_ref(&part));
+            assert!(servers.format(&editor, parts, options, cx).is_none());
+        });
+    });
+    assert_eq!(*session.events.borrow(), [] as [Seen; 0]);
+}
+
+#[gpui_kit::test]
+async fn the_reason_a_server_failed_to_start_is_reported(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let fixture = Fixture::empty();
+    let backend = add_ruby_project(&fixture);
+    let bundle = fixture.bin.join("bundle");
+    // 標準エラーをつかんだまま残る子プロセスがあっても、理由を知らせる。
+    let body = "#!/bin/sh\n/bin/sleep 60 >/dev/null &\necho 'Run `bundle install`' >&2\nexit 7\n";
+    fs::write(&bundle, body).unwrap();
+    fs::set_permissions(&bundle, fs::Permissions::from_mode(0o755)).unwrap();
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    session.open(cx, window, &backend.join("a.rb"), "a = 1\n");
+    let is_reason =
+        |seen: &Seen| matches!(seen, Seen::Notice(text) if text.contains("Run `bundle install`"));
+    wait_until(cx, |_| session.count(is_reason) == 1);
+    cx.run_until_parked();
+
     assert_eq!(session.events.borrow().len(), 1);
 }
 

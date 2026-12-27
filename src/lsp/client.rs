@@ -183,12 +183,23 @@ fn pipes(child: &mut Child) -> Result<(ChildStdin, ChildStdout, ChildStderr)> {
 }
 
 /// サーバーが終わって、答えを受け取れないこと。
+#[derive(Debug)]
+pub struct Exited;
+
+impl std::error::Error for Exited {}
+
+impl std::fmt::Display for Exited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(tr!(
+            "言語サーバーが終了しました",
+            "The language server exited",
+            "언어 서버가 종료되었습니다"
+        ))
+    }
+}
+
 pub fn exited() -> anyhow::Error {
-    anyhow!(tr!(
-        "言語サーバーが終了しました",
-        "The language server exited",
-        "언어 서버가 종료되었습니다"
-    ))
+    Exited.into()
 }
 
 /// 要求の送り先。サーバーを持たずに、別のスレッドからも送れる。
