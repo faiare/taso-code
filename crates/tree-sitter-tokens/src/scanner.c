@@ -52,10 +52,9 @@ enum After {
 
 // 開いている文字列。
 typedef struct {
-  //
-  // Ruby では閉じる区切り。ヒアドキュメントなら 0。
+  // 閉じる引用符。Ruby では閉じる区切りで、ヒアドキュメントなら 0。
   uint8_t quote;
-  // 引用符の数。Ruby では、開いている区切りの数（`%w[a [b]]`）。
+  // 引用符の数。Ruby では、開いている区切りの数（`%w[a [b]]`）か、ヒアドキュメントの終わりの語の長さ。
   uint8_t count;
   // 文字列の中に式を書く記号の数。0 なら、式を書けない（Swift を除く）。
   // - Kotlin・Dart の `$name` と `${...}` の `$`。
@@ -63,14 +62,19 @@ typedef struct {
   // - Swift の `\(...)` の、`\` と `(` の間の `#`（引用符の外の `#` と同じ数）。
   // - Ruby では `RubyMarks`。
   uint8_t marks;
-  // `\` のエスケープがあるか。
-  bool escapes;
-  // C# の `@"..."` のように、引用符を 2 つ重ねると引用符 1 つを表すか。
-  bool doubled;
   // 文字列の中の式にいれば、開いている括弧の数（式の始まりを含む）。文字列の中なら 0。
   uint8_t depth;
-  // Ruby のヒアドキュメントの、終わりの語のハッシュ。
-  uint32_t heredoc;
+  // 語ごとに直列化するので、言語で使い分けて小さく保つ。
+  union {
+    struct {
+      // `\` のエスケープがあるか。
+      bool escapes;
+      // C# の `@"..."` のように、引用符を 2 つ重ねると引用符 1 つを表すか。
+      bool doubled;
+    };
+    // Ruby のヒアドキュメントの、終わりの語のハッシュ。
+    uint16_t heredoc;
+  };
 } Frame;
 
 #define MAX_FRAMES 32
@@ -144,6 +148,18 @@ static void accept_name(TSLexer *lexer) {
   while (is_name(lexer->lookahead)) advance(lexer);
 }
 
+// 綴りを比べる語の、最も長いものより長い大きさ。
+#define WORD_SIZE 11
+
+// 名前を読み、`word` に始めの `WORD_SIZE - 1` 文字までを入れる。
+static void accept_word(TSLexer *lexer, char word[WORD_SIZE]) {
+  unsigned length = 0;
+  for (; is_name(lexer->lookahead); advance(lexer)) {
+    if (length < WORD_SIZE - 1) word[length++] = ascii(lexer->lookahead);
+  }
+  word[length] = 0;
+}
+
 // 同じ行の `c` までを、`limit` 文字まで読む。なければ `false`。
 static bool accept_within(TSLexer *lexer, int32_t c, unsigned limit) {
   while (limit-- > 0 && !is_line_end(lexer)) {
@@ -179,6 +195,11 @@ static bool finish_line(TSLexer *lexer, enum TokenType type) {
 
 static Frame *top(State *state) {
   return state->size > 0 ? &state->frames[state->size - 1] : NULL;
+}
+
+// 深すぎる入れ子は、中を読まない。
+static void push(State *state, Frame frame) {
+  if (state->size < MAX_FRAMES) state->frames[state->size++] = frame;
 }
 
 // `/*` を読んだ後。閉じていなければ、ファイルの終わりまで。
@@ -219,8 +240,7 @@ static bool open_string(Scanner *scanner, TSLexer *lexer, Frame frame) {
     // Kotlin と C# の `"""` には、エスケープがない。
     if (dialect == KOTLIN || dialect == CSHARP) frame.escapes = false;
   }
-  // 深すぎる入れ子は、中を読まない。
-  if (state->size < MAX_FRAMES) state->frames[state->size++] = frame;
+  push(state, frame);
   return true;
 }
 
@@ -510,11 +530,8 @@ static bool hash(Scanner *scanner, TSLexer *lexer) {
     skip_blanks(lexer);
   }
   if (!is_name(lexer->lookahead)) return finish_marked(lexer, PUNCTUATION);
-  char word[11] = {0};
-  for (unsigned length = 0; is_name(lexer->lookahead); length++) {
-    if (length < 10) word[length] = ascii(lexer->lookahead);
-    advance(lexer);
-  }
+  char word[WORD_SIZE];
+  accept_word(lexer, word);
   if (scanner->dialect != SWIFT) {
     if (strcmp(word, "include") == 0) scanner->state.after = AFTER_INCLUDE;
     if (strcmp(word, "region") == 0 || strcmp(word, "endregion") == 0 ||
@@ -668,9 +685,11 @@ enum RubyMarks {
   RUBY_INDENTED = 4,
 };
 
-static uint32_t hash_step(uint32_t hash, int32_t c) { return (hash ^ (uint32_t)c) * 16777619u; }
-
-#define HASH_START 2166136261u
+// ヒアドキュメントの終わりの語に 1 文字を足す。綴りの代わりに、長さとハッシュを比べる。
+static void add_to_heredoc(Frame *frame, int32_t c) {
+  frame->count++;
+  frame->heredoc = (uint16_t)(frame->heredoc * 40503u + (uint32_t)c);
+}
 
 // 開く括弧に対する閉じる括弧。括弧でなければ、同じ文字で閉じる。
 static int32_t ruby_closer(int32_t c) {
@@ -679,24 +698,24 @@ static int32_t ruby_closer(int32_t c) {
 
 // 引用符か、% 記法・正規表現の区切りで始まる文字列を開く。
 static bool open_ruby_string(Scanner *scanner, TSLexer *lexer, uint8_t marks) {
-  State *state = &scanner->state;
-  Frame frame = {.quote = (uint8_t)ruby_closer(lexer->lookahead), .count = 1, .marks = marks};
+  uint8_t quote = (uint8_t)ruby_closer(lexer->lookahead);
+  push(&scanner->state, (Frame){.quote = quote, .count = 1, .marks = marks});
   advance(lexer);
-  if (state->size < MAX_FRAMES) state->frames[state->size++] = frame;
   return finish(lexer, STRING);
 }
 
 // 行の始まりから、ヒアドキュメントの終わりの行を読む。違えば、式やエスケープの手前で止まる。
 static bool heredoc_end(TSLexer *lexer, const Frame *frame, bool *has_content) {
-  uint32_t hash = HASH_START;
+  Frame line = {0};
   bool is_indent = frame->marks & RUBY_INDENTED;
   while (!is_line_end(lexer) && !is_any(lexer->lookahead, "\\#\r")) {
     is_indent = is_indent && is_space(lexer->lookahead);
-    if (!is_indent) hash = hash_step(hash, lexer->lookahead);
+    if (!is_indent) add_to_heredoc(&line, lexer->lookahead);
     advance(lexer);
     *has_content = true;
   }
-  return hash == frame->heredoc && (lexer->lookahead == '\r' || is_line_end(lexer));
+  return line.count == frame->count && line.heredoc == frame->heredoc &&
+         (lexer->lookahead == '\r' || is_line_end(lexer));
 }
 
 // 文字列の中を、次の区切りまで読む。`string_part` の Ruby 版で、どの文字列も行をまたげる。
@@ -772,9 +791,8 @@ static bool ruby_slash(Scanner *scanner, TSLexer *lexer, uint8_t after) {
     advance(lexer);
   }
   if (!is_regex) return finish_marked(lexer, PUNCTUATION);
-  State *state = &scanner->state;
-  Frame frame = {.quote = '/', .count = 1, .marks = RUBY_INTERPOLATES | RUBY_REGEX};
-  if (state->size < MAX_FRAMES) state->frames[state->size++] = frame;
+  push(&scanner->state,
+       (Frame){.quote = '/', .count = 1, .marks = RUBY_INTERPOLATES | RUBY_REGEX});
   return finish_marked(lexer, STRING);
 }
 
@@ -803,7 +821,7 @@ static bool ruby_less(Scanner *scanner, TSLexer *lexer, uint8_t after) {
   if (!accept(lexer, '<') || !opens_ruby_literal(scanner, after, lexer->lookahead)) {
     return finish_marked(lexer, PUNCTUATION);
   }
-  Frame frame = {.marks = RUBY_INTERPOLATES, .heredoc = HASH_START};
+  Frame frame = {.marks = RUBY_INTERPOLATES};
   if (accept(lexer, '~') || accept(lexer, '-')) frame.marks |= RUBY_INDENTED;
   int32_t quote = is_any(lexer->lookahead, "'\"`") ? lexer->lookahead : 0;
   if (quote != 0) advance(lexer);
@@ -815,7 +833,7 @@ static bool ruby_less(Scanner *scanner, TSLexer *lexer, uint8_t after) {
   }
   while (quote != 0 ? lexer->lookahead != quote && !is_line_end(lexer)
                     : is_name(lexer->lookahead)) {
-    frame.heredoc = hash_step(frame.heredoc, lexer->lookahead);
+    add_to_heredoc(&frame, lexer->lookahead);
     advance(lexer);
   }
   if (quote != 0 && !accept(lexer, quote)) return finish_marked(lexer, PUNCTUATION);
@@ -827,8 +845,7 @@ static bool ruby_less(Scanner *scanner, TSLexer *lexer, uint8_t after) {
 // 改行の後。予約したヒアドキュメントの中身を、書いた順に読む。
 static void open_heredocs(State *state) {
   while (state->pending > 0) {
-    Frame frame = state->heredocs[--state->pending];
-    if (state->size < MAX_FRAMES) state->frames[state->size++] = frame;
+    push(state, state->heredocs[--state->pending]);
   }
 }
 
@@ -892,14 +909,6 @@ static bool is_ruby_modifier(const char *word) {
   return false;
 }
 
-// 名前を読み、`word` に始めの 8 文字までを入れる。
-static void ruby_word(TSLexer *lexer, char word[9]) {
-  for (unsigned length = 0; is_name(lexer->lookahead); length++) {
-    if (length < 8) word[length] = ascii(lexer->lookahead);
-    advance(lexer);
-  }
-}
-
 // 名前の後ろが、括弧のない引数（`puts "a"`・`attr_reader :name`）かブロックか。
 static bool has_ruby_arguments(TSLexer *lexer, bool is_member) {
   bool has_space = is_space(lexer->lookahead);
@@ -908,8 +917,8 @@ static bool has_ruby_arguments(TSLexer *lexer, bool is_member) {
   if (c == '{') return true;
   if (!has_space) return false;
   if (is_name_start(c)) {
-    char word[9] = {0};
-    ruby_word(lexer, word);
+    char word[WORD_SIZE];
+    accept_word(lexer, word);
     return strcmp(word, "do") == 0 || !is_ruby_modifier(word);
   }
   if (is_member) return is_any(c, "\"'");
@@ -921,8 +930,8 @@ static bool ruby_name(Scanner *scanner, TSLexer *lexer, uint8_t after, bool at_l
   State *state = &scanner->state;
   int32_t first = lexer->lookahead;
   bool is_first_column = first == '_' && at_line_start && lexer->get_column(lexer) == 0;
-  char word[9] = {0};
-  ruby_word(lexer, word);
+  char word[WORD_SIZE];
+  accept_word(lexer, word);
   lexer->mark_end(lexer);
   if (is_first_column && strcmp(word, "__END__") == 0 && is_line_end(lexer)) {
     // 後ろはすべてデータ。
@@ -969,16 +978,15 @@ static bool ruby_name(Scanner *scanner, TSLexer *lexer, uint8_t after, bool at_l
 static bool ruby_block_comment(TSLexer *lexer) {
   advance(lexer);
   lexer->mark_end(lexer);
-  char word[9] = {0};
-  ruby_word(lexer, word);
+  char word[WORD_SIZE];
+  accept_word(lexer, word);
   if (strcmp(word, "begin") != 0) return finish_marked(lexer, PUNCTUATION);
   while (!is_end(lexer)) {
     if (!accept(lexer, '\n')) {
       advance(lexer);
     } else if (accept(lexer, '=')) {
-      char end[9] = {0};
-      ruby_word(lexer, end);
-      if (strcmp(end, "end") == 0) return finish_line(lexer, COMMENT);
+      accept_word(lexer, word);
+      if (strcmp(word, "end") == 0) return finish_line(lexer, COMMENT);
     }
   }
   return finish(lexer, COMMENT);
