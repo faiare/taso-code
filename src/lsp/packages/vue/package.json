@@ -1,0 +1,8 @@
+{
+  "private": true,
+  "dependencies": {
+    "@vtsls/language-server": "0.3.0",
+    "@vue/language-server": "3.4.5",
+    "typescript": "5.9.3"
+  }
+}

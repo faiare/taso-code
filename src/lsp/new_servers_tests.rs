@@ -15,6 +15,7 @@ use super::multi_server_tests::{
     Fixture, OPEN, Seen, Session, arguments_file, diagnostic, diagnostics, opened, pulling, script,
 };
 use super::tests::{Project, logged, open_window, project, wait_until};
+use super::vue_tests::install_vue_servers;
 use super::{LanguageServers, Package, ServerKind};
 
 /// gopls がないという知らせか。
@@ -509,18 +510,25 @@ async fn gql_taso_lsp_is_not_asked_about_names_outside_the_graphql_of_a_vue_file
 ) {
     let fixture = Fixture::empty();
     let graphql = install_graphql_server(&fixture, &renaming_and_finding());
+    let (vue, vtsls) =
+        install_vue_servers(&fixture, &renaming_and_finding(), &renaming_and_finding());
     let window = open_window(cx).await;
     let session = fixture.start(cx);
     let editor = session.open(cx, window, &fixture.root.join("a.vue"), EMBEDDED);
-    wait_until(cx, |_| !opened(&graphql).is_empty());
-    put_cursor(cx, &editor, EMBEDDED.find("count").unwrap() + 1);
-
-    // Vue には TypeScript のサーバーがないので、どのサーバーにも尋ねない。
-    cx.update(|cx| {
-        let servers = session.servers.read(cx);
-        assert!(servers.symbol_at_cursor(&editor, cx).is_none());
-        assert!(!matches!(servers.symbol_to_find(&editor, cx), Ok(Some(_))));
+    wait_until(cx, |_| {
+        [&graphql, &vue, &vtsls]
+            .iter()
+            .all(|log| !opened(log).is_empty())
     });
+    let outside = EMBEDDED.find("count").unwrap() + 1;
+
+    rename_at(cx, &session, &editor, outside);
+    find_at(cx, &session, &editor, outside);
+
+    assert_eq!(logged(&vtsls, RENAME).len(), 1);
+    assert_eq!(logged(&vtsls, REFERENCES).len(), 1);
+    assert_eq!(logged(&graphql, RENAME), Vec::<Value>::new());
+    assert_eq!(logged(&graphql, REFERENCES), Vec::<Value>::new());
 }
 
 #[gpui_kit::test]

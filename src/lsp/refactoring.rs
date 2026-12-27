@@ -35,7 +35,7 @@ use super::client::{ContentModified, LanguageServer};
 use super::moved_imports::{self, FileEdits};
 use super::position::{self, Encoding};
 use super::workspace_edit::{Move, ProjectEdit, text_edits};
-use super::{LanguageServers, Server, ServerKind, laravel, servers, uri};
+use super::{LanguageServers, Server, ServerKind, laravel, servers, uri, vue};
 use crate::document;
 use crate::file_ops::display_name;
 use crate::languages;
@@ -115,6 +115,7 @@ enum Readiness {
 #[derive(Default)]
 struct Survey {
     /// 移すものの番号と、その中の 1 つのファイル。
+    vue: Vec<(usize, PathBuf)>,
     typescript: Vec<(usize, PathBuf)>,
     rust: Vec<(usize, PathBuf)>,
     php: Vec<(usize, PathBuf)>,
@@ -252,11 +253,17 @@ impl LanguageServers {
                 edit: ProjectEdit::new(root, moves.clone()),
                 warnings: Vec::new(),
             };
-            if !survey.typescript.is_empty()
-                && let Err(error) =
-                    Self::add_typescript(&this, &moves, survey.typescript, &mut plan.edit, cx).await
-            {
-                plan.warnings.push(format!("TypeScript: {error:#}"));
+            let scripts = this
+                .update(cx, |this, _| {
+                    this.by_script_server(survey.vue, survey.typescript)
+                })
+                .unwrap_or_default();
+            for (kind, samples) in scripts {
+                if let Err(error) =
+                    Self::add_typescript(&this, kind, &moves, samples, &mut plan.edit, cx).await
+                {
+                    plan.warnings.push(format!("TypeScript: {error:#}"));
+                }
             }
             if !survey.rust.is_empty()
                 && let Err(error) =
@@ -274,14 +281,53 @@ impl LanguageServers {
         })
     }
 
+    /// 移すものの中の Vue と TypeScript のファイルを、参照を尋ねるサーバーごとに分ける。
+    ///
+    /// Vue のプラグインを入れた vtsls は、TypeScript のファイルへの参照も Vue のファイルの中まで
+    /// 調べられるので、Vue のプロジェクトですでに動いているときは、そちらに尋ねる。Vue のファイルも
+    /// 移すなら、すべてをそちらに尋ねる（答えは組ごとにまとめるので、分けると、一緒に移すファイルの
+    /// 間の参照が食い違う）。
+    fn by_script_server(
+        &self,
+        vue: Vec<(usize, PathBuf)>,
+        typescript: Vec<(usize, PathBuf)>,
+    ) -> Vec<(ServerKind, Vec<(usize, PathBuf)>)> {
+        let runs_vue = matches!(
+            self.servers.get(&ServerKind::VueTypeScript),
+            Some(Server::Running(_))
+        );
+        let moves_vue = !vue.is_empty();
+        let (mut with_plugin, mut plain) = (vue, Vec::new());
+        for (ix, path) in typescript {
+            if with_plugin.iter().any(|(other, _)| *other == ix) {
+                continue;
+            }
+            let knows_vue = moves_vue
+                || servers::typescript_kind(&path, &self.root) == ServerKind::VueTypeScript
+                || (runs_vue && vue::uses_vue(&path, &self.root));
+            if knows_vue {
+                with_plugin.push((ix, path));
+            } else {
+                plain.push((ix, path));
+            }
+        }
+        [
+            (ServerKind::VueTypeScript, with_plugin),
+            (ServerKind::TypeScript, plain),
+        ]
+        .into_iter()
+        .filter(|(_, samples)| !samples.is_empty())
+        .collect()
+    }
+
     async fn add_typescript(
         this: &WeakEntity<Self>,
+        kind: ServerKind,
         moves: &[Move],
         samples: Vec<(usize, PathBuf)>,
         edit: &mut ProjectEdit,
         cx: &mut AsyncApp,
     ) -> Result<()> {
-        let kind = ServerKind::TypeScript;
         let connection = Self::connect(this, kind, &samples[0].1, cx).await?;
         let versions = this.update(cx, |this, _| this.versions(kind))?;
         let shown = Self::show_temporarily(this, &connection, &samples, cx).await?;
@@ -556,6 +602,8 @@ fn renames_symbols(kind: ServerKind) -> bool {
         ServerKind::RustAnalyzer
         | ServerKind::Clangd
         | ServerKind::TypeScript
+        | ServerKind::Vue
+        | ServerKind::VueTypeScript
         | ServerKind::Html
         | ServerKind::Css
         | ServerKind::Php
@@ -576,9 +624,9 @@ fn renames_symbols(kind: ServerKind) -> bool {
 
 /// `offset` を含むか、`offset` で終わる名前の範囲（バイト）。
 fn name_range(text: &Rope, offset: usize, kind: ServerKind) -> Option<std::ops::Range<usize>> {
-    let hyphen = matches!(kind, ServerKind::Css | ServerKind::Html);
+    let hyphen = matches!(kind, ServerKind::Css | ServerKind::Html | ServerKind::Vue);
     // PHP の `$` は、サーバーの置き換える範囲に入らない。
-    let dollar = kind == ServerKind::TypeScript;
+    let dollar = matches!(kind, ServerKind::TypeScript | ServerKind::VueTypeScript);
     let is_part = |ch: char| {
         ch.is_alphanumeric() || ch == '_' || (hyphen && ch == '-') || (dollar && ch == '$')
     };
@@ -594,7 +642,7 @@ fn name_range(text: &Rope, offset: usize, kind: ServerKind) -> Option<std::ops::
         return None;
     }
     // CSS のサーバーは、クラスや ID の印も名前の一部として置き換える。
-    if kind == ServerKind::Css && line[..start].ends_with(['.', '#']) {
+    if matches!(kind, ServerKind::Css | ServerKind::Vue) && line[..start].ends_with(['.', '#']) {
         start -= 1;
     }
     Some(line_start + start..line_start + end)
@@ -606,7 +654,7 @@ fn complete_name(kind: ServerKind, old: &str, new: &str) -> String {
         // 変数の `$` は、置き換える範囲に入らない。
         ServerKind::Php => new.trim_start_matches('$').to_owned(),
         // 印は、置き換える範囲に入る。
-        ServerKind::Css => {
+        ServerKind::Css | ServerKind::Vue => {
             let mark = [".", "#", "--"]
                 .into_iter()
                 .find(|mark| old.starts_with(mark) && !new.starts_with(mark));
@@ -765,6 +813,7 @@ fn survey(moves: &[Move]) -> Survey {
             let has =
                 |files: &[(usize, PathBuf)]| files.last().is_some_and(|(last, _)| *last == ix);
             match ServerKind::for_language(languages::language_for(&path)) {
+                Some(ServerKind::Vue) if !has(&survey.vue) => survey.vue.push((ix, path)),
                 Some(ServerKind::TypeScript) if !has(&survey.typescript) => {
                     survey.typescript.push((ix, path));
                 }

@@ -35,15 +35,17 @@ impl LanguageServers {
             .documents
             .iter()
             .find(|document| document.editor == *editor)?;
+        let language = file_types::language_of(Some(&self.root), &document.path, cx);
         // GraphQL を埋め込んだファイルは、その言語のものとして整形する。
-        let is_host = embedded_graphql::is_host(file_types::language_of(
-            Some(&self.root),
-            &document.path,
-            cx,
-        ));
+        let is_host = embedded_graphql::is_host(language);
         let (kind, running) = document
             .opened()
-            .filter(|kind| !is_host || *kind != ServerKind::GraphQl)
+            .filter(|kind| match kind {
+                ServerKind::GraphQl => !is_host,
+                // 整形できると宣言するが、Vue のファイルには何もしない。
+                ServerKind::VueTypeScript => language != "vue",
+                _ => true,
+            })
             .find_map(|kind| match self.servers.get(&kind) {
                 Some(Server::Running(running))
                     if running.formats || (parts.is_some() && running.formats_ranges) =>

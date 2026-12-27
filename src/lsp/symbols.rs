@@ -1,5 +1,6 @@
 //! プロジェクトのシンボルを、名前で探す。
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -52,11 +53,17 @@ impl LanguageServers {
                 locations(answer.ok().flatten(), *encoding)
             }))
             .await;
+            // TypeScript 7 の Vue のプロジェクトでは、2 つのサーバーが同じファイルのものを答える。
+            let mut seen = HashSet::new();
             answers
                 .into_iter()
                 .flatten()
                 // 依存ライブラリのものは除く。
                 .filter(|symbol| symbol.path.starts_with(&root))
+                .filter(|symbol| {
+                    let Position { line, character } = symbol.position;
+                    seen.insert((symbol.path.clone(), symbol.name.clone(), line, character))
+                })
                 .take(MAX_SYMBOLS)
                 .collect()
         })

@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::download::{self, Package};
 use super::position::Encoding;
-use super::{clangd, dart, developer_tools, swift};
+use super::{clangd, dart, developer_tools, swift, vue};
 use crate::languages;
 
 /// 言語ごとのサーバーの枠。1 つのプロジェクトで、枠ごとに 1 つのサーバーを起動する。
@@ -22,6 +22,11 @@ pub enum ServerKind {
     /// TypeScript・JavaScript。プロジェクトの TypeScript が 7 以降なら、その `tsc --lsp`。
     /// 6 以前なら vtsls。入っていなければ、ダウンロードした TypeScript 7 の `tsc --lsp`。
     TypeScript,
+    /// Vue（`@vue/language-server`）。型のことは [`Self::VueTypeScript`] に尋ねさせる（`vue.rs`）。
+    Vue,
+    /// Vue のプラグインを入れた vtsls。Vue のファイルと、TypeScript 6 以前の Vue のプロジェクトの
+    /// TypeScript・JavaScript に使う。
+    VueTypeScript,
     Html,
     Css,
     Json,
@@ -87,6 +92,7 @@ impl ServerKind {
             "rust" => Some(Self::RustAnalyzer),
             "c" | "cpp" => Some(Self::Clangd),
             "typescript" | "tsx" | "javascript" => Some(Self::TypeScript),
+            "vue" => Some(Self::Vue),
             "html" => Some(Self::Html),
             "css" => Some(Self::Css),
             "json" => Some(Self::Json),
@@ -131,6 +137,8 @@ impl ServerKind {
             Self::RustAnalyzer => "rust-analyzer",
             Self::Clangd => "clangd",
             Self::TypeScript => "TypeScript",
+            Self::Vue => "Vue",
+            Self::VueTypeScript => "vtsls",
             Self::Html => "HTML",
             Self::Css => "CSS",
             Self::Json => "JSON",
@@ -167,6 +175,7 @@ impl ServerKind {
             self,
             Self::RustAnalyzer
                 | Self::Php
+                | Self::Vue
                 | Self::Ty
                 | Self::Terraform
                 | Self::GraphQl
@@ -225,7 +234,12 @@ impl ServerKind {
     pub fn wants_snippets(self) -> bool {
         matches!(
             self,
-            Self::RustAnalyzer | Self::Clangd | Self::TypeScript | Self::Gopls | Self::Dart
+            Self::RustAnalyzer
+                | Self::Clangd
+                | Self::TypeScript
+                | Self::VueTypeScript
+                | Self::Gopls
+                | Self::Dart
         )
     }
 
@@ -318,6 +332,7 @@ pub fn locate(
             Some(ProjectTypeScript::Legacy) => Package::Vtsls,
             None => Package::Tsc,
         },
+        ServerKind::Vue | ServerKind::VueTypeScript => Package::VueServers,
         ServerKind::Html | ServerKind::Css | ServerKind::Json => Package::WebServers,
         ServerKind::Php => Package::PhpTasoLsp,
         ServerKind::Laravel => Package::LaravelLsp,
@@ -355,7 +370,13 @@ pub fn locate(
         return Located::Download(package);
     };
     match artifact.installed(servers_dir) {
-        Some(dir) => Located::Ready(installed_launch(kind, package, &dir, runtime.as_deref())),
+        Some(dir) => Located::Ready(installed_launch(
+            kind,
+            package,
+            &dir,
+            runtime.as_deref(),
+            root,
+        )),
         None if artifact.has_other_version(servers_dir) => Located::Update(package),
         None => Located::Download(package),
     }
@@ -379,6 +400,7 @@ fn runtime(package: Package) -> Option<(&'static str, &'static str)> {
         | Package::TerraformLs
         | Package::GqlTasoLsp => None,
         Package::Vtsls
+        | Package::VueServers
         | Package::WebServers
         | Package::YamlServer
         | Package::DockerfileServer
@@ -389,12 +411,13 @@ fn runtime(package: Package) -> Option<(&'static str, &'static str)> {
 }
 
 /// `dir` にインストールした `package` で、`kind` のサーバーを起動するコマンド。
-/// `runtime` は Node・PHP の実行ファイル（要るものだけ）。
+/// `runtime` は Node・PHP の実行ファイル（要るものだけ）、`root` はプロジェクトのルート。
 pub fn installed_launch(
     kind: ServerKind,
     package: Package,
     dir: &Path,
     runtime: Option<&Path>,
+    root: &Path,
 ) -> Launch {
     let script = |script: &str, args: &[&str]| Launch {
         program: runtime.map_or_default(Path::to_path_buf),
@@ -415,6 +438,17 @@ pub fn installed_launch(
                 &["--stdio"],
             )
         },
+        Package::VueServers if kind == ServerKind::VueTypeScript => Launch {
+            settings: vue_typescript_settings(dir, root),
+            ..script(
+                "node_modules/@vtsls/language-server/bin/vtsls.js",
+                &["--stdio"],
+            )
+        },
+        Package::VueServers => script(
+            "node_modules/@vue/language-server/bin/vue-language-server.js",
+            &["--stdio"],
+        ),
         Package::WebServers => {
             let server = match kind {
                 ServerKind::Css => "css",
@@ -540,6 +574,46 @@ fn yaml_settings() -> Value {
     }})
 }
 
+/// `dir` に入れた Vue のプラグインを、vtsls の tsserver に読ませる設定。
+fn vue_typescript_settings(dir: &Path, root: &Path) -> Value {
+    json!({"vtsls": {
+        "autoUseWorkspaceTsdk": !has_typescript_too_old_for_vue(root),
+        "tsserver": {"globalPlugins": [{
+            "name": "@vue/typescript-plugin",
+            "location": dir.join("node_modules/@vue/language-server"),
+            "languages": ["vue"],
+            "configNamespace": "typescript",
+            // 渡さないと、プロジェクトの TypeScript を使うときに読まない。
+            "enableForWorkspaceTypeScriptVersions": true,
+        }]},
+    }})
+}
+
+/// vtsls が使おうとする、プロジェクトの TypeScript が、Vue のプラグインの作るコード（`satisfies` を
+/// 使う）を読めない 4.8 以前か。そのときは、vtsls に同梱のものを使わせる。
+fn has_typescript_too_old_for_vue(root: &Path) -> bool {
+    std::fs::read_to_string(root.join("node_modules/typescript/package.json"))
+        .ok()
+        .and_then(|manifest| typescript_version(&manifest))
+        .is_some_and(|version| version < (4, 9))
+}
+
+/// TypeScript・JavaScript の `file` に使うサーバー。
+///
+/// TypeScript 6 以前の Vue のプロジェクトでは、Vue のファイルと同じ vtsls にまとめる。プロジェクトを
+/// 2 重に読み込まずに済み、Vue のファイルとの間の参照もつながる。
+pub fn typescript_kind(file: &Path, root: &Path) -> ServerKind {
+    let is_legacy = matches!(
+        project_typescript(file, root),
+        Some(ProjectTypeScript::Legacy)
+    );
+    if is_legacy && vue::uses_vue(file, root) {
+        ServerKind::VueTypeScript
+    } else {
+        ServerKind::TypeScript
+    }
+}
+
 /// TypeScript 7 以降の `tsc`。
 fn native_typescript(program: PathBuf) -> Launch {
     // 渡さないと、JSX の属性の候補に `=""` や `={}` を付けない。
@@ -626,7 +700,7 @@ fn project_typescript(file: &Path, root: &Path) -> Option<ProjectTypeScript> {
 fn installed_typescript(node_modules: &Path) -> Option<ProjectTypeScript> {
     let typescript = node_modules.join("typescript");
     let manifest = std::fs::read_to_string(typescript.join("package.json")).ok()?;
-    if typescript_major(&manifest)? < 7 {
+    if typescript_version(&manifest)?.0 < 7 {
         return Some(ProjectTypeScript::Legacy);
     }
     Some(
@@ -655,16 +729,13 @@ fn native_tsc(node_modules: &Path, typescript: &Path) -> Option<PathBuf> {
         .find(|path| is_executable(path))
 }
 
-/// `package.json` の `version` のメジャー番号。
-fn typescript_major(manifest: &str) -> Option<u64> {
+/// `package.json` の `version` の、メジャーとマイナーの番号。
+fn typescript_version(manifest: &str) -> Option<(u64, u64)> {
     let manifest: serde_json::Value = serde_json::from_str(manifest).ok()?;
-    manifest
-        .get("version")?
-        .as_str()?
-        .split('.')
-        .next()?
-        .parse()
-        .ok()
+    let mut numbers = manifest.get("version")?.as_str()?.split('.');
+    let major = numbers.next()?.parse().ok()?;
+    let minor = numbers.next().and_then(|minor| minor.parse().ok());
+    Some((major, minor.unwrap_or(0)))
 }
 
 /// Node の `process.platform` の名前。
@@ -695,7 +766,7 @@ mod tests {
 
     use super::{
         Located, ServerKind, find_executable, installed_launch, language_id, locate, node_arch,
-        node_platform, search_path, typescript_major,
+        node_platform, search_path, typescript_kind, typescript_version,
     };
     use crate::lsp::download::{self, Package};
     use crate::lsp::position::Encoding;
@@ -1042,7 +1113,7 @@ mod tests {
         assert_eq!(completion["addSemicolonToUnit"], false);
         assert_eq!(completion["postfix"]["enable"], false);
 
-        let launch = installed_launch(ServerKind::TypeScript, Package::Tsc, &root, None);
+        let launch = installed_launch(ServerKind::TypeScript, Package::Tsc, &root, None, &root);
         assert_eq!(launch.args, ["--lsp", "--stdio"]);
         for language in ["typescript", "javascript"] {
             let preferences = &launch.settings[language]["preferences"];
@@ -1096,9 +1167,9 @@ mod tests {
 
     #[test]
     fn reads_the_major_version() {
-        assert_eq!(typescript_major(r#"{"version":"7.1.2"}"#), Some(7));
-        assert_eq!(typescript_major(r#"{"version":"5.9.3"}"#), Some(5));
-        assert_eq!(typescript_major("not json"), None);
+        assert_eq!(typescript_version(r#"{"version":"7.1.2"}"#), Some((7, 1)));
+        assert_eq!(typescript_version(r#"{"version":"5.9.3"}"#), Some((5, 9)));
+        assert_eq!(typescript_version("not json"), None);
     }
 
     #[test]
@@ -1382,6 +1453,7 @@ mod tests {
             Package::YamlServer,
             dir,
             Some(Path::new("/bin/node")),
+            dir,
         );
         let yaml = &launch.settings["yaml"];
         assert_eq!(yaml["validate"], true);
@@ -1399,6 +1471,162 @@ mod tests {
         let dirs = search_path(None, Some(Path::new("/home/u")));
         for dir in ["/home/u/go/bin", "/usr/local/go/bin"] {
             assert!(dirs.contains(&PathBuf::from(dir)), "{dir}");
+        }
+    }
+
+    fn write_manifest(dir: &Path, content: &str) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("package.json"), content).unwrap();
+    }
+
+    /// `vue` に依存し、TypeScript `version` の入ったプロジェクト。
+    fn vue_project(version: Option<&str>) -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        write_manifest(root.path(), r#"{"dependencies":{"vue":"^3"}}"#);
+        if let Some(version) = version {
+            install_typescript(root.path(), version);
+        }
+        root
+    }
+
+    #[test]
+    fn typescript_up_to_6_of_a_vue_project_goes_to_vtsls_of_vue() {
+        for version in ["4.8.4", "5.9.3", "6.0.2"] {
+            let root = vue_project(Some(version));
+            assert_eq!(
+                typescript_kind(&root.path().join("src/a.ts"), root.path()),
+                ServerKind::VueTypeScript,
+                "{version}"
+            );
+        }
+    }
+
+    #[test]
+    fn typescript_7_or_none_of_a_vue_project_stays_typescript() {
+        for version in [Some("7.1.2"), None] {
+            let root = vue_project(version);
+            assert_eq!(
+                typescript_kind(&root.path().join("src/a.ts"), root.path()),
+                ServerKind::TypeScript,
+                "{version:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_project_without_vue_keeps_the_typescript_server() {
+        let root = tempfile::tempdir().unwrap();
+        write_manifest(root.path(), r#"{"dependencies":{"react":"^19"}}"#);
+        install_typescript(root.path(), "5.9.3");
+        assert_eq!(
+            typescript_kind(&root.path().join("src/a.ts"), root.path()),
+            ServerKind::TypeScript
+        );
+    }
+
+    #[test]
+    fn the_nearest_typescript_decides_for_a_vue_project() {
+        let root = vue_project(Some("5.9.3"));
+        let package = root.path().join("packages/a");
+        install_typescript(&package, "7.1.2");
+        assert_eq!(
+            typescript_kind(&package.join("a.ts"), root.path()),
+            ServerKind::TypeScript
+        );
+        assert_eq!(
+            typescript_kind(&root.path().join("a.ts"), root.path()),
+            ServerKind::VueTypeScript
+        );
+    }
+
+    #[test]
+    fn both_vue_servers_come_from_one_package_that_needs_node() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        let file = root.path().join("a.vue");
+        assert_eq!(ServerKind::for_language("vue"), Some(ServerKind::Vue));
+        for kind in [ServerKind::Vue, ServerKind::VueTypeScript] {
+            assert!(matches!(
+                locate(kind, &file, root.path(), std::slice::from_ref(&bin), None),
+                Located::NeedsRuntime("Node.js")
+            ));
+        }
+        make_executable(&bin.join("node"));
+        for kind in [ServerKind::Vue, ServerKind::VueTypeScript] {
+            assert!(matches!(
+                locate(kind, &file, root.path(), std::slice::from_ref(&bin), None),
+                Located::Download(Package::VueServers)
+            ));
+        }
+    }
+
+    #[test]
+    fn each_vue_server_runs_its_own_script_with_node() {
+        let dir = Path::new("/servers/vue");
+        let root = tempfile::tempdir().unwrap();
+        let node = Path::new("/bin/node");
+        for (kind, script) in [
+            (
+                ServerKind::Vue,
+                "node_modules/@vue/language-server/bin/vue-language-server.js",
+            ),
+            (
+                ServerKind::VueTypeScript,
+                "node_modules/@vtsls/language-server/bin/vtsls.js",
+            ),
+        ] {
+            let launch = installed_launch(kind, Package::VueServers, dir, Some(node), root.path());
+            assert_eq!(launch.program, node);
+            assert_eq!(launch.args.len(), 2);
+            assert_eq!(Path::new(&launch.args[0]), dir.join(script));
+            assert_eq!(launch.args[1], "--stdio");
+        }
+    }
+
+    #[test]
+    fn vtsls_of_vue_loads_the_vue_plugin() {
+        let dir = Path::new("/servers/vue");
+        let root = tempfile::tempdir().unwrap();
+        let launch = installed_launch(
+            ServerKind::VueTypeScript,
+            Package::VueServers,
+            dir,
+            None,
+            root.path(),
+        );
+        let plugins = &launch.settings["vtsls"]["tsserver"]["globalPlugins"];
+        assert_eq!(plugins.as_array().unwrap().len(), 1);
+        assert_eq!(plugins[0]["name"], "@vue/typescript-plugin");
+        assert_eq!(plugins[0]["languages"], json!(["vue"]));
+        assert_eq!(
+            Path::new(plugins[0]["location"].as_str().unwrap()),
+            dir.join("node_modules/@vue/language-server")
+        );
+        assert_eq!(plugins[0]["enableForWorkspaceTypeScriptVersions"], true);
+    }
+
+    #[test]
+    fn vtsls_of_vue_does_not_use_a_workspace_typescript_older_than_4_9() {
+        for (version, uses_workspace) in [
+            (None, true),
+            (Some("3.9.10"), false),
+            (Some("4.8.4"), false),
+            (Some("4.9.5"), true),
+            (Some("5.0.0"), true),
+            (Some("7.1.2"), true),
+        ] {
+            let root = vue_project(version);
+            let launch = installed_launch(
+                ServerKind::VueTypeScript,
+                Package::VueServers,
+                Path::new("/servers/vue"),
+                None,
+                root.path(),
+            );
+            assert_eq!(
+                launch.settings["vtsls"]["autoUseWorkspaceTsdk"], uses_workspace,
+                "{version:?}"
+            );
         }
     }
 }

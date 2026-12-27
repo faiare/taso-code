@@ -50,6 +50,9 @@ mod swift;
 mod symbols;
 mod transport;
 pub mod uri;
+mod vue;
+#[cfg(test)]
+mod vue_tests;
 mod watch_registrations;
 mod watched_files;
 mod workspace_edit;
@@ -97,6 +100,7 @@ use serde_json::{Value, json};
 use crate::dependencies::{DependencyVersions, VersionCompletions, WarningsChanged};
 use crate::editor_scroll::center_cursor;
 use crate::file_watcher::FileChanges;
+use crate::languages::comments::language_at;
 use crate::localization::{self, tr, tr_format};
 use crate::notifications::Notice;
 use crate::settings::Settings;
@@ -496,18 +500,22 @@ impl LanguageServers {
     }
 
     /// `document` のカーソルの位置の名前を尋ねるサーバー。ほかの言語に埋め込んだ GraphQL の中では
-    /// gql-taso-lsp だけ、外ではそれ以外（Vue では、なし）。
+    /// gql-taso-lsp だけ、外ではそれ以外。Vue の `<style>` の中では Vue のサーバーだけ（vtsls は
+    /// CSS を扱わない）。
     fn kinds_at_cursor(&self, document: &Document, cx: &App) -> Vec<ServerKind> {
-        let kinds = document.views.iter().map(|view| view.kind);
+        let mut kinds: Vec<_> = document.views.iter().map(|view| view.kind).collect();
         let language = file_types::language_of(Some(&self.root), &document.path, cx);
-        if !document.is_shown_to(ServerKind::GraphQl) || !embedded_graphql::is_host(language) {
-            return kinds.collect();
-        }
         let state = document.editor.read(cx);
-        let is_inside = embedded_graphql::touches(&state.text().to_string(), state.cursor());
+        if document.is_shown_to(ServerKind::GraphQl) && embedded_graphql::is_host(language) {
+            let is_inside = embedded_graphql::touches(&state.text().to_string(), state.cursor());
+            kinds.retain(|kind| (*kind == ServerKind::GraphQl) == is_inside);
+        }
+        if kinds.contains(&ServerKind::Vue)
+            && language_at(language, &state.text().to_string(), state.cursor()) == "css"
+        {
+            kinds.retain(|kind| *kind == ServerKind::Vue);
+        }
         kinds
-            .filter(|kind| (*kind == ServerKind::GraphQl) == is_inside)
-            .collect()
     }
 
     /// `path` が、GraphQL を埋め込んだ TypeScript などか。
@@ -531,8 +539,12 @@ impl LanguageServers {
     /// `path` を見せるサーバー。
     fn kinds_for(&mut self, path: &Path, cx: &App) -> Vec<ServerKind> {
         let language = file_types::language_of(Some(&self.root), path, cx);
-        let Some(kind) =
-            ServerKind::for_language(language).filter(|kind| kind.accepts(path, &self.root))
+        let Some(kind) = ServerKind::for_language(language)
+            .filter(|kind| kind.accepts(path, &self.root))
+            .map(|kind| match kind {
+                ServerKind::TypeScript => servers::typescript_kind(path, &self.root),
+                _ => kind,
+            })
         else {
             return Vec::new();
         };
@@ -543,8 +555,11 @@ impl LanguageServers {
         {
             return Vec::new();
         }
-        if kind != ServerKind::Php {
-            return vec![kind];
+        match kind {
+            // 型のことは vtsls が先に答える。Vue のサーバーは、そこに尋ねながら答える。
+            ServerKind::Vue => return vec![ServerKind::VueTypeScript, kind],
+            ServerKind::Php => {}
+            _ => return vec![kind],
         }
         let mut kinds = vec![kind];
         if let Some(app) = laravel::app_dir(path, &self.root)
@@ -571,7 +586,7 @@ impl LanguageServers {
         editor: Entity<EditorState>,
         cx: &mut Context<Self>,
     ) {
-        // Vue のように、いまはサーバーがなくても、GraphQL を書き足すと要るもの（`saved`）は覚えておく。
+        // いまは見せるサーバーがなくても、GraphQL を書き足すと要るもの（`saved`）は覚えておく。
         if kinds.is_empty() && !self.may_embed_graphql(&path, cx) {
             return;
         }
@@ -758,6 +773,7 @@ impl LanguageServers {
                 if this.generation != generation {
                     return;
                 }
+                let kinds: Vec<_> = located.iter().map(|(kind, _)| *kind).collect();
                 let mut downloads = Vec::new();
                 let mut updates: HashMap<Package, Vec<ServerKind>> = HashMap::new();
                 for (kind, located) in located {
@@ -767,7 +783,9 @@ impl LanguageServers {
                         Located::Update(package) => updates.entry(package).or_default().push(kind),
                         Located::NeedsRuntime(runtime) => {
                             this.unavailable(kind, None, cx);
-                            cx.emit(runtime_notice(kind, runtime));
+                            if is_reported_with(kind, &kinds) {
+                                cx.emit(runtime_notice(kind, runtime));
+                            }
                         }
                         Located::NotInstalled => {
                             this.unavailable(kind, None, cx);
@@ -890,6 +908,7 @@ impl LanguageServers {
         }
         self.accept_definitions(&kinds, cx);
         let search_path = self.search_path(cx);
+        let root = self.root.clone();
         self.set_download_progress(package, Some(artifact.first_step()), cx);
         let (report, mut progress) = async_mpsc::unbounded();
         cx.spawn(async move |this, cx| {
@@ -906,7 +925,8 @@ impl LanguageServers {
                     ))
                 })?;
                 let launches = installing.into_iter().map(|kind| {
-                    let launch = servers::installed_launch(kind, package, &dir, runtime.as_deref());
+                    let launch =
+                        servers::installed_launch(kind, package, &dir, runtime.as_deref(), &root);
                     (kind, launch)
                 });
                 anyhow::Ok(launches.collect::<Vec<_>>())
@@ -934,16 +954,15 @@ impl LanguageServers {
                         }
                     }
                     Err(error) => {
-                        for kind in kinds {
-                            this.unavailable(
-                                kind,
-                                Some(tr_format!(
+                        for kind in &kinds {
+                            let message = is_reported_with(*kind, &kinds).then(|| {
+                                tr_format!(
                                     "ダウンロードできません: {error:#}",
                                     "Download failed: {error:#}",
                                     "다운로드할 수 없습니다: {error:#}"
-                                )),
-                                cx,
-                            );
+                                )
+                            });
+                            this.unavailable(*kind, message, cx);
                         }
                     }
                 }
@@ -1463,6 +1482,9 @@ impl LanguageServers {
                         self.track_indexing(kind, params, cx);
                     }
                 }
+                vue::TSSERVER_REQUEST if kind == ServerKind::Vue => {
+                    self.relay_to_tsserver(params, cx);
+                }
                 SERVER_STATUS => self.track_loading(kind, &params, cx),
                 client::DIAGNOSTIC_REFRESH => self.pull_diagnostics(kind, cx),
                 ShowMessage::METHOD | client::SHOW_MESSAGE_REQUEST => {
@@ -1856,6 +1878,12 @@ fn show_message(kind: ServerKind, params: Value, cx: &mut Context<LanguageServer
     cx.emit(notice.title(kind.name()));
 }
 
+/// 一緒に使えなくなった `kinds` のうち、`kind` を知らせるか。Vue の vtsls は Vue のサーバーと同じ
+/// パッケージなので、重ねて知らせない。
+fn is_reported_with(kind: ServerKind, kinds: &[ServerKind]) -> bool {
+    kind != ServerKind::VueTypeScript || !kinds.contains(&ServerKind::Vue)
+}
+
 /// 利用者が入れる `kind` のサーバーが見つからないという知らせ。
 fn not_installed_notice(kind: ServerKind) -> Notice {
     match kind {
@@ -2069,7 +2097,7 @@ pub(crate) mod tests {
     const CONFIG_ENV: &str = "TASO_FAKE_LSP_CONFIG";
 
     /// 偽のサーバーがログに残すメソッド。
-    const RECORDED: [&str; 25] = [
+    const RECORDED: [&str; 27] = [
         "initialize",
         "textDocument/didOpen",
         "textDocument/didChange",
@@ -2092,6 +2120,8 @@ pub(crate) mod tests {
         "workspace/executeCommand",
         "workspace/didChangeWatchedFiles",
         "workspace/didChangeConfiguration",
+        "workspace/symbol",
+        "tsserver/response",
         "$/cancelRequest",
         "shutdown",
         "exit",

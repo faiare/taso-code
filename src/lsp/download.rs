@@ -32,6 +32,8 @@ pub enum Package {
     Tsc,
     /// vtsls（TypeScript 6 以前のプロジェクト向け。Node で動く）。
     Vtsls,
+    /// Vue の言語サーバーと、一緒に使う vtsls（Node で動く）。
+    VueServers,
     /// vscode-langservers-extracted（HTML・CSS・JSON。Node で動く）。
     WebServers,
     /// php-taso-lsp（PHP の言語サーバー）。
@@ -208,6 +210,7 @@ pub fn artifact(package: Package) -> Option<&'static Artifact> {
         Package::RustAnalyzer => rust_analyzer(),
         Package::Tsc => typescript(),
         Package::Vtsls => Some(&VTSLS),
+        Package::VueServers => Some(vue_servers()),
         Package::WebServers => Some(&WEB_SERVERS),
         Package::PhpTasoLsp => php_taso_lsp(),
         Package::LaravelLsp => laravel_lsp(),
@@ -219,6 +222,32 @@ pub fn artifact(package: Package) -> Option<&'static Artifact> {
         Package::TerraformLs => terraform_ls(),
         Package::GqlTasoLsp => gql_taso_lsp(),
     }
+}
+
+fn vue_servers() -> &'static Artifact {
+    static ARTIFACT: Artifact = Artifact {
+        name: || tr!("Vue の言語サーバー", "Vue language server", "Vue 언어 서버"),
+        slug: "vue-language-server",
+        version: "3.4.5",
+        source: Source::Npm {
+            package: "@vue/language-server",
+            with_dependencies: true,
+        },
+        megabytes: 57,
+        purpose: || {
+            tr!(
+                "Vue と、Vue のプロジェクトの TypeScript の補完・診断・定義へ移動（vtsls を含みます）",
+                "Completion, diagnostics, go to definition for Vue and for TypeScript in Vue projects (includes vtsls)",
+                "Vue 및 Vue 프로젝트의 TypeScript 자동 완성, 진단, 정의로 이동(vtsls 포함)"
+            )
+        },
+        fetch: Fetch::Npm {
+            manifest: include_str!("packages/vue/package.json"),
+            lockfile: include_str!("packages/vue/package-lock.json"),
+        },
+        marker: "node_modules/@vue/language-server/bin/vue-language-server.js",
+    };
+    &ARTIFACT
 }
 
 fn yaml_server() -> &'static Artifact {
@@ -1210,10 +1239,11 @@ mod tests {
         unpack, verify,
     };
 
-    const PACKAGES: [Package; 13] = [
+    const PACKAGES: [Package; 14] = [
         Package::RustAnalyzer,
         Package::Tsc,
         Package::Vtsls,
+        Package::VueServers,
         Package::WebServers,
         Package::PhpTasoLsp,
         Package::LaravelLsp,

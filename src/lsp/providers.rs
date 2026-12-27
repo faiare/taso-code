@@ -33,6 +33,7 @@ use super::completion_items::{
     arrange, in_server_order, is_word, with_edit, without_snippet, word_before,
 };
 use super::position::{self, Encoding};
+use crate::languages::comments::language_at;
 
 /// 1 つのファイルの、サーバーへの問い合わせ。
 pub struct DocumentProvider {
@@ -190,7 +191,12 @@ impl DocumentProvider {
             partial_result_params: PartialResultParams::default(),
             context: Some(context),
         });
-        let site = CallSite::new(text, offset, self.language);
+        // Vue では、`<script>` の中だけが TypeScript。
+        let language = match self.language {
+            "vue" => language_at("vue", &text.to_string(), offset),
+            language => language,
+        };
+        let site = CallSite::new(text, offset, language);
         let asks_arguments = self.completion_support.describes_arguments
             && site.as_ref().is_some_and(CallSite::may_pass_function);
         let help = asks_arguments.then(|| {
