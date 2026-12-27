@@ -4,6 +4,7 @@
 //! 初めて開いたときに起動し、プロジェクトのウィンドウを閉じると止める。
 
 mod calls;
+mod cargo_checks;
 mod clangd;
 #[cfg(test)]
 mod clangd_tests;
@@ -108,6 +109,7 @@ use crate::notifications::Notice;
 use crate::settings::Settings;
 use crate::shutdown;
 use crate::{document, file_types};
+use cargo_checks::CargoChecks;
 use client::{LanguageServer, ServerMessage, StopOnDrop};
 pub use code_actions::OfferedAction;
 use code_actions::{ActionSource, ActionSupport, Offers};
@@ -194,6 +196,7 @@ pub struct LanguageServers {
     downloads: Vec<(Package, DownloadProgress)>,
     documents: Vec<Document>,
     unopened: Unopened,
+    cargo_checks: CargoChecks,
     /// 診断の問い合わせ。次の問い合わせを決めたら、前のものは捨てる。
     pulls: HashMap<ServerKind, Task<()>>,
     /// 準備が進むのを待っている、定義の問い合わせ。捨てると知らせになる。
@@ -443,6 +446,7 @@ impl LanguageServers {
             downloads: Vec::new(),
             documents: Vec::new(),
             unopened: Unopened::default(),
+            cargo_checks: CargoChecks::default(),
             pulls: HashMap::new(),
             waiting: Vec::new(),
             offers: Offers::default(),
@@ -1263,6 +1267,9 @@ impl LanguageServers {
 
     /// `kind` のサーバーの診断と補完などを、エディタから外す。ほかのサーバーの機能は残す。
     fn disconnect(&mut self, kind: ServerKind, cx: &mut Context<Self>) {
+        if kind == ServerKind::RustAnalyzer {
+            self.cargo_checks.clear();
+        }
         for path in self.unopened.forget_server(kind) {
             cx.emit(DiagnosticsChanged(path));
         }
@@ -1315,6 +1322,9 @@ impl LanguageServers {
         };
         view.version = 1;
         view.synced = text.clone();
+        if kind == ServerKind::RustAnalyzer {
+            self.cargo_checks.opened(&path, &text.to_string());
+        }
         if kind == ServerKind::Clangd
             && let Some(settings) = clangd::compile_settings(&path, language)
         {
@@ -1524,6 +1534,7 @@ impl LanguageServers {
                 }
                 Progress::METHOD => {
                     if let Ok(params) = serde_json::from_value::<ProgressParams>(params) {
+                        self.track_cargo_check(kind, &params, cx);
                         self.track_indexing(kind, params, cx);
                     }
                 }
@@ -1578,6 +1589,26 @@ impl LanguageServers {
             .ok();
         })
         .detach();
+    }
+
+    /// rust-analyzer の `cargo check` が始まったら、調べるファイルの中身を覚える。
+    fn track_cargo_check(
+        &mut self,
+        kind: ServerKind,
+        params: &ProgressParams,
+        cx: &mut Context<Self>,
+    ) {
+        let ProgressParamsValue::WorkDone(WorkDoneProgress::Begin(_)) = &params.value else {
+            return;
+        };
+        if kind != ServerKind::RustAnalyzer || !cargo_checks::is_progress(&params.token) {
+            return;
+        }
+        let begun = self.cargo_checks.begin();
+        let paths = begun.paths();
+        // エディタの本文は、保存した後にもう編集されているかもしれないので、ディスクから読む。
+        let read = cx.background_spawn(async move { cargo_checks::read(&paths) });
+        cx.spawn(async move |_, _| begun.fill(read.await)).detach();
     }
 
     /// PHP のサーバーの索引の作成を追う。
@@ -1693,6 +1724,9 @@ impl LanguageServers {
         let Some(path) = uri::to_path(&params.uri) else {
             return;
         };
+        if kind == ServerKind::RustAnalyzer {
+            self.cargo_checks.received(&path);
+        }
         if !self.set_diagnostics(kind, Origin::Published, &path, &params.diagnostics, cx)
             && let Some(Server::Running(running)) = self.servers.get(&kind)
         {

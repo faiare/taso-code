@@ -5,11 +5,13 @@
 //! `cargo test real_servers -- --ignored` で実行する。
 
 use std::fs;
+use std::path::PathBuf;
 
-use gpui_kit::{AppContext as _, TestAppContext};
+use gpui_kit::component::input::EditorState;
+use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 use lsp_types::{CompletionContext, CompletionResponse, CompletionTriggerKind};
 
-use super::multi_server_tests::{Fixture, Seen, diagnostics, preparing};
+use super::multi_server_tests::{Fixture, Seen, Session, diagnostics, preparing};
 use super::tests::{open_window, wait_until};
 use super::{Package, servers};
 use crate::file_ops::run_all;
@@ -452,28 +454,78 @@ const KEPT_IMPORTS: [&str; 5] = [
     "use std::ffi::OsStr;",
 ];
 
+/// 1 つのパッケージの `src/main.rs`。
+struct RustPackage {
+    fixture: Fixture,
+    window: AnyWindowHandle,
+    session: Session,
+    path: PathBuf,
+    editor: Entity<EditorState>,
+}
+
+impl RustPackage {
+    async fn open(cx: &mut TestAppContext, main: &str) -> Self {
+        let fixture = Fixture::empty();
+        let manifest = fixture.root.join("Cargo.toml");
+        let path = fixture.root.join("src/main.rs");
+        let package = "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&manifest, package).unwrap();
+        fs::write(&path, main).unwrap();
+        let window = open_window(cx).await;
+        let session = fixture.start(cx);
+        cx.update(|cx| {
+            session.servers.update(cx, |servers, _| {
+                servers.base_search_path = servers::search_path(
+                    std::env::var_os("PATH").as_deref(),
+                    crate::app_data::home_dir().as_deref(),
+                );
+            });
+        });
+        session.open(cx, window, &manifest, package);
+        let editor = session.open(cx, window, &path, main);
+        Self {
+            fixture,
+            window,
+            session,
+            path,
+            editor,
+        }
+    }
+
+    /// 先頭に空行を 2 つ入れる。
+    fn push_down(&self, cx: &mut TestAppContext) {
+        cx.update_window(self.window, |_, window, cx| {
+            self.editor.update(cx, |editor, cx| {
+                editor.set_selected_range(0..0, cx);
+                editor.insert("\n\n", window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    /// `at` で ⌥Enter を押したときに並ぶ候補の名前。
+    async fn actions(&self, cx: &mut TestAppContext, at: usize) -> Vec<String> {
+        let task = cx
+            .update_window(self.window, |_, window, cx| {
+                let provider = self.editor.update(cx, |editor, cx| {
+                    editor.set_selected_range(at..at, cx);
+                    editor.lsp().code_action_providers[0].clone()
+                });
+                provider.code_actions(self.editor.clone(), at..at, window, cx)
+            })
+            .unwrap();
+        wait_until(cx, |_| task.is_ready());
+        let actions = task.await.unwrap();
+        actions.into_iter().map(|action| action.title).collect()
+    }
+}
+
 /// `RUST_IMPORTS` を開き、rustc の警告が出てから使っていない `use` を消して、残った本文を返す。
 /// `stale` なら、先に先頭へ空行を 2 つ入れて、警告の位置を古いままにする。
 async fn remove_rust_imports(cx: &mut TestAppContext, stale: bool) -> (Fixture, String) {
-    let fixture = Fixture::empty();
-    let manifest = fixture.root.join("Cargo.toml");
-    let path = fixture.root.join("src/main.rs");
-    let package = "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(&manifest, package).unwrap();
-    fs::write(&path, RUST_IMPORTS).unwrap();
-    let window = open_window(cx).await;
-    let session = fixture.start(cx);
-    cx.update(|cx| {
-        session.servers.update(cx, |servers, _| {
-            servers.base_search_path = servers::search_path(
-                std::env::var_os("PATH").as_deref(),
-                crate::app_data::home_dir().as_deref(),
-            );
-        });
-    });
-    session.open(cx, window, &manifest, package);
-    let editor = session.open(cx, window, &path, RUST_IMPORTS);
+    let opened = RustPackage::open(cx, RUST_IMPORTS).await;
     let warned = [
         "`std::fs`",
         "Read",
@@ -484,28 +536,28 @@ async fn remove_rust_imports(cx: &mut TestAppContext, stale: bool) -> (Fixture, 
         "`std::rc::Rc`",
     ];
     wait_until(cx, |cx| {
-        let shown = diagnostics(cx, &editor);
+        let shown = diagnostics(cx, &opened.editor);
         warned.iter().all(|name| {
             shown
                 .iter()
                 .any(|(_, text)| text.contains("unused import") && text.contains(name))
-        }) && preparing(cx, &session).is_empty()
+        }) && preparing(cx, &opened.session).is_empty()
     });
 
     let mut text = RUST_IMPORTS.to_owned();
     if stale {
-        cx.update_window(window, |_, window, cx| {
-            editor.update(cx, |editor, cx| {
-                editor.set_selected_range(0..0, cx);
-                editor.insert("\n\n", window, cx);
-            });
-        })
-        .unwrap();
-        cx.run_until_parked();
+        opened.push_down(cx);
         text.insert_str(0, "\n\n");
         // 保存はするが、サーバーには知らせず、`cargo check` をやり直させない。
-        fs::write(&path, &text).unwrap();
+        fs::write(&opened.path, &text).unwrap();
     }
+    let RustPackage {
+        fixture,
+        session,
+        path,
+        editor,
+        ..
+    } = opened;
 
     let task = cx.update(|cx| {
         session
@@ -588,4 +640,41 @@ async fn only_the_unused_imports_of_rust_are_removed(cx: &mut TestAppContext) {
     }
     assert!(wrong.is_empty(), "{wrong:#?}\n{text}");
     assert_compiles(&fixture.root);
+}
+
+/// 編集してから `cargo check` が終わるまでは、位置の古い rustc の修正を候補に出さない。
+#[gpui_kit::test]
+#[ignore = "rust-analyzer と cargo を使う"]
+async fn fixes_of_rustc_are_offered_only_for_the_checked_text(cx: &mut TestAppContext) {
+    const FIX: &str = "remove the whole `use` item";
+    let main = "use std::fs;\nfn main() {}\n";
+    let opened = RustPackage::open(cx, main).await;
+    let warned_at = |cx: &mut TestAppContext, row: u32| {
+        diagnostics(cx, &opened.editor)
+            .iter()
+            .any(|(at, text)| *at == row && text.contains("unused import"))
+    };
+    wait_until(cx, |cx| {
+        warned_at(cx, 0) && preparing(cx, &opened.session).is_empty()
+    });
+    let offered = opened.actions(cx, 5).await;
+    assert!(offered.iter().any(|title| title == FIX), "{offered:?}");
+
+    opened.push_down(cx);
+    // 足す前に警告のあった行と、いま `use` のある行。
+    for at in [0, 7] {
+        let offered = opened.actions(cx, at).await;
+        assert!(!offered.iter().any(|title| title == FIX), "{offered:?}");
+    }
+
+    fs::write(&opened.path, format!("\n\n{main}")).unwrap();
+    opened.session.saved(cx, &opened.editor);
+    // 編集に合わせて警告の位置も動くので、サーバーから届いたことは候補で確かめる。
+    for _ in 0..100 {
+        if opened.actions(cx, 7).await.iter().any(|title| title == FIX) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    panic!("cargo check が終わっても、修正が出ない");
 }
