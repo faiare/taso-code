@@ -102,13 +102,14 @@ impl CompletionProvider for CodeAssist {
             return Task::ready(Ok(CompletionResponse::Array(Vec::new())));
         }
         let invoked = trigger.trigger_kind == CompletionTriggerKind::INVOKED;
-        let outline = self.outline(text, cx);
+        // 本文が変わったので、前の本文と、その答えは要らない。
+        self.outline.forget();
+        self.target.forget();
         let text = text.clone();
         let language = self.language;
         cx.background_spawn(async move {
-            let outline = outline.await;
             let source = text.to_string();
-            let items = completions(&source, &text, offset, &outline, language, invoked);
+            let items = completions(&source, &text, offset, language, invoked);
             Ok(CompletionResponse::Array(items))
         })
     }

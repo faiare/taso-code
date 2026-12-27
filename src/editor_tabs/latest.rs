@@ -31,4 +31,9 @@ impl<K: PartialEq, T: 'static> Latest<K, T> {
         *latest = Some((asked, answer.clone()));
         answer
     }
+
+    /// 答えを捨てる。ほかに待つものがなければ、調べるのもやめる。
+    pub(super) fn forget(&self) {
+        self.0.take();
+    }
 }

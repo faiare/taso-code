@@ -55,15 +55,10 @@ pub fn is_shadowed(
             .iter()
             .any(|it| it.kind == DeclarationKind::Type && it.name == name.name);
     declared
-        || outline.imports.iter().any(|import| {
-            let imported = match form(source, import) {
-                Form::Plain if language == AssistLanguage::CSharp => None,
-                Form::Plain => import.path.rsplit('.').next(),
-                Form::Alias(alias) => Some(alias),
-                Form::Global | Form::Other => None,
-            };
-            imported == Some(name.name) && !is_full_name(&import.path, name)
-        })
+        || outline
+            .imports
+            .iter()
+            .any(|import| provides(language, source, import, name) == Some(false))
 }
 
 /// `import` を足さなくても、`name` をそのままの名前で使えるか。
@@ -76,38 +71,44 @@ fn is_available(
     let imported = outline
         .imports
         .iter()
-        .any(|import| match form(source, import) {
-            Form::Plain | Form::Global => match language {
-                AssistLanguage::CSharp => import.path == name.package,
-                AssistLanguage::Java | AssistLanguage::Kotlin => {
-                    is_full_name(&import.path, name)
-                        || import.path.strip_suffix(".*") == Some(name.package)
-                }
-            },
-            Form::Alias(alias) => alias == name.name && is_full_name(&import.path, name),
-            Form::Other => false,
+        .any(|import| provides(language, source, import, name) == Some(true));
+    let enclosed = outline
+        .package
+        .as_deref()
+        .and_then(|package| package.strip_prefix(name.package))
+        // C# では、外側の名前空間のものも、そのまま使える。
+        .is_some_and(|rest| {
+            rest.is_empty() || language == AssistLanguage::CSharp && rest.starts_with('.')
         });
-    let package = outline.package.as_deref();
-    imported
-        || match language {
-            AssistLanguage::Java => {
-                java::IMPLICIT.contains(&name.package) || package == Some(name.package)
-            }
-            AssistLanguage::Kotlin => {
-                kotlin::IMPLICIT.contains(&name.package) || package == Some(name.package)
-            }
-            AssistLanguage::CSharp => {
-                // 外側の名前空間のものも、そのまま使える。
-                let enclosed = package.is_some_and(|package| {
-                    package
-                        .strip_prefix(name.package)
-                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
-                });
-                enclosed
-                    || csharp::IMPLICIT.contains(&name.package)
-                        && !writes_implicit_usings(source, outline)
-            }
+    let implicit = match language {
+        AssistLanguage::Java => java::IMPLICIT,
+        AssistLanguage::Kotlin => kotlin::IMPLICIT,
+        AssistLanguage::CSharp if writes_implicit_usings(source, outline) => &[],
+        AssistLanguage::CSharp => csharp::IMPLICIT,
+    };
+    imported || enclosed || implicit.contains(&name.package)
+}
+
+/// `import` で、`name` の名前がそのまま `name` を指すようになるか。別のものを指すなら `Some(false)`、
+/// この名前に関わらなければ `None`。
+fn provides(
+    language: AssistLanguage,
+    source: &str,
+    import: &Import,
+    name: &LibraryName,
+) -> Option<bool> {
+    let path = &import.path;
+    match form(source, import) {
+        Form::Alias(alias) => (alias == name.name).then(|| is_full_name(path, name)),
+        Form::Other => None,
+        Form::Plain | Form::Global if language == AssistLanguage::CSharp => {
+            (path == name.package).then_some(true)
         }
+        Form::Plain | Form::Global => match path.rsplit_once('.') {
+            Some((package, "*")) => (package == name.package).then_some(true),
+            _ => (path.rsplit('.').next() == Some(name.name)).then(|| is_full_name(path, name)),
+        },
+    }
 }
 
 /// 暗黙の `using` に入っている名前空間を、自分で書いているか（書いていなければ、暗黙の `using` を使う
@@ -139,29 +140,23 @@ enum Form<'a> {
 
 fn form<'a>(source: &'a str, import: &Import) -> Form<'a> {
     let text = source.get(import.range.clone()).unwrap_or_default();
+    if let Some((left, _)) = text.split_once('=') {
+        let alias = left.split_whitespace().next_back();
+        return alias.map_or(Form::Other, Form::Alias);
+    }
     let mut words = text.split_whitespace();
-    let global = words.clone().next() == Some("global");
-    if global {
+    let is_global = words.next() == Some("global");
+    if is_global {
         words.next();
     }
-    if matches!(words.nth(1), Some("static" | "module")) {
-        return Form::Other;
-    }
-    if let Some((left, _)) = text.split_once('=')
-        && !text.starts_with("import")
-    {
-        return left
-            .split_whitespace()
-            .next_back()
-            .map_or(Form::Other, Form::Alias);
-    }
-    let mut words = text.split_whitespace().skip(2);
-    if words.next() == Some("as") {
-        return words.next().map_or(Form::Other, |alias| {
+    match (words.next(), words.next()) {
+        (Some("static" | "module"), _) => Form::Other,
+        (_, Some("as")) => words.next().map_or(Form::Other, |alias| {
             Form::Alias(alias.trim_end_matches(';').trim_matches('`'))
-        });
+        }),
+        _ if is_global => Form::Global,
+        _ => Form::Plain,
     }
-    if global { Form::Global } else { Form::Plain }
 }
 
 /// 新しい `import` を、どの `import` の隣に入れるか。
@@ -177,7 +172,7 @@ fn place<'a>(
     outline: &'a Outline,
     path: &str,
 ) -> Option<Place<'a>> {
-    let unconditional = unconditional_imports(language, source, &outline.imports);
+    let unconditional = unconditional_imports(source, &outline.imports);
     let plain: Vec<&Import> = unconditional
         .iter()
         .copied()
@@ -190,11 +185,11 @@ fn place<'a>(
         return Some(place);
     }
     // 全体の並びは決まっていない。最初の語が同じもの（`java` など）の中で、同じように探す。
-    let root = |path: &str| path.split('.').next().map(str::to_owned);
+    let root = path.split('.').next();
     let related: Vec<&Import> = plain
         .iter()
         .copied()
-        .filter(|import| root(&import.path) == root(path))
+        .filter(|import| import.path.split('.').next() == root)
         .collect();
     [false, true]
         .into_iter()
@@ -209,36 +204,22 @@ fn place<'a>(
 }
 
 /// `#if` の中にない `import`。中のものの隣に入れると、条件の付いた `import` になる。
-fn unconditional_imports<'a>(
-    language: AssistLanguage,
-    source: &str,
-    imports: &'a [Import],
-) -> Vec<&'a Import> {
-    let head = imports
-        .last()
-        .and_then(|last| source.get(..last.range.start))
-        .unwrap_or_default();
-    if language != AssistLanguage::CSharp || !head.contains('#') {
-        return imports.iter().collect();
-    }
+fn unconditional_imports<'a>(source: &str, imports: &'a [Import]) -> Vec<&'a Import> {
     let mut depth = 0_usize;
-    let mut line_start = 0;
-    let mut lines = head.split_inclusive('\n').peekable();
+    let mut read = 0;
     imports
         .iter()
         .filter(|import| {
-            while let Some(line) = lines.next_if(|_| line_start < import.range.start) {
-                line_start += line.len();
-                let directive = line
-                    .trim_start()
-                    .strip_prefix('#')
-                    .map_or("", str::trim_start);
-                if directive.starts_with("if") {
+            let start = import.range.start;
+            for line in source.get(read..start).unwrap_or_default().lines() {
+                let directive = line.trim_start().strip_prefix('#').map(str::trim_start);
+                if directive.is_some_and(|it| it.starts_with("if")) {
                     depth += 1;
-                } else if directive.starts_with("endif") {
+                } else if directive.is_some_and(|it| it.starts_with("endif")) {
                     depth = depth.saturating_sub(1);
                 }
             }
+            read = start;
             depth == 0
         })
         .collect()
@@ -254,9 +235,7 @@ fn orders(language: AssistLanguage) -> &'static [Order] {
         AssistLanguage::Java => &[
             Order(&["*"], false),
             Order(&["*"], true),
-            // IntelliJ IDEA。
-            Order(&["*", "javax", "java"], false),
-            // Eclipse。
+            // Eclipse。IntelliJ IDEA の並び（`java` が最後）は、`place` の後半で足りる。
             Order(&["java", "javax", "*"], false),
         ],
         AssistLanguage::Kotlin => &[
@@ -278,8 +257,7 @@ impl Order {
         };
         rank(a).cmp(&rank(b)).then_with(|| {
             if ignores_case {
-                let lower = |path: &str| path.to_lowercase();
-                lower(a).cmp(&lower(b))
+                a.to_lowercase().cmp(&b.to_lowercase())
             } else {
                 a.cmp(b)
             }
@@ -292,20 +270,15 @@ fn place_in_order<'a>(imports: &[&'a Import], path: &str, order: Order) -> Optio
     if !imports.is_sorted_by(|a, b| order.compare(&a.path, &b.path).is_le()) {
         return None;
     }
-    let next = imports.partition_point(|import| order.compare(&import.path, path).is_lt());
-    let previous = next.checked_sub(1).map(|ix| imports[ix]);
-    match (previous, imports.get(next).copied()) {
+    let ix = imports.partition_point(|import| order.compare(&import.path, path).is_lt());
+    let previous = ix.checked_sub(1).map(|ix| imports[ix]);
+    let shared = |import: &Import| shared_segments(&import.path, path);
+    match imports.get(ix) {
         // 空行で分けた組の境目なら、近いほうの組に入れる。
-        (Some(previous), Some(next)) => {
-            if shared_segments(&next.path, path) > shared_segments(&previous.path, path) {
-                Some(Place::Before(next))
-            } else {
-                Some(Place::After(previous))
-            }
+        Some(next) if previous.is_none_or(|previous| shared(next) > shared(previous)) => {
+            Some(Place::Before(next))
         }
-        (Some(previous), None) => Some(Place::After(previous)),
-        (None, Some(next)) => Some(Place::Before(next)),
-        (None, None) => None,
+        _ => previous.map(Place::After),
     }
 }
 
@@ -349,21 +322,15 @@ fn after(source: &str, import: &Import, statement: &str) -> Option<(usize, Strin
 fn first(source: &str, offset: usize, statement: &str) -> Option<(usize, String)> {
     let newline = newline(source);
     let before = source.get(..offset)?.trim_start_matches('\u{feff}');
-    let after = source.get(offset..)?;
-    let mut text = String::new();
-    if !before.trim().is_empty() {
-        if !before.ends_with('\n') {
-            text.push_str(newline);
-        }
-        let last_line = before.strip_suffix('\n').unwrap_or(before);
-        let last_line = last_line.rsplit('\n').next().unwrap_or_default();
-        if !before.ends_with('\n') || !last_line.trim().is_empty() {
-            text.push_str(newline);
-        }
-    }
-    text.push_str(statement);
-    text.push_str(newline);
-    let next_line = after.split('\n').next().unwrap_or_default();
+    let next_line = source.get(offset..)?.lines().next().unwrap_or_default();
+    let written = before.trim_end();
+    // `import` の前に、空行が 1 つあるようにする。
+    let missing = if written.is_empty() {
+        0
+    } else {
+        2_usize.saturating_sub(before[written.len()..].matches('\n').count())
+    };
+    let mut text = newline.repeat(missing) + statement + newline;
     if !next_line.trim().is_empty() {
         text.push_str(newline);
     }

@@ -109,15 +109,15 @@ fn the_word_touching_the_cursor_is_taken() {
 
 #[test]
 fn only_bare_type_names_are_looked_for_in_other_files() {
-    assert!(may_be_elsewhere("User", &Place::Name));
-    assert!(may_be_elsewhere("顧客", &Place::Import));
-    assert!(!may_be_elsewhere("user", &Place::Name));
-    assert!(!may_be_elsewhere("_User", &Place::Name));
-    assert!(!may_be_elsewhere("User", &Place::Nothing));
-    let member = Place::Member {
+    assert!(may_be_elsewhere("User", || Place::Name));
+    assert!(may_be_elsewhere("顧客", || Place::Import));
+    assert!(!may_be_elsewhere("user", || Place::Name));
+    assert!(!may_be_elsewhere("_User", || Place::Name));
+    assert!(!may_be_elsewhere("User", || Place::Nothing));
+    let member = || Place::Member {
         qualifier: Some("foo".into()),
     };
-    assert!(!may_be_elsewhere("User", &member));
+    assert!(!may_be_elsewhere("User", member));
 }
 
 #[test]

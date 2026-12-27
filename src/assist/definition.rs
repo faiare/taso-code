@@ -7,7 +7,7 @@ use gpui_kit::component::input::{Rope, RopeExt as _};
 use lsp_types::Position;
 
 use super::AssistLanguage;
-use super::outline::{Declaration, DeclarationKind, Import, Outline, Place, place_at};
+use super::outline::{Declaration, DeclarationKind, Outline, Place, place_at};
 use super::vocabulary;
 use crate::languages::language_for;
 use crate::lsp::completion_items::is_word;
@@ -58,7 +58,7 @@ pub fn target(
         return Some(Target::Here(found));
     }
     let name = &source[word.clone()];
-    if !may_be_elsewhere(name, &place_at(source, word.end, language)) {
+    if !may_be_elsewhere(name, || place_at(source, word.end, language)) {
         return None;
     }
     let in_library = vocabulary::library(language).any(|known| {
@@ -78,11 +78,11 @@ fn nearest(definitions: &[&Declaration], offset: usize) -> Option<Range<usize>> 
         .min_by_key(|range| range.start.abs_diff(offset))
 }
 
-/// ほかのファイルの型を指しうる名前か。`foo.Bar` の `Bar` は、`foo` が分からないので探さない。
-fn may_be_elsewhere(name: &str, place: &Place) -> bool {
+/// `place` にあって、ほかのファイルの型を指しうる名前か。`foo.Bar` の `Bar` は、`foo` が分からないので探さない。
+fn may_be_elsewhere(name: &str, place: impl FnOnce() -> Place) -> bool {
     // 大文字と小文字のない文字の名前もある。
     name.starts_with(|ch: char| ch.is_alphabetic() && !ch.is_lowercase())
-        && matches!(place, Place::Name | Place::Import)
+        && matches!(place(), Place::Name | Place::Import)
 }
 
 /// `path` が、`language` の型 `name` と同じ名前のファイルか。
@@ -162,26 +162,16 @@ impl TypeFile {
 fn visible_packages(outline: &Outline, language: AssistLanguage) -> Vec<Vec<&str>> {
     let own = outline.package.as_deref().unwrap_or_default();
     let mut packages = vec![vec![own]];
-    let imported = |import: &'_ Import| -> Option<usize> {
-        match language {
-            AssistLanguage::CSharp => Some(import.path.len()),
-            AssistLanguage::Java | AssistLanguage::Kotlin => {
-                import.path.strip_suffix(".*").map(str::len)
-            }
-        }
-    };
     if language == AssistLanguage::CSharp {
         // 外側の名前空間の型も、そのまま指せる。
         let outer = own.rmatch_indices('.').map(|(end, _)| vec![&own[..end]]);
         packages.extend(outer);
     }
-    packages.push(
-        outline
-            .imports
-            .iter()
-            .filter_map(|import| Some(&import.path[..imported(import)?]))
-            .collect(),
-    );
+    let imported = outline.imports.iter().filter_map(|import| match language {
+        AssistLanguage::CSharp => Some(import.path.as_str()),
+        AssistLanguage::Java | AssistLanguage::Kotlin => import.path.strip_suffix(".*"),
+    });
+    packages.push(imported.collect());
     packages
 }
 
