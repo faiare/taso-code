@@ -193,7 +193,7 @@ fn is_remote(written: &str) -> bool {
 }
 
 /// `source` の構文木。時間がかかりすぎれば諦める。
-fn parse(source: &str, language: &Language) -> Option<Tree> {
+pub fn parse(source: &str, language: &Language) -> Option<Tree> {
     let mut parser = Parser::new();
     parser.set_language(language).ok()?;
     let started = Instant::now();

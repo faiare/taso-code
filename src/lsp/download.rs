@@ -497,10 +497,10 @@ macro_rules! gql_taso_lsp_artifact {
         Artifact {
             name: || "gql-taso-lsp",
             slug: "gql-taso-lsp",
-            version: "0.1.0",
+            version: "0.1.1",
             fetch: Fetch::File {
                 url: concat!(
-                    "https://github.com/faiare/gql-taso-lsp/releases/download/v0.1.0/gql-taso-lsp-0.1.0-",
+                    "https://github.com/faiare/gql-taso-lsp/releases/download/v0.1.1/gql-taso-lsp-0.1.1-",
                     $target,
                     ".tar.gz"
                 ),
@@ -509,7 +509,7 @@ macro_rules! gql_taso_lsp_artifact {
             },
             source: Source::GitHub {
                 repository: "faiare/gql-taso-lsp",
-                file: concat!("gql-taso-lsp-0.1.0-", $target, ".tar.gz"),
+                file: concat!("gql-taso-lsp-0.1.1-", $target, ".tar.gz"),
             },
             megabytes: $megabytes,
             purpose: || {
@@ -704,22 +704,22 @@ fn gql_taso_lsp() -> Option<&'static Artifact> {
     static AARCH64_MACOS: Artifact = gql_taso_lsp_artifact!(
         "aarch64-apple-darwin",
         1,
-        "cdbec2a7449b74c3fa95800d6f2108c5ceeb7ab8ab56ddfae6e5060be0ddf21f"
+        "8ad89f5ca2e0c9bea92fe035c40b66e05f542c9e56820dca953ce8a01f56446b"
     );
     static X86_64_MACOS: Artifact = gql_taso_lsp_artifact!(
         "x86_64-apple-darwin",
         1,
-        "d146764d0dae90d77c9c4346fad1093782d23b2bb37ae49def6ede7ec006f91c"
+        "062e7ea43bb205220c004399a3196c9bf0b5debb43125725668707487539eb40"
     );
     static AARCH64_LINUX: Artifact = gql_taso_lsp_artifact!(
         "aarch64-unknown-linux-gnu",
         1,
-        "1ae80ac5062eef824e027041eab23ea07fc6d1033da111ae2e4d724251b89909"
+        "ef0feea2e88dd0fbaaef77b8961bd5c8a2ab81765cf607dd2cbfff3fa55d20a9"
     );
     static X86_64_LINUX: Artifact = gql_taso_lsp_artifact!(
         "x86_64-unknown-linux-gnu",
         1,
-        "abec0284cb4695adfe03f480f837212697c908bfde37989d7096b9e4890dbc75"
+        "9165be2d5b65f147b7d52ac85233423a574ea6fe8d957dbff33aeab5507baf08"
     );
     for_this_platform(&AARCH64_MACOS, &X86_64_MACOS, &AARCH64_LINUX, &X86_64_LINUX)
 }
@@ -1257,7 +1257,7 @@ mod tests {
             assert_eq!(artifact.marker, name);
         }
         if let Some(artifact) = artifact(Package::GqlTasoLsp) {
-            assert_eq!(artifact.version, "0.1.0");
+            assert_eq!(artifact.version, "0.1.1");
         }
     }
 

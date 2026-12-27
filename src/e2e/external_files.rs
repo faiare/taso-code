@@ -1,17 +1,14 @@
 //! 外部ファイルのツールウィンドウで、ファイルを足し、読み、置き換え、削除する流れ。
 
-use std::fmt::Write as _;
 use std::fs;
-use std::os::unix::ffi::OsStrExt as _;
 use std::path::PathBuf;
 
 use gpui_kit::TestAppContext;
 use serde_json::{Value, json};
-use sha2::{Digest as _, Sha256};
 
 use super::shortcuts::{reformat, wait_notice};
 use super::{
-    Dir, Win, keep_restricted, open_file, open_trusted, secondary, start, wait_for,
+    Dir, Win, keep_restricted, open_file, open_trusted, placed, secondary, start, wait_for,
     wait_for_project_window,
 };
 use crate::lsp::ServerKind;
@@ -20,19 +17,6 @@ use crate::windows;
 use crate::workbench::tests::language_servers;
 
 const BANNER: &str = "readonly-file-banner";
-
-/// `project` の外部ファイル `name` の、仕様どおりの置き場所。
-fn placed(data: &Dir, project: &Dir, name: &str) -> PathBuf {
-    let mut hash = String::new();
-    for byte in Sha256::digest(project.path.as_os_str().as_bytes()) {
-        let _ = write!(hash, "{byte:02x}");
-    }
-    data.path
-        .join("external-files")
-        .join(hash)
-        .join("files")
-        .join(name)
-}
 
 fn row(name: &str) -> String {
     format!("external-file:{name}")

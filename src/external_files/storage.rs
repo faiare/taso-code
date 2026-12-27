@@ -16,6 +16,7 @@ use std::os::unix::fs::{
 };
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
+use std::time::SystemTime;
 
 use serde::Deserialize;
 use serde::de::IgnoredAny;
@@ -52,6 +53,8 @@ pub struct ExternalFile {
     pub bytes: u64,
     /// GraphQL のスキーマとして、言語サーバーに渡すか。
     pub is_schema: bool,
+    /// 置いた時刻。
+    pub written: Option<SystemTime>,
 }
 
 /// 取り込んだファイル。
@@ -151,8 +154,10 @@ impl Storage {
                 continue;
             }
             let path = entry.path();
+            let metadata = entry.metadata()?;
             files.push(ExternalFile {
-                bytes: entry.metadata()?.len(),
+                bytes: metadata.len(),
+                written: metadata.modified().ok(),
                 is_schema: is_schema(&path),
                 name,
                 path,
@@ -169,7 +174,21 @@ impl Storage {
             .and_then(|name| name.to_str())
             .filter(|name| is_allowed_name(name))
             .ok_or(ImportError::Name)?;
-        let contents = read_source(source)?;
+        self.place(name, &read_source(source)?, overwrite)
+    }
+
+    /// `contents` を `name` のファイルとして置く。あれば置き換える。
+    pub fn save(&self, name: &str, contents: &[u8]) -> Result<Imported, ImportError> {
+        if !is_allowed_name(name) {
+            return Err(ImportError::Name);
+        }
+        if contents.len() as u64 > MAX_BYTES {
+            return Err(ImportError::TooLarge);
+        }
+        self.place(name, contents, true)
+    }
+
+    fn place(&self, name: &str, contents: &[u8], overwrite: bool) -> Result<Imported, ImportError> {
         let _turn = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
         self.create()?;
         let path = match self.existing(name)? {
@@ -179,14 +198,14 @@ impl Storage {
         };
         let incoming = self.project.join(INCOMING);
         remove_if_exists(&incoming)?;
-        let placed = write_new(&incoming, &contents).and_then(|()| fs::rename(&incoming, &path));
+        let placed = write_new(&incoming, contents).and_then(|()| fs::rename(&incoming, &path));
         if let Err(error) = placed {
             remove_if_exists(&incoming).ok();
             return Err(error.into());
         }
         Ok(Imported {
             is_broken_json: is_json(&path)
-                && serde_json::from_slice::<IgnoredAny>(&contents).is_err(),
+                && serde_json::from_slice::<IgnoredAny>(contents).is_err(),
             path,
         })
     }
@@ -454,6 +473,76 @@ mod tests {
             }
         }
         found
+    }
+
+    #[test]
+    fn saved_contents_are_placed_for_the_owner_only() {
+        let fixture = Fixture::new();
+
+        let saved = fixture.storage.save("a.graphql", b"type Query").unwrap();
+
+        assert_eq!(saved.path, fixture.files().join("a.graphql"));
+        assert_eq!(fs::read(&saved.path).unwrap(), b"type Query");
+        assert_eq!(mode(&saved.path), 0o600);
+        for dir in [fixture.base(), fixture.project(), fixture.files()] {
+            assert_eq!(mode(&dir), 0o700, "{}", dir.display());
+        }
+        assert_eq!(fixture.names(), ["a.graphql"]);
+        assert!(fixture.storage.list().unwrap()[0].written.is_some());
+    }
+
+    #[test]
+    fn saving_the_same_name_replaces_the_file() {
+        let fixture = Fixture::new();
+        let path = fixture.storage.save("a.json", b"{}").unwrap().path;
+        fs::set_permissions(&path, Permissions::from_mode(0o644)).unwrap();
+
+        fixture.storage.save("a.json", b"[1]").unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), b"[1]");
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(fixture.names(), ["a.json"]);
+    }
+
+    #[test]
+    fn saving_over_a_link_keeps_its_target() {
+        let fixture = Fixture::new();
+        fixture.import("seed.txt", "");
+        let target = fixture.source("target.txt", "untouched");
+        let link = fixture.files().join("a.json");
+        symlink(&target, &link).unwrap();
+
+        fixture.storage.save("a.json", b"{}").unwrap();
+
+        assert_eq!(fs::read_to_string(target).unwrap(), "untouched");
+        assert!(!fs::symlink_metadata(&link).unwrap().is_symlink());
+    }
+
+    #[test]
+    fn saving_under_an_unusable_name_is_refused() {
+        let fixture = Fixture::new();
+        for name in ["", ".", "..", ".env", "a/b", "../a", "/tmp/a", "a\nb"] {
+            let error = fixture.storage.save(name, b"x").unwrap_err();
+            assert!(matches!(error, ImportError::Name), "{name:?}: {error:?}");
+        }
+        assert!(!fixture.base().exists());
+    }
+
+    #[test]
+    fn saving_more_than_the_limit_is_refused_and_keeps_the_old_file() {
+        let fixture = Fixture::new();
+        let limit = usize::try_from(MAX_BYTES).unwrap();
+        let path = fixture.storage.save("a.json", b"old").unwrap().path;
+
+        let error = fixture
+            .storage
+            .save("a.json", &vec![b' '; limit + 1])
+            .unwrap_err();
+        assert!(matches!(error, ImportError::TooLarge), "{error:?}");
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+
+        fixture.storage.save("a.json", &vec![b' '; limit]).unwrap();
+        assert_eq!(fixture.storage.list().unwrap()[0].bytes, MAX_BYTES);
     }
 
     #[test]

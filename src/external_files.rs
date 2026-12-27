@@ -1,8 +1,8 @@
 //! 外部ファイルのツールウィンドウ。プロジェクトで使うが、リポジトリに入れないファイル（取得した
 //! GraphQL のスキーマなど）を、アプリのデータディレクトリに置く。
 //!
-//! 置くのは、利用者が選んだファイルの写しだけ。中身は言語サーバーに読ませるが、実行はしないので、
-//! 制限モードでも使える。
+//! 置くのは、利用者が選んだファイルの写しと、確かめて取得したスキーマ（`graphql_schemas`）
+//! だけ。中身は言語サーバーに読ませるが、実行はしないので、制限モードでも使える。
 
 mod storage;
 
@@ -34,7 +34,8 @@ use crate::notifications::Notice;
 use crate::selected_row::highlight;
 use crate::windows::choose_paths;
 use crate::{app_data, shutdown};
-use storage::{ExternalFile, ImportError, Imported, Storage};
+pub use storage::{ExternalFile, MAX_BYTES};
+use storage::{ImportError, Imported, Storage};
 
 actions!(
     external_files,
@@ -291,11 +292,11 @@ impl ExternalFiles {
                     "‘{name}’을(를) 삭제하시겠습니까?"
                 ))
                 .description(tr!(
-                    "ゴミ箱に移さずに消すので、元に戻せません。追加したときの元のファイルは残ります。",
-                    "It isn't moved to the Trash and can't be restored. The original file you \
-                     added it from is kept.",
-                    "휴지통으로 이동하지 않고 삭제하므로 복원할 수 없습니다. 추가할 때 선택한 원본 \
-                     파일은 남습니다."
+                    "ゴミ箱に移さずに消すので、元に戻せません。追加や取得の元には影響しません。",
+                    "It isn't moved to the Trash and can't be restored. The original it was \
+                     added or fetched from isn't affected.",
+                    "휴지통으로 이동하지 않고 삭제하므로 복원할 수 없습니다. 추가하거나 가져온 \
+                     원본에는 영향을 주지 않습니다."
                 ))
                 .confirm()
                 .ok_text(tr!("削除", "Delete", "삭제"))
@@ -344,7 +345,40 @@ impl ExternalFiles {
         .detach();
     }
 
-    fn file(&self, name: &str) -> Option<&ExternalFile> {
+    /// 取得した `contents` を、`name` のファイルとして置く。あれば置き換える。
+    ///
+    /// 利用者が取得を確かめたものだけに使う。
+    pub fn save(
+        &mut self,
+        name: String,
+        contents: Vec<u8>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(), String>> {
+        let Some(storage) = self.storage.clone() else {
+            return Task::ready(Err(tr!(
+                "アプリのデータを置くディレクトリがありません",
+                "There is no directory for the app's data",
+                "앱 데이터를 저장할 디렉터리가 없습니다"
+            )
+            .to_owned()));
+        };
+        let writing = shutdown::of(cx).hold();
+        let saved = cx.background_spawn(async move {
+            let _writing = writing;
+            storage.save(&name, &contents)
+        });
+        cx.spawn(async move |this, cx| {
+            let saved = saved.await.map_err(|error| error.message())?;
+            this.update(cx, |this, cx| {
+                cx.emit(ExternalFilesEvent::Written(vec![saved.path]));
+                this.list(cx);
+            })
+            .ok();
+            Ok(())
+        })
+    }
+
+    pub fn file(&self, name: &str) -> Option<&ExternalFile> {
         self.files().iter().find(|file| file.name == name)
     }
 

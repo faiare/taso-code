@@ -17,6 +17,7 @@ mod external_files;
 mod file_types;
 mod files;
 mod git_actions;
+mod graphql_schemas;
 mod idle;
 mod indexes;
 mod markdown;
@@ -35,6 +36,7 @@ mod vim;
 
 use std::fmt::Write as _;
 use std::fs;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -46,6 +48,7 @@ use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, ElementId, MouseButton, SharedString, TestAppContext,
     Window,
 };
+use sha2::{Digest as _, Sha256};
 
 use crate::dependencies::registry;
 use crate::lsp::ServerKind;
@@ -403,6 +406,19 @@ impl Dir {
     fn read(&self, name: &str) -> String {
         fs::read_to_string(self.join(name)).unwrap_or_default()
     }
+}
+
+/// `project` の外部ファイル `name` の、仕様どおりの置き場所。
+fn placed(data: &Dir, project: &Dir, name: &str) -> PathBuf {
+    let mut hash = String::new();
+    for byte in Sha256::digest(project.path.as_os_str().as_bytes()) {
+        let _ = write!(hash, "{byte:02x}");
+    }
+    data.path
+        .join("external-files")
+        .join(hash)
+        .join("files")
+        .join(name)
 }
 
 /// ツリーでファイルをダブルクリックで開き、フォーカスの移ったエディタに中身が出るまで待つ。
