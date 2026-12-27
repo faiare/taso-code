@@ -222,6 +222,7 @@ fn picks_config_and_code_languages_from_the_added_extensions() {
         ("a.diff", "diff"),
         ("a.patch", "diff"),
         ("a.graphql", "graphql"),
+        ("a.graphqls", "graphql"),
         ("a.gql", "graphql"),
         ("a.vue", "vue"),
         ("app.dockerfile", "containerfile"),

@@ -13,7 +13,7 @@ paths:
   - サーバーは、その言語のファイルを最初に開いたときに、言語の枠（`ServerKind`）ごとに 1 つ起動する。探す順は、プロジェクト・設定で足したディレクトリ・`PATH`（GUI から起動すると入らない `~/.cargo/bin`・`~/.volta/bin`・Homebrew も足す）→ ダウンロード済み → 利用者に確かめてからダウンロード（`lsp/servers.rs`・`lsp/download.rs`）。前にダウンロードしたものと版が違うだけなら、確かめずに入れ替える。断られたら、そのウィンドウでは尋ね直さない。一緒に使うサーバーは `start` にまとめて渡し、確認を 1 つのダイアログにする。
   - サーバーは、見張り（`child_process.rs` の `ProcessGroup`）をリーダーにしたプロセスグループで起動する。止めるときは `shutdown`・`exit` を送り、少し待ってからグループごと止める。`Rc<LanguageServer>` はエディタの受け口なども持つので、止めるのは `LanguageServers` の `processes` から除いたとき（すべての参照がなくなるのを待たない）。標準入力が閉じても終わらないサーバーや孫のプロセスがあり、残ると macOS が「バックグラウンドで実行中」と出す。アプリが強制終了されても、見張りがパイプの切断に気づいて止める。
   - 1 つのファイルを複数のサーバーに見せられる。送った内容・診断はサーバーごとに持ち（`ServerView`）、エディタの受け口は 1 つずつなので `lsp/combined.rs` でまとめる（補完は合わせて、前のサーバーと同じ名前の候補を後のものから除き、ホバーと定義は先に届いた中身のある答え）。診断は位置の順に並べてからエディタに渡す。依存の脆弱性の警告と版の補完（`dependencies.md`）もここでまとめ、サーバーがなくても出す。
-  - rust-analyzer・php-taso-lsp・ty・terraform-ls・gopls・sourcekit-lsp には、見張りを `client/registerCapability` で登録させ（`ServerKind::registers_watchers`）、合う変更を `files_changed` で知らせる（`lsp/watched_files.rs`。glob は `lsp/watch_registrations.rs`）。rust-analyzer に自分で見張らせると、ディレクトリの数に応じて準備が数十秒延びる。yaml-language-server には登録させない（作業フォルダーの対応を宣言せずに引き受けると、初期化の途中で止まる）。
+  - rust-analyzer・php-taso-lsp・ty・terraform-ls・gql-taso-lsp・gopls・sourcekit-lsp には、見張りを `client/registerCapability` で登録させ（`ServerKind::registers_watchers`）、合う変更を `files_changed` で知らせる（`lsp/watched_files.rs`。glob は `lsp/watch_registrations.rs`）。rust-analyzer に自分で見張らせると、ディレクトリの数に応じて準備が数十秒延びる。yaml-language-server には登録させない（作業フォルダーの対応を宣言せずに引き受けると、初期化の途中で止まる）。
     - 変更・登録は 1 つの列（`report_files`）に順に渡し、ディスクはバックグラウンドで読む。後から尋ねる要求が変更を追い越さないよう、`connect` は `changes_told` を待つ。
     - 登録したサーバーには、登録だけに従う。除くのは、`.git` の中（Git を使うたびに変わる）とプロジェクトの外だけ。登録してくるまでは、rust-analyzer と php-taso-lsp にだけ、決めたものを知らせる。
     - サーバーはファイルごとに頼んでくるので、移したディレクトリは中のファイルに直す。このとき、隠しディレクトリ・`node_modules`・cargo の出力先の中は調べない。
@@ -48,6 +48,7 @@ paths:
 - サーバーに渡す設定（`workspace/configuration` への答え）は `servers::installed_launch` で決める。HTML/CSS/JSON は、検証を有効にする設定を渡さないと診断を出さず、`provideFormatter` を渡さないと整形できることを宣言しない。YAML は、CloudFormation などの独自のタグも渡さないと誤りにする。
 - YAML と TOML のサーバーは、スキーマを外（schemastore.org など）から取る。どちらも、信頼したプロジェクトだけで動く。yaml-language-server は、途中に隠しディレクトリのあるファイルのスキーマを見つけない。
 - 整形できると宣言していても使わないものがある（`ServerKind::can_format`）。Tombi は `Cargo.toml` などの表とキーの順番まで変え、シェルは `shfmt`、Terraform は `terraform` がないと整形できない。
+- GraphQL のスキーマは、gql-taso-lsp がプロジェクトのファイルと設定（`.graphqlrc` など）から集める。サーバーはネットワークを使わないので、URL だけで指定されたスキーマは読まない。TypeScript などに埋め込んだ GraphQL は、サーバーは扱えるが、まだ見せていない。
 
 ## TypeScript
 

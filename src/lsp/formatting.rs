@@ -13,7 +13,6 @@ use lsp_types::{
 };
 
 use super::refactoring::ask;
-use super::servers::ServerKind;
 use super::workspace_edit::apply_edits;
 use super::{LanguageServers, Server, position};
 use crate::formatter::part_unsupported;
@@ -83,10 +82,7 @@ impl LanguageServers {
                 };
                 vec![ask::<Formatting>(&server, &params, cx).await?]
             };
-            // php-taso-lsp の `null` は、整形しないファイル（メールのテンプレートや、構文の
-            // 誤りがあるもの）を表す。直すところがなければ、空の一覧を返す。ほかの
-            // サーバーは、直すところがないときにも `null` を返しうる。
-            if kind == ServerKind::Php && answers.iter().all(Option::is_none) {
+            if kind.declines_formatting_with_null() && answers.iter().all(Option::is_none) {
                 return Ok(None);
             }
             apply_edits(&text, merged(answers), encoding)

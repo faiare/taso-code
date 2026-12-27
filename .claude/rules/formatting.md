@@ -15,7 +15,7 @@ paths:
   - `.editorconfig` は手段ではなく、言語サーバーと空白の整形に使う字下げなどの決まり。書かれていなければ標準（`languages::indent_width` など）に従う。
   - 空白の整形はいつでもできるので、これより後の手段は試されない。設定では最後に置く。
   - 使える手段が 1 つもなければ、何もせずに知らせる。
-  - php-taso-lsp の `null` は「このファイルは整形しない」（メールの Blade・構文の誤りなど）で、空の一覧は「直すところがない」。`null` のときだけ、次の手段に移る。
+  - php-taso-lsp と gql-taso-lsp の `null` は「このファイルは整形しない」（メールの Blade・構文の誤りなど）で、空の一覧は「直すところがない」。`null` のときだけ、次の手段に移る。
 - Python は、整形に使うと分かる設定（Ruff の `format` の表・`[tool.black]`）の近いものを優先して選ぶ（`formatter/python.rs`）。`[tool.ruff]` は lint だけのこともあるので、`[tool.black]` があれば Black を使う。設定がなければ、入っていても使わない。
 - `node_modules` のフォーマッタは、oxfmt（設定のファイルがあるとき）・Biome（同じ）・Prettier の順に選ぶ。oxfmt は整形しかしないが、Biome の設定は lint だけのこともある。
 - oxlint の `--fix` は整形に使わない。標準入力を受けず、一時ファイルに渡すと、パスで決まる設定（`overrides`・入れ子の設定）が効かずに違う形に直す。

@@ -42,6 +42,8 @@ pub enum ServerKind {
     Tombi,
     /// Terraform（terraform-ls）。
     Terraform,
+    /// GraphQL（gql-taso-lsp）。スキーマは、プロジェクトのファイルからだけ集める。
+    GraphQl,
     /// Go。利用者の gopls だけを使う。
     Gopls,
     /// Swift。開発ツールに入っている sourcekit-lsp だけを使う。
@@ -94,6 +96,7 @@ impl ServerKind {
             "python" => Some(Self::Ty),
             "toml" => Some(Self::Tombi),
             "hcl" => Some(Self::Terraform),
+            "graphql" => Some(Self::GraphQl),
             "go" => Some(Self::Gopls),
             "swift" => Some(Self::SourceKit),
             "dart" => Some(Self::Dart),
@@ -138,6 +141,7 @@ impl ServerKind {
             Self::Ty => "ty",
             Self::Tombi => "Tombi",
             Self::Terraform => "terraform-ls",
+            Self::GraphQl => "gql-taso-lsp",
             Self::Gopls => "gopls",
             Self::SourceKit => "sourcekit-lsp",
             Self::Dart => "Dart",
@@ -164,9 +168,22 @@ impl ServerKind {
                 | Self::Php
                 | Self::Ty
                 | Self::Terraform
+                | Self::GraphQl
                 | Self::Gopls
                 | Self::SourceKit
         )
+    }
+
+    /// ほかのファイルの変更などで診断が変わったら、尋ね直すよう頼んでくるか。
+    pub fn refreshes_diagnostics(self) -> bool {
+        matches!(self, Self::Php | Self::GraphQl)
+    }
+
+    /// 整形への `null` の答えが、整形しないファイル（構文の誤りがあるものなど）を表すか。直す
+    /// ところがなければ、空の一覧を返す。ほかのサーバーは、直すところがないときにも `null` を
+    /// 返しうる。
+    pub fn declines_formatting_with_null(self) -> bool {
+        matches!(self, Self::Php | Self::GraphQl)
     }
 
     /// プロジェクトの中に索引を残すなら、パッケージなどのディレクトリから見た場所。
@@ -324,6 +341,7 @@ pub fn locate(
             }
             Package::TerraformLs
         }
+        ServerKind::GraphQl => Package::GqlTasoLsp,
     };
     let runtime = match find_runtime(package, search_path) {
         Ok(runtime) => runtime,
@@ -357,7 +375,8 @@ fn runtime(package: Package) -> Option<(&'static str, &'static str)> {
         | Package::PhpTasoLsp
         | Package::Ty
         | Package::Tombi
-        | Package::TerraformLs => None,
+        | Package::TerraformLs
+        | Package::GqlTasoLsp => None,
         Package::Vtsls
         | Package::WebServers
         | Package::YamlServer
@@ -441,6 +460,7 @@ pub fn installed_launch(
         Package::Ty => plain(dir.join("ty"), &["server"]),
         Package::Tombi => plain(dir.join("tombi"), &["lsp"]),
         Package::TerraformLs => plain(dir.join("terraform-ls"), &["serve"]),
+        Package::GqlTasoLsp => plain(dir.join("gql-taso-lsp"), &[]),
     }
 }
 
@@ -912,6 +932,75 @@ mod tests {
     }
 
     #[test]
+    fn graphql_files_are_shown_to_gql_taso_lsp_as_graphql() {
+        for file in ["schema.graphqls", "q.graphql", "q.gql"] {
+            let path = Path::new(file);
+            let language = crate::languages::language_for(path);
+            assert_eq!(
+                ServerKind::for_language(language),
+                Some(ServerKind::GraphQl),
+                "{file}"
+            );
+            assert_eq!(id(path), "graphql", "{file}");
+        }
+        assert_eq!(ServerKind::GraphQl.name(), "gql-taso-lsp");
+    }
+
+    #[test]
+    fn gql_taso_lsp_is_downloaded_even_if_the_search_path_has_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let bin = root.join("bin");
+        make_executable(&bin.join("gql-taso-lsp"));
+        let servers = root.join("servers");
+        // Node も PHP もなくてよい。
+        for search_path in [&[][..], std::slice::from_ref(&bin)] {
+            assert_eq!(
+                locate(
+                    ServerKind::GraphQl,
+                    &root.join("q.graphql"),
+                    &root,
+                    search_path,
+                    Some(&servers)
+                ),
+                Located::Download(Package::GqlTasoLsp)
+            );
+        }
+    }
+
+    #[test]
+    fn installed_gql_taso_lsp_is_run_directly_without_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let servers = root.join("servers");
+        let program = servers
+            .join("gql-taso-lsp")
+            .join(download::artifact(Package::GqlTasoLsp).unwrap().version)
+            .join("gql-taso-lsp");
+        make_executable(&program);
+        let Located::Ready(launch) = locate(
+            ServerKind::GraphQl,
+            &root.join("q.graphql"),
+            &root,
+            &[],
+            Some(&servers),
+        ) else {
+            panic!("インストールした gql-taso-lsp を使わない");
+        };
+        assert_eq!(launch.program, program);
+        assert_eq!(launch.args, [] as [String; 0]);
+        assert_eq!(launch.settings, serde_json::Value::Null);
+        assert_eq!(launch.initialization_options, serde_json::Value::Null);
+    }
+
+    #[test]
+    fn gql_taso_lsp_watches_through_the_app_and_formats_without_snippets() {
+        assert!(ServerKind::GraphQl.registers_watchers());
+        assert!(ServerKind::GraphQl.can_format(&[]));
+        assert!(!ServerKind::GraphQl.wants_snippets());
+    }
+
+    #[test]
     fn laravel_lsp_needs_php_and_is_downloaded_when_missing() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -1054,6 +1143,7 @@ mod tests {
             ("python", ServerKind::Ty),
             ("toml", ServerKind::Tombi),
             ("hcl", ServerKind::Terraform),
+            ("graphql", ServerKind::GraphQl),
             ("go", ServerKind::Gopls),
             ("swift", ServerKind::SourceKit),
             ("c", ServerKind::Clangd),

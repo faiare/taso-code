@@ -1850,7 +1850,7 @@ fn initialize_params(kind: ServerKind, root: &Path, initialization_options: Valu
     let mut params = json!(typed_initialize_params(kind, root, initialization_options));
     // 索引が変わったら、診断を尋ね直すよう頼んでもらう。`lsp-types` 0.97 は、この項目の名前を
     // 仕様の `diagnostics` でなく `diagnostic` としている。
-    if kind == ServerKind::Php {
+    if kind.refreshes_diagnostics() {
         params["capabilities"]["workspace"]["diagnostics"] = json!({"refreshSupport": true});
     }
     params

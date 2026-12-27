@@ -51,6 +51,8 @@ pub enum Package {
     Tombi,
     /// Terraform の言語サーバー。
     TerraformLs,
+    /// gql-taso-lsp（GraphQL の言語サーバー）。
+    GqlTasoLsp,
 }
 
 /// 画面の文。言語が変わっても残らないよう、出すたびに作る。
@@ -215,6 +217,7 @@ pub fn artifact(package: Package) -> Option<&'static Artifact> {
         Package::Ty => ty(),
         Package::Tombi => tombi(),
         Package::TerraformLs => terraform_ls(),
+        Package::GqlTasoLsp => gql_taso_lsp(),
     }
 }
 
@@ -489,6 +492,38 @@ macro_rules! tombi_artifact {
     };
 }
 
+macro_rules! gql_taso_lsp_artifact {
+    ($target:literal, $megabytes:literal, $sha256:literal) => {
+        Artifact {
+            name: || "gql-taso-lsp",
+            slug: "gql-taso-lsp",
+            version: "0.1.0",
+            fetch: Fetch::File {
+                url: concat!(
+                    "https://github.com/faiare/gql-taso-lsp/releases/download/v0.1.0/gql-taso-lsp-0.1.0-",
+                    $target,
+                    ".tar.gz"
+                ),
+                digest: Digest::Sha256($sha256),
+                format: Format::WrappedTarGz,
+            },
+            source: Source::GitHub {
+                repository: "faiare/gql-taso-lsp",
+                file: concat!("gql-taso-lsp-0.1.0-", $target, ".tar.gz"),
+            },
+            megabytes: $megabytes,
+            purpose: || {
+                tr!(
+                    "GraphQL の補完・診断・ホバー・定義へ移動・名前の変更・整形",
+                    "GraphQL completion, diagnostics, hover, go to definition, rename, reformatting",
+                    "GraphQL 자동 완성, 진단, 호버, 정의로 이동, 이름 바꾸기, 서식 지정"
+                )
+            },
+            marker: "gql-taso-lsp",
+        }
+    };
+}
+
 macro_rules! terraform_ls_artifact {
     ($target:literal, $megabytes:literal, $sha256:literal) => {
         Artifact {
@@ -661,6 +696,30 @@ fn tombi() -> Option<&'static Artifact> {
         "x86_64-unknown-linux-musl",
         22,
         "5290a3849fdc877c1fc403ed424f2b065d3ff43fa34a40fa7d6df5432114c72d"
+    );
+    for_this_platform(&AARCH64_MACOS, &X86_64_MACOS, &AARCH64_LINUX, &X86_64_LINUX)
+}
+
+fn gql_taso_lsp() -> Option<&'static Artifact> {
+    static AARCH64_MACOS: Artifact = gql_taso_lsp_artifact!(
+        "aarch64-apple-darwin",
+        1,
+        "cdbec2a7449b74c3fa95800d6f2108c5ceeb7ab8ab56ddfae6e5060be0ddf21f"
+    );
+    static X86_64_MACOS: Artifact = gql_taso_lsp_artifact!(
+        "x86_64-apple-darwin",
+        1,
+        "d146764d0dae90d77c9c4346fad1093782d23b2bb37ae49def6ede7ec006f91c"
+    );
+    static AARCH64_LINUX: Artifact = gql_taso_lsp_artifact!(
+        "aarch64-unknown-linux-gnu",
+        1,
+        "1ae80ac5062eef824e027041eab23ea07fc6d1033da111ae2e4d724251b89909"
+    );
+    static X86_64_LINUX: Artifact = gql_taso_lsp_artifact!(
+        "x86_64-unknown-linux-gnu",
+        1,
+        "abec0284cb4695adfe03f480f837212697c908bfde37989d7096b9e4890dbc75"
     );
     for_this_platform(&AARCH64_MACOS, &X86_64_MACOS, &AARCH64_LINUX, &X86_64_LINUX)
 }
@@ -1151,7 +1210,7 @@ mod tests {
         unpack, verify,
     };
 
-    const PACKAGES: [Package; 12] = [
+    const PACKAGES: [Package; 13] = [
         Package::RustAnalyzer,
         Package::Tsc,
         Package::Vtsls,
@@ -1164,37 +1223,42 @@ mod tests {
         Package::Ty,
         Package::Tombi,
         Package::TerraformLs,
+        Package::GqlTasoLsp,
     ];
 
     #[test]
-    fn php_taso_lsp_is_taken_from_the_release_of_its_version() {
-        let Some(artifact) = artifact(Package::PhpTasoLsp) else {
-            return;
-        };
-        let version = artifact.version;
-        let Fetch::File {
-            url,
-            digest,
-            format,
-        } = &artifact.fetch
-        else {
-            panic!("リリースのファイルを取っていない");
-        };
-        let release =
-            format!("https://github.com/faiare/php-taso-lsp/releases/download/v{version}/");
-        let file = url.strip_prefix(&release).expect(url);
-        assert!(
-            file.starts_with(&format!("php-taso-lsp-{version}-")),
-            "{url}"
-        );
-        assert!(file.contains(std::env::consts::ARCH), "{url}");
-        assert!(file.ends_with(".tar.gz"), "{url}");
-        let source = artifact.source.label();
-        assert!(source.contains(file), "{source}");
-        assert!(matches!(digest, Digest::Sha256(_)));
-        assert!(matches!(format, Format::WrappedTarGz));
-        assert_eq!(artifact.slug, "php-taso-lsp");
-        assert_eq!(artifact.marker, "php-taso-lsp");
+    fn the_taso_servers_are_taken_from_the_release_of_their_version() {
+        for (package, name) in [
+            (Package::PhpTasoLsp, "php-taso-lsp"),
+            (Package::GqlTasoLsp, "gql-taso-lsp"),
+        ] {
+            let Some(artifact) = artifact(package) else {
+                return;
+            };
+            let version = artifact.version;
+            let Fetch::File {
+                url,
+                digest,
+                format,
+            } = &artifact.fetch
+            else {
+                panic!("リリースのファイルを取っていない");
+            };
+            let release = format!("https://github.com/faiare/{name}/releases/download/v{version}/");
+            let file = url.strip_prefix(&release).expect(url);
+            assert!(file.starts_with(&format!("{name}-{version}-")), "{url}");
+            assert!(file.contains(std::env::consts::ARCH), "{url}");
+            assert!(file.ends_with(".tar.gz"), "{url}");
+            let source = artifact.source.label();
+            assert!(source.contains(file), "{source}");
+            assert!(matches!(digest, Digest::Sha256(_)));
+            assert!(matches!(format, Format::WrappedTarGz));
+            assert_eq!(artifact.slug, name);
+            assert_eq!(artifact.marker, name);
+        }
+        if let Some(artifact) = artifact(Package::GqlTasoLsp) {
+            assert_eq!(artifact.version, "0.1.0");
+        }
     }
 
     #[test]
