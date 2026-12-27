@@ -71,7 +71,6 @@ fn click_name(cx: &mut TestAppContext, window: Win, written: &str) {
 }
 
 #[gpui_kit::test]
-#[ignore = "waits for outline"]
 fn java_is_completed_and_followed_in_restricted_mode(cx: &mut TestAppContext) {
     let user = "package model;\n\npublic class User {}\n";
     let project = Dir::with_files(&[

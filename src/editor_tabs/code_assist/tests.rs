@@ -188,7 +188,6 @@ fn go_to_definition(
 }
 
 #[gpui_kit::test]
-#[ignore = "waits for outline"]
 async fn a_lone_file_leads_to_types_next_to_it_as_they_are_being_edited(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let main = write(dir.path(), "Main.java", "class Main {\n  User user;\n}\n");
