@@ -370,10 +370,10 @@ macro_rules! php_taso_lsp_artifact {
         Artifact {
             name: || "php-taso-lsp",
             slug: "php-taso-lsp",
-            version: "0.4.1",
+            version: "0.4.3",
             fetch: Fetch::File {
                 url: concat!(
-                    "https://github.com/faiare/php-taso-lsp/releases/download/v0.4.1/php-taso-lsp-0.4.1-",
+                    "https://github.com/faiare/php-taso-lsp/releases/download/v0.4.3/php-taso-lsp-0.4.3-",
                     $target,
                     ".tar.gz"
                 ),
@@ -382,7 +382,7 @@ macro_rules! php_taso_lsp_artifact {
             },
             source: Source::GitHub {
                 repository: "faiare/php-taso-lsp",
-                file: concat!("php-taso-lsp-0.4.1-", $target, ".tar.gz"),
+                file: concat!("php-taso-lsp-0.4.3-", $target, ".tar.gz"),
             },
             megabytes: $megabytes,
             purpose: || {
@@ -584,22 +584,22 @@ fn php_taso_lsp() -> Option<&'static Artifact> {
     static AARCH64_MACOS: Artifact = php_taso_lsp_artifact!(
         "aarch64-apple-darwin",
         7,
-        "5fb7a30ea4326a48ddadd8883d05ab2224601065a0968cf27991fe318eb74880"
+        "8cae0309730d5199e37f4c5005e7ce289c9d631b7af7e750162df8d7f824889a"
     );
     static X86_64_MACOS: Artifact = php_taso_lsp_artifact!(
         "x86_64-apple-darwin",
         8,
-        "d263075f15051ccf4f7f1872bd91d809efc2a49c90ddeea2134ba1e05ea1312c"
+        "d8408c2fdd7be70db4cbdd7660f406bb999b588cfe9bc171de42109bf1cad62c"
     );
     static AARCH64_LINUX: Artifact = php_taso_lsp_artifact!(
         "aarch64-unknown-linux-gnu",
         7,
-        "3bd9bd71a3aadbc659f97434a6bd4c59a7c41f85e012823e5ee2745439816399"
+        "36a8286752069ac593171b93daa4c4efc8f533b15f82856ce9f83d7c3a743ca2"
     );
     static X86_64_LINUX: Artifact = php_taso_lsp_artifact!(
         "x86_64-unknown-linux-gnu",
         8,
-        "ee99b690a00b7f6484a3c39a7b9eeae144a04ae3284b53da9b0e98db4b9e61ab"
+        "d9ee2117691af8fa009fdd466c0e72e8aee13fb3215fe38313802eadd89d34e6"
     );
     for_this_platform(&AARCH64_MACOS, &X86_64_MACOS, &AARCH64_LINUX, &X86_64_LINUX)
 }
