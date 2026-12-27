@@ -8,6 +8,7 @@ use super::TextChange;
 mod change;
 mod comments;
 mod cursors;
+mod line_break;
 mod lines;
 mod reformat;
 mod selection;

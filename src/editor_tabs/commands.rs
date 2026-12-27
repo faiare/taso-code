@@ -9,8 +9,8 @@ use gpui_kit::{App, Context, Entity, Focusable as _, InteractiveElement, Window,
 use super::{EditorTabs, OpenFile};
 use crate::editing::lines::{self, Direction};
 use crate::editing::selection::{self, Selections};
-use crate::editing::{TextChange, comments, statement};
-use crate::languages::comments::{CommentSyntax, comment_syntax, language_at};
+use crate::editing::{TextChange, comments, line_break, statement};
+use crate::languages::comments::{CommentSyntax, comment_syntax, language_at, region_at};
 
 actions!(
     editor_tabs,
@@ -173,6 +173,33 @@ impl EditorTabs {
         }
     }
 
+    /// 複数行にわたる文の終わりでの改行を、部品より先に受ける。ほかの改行と、候補の確定は部品に任せる。
+    pub(super) fn break_line(
+        &mut self,
+        enter: &Enter,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(file) = self.editable_file(window, cx) else {
+            return;
+        };
+        let state = file.state.read(cx);
+        if enter.secondary
+            || state.completion_menu_state().open
+            || state.code_action_menu_state().open
+        {
+            return;
+        }
+        let changed = self.change_text(window, cx, |editing| {
+            line_break::after_statement(editing.text, &editing.selections, |offset| {
+                region_at(editing.language, editing.text, offset)
+            })
+        });
+        if changed {
+            cx.stop_propagation();
+        }
+    }
+
     /// 編集操作を受ける、前面のファイル。
     pub(super) fn editable_file(&self, window: &Window, cx: &App) -> Option<&OpenFile> {
         // エディタの中の検索欄で打ったキーは、検索欄に任せる。変換中の文字は、確定するまで触らない。
@@ -215,16 +242,16 @@ impl EditorTabs {
         }
     }
 
-    /// 前面のエディタに `change` の変更を行う。1 度に取り消せる。
+    /// 前面のエディタに `change` の変更を行い、変えたかを返す。1 度に取り消せる。
     fn change_text(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
         change: impl FnOnce(&Editing) -> Option<TextChange>,
-    ) {
+    ) -> bool {
         let Some(file) = self.editable_file(window, cx) else {
             cx.propagate();
-            return;
+            return false;
         };
         let state = file.state.clone();
         let language = file.language;
@@ -244,10 +271,12 @@ impl EditorTabs {
                 language,
                 unit: &unit,
             });
-            if let Some(change) = change {
-                apply(state, change, window, cx);
-            }
-        });
+            let Some(change) = change else {
+                return false;
+            };
+            apply(state, change, window, cx);
+            true
+        })
     }
 
     /// 整形などで得た `text` を、`state` の中身にする。変わる部分だけを置き換え、カーソルと

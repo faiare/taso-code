@@ -4,6 +4,7 @@
 //! 新しい選択範囲）を作るだけで、エディタに反映するのは `editor_tabs/commands.rs`。
 
 pub mod comments;
+pub mod line_break;
 pub mod lines;
 pub mod reformat;
 mod scanner;
