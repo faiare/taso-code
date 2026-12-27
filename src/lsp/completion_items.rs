@@ -166,6 +166,11 @@ fn replaced_text(item: &CompletionItem, text: &Rope, offset: usize) -> Option<St
     (start <= offset).then(|| text.slice(start..offset).to_string())
 }
 
+/// 打ちかけの語 `typed` に、`name` の候補が合うか。[`arrange`] に渡す前に、候補を減らすのに使う。
+pub fn fits(typed: &str, name: &str) -> bool {
+    fit(typed, name).is_some()
+}
+
 fn fit(typed: &str, name: &str) -> Option<Fit> {
     if name.starts_with(typed) {
         Some(Fit::Prefix)

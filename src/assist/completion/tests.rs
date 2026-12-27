@@ -3,7 +3,7 @@
 use gpui_kit::component::input::Rope;
 use lsp_types::{CompletionItemKind, CompletionTextEdit, Position, Range, TextEdit};
 
-use super::{Call, Candidate, arranged, completions, members, names};
+use super::{Call, Candidate, arranged, members, names, suggestions};
 use crate::assist::AssistLanguage;
 use crate::assist::outline::{Declaration, DeclarationKind, Import, Outline};
 use crate::assist::vocabulary::{LibraryKind, LibraryName};
@@ -38,7 +38,7 @@ fn outline(declarations: Vec<Declaration>, imports: &[&str]) -> Outline {
     }
 }
 
-fn offered(outline: &Outline, keywords: &[&'static str]) -> Vec<Candidate> {
+fn offered<'a>(outline: &'a Outline, keywords: &[&'static str]) -> Vec<Candidate<'a>> {
     let visible: Vec<_> = outline.declarations.iter().collect();
     names(
         &visible,
@@ -49,8 +49,8 @@ fn offered(outline: &Outline, keywords: &[&'static str]) -> Vec<Candidate> {
     )
 }
 
-fn labels(candidates: &[Candidate]) -> Vec<&str> {
-    candidates.iter().map(|it| it.name.as_str()).collect()
+fn labels<'a>(candidates: &[Candidate<'a>]) -> Vec<&'a str> {
+    candidates.iter().map(|it| it.name).collect()
 }
 
 /// `source` の `|` で `candidates` から選んで確定した本文。確定した後のカーソルを `|` で示す。
@@ -74,7 +74,7 @@ fn accepted(source: &str, candidates: &[Candidate], language: AssistLanguage) ->
     )
 }
 
-fn function(name: &str, takes_arguments: bool) -> Candidate {
+fn function(name: &str, takes_arguments: bool) -> Candidate<'_> {
     Candidate::of_library(name, LibraryKind::Function { takes_arguments })
 }
 
@@ -98,14 +98,8 @@ fn importing(source: &str, path: &str) -> Outline {
 fn a_library_name_that_means_something_else_here_is_not_offered() {
     let found = |source: &str, outline: &Outline| {
         let text = Rope::from(source);
-        let items = completions(
-            source,
-            &text,
-            source.len(),
-            outline,
-            AssistLanguage::Java,
-            true,
-        );
+        let language = AssistLanguage::Java;
+        let items = suggestions(source, &text, source.len(), None, outline, language);
         items
             .iter()
             .any(|it| it.label == "List" && it.detail.as_deref() == Some("java.util"))

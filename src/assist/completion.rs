@@ -4,18 +4,19 @@ use std::collections::HashSet;
 
 use gpui_kit::component::input::Rope;
 use lsp_types::{CompletionItem, CompletionItemKind, InsertTextFormat, TextEdit};
-use serde_json::Value;
 
 use super::AssistLanguage;
 use super::outline::{Declaration, DeclarationKind, Outline, Place, place_at};
 use super::vocabulary::{self, LibraryKind, LibraryName};
 use crate::lsp::calls::{call, escaped};
-use crate::lsp::completion_items::{arrange, is_word, with_edit, without_snippet, word_before};
+use crate::lsp::completion_items::{
+    arrange, fits, is_word, with_edit, without_snippet, word_before,
+};
 
 /// 出しうる候補。
 #[derive(Clone, Debug, PartialEq)]
-struct Candidate {
-    name: String,
+struct Candidate<'a> {
+    name: &'a str,
     kind: CompletionItemKind,
     /// 呼び出すものなら、その形。
     call: Option<Call>,
@@ -43,17 +44,17 @@ impl Call {
     }
 }
 
-impl Candidate {
-    fn new(name: &str, kind: CompletionItemKind) -> Self {
+impl<'a> Candidate<'a> {
+    fn new(name: &'a str, kind: CompletionItemKind) -> Self {
         Self {
-            name: name.to_owned(),
+            name,
             kind,
             call: None,
             library: None,
         }
     }
 
-    fn of_library(name: &str, kind: LibraryKind) -> Self {
+    fn of_library(name: &'a str, kind: LibraryKind) -> Self {
         let (kind, call) = match kind {
             LibraryKind::Type => (CompletionItemKind::CLASS, None),
             LibraryKind::Function { takes_arguments } => (
@@ -76,30 +77,48 @@ pub fn completions(
     source: &str,
     text: &Rope,
     offset: usize,
-    outline: &Outline,
     language: AssistLanguage,
     invoked: bool,
 ) -> Vec<CompletionItem> {
-    let candidates = match place_at(source, offset, language) {
+    let qualifier = match place_at(source, offset, language) {
         Place::Nothing | Place::Import | Place::Member { qualifier: None } => return Vec::new(),
-        Place::Member {
-            qualifier: Some(qualifier),
-        } => members(
-            source,
-            &qualifier,
-            &outline.visible_at(offset),
-            outline,
-            language,
-        ),
         Place::Name if !invoked && word_before(text, offset).is_empty() => return Vec::new(),
-        Place::Name => names(
-            &outline.visible_at(offset),
-            outline,
-            vocabulary::keywords(language),
-            vocabulary::library(language)
-                .filter(|name| !vocabulary::is_shadowed(language, source, outline, name)),
-            offset,
-        ),
+        Place::Name => None,
+        Place::Member { qualifier } => qualifier,
+    };
+    // 何も出さない所（コメントの中など）では、宣言まで読まない。
+    let outline = Outline::read(source, language);
+    suggestions(
+        source,
+        text,
+        offset,
+        qualifier.as_deref(),
+        &outline,
+        language,
+    )
+}
+
+/// `offset` に入りうる候補。`qualifier` は、`.` の後なら、その前の名前。
+fn suggestions(
+    source: &str,
+    text: &Rope,
+    offset: usize,
+    qualifier: Option<&str>,
+    outline: &Outline,
+    language: AssistLanguage,
+) -> Vec<CompletionItem> {
+    let mut visible = outline.visible_at(offset);
+    let candidates = if let Some(qualifier) = qualifier {
+        members(source, qualifier, &visible, outline, language)
+    } else {
+        // 1 件ずつの判断が重いので、打ちかけの語に合うものだけを調べる。
+        let word = word_before(text, offset);
+        visible.retain(|declaration| fits(&word, &declaration.name));
+        let library = vocabulary::library(language).filter(|name| {
+            fits(&word, name.name) && !vocabulary::is_shadowed(language, source, outline, name)
+        });
+        let keywords = vocabulary::keywords(language);
+        names(&visible, outline, keywords, library, offset)
     };
     arranged(&candidates, source, text, offset, language, |name| {
         vocabulary::import_edit(language, source, outline, name)
@@ -107,13 +126,13 @@ pub fn completions(
 }
 
 /// ファイルの宣言・キーワード・標準ライブラリの順の候補。`visible` は、その場で見える宣言、`library` は、その名前のまま使えるもの。
-fn names(
-    visible: &[&Declaration],
+fn names<'a>(
+    visible: &[&'a Declaration],
     outline: &Outline,
     keywords: impl Iterator<Item = &'static str>,
     library: impl Iterator<Item = LibraryName>,
     offset: usize,
-) -> Vec<Candidate> {
+) -> Vec<Candidate<'a>> {
     let mut known = HashSet::new();
     let declared = visible
         .iter()
@@ -122,7 +141,7 @@ fn names(
         .map(|declaration| declared(declaration, outline));
     let mut candidates: Vec<_> = declared
         .chain(keywords.map(|word| Candidate::new(word, CompletionItemKind::KEYWORD)))
-        .filter(|candidate| known.insert(candidate.name.clone()))
+        .filter(|candidate| known.insert(candidate.name))
         .collect();
     candidates.extend(
         library
@@ -139,7 +158,7 @@ fn touches(declaration: &Declaration, offset: usize) -> bool {
     (declaration.range.start..=declaration.range.end).contains(&offset)
 }
 
-fn declared(declaration: &Declaration, outline: &Outline) -> Candidate {
+fn declared<'a>(declaration: &'a Declaration, outline: &Outline) -> Candidate<'a> {
     let name = &declaration.name;
     let same_name = || {
         outline
@@ -176,7 +195,7 @@ fn members(
     visible: &[&Declaration],
     outline: &Outline,
     language: AssistLanguage,
-) -> Vec<Candidate> {
+) -> Vec<Candidate<'static>> {
     let is_shadowed = vocabulary::library(language)
         .filter(|name| name.kind == LibraryKind::Type && name.name == qualifier)
         .any(|name| vocabulary::is_shadowed(language, source, outline, &name));
@@ -198,25 +217,25 @@ fn arranged(
     language: AssistLanguage,
     import: impl Fn(&LibraryName) -> Option<TextEdit>,
 ) -> Vec<CompletionItem> {
-    let start = offset - word_before(text, offset).len();
+    let word = word_before(text, offset);
+    let start = offset - word.len();
     let callable = can_call(&source[..start], &source[offset..], language);
     let items = candidates
         .iter()
-        .enumerate()
-        .map(|(ix, candidate)| {
+        .filter(|candidate| fits(&word, candidate.name))
+        .map(|candidate| {
+            let library = candidate.library.as_ref();
             let mut item = CompletionItem {
-                label: candidate.name.clone(),
+                label: candidate.name.to_owned(),
                 kind: Some(candidate.kind),
-                detail: candidate
-                    .library
+                detail: library
                     .map(|name| name.package.to_owned())
                     .filter(|package| !package.is_empty()),
-                // 並べた後に、元の候補を引く。
-                data: Some(Value::from(ix)),
+                additional_text_edits: library.and_then(&import).map(|edit| vec![edit]),
                 ..CompletionItem::default()
             };
             if let Some(call) = candidate.call.filter(|_| callable) {
-                item.insert_text = Some(call.snippet(&candidate.name));
+                item.insert_text = Some(call.snippet(candidate.name));
                 item.insert_text_format = Some(InsertTextFormat::SNIPPET);
             }
             with_edit(item, text, offset)
@@ -224,17 +243,7 @@ fn arranged(
         .collect();
     arrange(items, text, offset)
         .into_iter()
-        .map(|mut item| {
-            let library = item
-                .data
-                .take()
-                .and_then(|ix| usize::try_from(ix.as_u64()?).ok())
-                .and_then(|ix| candidates[ix].library);
-            item.additional_text_edits = library
-                .and_then(|name| import(&name))
-                .map(|edit| vec![edit]);
-            without_snippet(item, text)
-        })
+        .map(|item| without_snippet(item, text))
         .collect()
 }
 

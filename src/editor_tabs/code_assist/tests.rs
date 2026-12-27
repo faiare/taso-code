@@ -224,4 +224,7 @@ fn the_same_question_is_answered_once(cx: &mut TestAppContext) {
         let answer = cx.foreground_executor().block_test(get(question));
         assert_eq!((*answer, asked.get()), (question, count));
     }
+    latest.forget();
+    cx.foreground_executor().block_test(get(1));
+    assert_eq!(asked.get(), 4);
 }
