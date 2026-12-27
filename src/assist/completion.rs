@@ -3,7 +3,9 @@
 use std::collections::HashSet;
 
 use gpui_kit::component::input::Rope;
-use lsp_types::{CompletionItem, CompletionItemKind, InsertTextFormat, TextEdit};
+use lsp_types::{
+    CompletionItem, CompletionItemKind, CompletionTextEdit, InsertTextFormat, TextEdit,
+};
 
 use super::AssistLanguage;
 use super::outline::{Declaration, DeclarationKind, Outline, Place, place_at};
@@ -225,7 +227,7 @@ fn arranged(
         .filter(|candidate| fits(&word, candidate.name))
         .map(|candidate| {
             let library = candidate.library.as_ref();
-            let mut item = CompletionItem {
+            let item = CompletionItem {
                 label: candidate.name.to_owned(),
                 kind: Some(candidate.kind),
                 detail: library
@@ -234,11 +236,15 @@ fn arranged(
                 additional_text_edits: library.and_then(&import).map(|edit| vec![edit]),
                 ..CompletionItem::default()
             };
-            if let Some(call) = candidate.call.filter(|_| callable) {
-                item.insert_text = Some(call.snippet(candidate.name));
+            // 置き換える範囲は、名前だけで決める。`max($0)` で決めると、手前に書いた `max(` まで含む。
+            let mut item = with_edit(item, text, offset);
+            if let Some(call) = candidate.call.filter(|_| callable)
+                && let Some(CompletionTextEdit::Edit(edit)) = &mut item.text_edit
+            {
+                edit.new_text = call.snippet(candidate.name);
                 item.insert_text_format = Some(InsertTextFormat::SNIPPET);
             }
-            with_edit(item, text, offset)
+            item
         })
         .collect();
     arrange(items, text, offset)

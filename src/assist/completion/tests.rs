@@ -178,6 +178,7 @@ fn a_function_taking_only_a_lambda_is_completed_with_braces() {
     for (source, expected) in [
         ("ru|", "run { | }"),
         ("val x = ru|", "val x = run { | }"),
+        ("run { |", "run { run { | }"),
         // すでに続きがある所と、名前だけを書く所。
         ("ru| { }", "run| { }"),
         ("ru|(block)", "run|(block)"),
@@ -206,6 +207,8 @@ fn a_call_is_completed_with_the_cursor_where_typing_continues() {
         // 呼び出さずに、名前だけを書く所。
         ("a.map(::ma|)", true, Kotlin, "a.map(::max|)"),
         ("nameof(ma|)", true, CSharp, "nameof(max|)"),
+        // 同じ関数の括弧の中。手前の `max(` は残す。
+        ("max(|)", true, Java, "max(max(|))"),
     ] {
         let candidates = [function("max", takes_arguments)];
         assert_eq!(
