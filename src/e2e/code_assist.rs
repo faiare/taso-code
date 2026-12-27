@@ -102,7 +102,8 @@ fn java_is_completed_and_followed_in_restricted_mode(cx: &mut TestAppContext) {
             .editor_text(cx)
             .is_some_and(|text| text.contains("import java.util.ArrayList;\n"))
     });
-    assert_eq!(cursor_line(cx, window), "ArrayList");
+    // 字下げは、エディタの部品の改行が決める。
+    assert_eq!(cursor_line(cx, window).trim_start(), "ArrayList");
     let edited = window.editor_text(cx).unwrap();
 
     click_name(cx, window, "total(1)");
