@@ -7,9 +7,7 @@ use std::time::Duration;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::command::{Command, CommandItem, CommandState};
 use gpui_kit::component::popover::Popover;
-use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Sizable as _, h_flex,
-};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, IndexPath, Sizable as _, h_flex};
 use gpui_kit::{
     AnyElement, App, AppContext as _, AsyncApp, Context, Entity, EventEmitter, Focusable as _,
     IntoElement, ParentElement as _, Render, SharedString, Styled as _, Task, WeakEntity, Window,
@@ -410,7 +408,7 @@ impl FieldPicker {
                 ChoiceValue::Label { label, description } => {
                     let label = label.clone();
                     let description = description.clone();
-                    item.child(move |_, cx| label_row(&label, description.as_deref(), checked, cx))
+                    item.child(move |_, cx| label_row(&label, description.as_deref(), cx))
                 }
                 _ => item,
             }
@@ -465,8 +463,8 @@ impl FieldPicker {
     }
 }
 
-/// 候補のラベルの行。
-fn label_row(label: &Label, description: Option<&str>, checked: bool, cx: &App) -> AnyElement {
+/// 候補のラベルの行。選んだ印は部品が付ける。
+fn label_row(label: &Label, description: Option<&str>, cx: &App) -> AnyElement {
     h_flex()
         .w_full()
         .min_w_0()
@@ -481,7 +479,6 @@ fn label_row(label: &Label, description: Option<&str>, checked: bool, cx: &App) 
                 .text_color(cx.theme().muted_foreground)
                 .children(description.map(str::to_owned)),
         )
-        .children(checked.then(|| Icon::new(IconName::Check).small()))
         .into_any_element()
 }
 
