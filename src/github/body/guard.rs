@@ -2,7 +2,8 @@
 //!
 //! 部品は、構文木も HTML の要素も再帰でたどり、深さを限らない。深い本文ではスタックがあふれ、アプリごと
 //! 落ちる（`catch_unwind` では止まらない）。書き換え方の漏れがあっても止まるよう、部品と同じ設定で解析し直し、
-//! 知っている形だけでできていて、浅いことを確かめる。確かめる側は再帰しない。
+//! 知っている形だけでできていて、浅いことを確かめる。HTML は、部品のパーサーが組み替えない形（[`nesting`](super::nesting)）
+//! だけを通すので、深さは数えたとおりになる。確かめる側は再帰しない。
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::LazyLock;
@@ -11,9 +12,15 @@ use markdown::mdast::Node;
 use markdown::{Constructs, ParseOptions};
 use regex::Regex;
 
+use super::nesting::Nesting;
+use super::references::{has_hidden_in_body, hidden_references};
+
 /// 深さの上限。構文木の深さと、その中の HTML の入れ子の合計。一覧は 1 段で 2 つ深くなる。
 /// 最適化しないビルドの部品は、512 KB のスタックで 40 段ほどまで解析できる。
 pub const MAX_DEPTH: usize = 32;
+
+/// 文の中のタグの深さ。部品は 1 つずつ別に解析するので、`table` でもこれを超えない。
+const INLINE_TAG_DEPTH: usize = 1;
 
 /// 1 行に並ぶ、引用と一覧の印の数の上限。解析の時間が、この数の 2 乗で延びる。
 const MAX_MARKERS: usize = 50;
@@ -154,8 +161,8 @@ pub fn is_safe(text: &str) -> bool {
 }
 
 fn is_safe_tree(root: &Node) -> bool {
-    let mut rest = vec![(root, 1)];
-    while let Some((node, depth)) = rest.pop() {
+    let mut rest = vec![(root, 1, true)];
+    while let Some((node, depth, is_block)) = rest.pop() {
         if depth > MAX_DEPTH {
             return false;
         }
@@ -164,11 +171,15 @@ fn is_safe_tree(root: &Node) -> bool {
             Node::Math(_) | Node::InlineMath(_) | Node::Image(_) | Node::ImageReference(_) => {
                 return false;
             }
+            // 書き換えで、コードだったものが文に変わることがある。
+            Node::Text(text) if has_hidden_in_body(&text.value) => return false,
             Node::Html(html) => {
-                let Some(tags) = tags(&html.value) else {
-                    return false;
+                let html = if is_block {
+                    html_depth(&html.value)
+                } else {
+                    is_one_tag(&html.value).then_some(INLINE_TAG_DEPTH)
                 };
-                if depth + html_depth(&tags) > MAX_DEPTH {
+                if html.is_none_or(|html| depth + html > MAX_DEPTH) {
                     return false;
                 }
             }
@@ -183,126 +194,61 @@ fn is_safe_tree(root: &Node) -> bool {
         for child in node.children().into_iter().flatten() {
             if let Node::Html(html) = child
                 && !is_flow
+                && let Some(tag) = TAG.captures(&html.value)
+                && let Some(name) = tag.name("name")
             {
-                for tag in tags(&html.value).into_iter().flatten() {
-                    if !tag.closes && !is_void(tag.name) && !may_stay_open(tag.name) {
-                        open.push(tag.name);
-                    } else if tag.closes
-                        && let Some(ix) = open.iter().rposition(|name| *name == tag.name)
-                    {
-                        open.remove(ix);
-                    }
+                let name = name.as_str();
+                if tag["close"].is_empty() {
+                    open.push(name);
+                } else if let Some(ix) = open.iter().rposition(|open| *open == name) {
+                    open.remove(ix);
                 }
             }
-            rest.push((child, depth + 1 + open.len()));
+            rest.push((child, depth + 1 + open.len(), is_flow));
         }
     }
     true
 }
 
-#[derive(Clone, Copy)]
-pub struct Tag<'a> {
-    pub name: &'a str,
-    pub closes: bool,
+/// 文の中の HTML が、知っているタグかコメント 1 つか。
+fn is_one_tag(html: &str) -> bool {
+    TAG.captures(html).is_some_and(|found| {
+        found[0].len() == html.len()
+            && found
+                .name("name")
+                .is_none_or(|name| TAGS.contains(&name.as_str()))
+    })
 }
 
-/// `html` のタグ。知らないタグや、知らない形があれば `None`。
-fn tags(html: &str) -> Option<Vec<Tag<'_>>> {
-    let mut tags = Vec::new();
+/// `html` を部品が解析したときの、要素の入れ子の深さ。[`nesting`](super::nesting) の決まりを外れていて、
+/// 深さが分からなければ `None`。
+fn html_depth(html: &str) -> Option<usize> {
+    let mut nesting = Nesting::default();
+    let mut deepest = 0;
     let mut rest = html;
     while let Some(ix) = rest.find('<') {
-        rest = &rest[ix..];
-        let found = TAG.captures(rest)?;
-        if let Some(name) = found.name("name") {
-            let name = name.as_str();
-            if !TAGS.contains(&name) {
+        let (text, tag) = rest.split_at(ix);
+        if !hidden_references(text).is_empty() {
+            return None;
+        }
+        nesting.text(text);
+        let found = TAG.captures(tag)?;
+        rest = &tag[found[0].len()..];
+        let Some(name) = found.name("name") else {
+            continue;
+        };
+        let name = TAGS.into_iter().find(|known| *known == name.as_str())?;
+        if found["close"].is_empty() {
+            if !nesting.allows(name) {
                 return None;
             }
-            tags.push(Tag {
-                name,
-                closes: !found["close"].is_empty(),
-            });
+            deepest = deepest.max(nesting.push(name, found[0].contains(" align=")));
+        } else if nesting.names().len() > 0 {
+            nesting.pop().filter(|open| *open == name)?;
+        } else if matches!(name, "br" | "p") {
+            // 開いていないものを閉じるタグは無視されるが、この 2 つは要素を作る。
+            return None;
         }
-        rest = &rest[found[0].len()..];
     }
-    Some(tags)
-}
-
-fn is_void(name: &str) -> bool {
-    matches!(name, "br" | "hr")
-}
-
-/// 閉じるタグを省けるもの。
-fn may_stay_open(name: &str) -> bool {
-    matches!(
-        name,
-        "dd" | "dt" | "li" | "p" | "tbody" | "td" | "th" | "thead" | "tr"
-    )
-}
-
-/// `tags` が作る要素の入れ子の、多めの見積もり。
-///
-/// HTML のパーサーは、対の合わない閉じるタグを、文脈によって無視する（`<kbd><div></kbd>` や、
-/// `<li><dd><li><dd>` の `<li>`）。閉じたとみなすのは、必ず閉じると言えるときだけにする。
-pub fn html_depth(tags: &[Tag]) -> usize {
-    let mut open: Vec<&str> = Vec::new();
-    let mut tables = 0;
-    let mut deepest = 0;
-    for tag in tags {
-        if is_void(tag.name) {
-            continue;
-        }
-        if tag.closes {
-            let left = open
-                .iter()
-                .rposition(|name| !is_closed_by_end(name, tag.name));
-            if let Some(ix) = left
-                && open[ix] == tag.name
-            {
-                open.truncate(ix);
-                tables = open.iter().filter(|name| **name == "table").count();
-            }
-            continue;
-        }
-        while open
-            .last()
-            .is_some_and(|name| is_closed_by_start(name, tag.name))
-        {
-            open.pop();
-        }
-        open.push(tag.name);
-        tables += usize::from(tag.name == "table");
-        // 表には、書いていない `tbody` と `tr` が補われる。
-        deepest = deepest.max(open.len() + tables * 2);
-    }
-    deepest
-}
-
-/// いちばん内側の `open` が、`<next>` で閉じるか。
-fn is_closed_by_start(open: &str, next: &str) -> bool {
-    match open {
-        "p" => next == "p",
-        "li" => next == "li",
-        "dd" | "dt" => matches!(next, "dd" | "dt"),
-        "td" | "th" => matches!(next, "td" | "th" | "tr" | "tbody" | "thead"),
-        "tr" => matches!(next, "tr" | "tbody" | "thead"),
-        "tbody" | "thead" => matches!(next, "tbody" | "thead"),
-        _ => false,
-    }
-}
-
-/// いちばん内側の `open` が、`</outer>` で一緒に閉じるか。
-fn is_closed_by_end(open: &str, outer: &str) -> bool {
-    match open {
-        "li" => matches!(outer, "ul" | "ol"),
-        "dd" | "dt" => outer == "dl",
-        "td" | "th" => matches!(outer, "tr" | "tbody" | "thead" | "table"),
-        "tr" => matches!(outer, "tbody" | "thead" | "table"),
-        "tbody" | "thead" => outer == "table",
-        "p" => matches!(
-            outer,
-            "blockquote" | "center" | "dd" | "details" | "div" | "li" | "td" | "th"
-        ),
-        _ => false,
-    }
+    hidden_references(rest).is_empty().then_some(deepest)
 }

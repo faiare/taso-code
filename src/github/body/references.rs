@@ -17,11 +17,15 @@ use regex::{Captures, Regex};
 use super::super::RepositoryId;
 use super::super::visible::{has_hidden, visible};
 use super::guard::{self, TAGS, Tree};
+use super::nesting::{Nesting, is_cell, is_heading, is_table_part, is_void};
 
 const SITE: &str = "https://github.com";
 
-/// HTML の入れ子の上限。
+/// 文の中の、HTML の入れ子の上限。
 const MAX_HTML_DEPTH: usize = 12;
+
+/// ブロックの HTML の、入れ子の上限（[`Nesting::depth`]）。外側の引用や一覧と合わせて [`guard::MAX_DEPTH`] に収める。
+const MAX_BLOCK_DEPTH: usize = 22;
 
 /// 解析するスレッドのスタックの大きさ。上限を確かめる前の構文木は、本文の長さだけ深くなりうる。
 const STACK_BYTES: usize = 64 * 1024 * 1024;
@@ -158,8 +162,13 @@ pub fn reveal(markdown: &str) -> String {
     shown
 }
 
+/// 本文の文に、並びを変える文字か見えない文字があるか。[`BREAKS`] は除く。
+pub fn has_hidden_in_body(text: &str) -> bool {
+    text.split(BREAKS).any(has_hidden)
+}
+
 /// `text` の中の、並びを変える文字か見えない文字になる文字参照と、代わりに見せる文。
-fn hidden_references(text: &str) -> Vec<(Range<usize>, String)> {
+pub fn hidden_references(text: &str) -> Vec<(Range<usize>, String)> {
     CHARACTER_REFERENCE
         .captures_iter(text)
         .filter_map(|found| {
@@ -310,9 +319,7 @@ impl Rewriter<'_> {
 
     /// 開いたままの HTML のタグで、リンクやコードの中にいるか。
     fn is_in_html(&self) -> bool {
-        self.open
-            .iter()
-            .any(|name| matches!(name.as_str(), "a" | "code" | "kbd" | "samp" | "pre"))
+        self.open.iter().any(|name| is_literal(name))
     }
 
     /// `$` を、数式の印として読まれないようにする。
@@ -402,48 +409,76 @@ impl Rewriter<'_> {
         self.edits.push((range, text));
     }
 
-    /// HTML を、知っているタグだけで書き直す。`<img>` は、文の中ではマークダウンの、ブロックの中では
-    /// HTML のリンクにする。
+    /// HTML を、知っているタグだけで書き直す。
     fn rewrite_html(&mut self, range: Range<usize>, inside: Inside) {
         let html = &self.source[range.clone()];
-        let nothing = if inside.phrasing && self.starts_line(range.start) {
-            NOTHING_AT_START
-        } else {
-            NOTHING
-        };
-        let mut text = String::with_capacity(html.len());
-        let mut end = 0;
-        for found in TAG.captures_iter(html) {
-            let Some(whole) = found.get(0) else {
-                continue;
-            };
-            text.push_str(&html_text(&html[end..whole.start()]));
-            end = whole.end();
-            let Some(name) = found.name("name") else {
-                text.push_str(nothing);
-                continue;
-            };
-            let name = name.as_str().to_ascii_lowercase();
-            let attributes = &found["attributes"];
-            if name == "img" {
-                let url = attribute(attributes, "src").unwrap_or_default();
-                let alt = &html_text(attribute(attributes, "alt").unwrap_or_default());
-                let link = inside.link || self.open.iter().any(|open| open == "a");
-                text.push_str(&if inside.phrasing {
-                    image(url, alt, link)
-                } else {
-                    html_image(url, alt, link)
-                });
-            } else if self.keeps(&name, !found["close"].is_empty()) {
-                text.push_str(&tag(&name, attributes, !found["close"].is_empty()));
+        let text = if inside.phrasing {
+            let nothing = if self.starts_line(range.start) {
+                NOTHING_AT_START
             } else {
-                text.push_str(nothing);
-            }
-        }
-        text.push_str(&html_text(&html[end..]));
+                NOTHING
+            };
+            self.inline_html(html, nothing, inside)
+        } else {
+            self.block_html(html, inside)
+        };
         if text != html {
             self.edits.push((range, text));
         }
+    }
+
+    /// 文の中のタグ。1 つずつ届く。
+    fn inline_html(&mut self, html: &str, nothing: &str, inside: Inside) -> String {
+        rewrite_tags(html, nothing, |text, tag| {
+            if tag.name == "img" {
+                let link = inside.link || self.open.iter().any(|open| open == "a");
+                let (url, alt) = tag.image();
+                text.push_str(&image(url, &alt, link));
+                return true;
+            }
+            let keeps = self.keeps(&tag.name, tag.closes);
+            if keeps {
+                text.push_str(&write_tag(&tag.name, tag.attributes, tag.closes));
+            }
+            keeps
+        })
+    }
+
+    /// ブロックのタグ。部品は 1 つずつのブロックを、別々に解析する。
+    fn block_html(&mut self, html: &str, inside: Inside) -> String {
+        let mut blocks = Blocks::default();
+        let text = rewrite_tags(html, NOTHING, |text, tag| {
+            if tag.name == "img" {
+                let link = inside.link
+                    || self.open.iter().any(|open| open == "a")
+                    || blocks.nesting.names().any(|open| open == "a")
+                    || !blocks.nesting.allows("a");
+                let (url, alt) = tag.image();
+                text.push_str(&html_image(url, &alt, link));
+                return true;
+            }
+            let Some(name) = TAGS.into_iter().find(|name| *name == tag.name) else {
+                return false;
+            };
+            if !tag.closes {
+                return blocks.start(name, tag.attributes, text);
+            }
+            if blocks.written.is_empty() {
+                // 前のブロックで開いたもの。
+                if let Some(ix) = self.open.iter().rposition(|open| open == name) {
+                    self.open.remove(ix);
+                }
+                if !is_void(name) && name != "p" {
+                    text.push_str(&write_tag(name, "", true));
+                    return true;
+                }
+            }
+            blocks.end(name, text)
+        });
+        // 後のブロックの参照を、リンクにしないように。
+        let open = blocks.nesting.names().filter(|name| is_literal(name));
+        self.open.extend(open.map(str::to_owned));
+        text
     }
 
     /// `at` の前に、同じ行の文がないか。引用や一覧の印は、文に数えない。
@@ -480,8 +515,196 @@ impl Rewriter<'_> {
     }
 }
 
+/// 中の参照をリンクにしないもの。
+fn is_literal(name: &str) -> bool {
+    matches!(name, "a" | "code" | "kbd" | "samp" | "pre")
+}
+
+/// 書かれていたタグ。
+struct Written<'a> {
+    /// 小文字の名前。
+    name: String,
+    attributes: &'a str,
+    closes: bool,
+}
+
+impl Written<'_> {
+    /// `<img>` の URL と説明。
+    fn image(&self) -> (&str, String) {
+        let url = attribute(self.attributes, "src").unwrap_or_default();
+        let alt = attribute(self.attributes, "alt").unwrap_or_default();
+        (url, html_text(alt))
+    }
+}
+
+/// `html` のタグを `write` で書き直す。`write` が `false` を返したタグとコメントは、`nothing` に替える。
+fn rewrite_tags(
+    html: &str,
+    nothing: &str,
+    mut write: impl FnMut(&mut String, &Written) -> bool,
+) -> String {
+    let mut text = String::with_capacity(html.len());
+    let mut end = 0;
+    for found in TAG.captures_iter(html) {
+        let Some(whole) = found.get(0) else {
+            continue;
+        };
+        text.push_str(&html_text(&html[end..whole.start()]));
+        end = whole.end();
+        let is_written = found.name("name").is_some_and(|name| {
+            let tag = Written {
+                name: name.as_str().to_ascii_lowercase(),
+                attributes: found.name("attributes").map_or("", |found| found.as_str()),
+                closes: !found["close"].is_empty(),
+            };
+            write(&mut text, &tag)
+        });
+        if !is_written {
+            text.push_str(nothing);
+        }
+    }
+    text.push_str(&html_text(&html[end..]));
+    text
+}
+
+/// 1 つのブロックの HTML を、[`Nesting`] の決まりに合わせて書き直す。
+///
+/// 省かれた閉じるタグは補い、置けない所の `p`・`li`・`dd` は、同じように改行される `div` に替える。
+#[derive(Default)]
+struct Blocks {
+    nesting: Nesting<'static>,
+    /// `nesting` のそれぞれの、元の文での名前。こちらで足したものは `None`。
+    written: Vec<Option<&'static str>>,
+}
+
+impl Blocks {
+    /// `name` を開く。置けなければ `false`。
+    fn start(&mut self, name: &'static str, attributes: &str, text: &mut String) -> bool {
+        let kept = self.kept_for(name);
+        let mut after = self.nesting.clone();
+        while after.names().len() > kept {
+            after.pop();
+        }
+        // 行のない枠と、段落のすぐ後の表（[`Nesting`] の決まり）。
+        let around = if after.allows(name) {
+            None
+        } else if is_cell(name) && name != "caption" {
+            Some("tr")
+        } else if name == "table" {
+            Some("div")
+        } else {
+            None
+        };
+        if let Some(around) = around.filter(|around| after.allows(around)) {
+            after.push(around, false);
+        } else if around.is_some() {
+            return false;
+        }
+        let is_replaceable = matches!(name, "dd" | "dt" | "li" | "p");
+        let kept_name = if !after.allows(name) && is_replaceable {
+            "div"
+        } else {
+            name
+        };
+        let tag = write_tag(kept_name, attributes, false);
+        if !after.allows(kept_name) {
+            return false;
+        }
+        after.push(kept_name, tag.contains(" align="));
+        if after.depth() > MAX_BLOCK_DEPTH {
+            return false;
+        }
+        self.close_to(kept, text);
+        if let Some(around) = around {
+            text.push_str(&write_tag(around, "", false));
+            // 補った `tr` は、次の枠も入れる。
+            self.written.push((around == "tr").then_some("tr"));
+        }
+        text.push_str(&tag);
+        if !is_void(name) {
+            self.written.push(Some(name));
+        }
+        self.nesting = after;
+        true
+    }
+
+    /// `name` を閉じる。開いていなければ `false`。
+    fn end(&mut self, name: &str, text: &mut String) -> bool {
+        let is_barrier = |open: &str| {
+            (is_cell(open) && !is_table_part(name) && name != "table")
+                || (is_table_part(name) && open == "table")
+                || (name == "li" && matches!(open, "ol" | "ul"))
+        };
+        for (ix, open) in self.written.iter().enumerate().rev() {
+            let open = open.unwrap_or_default();
+            if open == name {
+                self.close_to(ix, text);
+                return true;
+            }
+            if is_barrier(open) {
+                break;
+            }
+        }
+        false
+    }
+
+    /// `name` を開く前に閉じるものを除いた、残す数。HTML で、閉じるタグを省ける所。
+    fn kept_for(&self, name: &str) -> usize {
+        let all = self.written.len();
+        let names = || self.written.iter().map(|open| open.unwrap_or_default());
+        if is_table_part(name) {
+            // いちばん内側の表の、`name` を置ける所まで戻る。
+            let Some(table) = names().rposition(|open| open == "table") else {
+                return all;
+            };
+            let holds = |open: &str| match name {
+                "td" | "th" => matches!(open, "table" | "tbody" | "thead" | "tr"),
+                "tr" => matches!(open, "table" | "tbody" | "thead"),
+                _ => open == "table",
+            };
+            return names().rposition(holds).unwrap_or(table) + 1;
+        }
+        // 外の表の枠より内側だけを見る。
+        let cell = names().rposition(is_cell).map_or(0, |ix| ix + 1);
+        let innermost = |is_match: &dyn Fn(&str) -> bool| {
+            names()
+                .enumerate()
+                .skip(cell)
+                .filter(|(_, open)| is_match(open))
+                .last()
+                .map(|(ix, _)| ix)
+        };
+        let item = |items: &[&str], lists: &[&str]| {
+            innermost(&|open| items.contains(&open) || lists.contains(&open))
+                .filter(|ix| items.contains(&self.written[*ix].unwrap_or_default()))
+        };
+        let closed = match name {
+            "li" => item(&["li"], &["ol", "ul"]),
+            "dd" | "dt" => item(&["dd", "dt"], &["dl"]),
+            "a" => innermost(&|open| open == "a"),
+            _ if is_heading(name) => innermost(&|open| open == "p" || is_heading(open)),
+            _ => None,
+        };
+        // ブロックは、開いている段落を閉じる。
+        let is_block = !self.nesting.allows(name) && Nesting::default().allows(name) && name != "a";
+        let paragraph = innermost(&|open| open == "p").filter(|_| is_block);
+        closed.into_iter().chain(paragraph).min().unwrap_or(all)
+    }
+
+    /// 内側から閉じて、`kept` 個にする。
+    fn close_to(&mut self, kept: usize, text: &mut String) {
+        let is_added = |written: &[Option<&str>]| written.last() == Some(&None);
+        while self.written.len() > kept || self.written.len() == kept && is_added(&self.written) {
+            self.written.pop();
+            if let Some(name) = self.nesting.pop() {
+                text.push_str(&write_tag(name, "", true));
+            }
+        }
+    }
+}
+
 /// 書き直したタグ。属性は、行き先と寄せ方だけを残す。
-fn tag(name: &str, attributes: &str, closes: bool) -> String {
+fn write_tag(name: &str, attributes: &str, closes: bool) -> String {
     if closes {
         return format!("</{name}>");
     }
