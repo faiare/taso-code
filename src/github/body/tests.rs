@@ -111,7 +111,11 @@ fn images_become_links() {
 fn dollars_are_only_text() {
     for (source, expected) in [
         ("$5 or \\$6 or \\\\$7", "\\$5 or \\$6 or \\\\\\$7"),
-        ("`$a$` https://a.example/$a$", "`$a$` https://a.example/$a$"),
+        (
+            "`$a$` https://a.example/$a$",
+            "`$a$` [https\\:\\/\\/a\\.example\\/\\$a\\$](<https://a.example/$a$>)",
+        ),
+        ("<https://a.example/$a$>", "<https://a.example/$a$>"),
         (
             "[$a$](https://a.example/$)",
             "[\\$a\\$](https://a.example/$)",
@@ -131,6 +135,8 @@ fn html_keeps_only_known_tags() {
     );
     assert_eq!(rewritten("a <a href=\"javascript:x\">b</a>"), "a <a>b</a>");
     assert_eq!(rewritten("a <!-- secret --> b"), "a <!----> b");
+    // 行の始めでは、残りの行を HTML にしない。
+    assert_eq!(rewritten("</b>\\<div>"), "&#8203;\\<div>");
     assert_eq!(
         rewritten("<div>\n<b x=\"\n</div>"),
         "<div>\n&lt;b x=\"\n</div>"
@@ -220,8 +226,10 @@ fn the_rest_of_a_long_body_is_shown_on_request(cx: &mut TestAppContext) {
     body.update(cx, Body::show_whole);
     cx.run_until_parked();
 
-    let (text, more) = shown(cx);
+    let (first, (text, more)) = (text, shown(cx));
     assert!(!more && text.contains("/me/repo/issues/1)"), "{text}");
+    // 足した分だけでなく、確かめた全体を解析させる。
+    assert!(!text.starts_with(&first));
 }
 
 #[gpui_kit::test]

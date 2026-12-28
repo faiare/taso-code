@@ -4,88 +4,36 @@
 //! 構文木で場所を確かめて元の文を直すので、コードやリンクの中は変えない。URL は部品がリンクにする。
 //!
 //! 部品は入れ子を再帰でたどり、深いとスタックがあふれてアプリごと落ちる。HTML は知っているタグだけを
-//! 書き直し、入れ子が深すぎる本文は、書かれたまま見せる。
+//! 書き直し、書き換えた結果が [`guard`] に通らない本文は、書かれたまま見せる。
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::ops::Range;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::LazyLock;
 
-use markdown::ParseOptions;
 use markdown::mdast::Node;
 use regex::{Captures, Regex};
 
 use super::super::RepositoryId;
+use super::guard::{self, TAGS, Tree};
 
 const SITE: &str = "https://github.com";
-
-/// 構文木の深さの上限。一覧は 1 段で 2 つ深くなる。
-const MAX_DEPTH: usize = 40;
 
 /// HTML の入れ子の上限。
 const MAX_HTML_DEPTH: usize = 12;
 
-/// 1 行に並ぶ、引用と一覧の印の数の上限。解析の時間が、この数の 2 乗で延びる。
-const MAX_MARKERS: usize = 50;
-
 /// 解析するスレッドのスタックの大きさ。上限を確かめる前の構文木は、本文の長さだけ深くなりうる。
 const STACK_BYTES: usize = 64 * 1024 * 1024;
-
-/// 書き直して残すタグ。ほかは捨て、中の文字だけを残す。
-const TAGS: [&str; 45] = [
-    "a",
-    "b",
-    "blockquote",
-    "br",
-    "caption",
-    "center",
-    "code",
-    "dd",
-    "del",
-    "details",
-    "div",
-    "dl",
-    "dt",
-    "em",
-    "h1",
-    "h2",
-    "h3",
-    "h4",
-    "h5",
-    "h6",
-    "hr",
-    "i",
-    "ins",
-    "kbd",
-    "li",
-    "mark",
-    "ol",
-    "p",
-    "pre",
-    "q",
-    "s",
-    "samp",
-    "strike",
-    "strong",
-    "sub",
-    "summary",
-    "sup",
-    "table",
-    "tbody",
-    "td",
-    "th",
-    "thead",
-    "tr",
-    "ul",
-    "var",
-];
 
 /// 閉じなくても、次の同じタグなどで閉じるもの。入れ子には数えない。
 const SELF_CLOSING: [&str; 10] = ["br", "dd", "dt", "hr", "li", "p", "tbody", "td", "th", "tr"];
 
 /// 捨てたタグの代わり。空にすると、空の行ができて段落やブロックが分かれる。
 const NOTHING: &str = "<!---->";
+
+/// 行の始めで捨てたタグの代わりの、幅のない文字。[`NOTHING`] は、その行の残りを HTML のブロックにして、
+/// `\<div>` のような文字を本物のタグに変えてしまう。
+const NOTHING_AT_START: &str = "&#8203;";
 
 static REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -145,14 +93,19 @@ pub fn rewrite_large(source: &str, repository: &RepositoryId) -> String {
     .unwrap_or_else(|| plain(source))
 }
 
-/// 画像と参照をリンクにした文。
+/// 画像と参照をリンクにした文。部品が安全に見せられる形にできなければ、書かれたままの文。
 pub fn rewrite(source: &str, repository: &RepositoryId) -> String {
-    if source.lines().any(|line| markers(line) > MAX_MARKERS) {
-        return plain(source);
+    replace(source, repository)
+        .filter(|text| guard::is_quick(text) && guard::is_safe(text))
+        .unwrap_or_else(|| plain(source))
+}
+
+fn replace(source: &str, repository: &RepositoryId) -> Option<String> {
+    if !guard::is_quick(source) {
+        return None;
     }
-    let Some(tree) = parse(source).filter(|tree| depth(tree) <= MAX_DEPTH) else {
-        return plain(source);
-    };
+    // 数式はみない。`$` は [`Rewriter::escape_dollars`] で、すべてただの文字にする。
+    let tree = Tree::parse(source, false).filter(Tree::is_shallow)?;
     let mut rewriter = Rewriter {
         source,
         repository,
@@ -160,8 +113,8 @@ pub fn rewrite(source: &str, repository: &RepositoryId) -> String {
         open: Vec::new(),
         edits: Vec::new(),
     };
-    rewriter.collect_definitions(&tree);
-    rewriter.visit(&tree, Inside::default());
+    rewriter.collect_definitions(tree.root());
+    rewriter.visit(tree.root(), Inside::default());
     let mut edits = rewriter.edits;
     edits.sort_by_key(|(range, _)| range.start);
     let mut text = String::with_capacity(source.len() + edits.len() * 64);
@@ -176,41 +129,11 @@ pub fn rewrite(source: &str, repository: &RepositoryId) -> String {
         end = range.end;
     }
     text.push_str(&source[end..]);
-    text
-}
-
-fn depth(node: &Node) -> usize {
-    let children = node.children().into_iter().flatten();
-    1 + children.map(depth).max().unwrap_or_default()
-}
-
-/// 行の始めに並ぶ、引用と一覧の印の数。
-fn markers(line: &str) -> usize {
-    line.split_whitespace()
-        .take_while(|word| {
-            word.starts_with('>')
-                || matches!(*word, "-" | "*" | "+")
-                || word
-                    .strip_suffix(['.', ')'])
-                    .is_some_and(|number| number.bytes().all(|byte| byte.is_ascii_digit()))
-        })
-        .map(|word| word.matches('>').count().max(1))
-        .sum()
-}
-
-/// 部品と同じ規則で解析する。数式だけは見ない（部品は `$…$` の中を後から読み直し、深さの上限を
-/// すり抜けるので、`$` は [`Rewriter::escape_dollars`] ですべてただの文字にする）。
-fn parse(source: &str) -> Option<Node> {
-    // この版のパーサーは、入力によっては panic する（wooorm/markdown-rs#275）。
-    catch_unwind(AssertUnwindSafe(|| {
-        markdown::to_mdast(source, &ParseOptions::gfm())
-    }))
-    .ok()?
-    .ok()
+    Some(text)
 }
 
 /// 書かれたまま見せる、コードのブロック。
-fn plain(source: &str) -> String {
+pub fn plain(source: &str) -> String {
     let longest = source
         .split(|c| c != '`')
         .map(str::len)
@@ -274,7 +197,9 @@ impl Rewriter<'_> {
             }
             Node::Html(_) => self.rewrite_html(range, inside),
             // 文にそのまま書かれた URL。中を変えると、行き先が変わる。
-            Node::Link(_) if !self.source[range.clone()].starts_with('[') => {}
+            Node::Link(link) if !self.source[range.clone()].starts_with('[') => {
+                self.keep_dollars_in_url(range, &link.url);
+            }
             Node::Link(_) | Node::LinkReference(_) => self.visit_children(
                 node,
                 Inside {
@@ -319,6 +244,15 @@ impl Rewriter<'_> {
             if backslashes.is_multiple_of(2) {
                 self.edits.push((at..at, "\\".to_owned()));
             }
+        }
+    }
+
+    /// 文にそのまま書かれた URL の中の `$` も、数式の印になる。明示のリンクの行き先なら、ならない。
+    fn keep_dollars_in_url(&mut self, range: Range<usize>, url: &str) {
+        let written = &self.source[range.clone()];
+        if written.contains('$') && !written.starts_with('<') {
+            let link = format!("[{}](<{}>)", escape(written), destination(url));
+            self.edits.push((range, link));
         }
     }
 
@@ -389,6 +323,11 @@ impl Rewriter<'_> {
     /// HTML のリンクにする。
     fn rewrite_html(&mut self, range: Range<usize>, inside: Inside) {
         let html = &self.source[range.clone()];
+        let nothing = if inside.phrasing && self.starts_line(range.start) {
+            NOTHING_AT_START
+        } else {
+            NOTHING
+        };
         let mut text = String::with_capacity(html.len());
         let mut end = 0;
         for found in TAG.captures_iter(html) {
@@ -398,7 +337,7 @@ impl Rewriter<'_> {
             text.push_str(&html[end..whole.start()].replace('<', "&lt;"));
             end = whole.end();
             let Some(name) = found.name("name") else {
-                text.push_str(NOTHING);
+                text.push_str(nothing);
                 continue;
             };
             let name = name.as_str().to_ascii_lowercase();
@@ -415,13 +354,22 @@ impl Rewriter<'_> {
             } else if self.keeps(&name, !found["close"].is_empty()) {
                 text.push_str(&tag(&name, attributes, !found["close"].is_empty()));
             } else {
-                text.push_str(NOTHING);
+                text.push_str(nothing);
             }
         }
         text.push_str(&html[end..].replace('<', "&lt;"));
         if text != html {
             self.edits.push((range, text));
         }
+    }
+
+    /// `at` の前に、同じ行の文がないか。引用や一覧の印は、文に数えない。
+    fn starts_line(&self, at: usize) -> bool {
+        self.source[..at]
+            .chars()
+            .rev()
+            .take_while(|c| !matches!(c, '\n' | '\r'))
+            .all(|c| c.is_whitespace() || c.is_ascii_digit() || ">-*+.)[]#|".contains(c))
     }
 
     /// `name` のタグを残すか。残すなら、入れ子に数える。

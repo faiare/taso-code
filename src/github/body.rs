@@ -3,6 +3,7 @@
 //! 外の画像は取りに行かず、リンクに書き換えて見せる。`#123` などの参照も、同じところでリンクにする
 //! （[`references`]）。
 
+mod guard;
 mod references;
 
 pub use references::web_url;
@@ -70,8 +71,7 @@ impl Body {
     fn set_markdown(&mut self, markdown: String, cx: &mut Context<Self>) {
         if markdown.len() <= SYNC_BYTES {
             let markdown = references::rewrite(&markdown, &self.repository);
-            self.text
-                .update(cx, |text, cx| text.set_text(&markdown, cx));
+            self.show(&markdown, cx);
             return;
         }
         let repository = self.repository.clone();
@@ -81,12 +81,29 @@ impl Body {
                 .await;
             this.update(cx, |this, cx| {
                 this.rewriting = None;
-                this.text
-                    .update(cx, |text, cx| text.set_text(&markdown, cx));
+                this.show(&markdown, cx);
                 cx.notify();
             })
             .ok();
         }));
+    }
+
+    /// 書き換えた文を、部品に渡す。
+    ///
+    /// 部品は、前の文に続きを足しただけの文だと、足した分だけを切り出して解析する。確かめたのは全体なので、
+    /// 前に空の行を置いて、必ず全体を解析させる。
+    fn show(&mut self, markdown: &str, cx: &mut Context<Self>) {
+        self.text.update(cx, |text, cx| {
+            let extends = {
+                let shown = text.rendered_text();
+                !shown.source().is_empty() && markdown.starts_with(shown.source())
+            };
+            if extends {
+                text.set_text(&format!("\n{markdown}"), cx);
+            } else {
+                text.set_text(markdown, cx);
+            }
+        });
     }
 
     fn show_whole(&mut self, cx: &mut Context<Self>) {
@@ -195,5 +212,7 @@ impl Render for Body {
     }
 }
 
+#[cfg(test)]
+mod hostile_tests;
 #[cfg(test)]
 mod tests;
