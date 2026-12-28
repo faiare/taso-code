@@ -133,11 +133,9 @@ fn replace(source: &str, repository: &RepositoryId) -> Option<String> {
     Some(text)
 }
 
-/// 通知を避けるために、`@` と `#` の後に挟む文字。更新を知らせるボットなどがよく使う。
-const ZERO_WIDTH_SPACE: char = '\u{200b}';
-
-static SEPARATED_MARK: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new("[@#]\u{200b}").expect("the pattern is valid"));
+/// 折り返してよい所を示すだけの文字。長いパスや、通知を避ける `@` の後によく使われる。並びは変えないので、
+/// 本文では書き出さない。
+const BREAKS: [char; 2] = ['\u{200b}', '\u{ad}'];
 
 /// 文字参照。HTML では、`;` がなくても読まれる。
 static CHARACTER_REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
@@ -152,13 +150,11 @@ static CHARACTER_REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
 /// 文字参照で書かれたものは、コードの中と区別が要るので [`rewrite`] で直す。
 pub fn reveal(markdown: &str) -> String {
     let mut shown = String::with_capacity(markdown.len());
-    let mut end = 0;
-    for mark in SEPARATED_MARK.find_iter(markdown) {
-        shown.push_str(&visible(markdown[end..mark.start()].to_owned()));
-        shown.push_str(mark.as_str());
-        end = mark.end();
+    for part in markdown.split_inclusive(BREAKS) {
+        let text = part.trim_end_matches(BREAKS);
+        shown.push_str(&visible(text.to_owned()));
+        shown.push_str(&part[text.len()..]);
     }
-    shown.push_str(&visible(markdown[end..].to_owned()));
     shown
 }
 
@@ -177,7 +173,7 @@ fn hidden_references(text: &str) -> Vec<(Range<usize>, String)> {
             let character = number("hex", 16)
                 .or_else(|| number("decimal", 10))
                 .or_else(|| named_character(found.name("name")?.as_str()))?;
-            if character == ZERO_WIDTH_SPACE && text[..whole.start()].ends_with(['@', '#']) {
+            if BREAKS.contains(&character) {
                 return None;
             }
             let character = character.to_string();
@@ -186,23 +182,17 @@ fn hidden_references(text: &str) -> Vec<(Range<usize>, String)> {
         .collect()
 }
 
-/// 名前で書ける、並びを変える文字と見えない文字。
+/// 名前で書ける、並びを変える文字と見えない文字。[`BREAKS`] は除く。
 fn named_character(name: &str) -> Option<char> {
     Some(match name {
         "lrm" => '\u{200e}',
         "rlm" => '\u{200f}',
         "zwj" => '\u{200d}',
         "zwnj" => '\u{200c}',
-        "shy" => '\u{ad}',
         "NoBreak" => '\u{2060}',
         "ApplyFunction" | "af" => '\u{2061}',
         "InvisibleTimes" | "it" => '\u{2062}',
         "InvisibleComma" | "ic" => '\u{2063}',
-        "ZeroWidthSpace"
-        | "NegativeVeryThinSpace"
-        | "NegativeThinSpace"
-        | "NegativeMediumSpace"
-        | "NegativeThickSpace" => ZERO_WIDTH_SPACE,
         _ => return None,
     })
 }

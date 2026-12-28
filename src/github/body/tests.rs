@@ -156,7 +156,11 @@ fn characters_that_reorder_or_hide_are_written_out() {
             "x <img alt='a&#8238;' src='https://a.example/x'>",
             "x [🖼 a‹U\\+202E›](<https://a.example/x>)",
         ),
-        // ボットが、通知を避けるために挟むもの。
+        // 長いパスの折り返しや、ボットが通知を避けるために挟むもの。
+        (
+            "src/\u{200b}a\u{ad}b&#8203;&shy;",
+            "src/\u{200b}a\u{ad}b&#8203;&shy;",
+        ),
         (
             "[@&#8203;a](https://a.example/)",
             "[@&#8203;a](https://a.example/)",
