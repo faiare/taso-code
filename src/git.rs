@@ -24,17 +24,16 @@ mod worktree;
 use std::ffi::OsStr;
 use std::fmt;
 use std::io::{Read as _, Write as _};
-use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Output, Stdio};
 
-use rustix::process::Pid;
-
+use crate::child_process;
 use crate::localization::{tr, tr_format};
 use crate::shutdown::Shutdown;
 
 pub use blame::Blame;
 pub use comparison::{Comparison, Revisions};
+pub use github::GithubRemote;
 pub use grep::{
     GrepCancel, GrepError, GrepFile, GrepLine, GrepQuery, GrepResult, GrepSource, grep,
 };
@@ -290,7 +289,7 @@ impl Repository {
             .and_then(|message| {
                 let mut command = git_command(&self.workdir);
                 command.args(["stripspace", "--strip-comments"]);
-                run_with_input(&mut command, Some(&message), |_| ()).ok()
+                run_with_input(&mut command, &message).ok()
             })
             .unwrap_or_default();
         Some(InProgress {
@@ -848,54 +847,17 @@ fn run_change(command: &mut Command, input: Option<&str>, shutdown: &Shutdown) -
         .env("SSH_ASKPASS_REQUIRE", "force")
         // `gpg` に、使えない端末を教えない。画面に出す pinentry がなければ失敗する。
         .env_remove("GPG_TTY");
-    // 新しいセッションの先頭にして、制御端末を持たせない。端末から起動したアプリの別のプロセス
-    // グループのままだと、フックや `ssh` が `/dev/tty` を読んだときに SIGTTIN で止まり続ける。
-    // セッションの先頭はプロセスグループの先頭でもあるので、`Shutdown` はまとめて止められる。
-    #[expect(
-        unsafe_code,
-        reason = "fork と exec の間で、制御端末から切り離す（標準ライブラリに方法がない）"
-    )]
-    // SAFETY: `pre_exec` の中では、async-signal-safe な setsid だけを呼ぶ。メモリの確保も
-    // ロックもしない。
-    unsafe {
-        command.pre_exec(|| {
-            rustix::process::setsid()?;
-            Ok(())
-        });
-    }
-    run_with_input(command, input, |child| {
-        shutdown.hold_command(Pid::from_child(child))
-    })
+    finished(
+        &child_process::run_to_end(command, input, shutdown).map_err(|error| cannot_run(&error))?,
+    )
 }
 
-/// `input` を標準入力に渡して実行する。`started` の返したものは、終わるまで持つ。
-fn run_with_input<T>(
-    command: &mut Command,
-    input: Option<&str>,
-    started: impl FnOnce(&Child) -> T,
-) -> Result<String> {
-    if input.is_some() {
-        command.stdin(Stdio::piped());
-    }
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| cannot_run(&error))?;
-    let _held = started(&child);
-    let stdin = child.stdin.take();
-    // フックの出力がたまっている間は `git` が入力を読まないので、書くのと読むのを並行させる。
-    let output = std::thread::scope(|scope| {
-        if let Some((mut stdin, input)) = stdin.zip(input) {
-            scope.spawn(move || {
-                // 読まずに終わったときの理由は、`git` の出力で分かる。
-                stdin.write_all(input.as_bytes()).ok();
-            });
-        }
-        child.wait_with_output()
-    })
-    .map_err(|error| cannot_run(&error))?;
-    finished(&output)
+/// `input` を標準入力に渡して実行する。
+fn run_with_input(command: &mut Command, input: &str) -> Result<String> {
+    finished(
+        &child_process::output_with_input(command, Some(input), |_| ())
+            .map_err(|error| cannot_run(&error))?,
+    )
 }
 
 fn finished(output: &Output) -> Result<String> {

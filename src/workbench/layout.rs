@@ -216,7 +216,13 @@ mod tests {
         // 後から足したツールウィンドウは、前に保存した配置にも出る。
         assert_eq!(
             tools(&layout, DockSide::Left),
-            [Project, ToolWindow::Commit, ToolWindow::ExternalFiles]
+            [
+                Project,
+                ToolWindow::Commit,
+                ToolWindow::PullRequests,
+                ToolWindow::Issues,
+                ToolWindow::ExternalFiles
+            ]
         );
         assert_eq!(tools(&layout, DockSide::Right), [Notifications]);
     }

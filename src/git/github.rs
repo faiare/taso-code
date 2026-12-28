@@ -14,10 +14,21 @@ const ESCAPED: &AsciiSet = &NON_ALPHANUMERIC
 
 /// GitHub にあるリモート。
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct GithubRemote {
+pub struct GithubRemote {
     name: String,
     /// `所有者/リポジトリ`。リモートの URL にある認証情報は持たない。
     repository: String,
+}
+
+impl GithubRemote {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// `所有者/リポジトリ`。
+    pub fn repository(&self) -> &str {
+        &self.repository
+    }
 }
 
 /// `git remote -v` の出力を、リモートの名前と、そのうち GitHub にあるものに分ける。
@@ -86,6 +97,11 @@ fn repository(url: &str) -> Option<String> {
 }
 
 impl Snapshot {
+    /// GitHub にあるリモート。
+    pub fn github_remotes(&self) -> &[GithubRemote] {
+        &self.github_remotes
+    }
+
     /// GitHub のコミット `oid` のページ。GitHub のリモートがなければ `None`。
     ///
     /// リモートは、今のブランチの上流・`origin`・最初のものの順に選ぶ。

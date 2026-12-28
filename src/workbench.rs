@@ -14,6 +14,7 @@ mod find_in_files;
 mod formatting;
 pub mod git_actions;
 mod git_popup;
+mod github;
 mod indexes;
 mod layout;
 mod refactoring;
@@ -81,6 +82,7 @@ use crate::windows::{
 use dock_sizes::DockSizes;
 use double_shift::DoubleShift;
 use git_popup::GitPopup;
+use github::GithubTools;
 use layout::{DockSide, ToolWindowLayout};
 pub use saved_panes::PaneStateStore;
 use saved_panes::SavedPanes;
@@ -170,6 +172,7 @@ enum GitIntegration {
         log: Entity<GitLog>,
         /// コミットのツールウィンドウ。初めて開いたときに作る。
         commit: Option<(Entity<CommitPanel>, Subscription)>,
+        github: GithubTools,
         /// `.git` がプロジェクトの外にあるときの見張り。
         _outside_watcher: Option<(Entity<FileWatcher>, Subscription)>,
         _subscriptions: [Subscription; 4],
@@ -970,7 +973,10 @@ impl Workbench {
         self.graphql_schemas
             .update(cx, |schemas, cx| schemas.set_trusted(false, cx));
         // 消える欄に、フォーカスを残さない。
-        if self.focused_tool(window, cx) == Some(ToolWindow::Commit) {
+        if matches!(
+            self.focused_tool(window, cx),
+            Some(ToolWindow::Commit | ToolWindow::PullRequests | ToolWindow::Issues)
+        ) {
             self.focus_handle.focus(window, cx);
         }
         self.git = GitIntegration::Restricted;
@@ -978,6 +984,7 @@ impl Workbench {
         self.file_tree.update(cx, |tree, cx| tree.set_git(None, cx));
         self.editor.update(cx, |editor, cx| {
             editor.close_diffs(window, cx);
+            editor.close_github(window, cx);
             editor.keep_annotations(None, cx);
         });
         self.git_popup = None;
@@ -1067,7 +1074,10 @@ impl Workbench {
                     return;
                 }
                 this.git = match repository {
-                    Some(repository) => Self::attach_git(repository, this.log_panes, window, cx),
+                    Some(repository) => {
+                        let root = this.root.clone();
+                        Self::attach_git(root, repository, this.log_panes, window, cx)
+                    }
                     None => GitIntegration::None,
                 };
                 let state = match &this.git {
@@ -1086,6 +1096,7 @@ impl Workbench {
     }
 
     fn attach_git(
+        root: PathBuf,
         repository: Repository,
         log_panes: LogPaneSizes,
         window: &mut Window,
@@ -1133,10 +1144,12 @@ impl Workbench {
                 }
             }
         });
+        let github = GithubTools::new(root, &state, window, cx);
         GitIntegration::Repository {
             state,
             log,
             commit: None,
+            github,
             _outside_watcher: outside_watcher,
             _subscriptions: [redraw, notices, unmerged, log_events],
         }
@@ -1391,7 +1404,10 @@ impl Workbench {
     fn render_tool_content(&self, tool: ToolWindow, cx: &Context<Self>) -> AnyElement {
         match tool {
             ToolWindow::Project => unless_changed(&self.file_tree),
-            ToolWindow::Git | ToolWindow::Commit => match &self.git {
+            ToolWindow::Git
+            | ToolWindow::Commit
+            | ToolWindow::PullRequests
+            | ToolWindow::Issues => match &self.git {
                 GitIntegration::Restricted => v_flex()
                     .size_full()
                     .items_center()
@@ -1407,6 +1423,12 @@ impl Workbench {
                 GitIntegration::Repository { commit, .. } if tool == ToolWindow::Commit => {
                     match commit {
                         Some((panel, _)) => unless_changed(panel),
+                        None => div().into_any_element(),
+                    }
+                }
+                GitIntegration::Repository { github, .. } if github::kind_of(tool).is_some() => {
+                    match github.list(tool) {
+                        Some(list) => unless_changed(list),
                         None => div().into_any_element(),
                     }
                 }
@@ -1521,6 +1543,14 @@ impl Workbench {
                     ..
                 },
             ) => panel.focus_handle(cx).focus(window, cx),
+            (
+                ToolWindow::PullRequests | ToolWindow::Issues,
+                GitIntegration::Repository { github, .. },
+            ) if github.list(tool).is_some() => {
+                if let Some(list) = github.list(tool) {
+                    list.focus_handle(cx).focus(window, cx);
+                }
+            }
             (ToolWindow::Terminal, _) => self
                 .terminal
                 .update(cx, |terminal, cx| terminal.focus_terminal(window, cx)),
@@ -1780,6 +1810,7 @@ fn unless_changed<V: Render>(view: &Entity<V>) -> AnyElement {
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.prepare_commit_panel(window, cx);
+        self.prepare_github(window, cx);
         // ストリップに挟まれた領域。ペインの大きさはこの領域の端からポインタまでの距離で決まる。
         let dock_area = v_flex()
             .id("dock-area")
@@ -1946,6 +1977,7 @@ pub(crate) mod tests {
         cx.update(|cx| SessionStore::init_with_file(None, cx));
         cx.update(|cx| ExclusionStore::init_with_file(None, cx));
         cx.update(|cx| CommitPanelStore::init_with_file(None, cx));
+        cx.update(|cx| crate::github::GithubStore::init_with_file(None, cx));
         cx.update(|cx| crate::file_tree::SplitDirsStore::init_with_file(None, cx));
         cx.update(|cx| RunConfigurationStore::init_with_file(None, cx));
         if trusted {
@@ -2654,6 +2686,7 @@ pub(crate) mod tests {
         cx.update(|cx| SessionStore::init_with_file(None, cx));
         cx.update(|cx| ExclusionStore::init_with_file(None, cx));
         cx.update(|cx| CommitPanelStore::init_with_file(None, cx));
+        cx.update(|cx| crate::github::GithubStore::init_with_file(None, cx));
         cx.update(|cx| crate::file_tree::SplitDirsStore::init_with_file(None, cx));
         cx.update(|cx| RunConfigurationStore::init_with_file(None, cx));
         cx.update(|cx| crate::windows::init(Program::login_shell(), cx));

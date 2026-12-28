@@ -27,8 +27,8 @@ use crate::workbench::git_actions::{
     ToggleBlame,
 };
 use crate::{
-    commit_panel, external_files, file_tree, file_window, git_log, run_tabs, settings, terminal,
-    terminal_tabs,
+    commit_panel, external_files, file_tree, file_window, git_log, github, run_tabs, settings,
+    terminal, terminal_tabs,
 };
 use crate::{welcome, workbench};
 
@@ -562,6 +562,20 @@ fn windows() -> Vec<Operation> {
                 on(WORKBENCH, ToggleTerminal, &["alt-f12"], &["ctrl-`"]),
                 on(IN_TERMINAL, ToggleTerminal, &[], &["alt-f12"]),
             ],
+        ),
+        command(
+            "refreshGithub",
+            tr!(
+                "GitHub から読み直す",
+                "Refresh from GitHub",
+                "GitHub에서 새로 고침"
+            ),
+            [on(
+                github::CONTEXT,
+                github::Refresh,
+                os(&["cmd-r"], &["f5"]),
+                os(&["cmd-r"], &["f5"]),
+            )],
         ),
         command(
             "selectOpenFile",

@@ -291,7 +291,11 @@ fn only_keys_that_meet_in_the_same_place_conflict(cx: &mut TestAppContext) {
         assert_eq!(found[0].operation, Some("duplicateLine"));
         assert_eq!(
             found[0].places,
-            ["エディタ", "ファイルのウィンドウのエディタ"]
+            [
+                "エディタ",
+                "GitHub のタブの入力欄",
+                "ファイルのウィンドウのエディタ"
+            ]
         );
         // どこでも効く操作は、どちらとも重なる。
         let found = conflicts::find(&operation("toggleGit"), &keys(&duplicate), cx);

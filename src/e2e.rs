@@ -52,6 +52,7 @@ use gpui_kit::{
 use sha2::{Digest as _, Sha256};
 
 use crate::dependencies::registry;
+use crate::github::client::{self as github_client, Failure};
 use crate::lsp::ServerKind;
 use crate::lsp::tests::OnlyServers;
 use crate::terminal::Program;
@@ -93,6 +94,8 @@ fn start(cx: &mut TestAppContext, data_dir: &Path) {
         ]));
         // 依存の版を、本物のレジストリに尋ねない。
         registry::init(Arc::new(|requests| vec![None; requests.len()]), cx);
+        // 利用者の `gh` を動かさない。
+        github_client::init(Arc::new(|_, _| Err(Failure::NotInstalled)), cx);
         // ダイアログなどの動きは実時間で進むので、止めて位置を固定する。
         cx.set_reduce_motion(true);
     });

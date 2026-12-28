@@ -12,7 +12,7 @@ use crate::localization::tr;
 /// フォーカスを置ける場所の名前と、そこでの文脈（外側から順）。ビューの `key_context` を足したり
 /// 入れ子を変えたりしたら、ここも直す。
 #[expect(clippy::too_many_lines, reason = "場所を並べた表")]
-pub(super) fn places() -> [(&'static str, &'static [&'static str]); 23] {
+pub(super) fn places() -> [(&'static str, &'static [&'static str]); 27] {
     [
         (
             tr!("ウェルカム画面", "Welcome screen", "시작 화면"),
@@ -62,6 +62,30 @@ pub(super) fn places() -> [(&'static str, &'static [&'static str]); 23] {
         (
             tr!("変更の一覧", "Changes list", "변경 사항 목록"),
             &["Root", "Workbench", "GitLog", "GitChanges"],
+        ),
+        (
+            tr!("GitHub の一覧", "GitHub list", "GitHub 목록"),
+            &["Root", "Workbench", "GitHub"],
+        ),
+        (
+            tr!(
+                "GitHub の一覧の検索欄",
+                "GitHub search field",
+                "GitHub 검색란"
+            ),
+            &["Root", "Workbench", "GitHub", "Input"],
+        ),
+        (
+            tr!("GitHub のタブ", "GitHub tab", "GitHub 탭"),
+            &["Root", "Workbench", "EditorTabs", "GitHub"],
+        ),
+        (
+            tr!(
+                "GitHub のタブの入力欄",
+                "GitHub tab text field",
+                "GitHub 탭 입력란"
+            ),
+            &["Root", "Workbench", "EditorTabs", "GitHub", "Input"],
         ),
         (
             tr!("コミットの画面", "Commit panel", "커밋 패널"),

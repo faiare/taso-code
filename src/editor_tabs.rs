@@ -55,6 +55,7 @@ use crate::file_ops::{display_name, rebase};
 use crate::file_watcher::FileChanges;
 use crate::git::Comparison;
 use crate::git_state::GitState;
+use crate::github::{Github, Page, PageKey};
 use crate::graphql_schemas::GraphqlSchemas;
 use crate::image_view::ImageView;
 use crate::languages::PLAIN_TEXT;
@@ -204,6 +205,8 @@ enum OpenTab {
     Image(ImageFile),
     Unloaded(UnloadedFile),
     Diff(Entity<DiffView>),
+    /// GitHub の issue・プルリクエストの詳細か、作成の画面。
+    Github(Page),
 }
 
 impl OpenTab {
@@ -211,14 +214,14 @@ impl OpenTab {
     fn file(&self) -> Option<&OpenFile> {
         match self {
             Self::File(file) => Some(file),
-            Self::Image(_) | Self::Unloaded(_) | Self::Diff(_) => None,
+            Self::Image(_) | Self::Unloaded(_) | Self::Diff(_) | Self::Github(_) => None,
         }
     }
 
     fn file_mut(&mut self) -> Option<&mut OpenFile> {
         match self {
             Self::File(file) => Some(file),
-            Self::Image(_) | Self::Unloaded(_) | Self::Diff(_) => None,
+            Self::Image(_) | Self::Unloaded(_) | Self::Diff(_) | Self::Github(_) => None,
         }
     }
 
@@ -228,7 +231,7 @@ impl OpenTab {
             Self::File(file) => Some(&file.path),
             Self::Image(file) => Some(&file.path),
             Self::Unloaded(file) => Some(&file.path),
-            Self::Diff(_) => None,
+            Self::Diff(_) | Self::Github(_) => None,
         }
     }
 
@@ -610,7 +613,7 @@ impl EditorTabs {
     ) {
         let open = self.tabs.position(|tab| match tab {
             OpenTab::Diff(view) => view.read(cx).comparison().is_same_target(&comparison),
-            OpenTab::File(_) | OpenTab::Image(_) | OpenTab::Unloaded(_) => false,
+            _ => false,
         });
         let ix = open.unwrap_or_else(|| {
             let view = cx.new(|cx| DiffView::new(comparison, git, window, cx));
@@ -622,6 +625,31 @@ impl EditorTabs {
     /// 比較のタブをすべて閉じる。
     pub fn close_diffs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.remove_where(|tab| matches!(tab, OpenTab::Diff(_)), cx) {
+            self.show_active(true, window, cx);
+        }
+    }
+
+    /// GitHub の `key` の画面を開いて前面に出す。開いていればそのタブを前面に出す。
+    pub fn open_github(
+        &mut self,
+        key: &PageKey,
+        github: &Entity<Github>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let open = self
+            .tabs
+            .position(|tab| matches!(tab, OpenTab::Github(page) if page.key() == key));
+        let ix = open.unwrap_or_else(|| {
+            let page = Page::new(key, github, window, cx);
+            self.tabs.insert(OpenTab::Github(page))
+        });
+        self.activate(ix, window, cx);
+    }
+
+    /// GitHub のタブをすべて閉じる。
+    pub fn close_github(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.remove_where(|tab| matches!(tab, OpenTab::Github(_)), cx) {
             self.show_active(true, window, cx);
         }
     }
@@ -934,6 +962,7 @@ impl EditorTabs {
             Some(OpenTab::Diff(view)) if focus => {
                 view.update(cx, |view, cx| view.focus(window, cx));
             }
+            Some(OpenTab::Github(page)) if focus => page.focus(window, cx),
             // 画像には、フォーカスを受けるものがない。読んでいないファイルは、読み終えたら
             // ここからエディタに移す。
             Some(OpenTab::Image(_) | OpenTab::Unloaded(_)) | None if focus => {
@@ -986,7 +1015,7 @@ impl EditorTabs {
                     OpenTab::File(file) => EditorView::of(file.state.read(cx), file.layout()),
                     OpenTab::Image(_) => EditorView::default(),
                     OpenTab::Unloaded(file) => file.view,
-                    OpenTab::Diff(_) => return None,
+                    OpenTab::Diff(_) | OpenTab::Github(_) => return None,
                 };
                 Some(SavedTab {
                     path: tab.path()?.to_path_buf(),
@@ -1404,7 +1433,7 @@ impl EditorTabs {
                     file.path = path;
                     continue;
                 }
-                OpenTab::Diff(_) => continue,
+                OpenTab::Diff(_) | OpenTab::Github(_) => continue,
             };
             file.path = path;
             file.name = display_name(&file.path).into();
@@ -1800,6 +1829,7 @@ impl EditorTabs {
                 let key = format!("diff:{revisions:?}:{}", comparison.file().path());
                 (title, key)
             }
+            OpenTab::Github(page) => (page.title(cx), format!("github:{:?}", page.key())),
         };
         let close = Button::new(ElementId::Name(format!("close:{key}").into()))
             .ghost()
@@ -1956,6 +1986,7 @@ impl Render for EditorTabs {
             OpenTab::Unloaded(_) => div().size_full().into_any_element(),
             OpenTab::Image(file) => file.view.clone().into_any_element(),
             OpenTab::Diff(view) => view.clone().into_any_element(),
+            OpenTab::Github(page) => page.render(),
         };
         content
             .child(

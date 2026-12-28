@@ -30,6 +30,7 @@ fn prepare(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     cx.update(crate::keymap::init);
     cx.update(|cx| CommitPanelStore::init_with_file(None, cx));
+    cx.update(|cx| crate::github::GithubStore::init_with_file(None, cx));
 }
 
 /// 用意の済んだアプリで、`dir` のパネルを開く。

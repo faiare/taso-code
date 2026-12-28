@@ -59,7 +59,7 @@ cargo fmt                   # 整形
   - `git` を呼ぶのは `git` モジュールだけで、子プロセスを待つのでバックグラウンドで呼ぶ。
 - 子プロセスは、アプリがどう終わっても残さない。
   - 途中で止めてよいもの（言語サーバー・フォーマッタ・ダウンロード・`git grep`）は、`src/child_process.rs` の `ProcessGroup`（見張り付きのプロセスグループ）で起動する。シェルは `terminal/pty.rs`、ほかの `git` は `git` モジュールが止める（強制終了のときだけは、途中で止めると壊れるので、自分で終わるのに任せる）。
-  - 途中で切れると壊れる処理（ファイルの書き込み・リポジトリを変える `git`）と、子プロセスを止める処理は、`shutdown::of(cx).hold()` の印を持って終了を待たせる（上限は `src/shutdown.rs` の `LIMIT`。`on_app_quit` の Future は、GPUI が 200 ミリ秒しか待たない）。
+  - 途中で切れると壊れる処理（ファイルの書き込み・リポジトリを変える `git`・`gh`。後の 2 つは `child_process::run_to_end` で起動する）と、子プロセスを止める処理は、`shutdown::of(cx).hold()` の印を持って終了を待たせる（上限は `src/shutdown.rs` の `LIMIT`。`on_app_quit` の Future は、GPUI が 200 ミリ秒しか待たない）。
 - 利用者への知らせは `src/notifications.rs` の `Notice` を `cx.emit` で発行し、`window.push_notification` を直接呼ばない。`Workbench` が `show_notices` で受け、トーストと通知のツールウィンドウの両方に出す（`FileWindow` は、トーストだけを出す）。知らせを出すエンティティを足したら、`EventEmitter<Notice>` を実装して `show_notices` につなぐ（つながないと、何も出ない）。ウィンドウの外の処理（Dock のメニューなど）からは、`windows.rs` の `show_error` で手前のウィンドウに出す。
   - 一覧はウィンドウごとに持ち、保存しない。時刻は、描き直すタイマーが要らないよう、「〜分前」とせずに日時で出す。
 - 画面の文は日本語・英語・韓国語で出す。使う場所に `tr!`・`tr_format!`（`src/localization.rs`）で 3 つを並べて書き、文字列を直接書かない（`.claude/rules/localization.md`）。テストは日本語で動く。
