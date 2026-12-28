@@ -13,6 +13,7 @@ mod tests;
 use std::collections::BTreeSet;
 use std::ops::Range;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -51,6 +52,10 @@ use response::{Item, ItemPage, PAGE_SIZE};
 /// GitHub の検索が返す件数の上限。
 const SEARCH_LIMIT: usize = 1_000;
 
+/// 作ったものが検索に出るまでの、読み直しの間隔と回数。
+const CATCH_UP_INTERVAL: Duration = Duration::from_secs(2);
+const CATCH_UP_LIMIT: usize = 3;
+
 pub struct ItemList {
     kind: ItemKind,
     github: Entity<Github>,
@@ -72,6 +77,10 @@ pub struct ItemList {
     failure: Option<Failure>,
     /// 読み込み。替えると、前の読み込みの答えは捨てられる。
     loading: Option<Task<()>>,
+    /// 作ったばかりで、まだ検索に出ていないかもしれないものの番号と、残りの読み直しの回数。
+    awaited: Option<(u64, usize)>,
+    /// `awaited` を読み直すまでの待ち。
+    catching_up: Option<Task<()>>,
     /// 選んでいるものの番号。
     selected: Option<u64>,
     scroll_handle: VirtualListScrollHandle,
@@ -113,6 +122,8 @@ impl ItemList {
             page: None,
             failure: None,
             loading: None,
+            awaited: None,
+            catching_up: None,
             selected: None,
             scroll_handle: VirtualListScrollHandle::new(),
             focus_handle: cx.focus_handle(),
@@ -150,8 +161,17 @@ impl ItemList {
                 self.page = None;
                 self.failure = None;
                 self.loading = None;
+                self.awaited = None;
+                self.catching_up = None;
                 self.selected = None;
                 self.load_first(cx);
+            }
+            // 続けて `Changed` も届くので、読み直しはそちらに任せる。
+            GithubEvent::Created(id)
+                if id.kind == self.kind
+                    && Some(&id.repository) == self.github.read(cx).repository() =>
+            {
+                self.awaited = Some((id.number, CATCH_UP_LIMIT));
             }
             GithubEvent::Changed(id)
                 if id.kind == self.kind
@@ -159,7 +179,7 @@ impl ItemList {
             {
                 self.load(cx);
             }
-            // ほかは、画面を開く頼みなど。作ったときは `Changed` も届く。
+            // ほかは、画面を開く頼みなど。
             _ => {}
         }
     }
@@ -261,10 +281,32 @@ impl ItemList {
                     this.renamed = renamed;
                 }
                 this.show(page, cx);
+                this.catch_up(cx);
             })
             .ok();
         }));
         cx.notify();
+    }
+
+    /// GitHub の検索には、作ったものが数秒遅れて出る。まだ出ていなければ、少し待って読み直す。
+    /// 絞り込みに合わずに出ないこともあるので、回数を限る。
+    fn catch_up(&mut self, cx: &mut Context<Self>) {
+        self.catching_up = None;
+        let Some((number, left)) = self.awaited.take() else {
+            return;
+        };
+        let shown = self
+            .page
+            .as_ref()
+            .is_some_and(|page| page.items.iter().any(|item| item.number == number));
+        if shown || left == 0 || self.failure.is_some() || !self.cursors.is_empty() {
+            return;
+        }
+        self.awaited = Some((number, left - 1));
+        self.catching_up = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(CATCH_UP_INTERVAL).await;
+            this.update(cx, Self::load).ok();
+        }));
     }
 
     fn show(&mut self, page: client::Result<ItemPage>, cx: &mut Context<Self>) {

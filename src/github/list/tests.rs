@@ -8,7 +8,7 @@ use gpui_kit::{
 };
 use serde_json::{Value, json};
 
-use super::ItemList;
+use super::{CATCH_UP_INTERVAL, CATCH_UP_LIMIT, ItemList};
 use crate::git::Repository;
 use crate::git::test_repo::{git, init};
 use crate::git_state::GitState;
@@ -299,6 +299,43 @@ async fn it_is_read_when_shown_refreshed_or_changed_but_not_while_hidden(cx: &mu
     assert_eq!(fake.count(), 4);
     list.show(cx, true);
     assert_eq!(fake.count(), 5);
+}
+
+/// GitHub の検索には、作ったものが遅れて出る。
+#[gpui_kit::test]
+async fn a_created_item_is_looked_for_until_the_search_finds_it(cx: &mut TestAppContext) {
+    let fake = FakeGithub::new(two);
+    let list = open(cx, ItemKind::Issue, ONE, &fake).await;
+    let create = |cx: &mut TestAppContext, number| {
+        list.github.update(cx, |_, cx| {
+            let id = ItemId {
+                repository: crate::github::RepositoryId::parse("them/repo").unwrap(),
+                kind: ItemKind::Issue,
+                number,
+            };
+            cx.emit(GithubEvent::Created(id.clone()));
+            cx.emit(GithubEvent::Changed(id));
+        });
+        cx.run_until_parked();
+    };
+    let wait = |cx: &mut TestAppContext| {
+        cx.executor().advance_clock(CATCH_UP_INTERVAL);
+        cx.run_until_parked();
+    };
+
+    create(cx, 3);
+    assert_eq!(fake.count(), 2);
+    fake.set(|_| Ok(answer("them/repo", 1, None, &[node(3, "Third")])));
+    wait(cx);
+    assert_eq!((fake.count(), list.numbers(cx)), (3, vec![3]));
+    wait(cx);
+    assert_eq!(fake.count(), 3, "出たら、もう読まない");
+
+    create(cx, 4);
+    for _ in 0..10 {
+        wait(cx);
+    }
+    assert_eq!(fake.count(), 4 + CATCH_UP_LIMIT, "出なければ、やめる");
 }
 
 #[gpui_kit::test]
