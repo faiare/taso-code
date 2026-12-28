@@ -22,7 +22,11 @@ gpui_kit::assets::icon_assets!(
         Tag,
         // GitHub のツールウィンドウ。
         CircleDot,
+        GitMerge,
         GitPullRequest,
+        GitPullRequestClosed,
+        GitPullRequestDraft,
+        MessageSquare,
         // ファイルの種類。
         FileArchive,
         FileBraces,

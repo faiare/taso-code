@@ -24,6 +24,7 @@ use gpui_kit::{
 
 use super::body::{Body, BodyEvent};
 use super::client::{self, Failure};
+use super::fields::{self, Chosen, Field, FieldPicker, fields_of};
 use super::{CONTEXT, Github, GithubEvent, ItemId, ItemKind, Refresh, guidance};
 use crate::localization::{self, plural, tr, tr_format};
 use crate::notifications::Notice;
@@ -53,6 +54,10 @@ pub struct DetailPage {
     /// 投稿の後の読み直しで、末尾を見せる。
     reveal_end: bool,
     list: ListState,
+    /// ラベル・担当・レビュー担当者。
+    pickers: Vec<(Field, Entity<FieldPicker>)>,
+    /// 項目の変更を送っているか。
+    saving: bool,
     draft: Entity<Draft>,
     input: Entity<TextareaState>,
     _subscriptions: [Subscription; 4],
@@ -122,7 +127,13 @@ impl DetailPage {
         cx: &mut Context<Self>,
     ) -> Self {
         let draft = Draft::of(&id, cx);
-        let text = draft.read(cx).text().to_owned();
+        let text = draft.update(cx, |draft, _| {
+            draft.shown();
+            draft.text().to_owned()
+        });
+        cx.on_release(|this, cx| this.draft.update(cx, |draft, _| draft.closed()))
+            .detach();
+        let pickers = Self::pickers(&id, cx);
         let input = cx.new(|cx| {
             let mut input = TextareaState::new(window, cx)
                 .auto_grow(3, 12)
@@ -163,12 +174,104 @@ impl DetailPage {
             loading: None,
             reveal_end: false,
             list: ListState::new(0, ListAlignment::Top, px(OVERDRAW)),
+            pickers,
+            saving: false,
             draft,
             input,
             _subscriptions: subscriptions,
         };
         this.load(cx);
         this
+    }
+
+    fn pickers(id: &ItemId, cx: &mut Context<Self>) -> Vec<(Field, Entity<FieldPicker>)> {
+        let new = |field: &Field| {
+            let field = *field;
+            let picker = cx.new(|cx| {
+                let mut picker = FieldPicker::new(field, id.repository.clone(), Vec::new());
+                picker.set_disabled(true, cx);
+                picker
+            });
+            cx.subscribe(&picker, move |this, picker, chosen: &Chosen, cx| {
+                this.save(field, picker, chosen.clone(), cx);
+            })
+            .detach();
+            (field, picker)
+        };
+        fields_of(id.kind).iter().map(new).collect()
+    }
+
+    /// 項目の変更を送る。画面を閉じても、最後まで続ける。
+    fn save(
+        &mut self,
+        field: Field,
+        picker: Entity<FieldPicker>,
+        chosen: Chosen,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(item) = &self.item else {
+            return;
+        };
+        let subject = item.id.clone();
+        let id = self.id.clone();
+        let github = self.github.clone();
+        self.saving = true;
+        self.update_pickers(cx);
+        cx.spawn(async move |this, cx| {
+            let Chosen { before, after } = chosen;
+            let result = fields::save(field, subject, &before, &after, cx).await;
+            this.update(cx, |this, cx| {
+                this.saving = false;
+                this.update_pickers(cx);
+            })
+            .ok();
+            let Err(failure) = result else {
+                github.update(cx, |_, cx| cx.emit(GithubEvent::Changed(id)));
+                return;
+            };
+            picker.update(cx, |picker, cx| picker.set_selected(before, cx));
+            // 一部だけが変わっていることがあるので、読み直す。
+            this.update(cx, Self::load).ok();
+            github.update(cx, |_, cx| {
+                let name = field.title().to_lowercase();
+                let notice = Notice::error(failure.text()).title(tr_format!(
+                    "{name}を変更できません",
+                    "Couldn't change {name}",
+                    "{name}을(를) 변경할 수 없습니다"
+                ));
+                cx.emit(GithubEvent::Notice(notice));
+            });
+        })
+        .detach();
+    }
+
+    /// 項目を選べるかを、権限と送っている間かに合わせる。
+    fn update_pickers(&self, cx: &mut Context<Self>) {
+        let editable = self.item.as_ref().map(|item| &item.editable);
+        for (field, picker) in &self.pickers {
+            let can_edit = !self.saving && editable.is_some_and(|fields| fields.contains(field));
+            picker.update(cx, |picker, cx| picker.set_disabled(!can_edit, cx));
+        }
+    }
+
+    /// 読んだものを、項目の選択に反映する。
+    fn fill_pickers(&self, cx: &mut Context<Self>) {
+        let Some(item) = &self.item else {
+            return;
+        };
+        for (field, picker) in &self.pickers {
+            let author = item.author.as_ref().map(|author| author.login.to_string());
+            picker.update(cx, |picker, cx| {
+                // 選んでいる途中のものは、変えない。
+                if !picker.is_open() {
+                    picker.set_selected(item.chosen(*field).to_vec(), cx);
+                }
+                if *field == Field::Reviewers {
+                    picker.exclude(author, cx);
+                }
+            });
+        }
+        self.update_pickers(cx);
     }
 
     /// タブに出す名前。
@@ -184,7 +287,7 @@ impl DetailPage {
         format!("#{number} {title}").into()
     }
 
-    /// 送っていない文があるか。送っている途中の文も、届くまでは含める。
+    /// 閉じると失う、書きかけの文があるか。送っている途中の文も、届くまでは含める。
     pub fn has_draft(&self, cx: &App) -> bool {
         !self.draft.read(cx).text().trim().is_empty()
     }
@@ -201,6 +304,7 @@ impl DetailPage {
                 match data::read_item(this.id.kind, answer) {
                     Ok(item) => {
                         this.show(item);
+                        this.fill_pickers(cx);
                         if verifies {
                             this.draft.update(cx, Draft::forget_failure);
                         }
@@ -389,7 +493,7 @@ impl DetailPage {
                 .children(
                     self.item
                         .as_ref()
-                        .map(|item| header::render(&self.id, item, cx)),
+                        .map(|item| header::render(&self.id, item, &self.pickers, cx)),
                 )
                 .into_any_element(),
             1 => row
@@ -437,7 +541,7 @@ impl DetailPage {
         let entry = &self.entries[ix];
         let (author, date) = (entry.author.clone(), entry.date.clone());
         let note = entry.review.map(|(state, comments)| {
-            let (text, color) = header::review_state(Some(state), cx);
+            let (text, color) = header::review_state(state, cx);
             let text = if comments == 0 {
                 text.to_owned()
             } else {

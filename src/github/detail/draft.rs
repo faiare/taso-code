@@ -1,7 +1,7 @@
 //! 書きかけのコメント。
 //!
-//! タブやウィンドウを閉じても失わないよう、アプリの動作中は画面の外で持つ。送信もここで行うので、
-//! 途中で閉じても結果が残り、開き直した画面から二重に送ることもない。
+//! ウィンドウの外で持ち、送信もここで行う。送っている途中で閉じても結果が残り、開き直した画面から
+//! 二重に送ることもない。閉じる前の確認は画面の外で行うので、見せている画面がなくなれば捨てる。
 
 use std::collections::HashMap;
 
@@ -20,6 +20,8 @@ impl Global for Drafts {}
 #[derive(Default)]
 pub struct Draft {
     text: String,
+    /// 見せている画面の数。
+    pages: usize,
     sending: bool,
     failure: Option<Failure>,
 }
@@ -40,6 +42,20 @@ impl Draft {
             .0
             .insert(id.clone(), draft.clone());
         draft
+    }
+
+    /// 画面に出した。
+    pub fn shown(&mut self) {
+        self.pages += 1;
+    }
+
+    /// 画面を閉じた。送っている文は、失敗したときのために残す。
+    pub fn closed(&mut self) {
+        self.pages -= 1;
+        if self.pages == 0 && !self.sending {
+            self.text.clear();
+            self.failure = None;
+        }
     }
 
     pub fn text(&self) -> &str {

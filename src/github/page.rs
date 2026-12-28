@@ -61,6 +61,15 @@ impl Page {
         }
     }
 
+    /// 閉じると失う、書きかけの文があるか。
+    pub fn has_draft(&self, cx: &App) -> bool {
+        match &self.view {
+            View::Create(view) => view.read(cx).has_draft(cx),
+            View::Detail(view) => view.read(cx).has_draft(cx),
+            View::Changes(_) => false,
+        }
+    }
+
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
         match &self.view {
             View::Detail(view) => view.focus_handle(cx),

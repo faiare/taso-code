@@ -3,43 +3,28 @@
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Role,
+    AnyElement, App, Entity, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Role,
     SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, div, px,
 };
 
-use super::data::{
-    self, CheckState, Checks, Item, Mergeable, Pull, ReviewState, State, StateReason,
-};
+use super::data::{CheckState, Checks, Item, Mergeable, Pull, ReviewState, State, StateReason};
 use crate::github::ItemId;
+use crate::github::fields::{Field, FieldPicker};
 use crate::localization::{plural, tr, tr_format};
 
 /// 並べる失敗した検査の上限。残りは検査のページで見る。
 const FAILED_CHECKS: usize = 20;
 
-pub fn render(id: &ItemId, item: &Item, cx: &App) -> AnyElement {
+pub fn render(
+    id: &ItemId,
+    item: &Item,
+    pickers: &[(Field, Entity<FieldPicker>)],
+    cx: &App,
+) -> AnyElement {
     let number = id.number;
     let title = format!("{} #{number}", item.title);
     let (state, color) = state(item, cx);
-    let labels = item.labels.iter().flat_map(data::Nodes::iter);
-    let mut rows = vec![
-        row(
-            "labels",
-            tr!("ラベル", "Labels", "레이블"),
-            labels
-                .map(|label| label.chip().into_any_element())
-                .collect(),
-            cx,
-        ),
-        row(
-            "assignees",
-            tr!("担当", "Assignees", "담당자"),
-            item.assignees
-                .iter()
-                .map(|actor| text(actor.login.clone()))
-                .collect(),
-            cx,
-        ),
-    ];
+    let mut rows = Vec::new();
     if let Some(milestone) = &item.milestone {
         rows.push(row(
             "milestone",
@@ -49,7 +34,7 @@ pub fn render(id: &ItemId, item: &Item, cx: &App) -> AnyElement {
         ));
     }
     if let Some(pull) = &item.pull {
-        rows.extend(pull_rows(id, pull, item.state == State::Open, cx));
+        rows.extend(pull_rows(id, item, pull, cx));
     }
     v_flex()
         .w_full()
@@ -81,12 +66,15 @@ pub fn render(id: &ItemId, item: &Item, cx: &App) -> AnyElement {
                     .child(state),
             ),
         )
+        .children(pickers.iter().map(|(_, picker)| picker.clone()))
         .children(rows)
         .into_any_element()
 }
 
-fn pull_rows(id: &ItemId, pull: &Pull, is_open: bool, cx: &App) -> Vec<AnyElement> {
-    let reviewers = pull.reviewers().into_iter().map(|(name, state)| {
+fn pull_rows(id: &ItemId, item: &Item, pull: &Pull, cx: &App) -> Vec<AnyElement> {
+    let is_open = item.state == State::Open;
+    let requested = item.chosen(Field::Reviewers);
+    let reviews = pull.reviews(requested).into_iter().map(|(name, state)| {
         let (result, color) = review_state(state, cx);
         h_flex()
             .gap_1()
@@ -103,9 +91,9 @@ fn pull_rows(id: &ItemId, pull: &Pull, is_open: bool, cx: &App) -> Vec<AnyElemen
     );
     let mut rows = vec![
         row(
-            "reviewers",
-            tr!("レビュー担当者", "Reviewers", "리뷰어"),
-            reviewers.collect(),
+            "reviews",
+            tr!("レビュー", "Reviews", "리뷰"),
+            reviews.collect(),
             cx,
         ),
         row(
@@ -222,22 +210,18 @@ fn state(item: &Item, cx: &App) -> (&'static str, Hsla) {
     }
 }
 
-/// レビューの結果。まだレビューしていなければ `None`。
-pub fn review_state(state: Option<ReviewState>, cx: &App) -> (&'static str, Hsla) {
+/// レビューの結果。
+pub fn review_state(state: ReviewState, cx: &App) -> (&'static str, Hsla) {
     let muted = cx.theme().muted_foreground;
     match state {
-        None => (
-            tr!("レビュー待ち", "Awaiting review", "리뷰 대기 중"),
-            muted,
-        ),
-        Some(ReviewState::Approved) => (tr!("承認", "Approved", "승인"), cx.theme().success),
-        Some(ReviewState::ChangesRequested) => (
+        ReviewState::Approved => (tr!("承認", "Approved", "승인"), cx.theme().success),
+        ReviewState::ChangesRequested => (
             tr!("変更を要求", "Changes requested", "변경 요청"),
             cx.theme().danger,
         ),
-        Some(ReviewState::Commented) => (tr!("コメント", "Commented", "댓글"), muted),
-        Some(ReviewState::Dismissed) => (tr!("却下済み", "Dismissed", "기각됨"), muted),
-        Some(ReviewState::Pending) => (tr!("未送信", "Not submitted", "제출 전"), muted),
+        ReviewState::Commented => (tr!("コメント", "Commented", "댓글"), muted),
+        ReviewState::Dismissed => (tr!("却下済み", "Dismissed", "기각됨"), muted),
+        ReviewState::Pending => (tr!("未送信", "Not submitted", "제출 전"), muted),
     }
 }
 
@@ -253,7 +237,7 @@ fn row(id: &'static str, name: &'static str, values: Vec<AnyElement>, cx: &App) 
         .child(
             div()
                 .flex_none()
-                .w(px(110.))
+                .w(px(140.))
                 .text_color(cx.theme().muted_foreground)
                 .child(name),
         )

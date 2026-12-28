@@ -18,6 +18,7 @@ use crate::git::Repository;
 use crate::git::test_repo::init;
 use crate::git_state::GitState;
 use crate::github::client::{self, Failure, Request, Result};
+use crate::github::fields::Field;
 use crate::github::{Github, GithubEvent, GithubStore, ItemId, ItemKind, PageKey, RepositoryId};
 use crate::settings::{KeymapScheme, Settings};
 
@@ -55,10 +56,10 @@ fn timeline(total: usize, nodes: &[Value], next: Option<&str>) -> Value {
 }
 
 fn issue(timeline: &Value) -> Value {
-    json!({ "repository": { "item": {
+    json!({ "repository": { "viewerPermission": "TRIAGE", "item": {
         "id": "I_1", "title": "題", "body": "本文", "state": "OPEN", "stateReason": null,
         "createdAt": "2026-12-04T14:02:14Z", "author": null,
-        "labels": { "nodes": [{ "name": "bug", "color": "ff0000" }] },
+        "labels": { "nodes": [{ "id": "L1", "name": "bug", "color": "ff0000" }] },
         "assignees": { "nodes": [] }, "milestone": null, "timelineItems": timeline,
     } } })
 }
@@ -78,8 +79,8 @@ fn pull_request() -> Value {
         "headRepositoryOwner": { "login": "you" }, "additions": 3, "deletions": 1,
         "changedFiles": 2, "mergeable": "CONFLICTING",
         "reviewRequests": { "nodes": [
-            { "requestedReviewer": { "login": "later" } },
-            { "requestedReviewer": { "name": "team" } },
+            { "requestedReviewer": { "__typename": "User", "id": "U1", "login": "later" } },
+            { "requestedReviewer": { "__typename": "Team", "id": "T1", "name": "team" } },
             { "requestedReviewer": null },
         ] },
         "latestOpinionatedReviews": { "nodes": [
@@ -277,24 +278,57 @@ impl Shown {
     }
 }
 
+/// 詳細だけのウィンドウを開く。
+async fn open_page(
+    cx: &mut TestAppContext,
+    kind: ItemKind,
+) -> (
+    tempfile::TempDir,
+    Entity<Github>,
+    AnyWindowHandle,
+    Entity<DetailPage>,
+) {
+    cx.update(gpui_kit::init);
+    let (project, github) = github(cx);
+    let shown = github.clone();
+    let (handle, page) = cx
+        .update(|cx| {
+            let bounds = Bounds::new(point(px(0.), px(0.)), size(px(900.), px(600.)));
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| cx.new(|cx| DetailPage::new(id(kind), shown, window, cx)),
+            )
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    render(cx, handle);
+    (project, github, handle, page)
+}
+
 #[test]
 fn a_pull_request_tells_who_reviewed_and_which_checks_failed() {
     let item = data::read_item(ItemKind::PullRequest, Ok(pull_request())).unwrap();
-    let pull = item.pull.unwrap();
+    let pull = item.pull.as_ref().unwrap();
 
-    // 頼み直された人は、前の結果でなく待ちにする。コメントは、前の要求を消さない。
-    let reviewers: Vec<_> = pull
-        .reviewers()
+    // 頼み直された人は、前の結果を出さない。コメントは、前の要求を消さない。
+    let requested = item.chosen(Field::Reviewers);
+    let ids: Vec<_> = requested.iter().map(|choice| choice.id.as_str()).collect();
+    assert_eq!(ids, ["U1", "T1"]);
+    let reviews: Vec<_> = pull
+        .reviews(requested)
         .into_iter()
         .map(|(name, state)| (name.to_string(), state))
         .collect();
     assert_eq!(
-        reviewers,
+        reviews,
         [
-            ("later".to_owned(), None),
-            ("team".to_owned(), None),
-            ("strict".to_owned(), Some(ReviewState::ChangesRequested)),
-            ("chatty".to_owned(), Some(ReviewState::Commented)),
+            ("strict".to_owned(), ReviewState::ChangesRequested),
+            ("chatty".to_owned(), ReviewState::Commented),
         ]
     );
     let (head, base) = pull.branches();
@@ -312,6 +346,25 @@ fn a_pull_request_tells_who_reviewed_and_which_checks_failed() {
             },
         ]
     );
+}
+
+#[test]
+fn only_what_can_be_changed_safely_is_editable() {
+    let editable = |data: Value| {
+        let item = data::read_item(ItemKind::PullRequest, Ok(data)).unwrap();
+        item.editable
+    };
+    let mut data = pull_request();
+    // 見えない相手がいる間は、レビュー担当者を変えない。
+    assert_eq!(editable(data.clone()), [Field::Assignees, Field::Labels]);
+    let requests = &mut data["repository"]["item"]["reviewRequests"]["nodes"];
+    requests.as_array_mut().unwrap().pop();
+    assert_eq!(
+        editable(data.clone()),
+        [Field::Reviewers, Field::Assignees, Field::Labels]
+    );
+    data["repository"]["viewerPermission"] = "READ".into();
+    assert_eq!(editable(data), []);
 }
 
 #[test]
@@ -414,24 +467,7 @@ async fn a_long_conversation_is_read_by_pages_and_drawn_only_where_visible(
             timeline(60, &page(50..60), None)
         }))
     });
-    cx.update(gpui_kit::init);
-    let (_project, github) = github(cx);
-    let (handle, page) = cx
-        .update(|cx| {
-            let bounds = Bounds::new(point(px(0.), px(0.)), size(px(900.), px(600.)));
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    ..Default::default()
-                },
-                cx,
-                |window, cx| cx.new(|cx| DetailPage::new(id(ItemKind::Issue), github, window, cx)),
-            )
-        })
-        .await
-        .unwrap();
-    cx.run_until_parked();
-    render(cx, handle);
+    let (_project, _github, handle, page) = open_page(cx, ItemKind::Issue).await;
     let bodies = |cx: &mut TestAppContext| {
         page.read_with(cx, |page, _| {
             let made = page.entries.iter().filter(|it| it.body.is_some()).count();
@@ -517,9 +553,6 @@ async fn a_comment_is_sent_once_and_kept_when_it_fails(cx: &mut TestAppContext) 
     // 読み直して確かめたら、失敗の知らせを消す。
     shown.click(cx, "check-comment");
     assert!(!shown.has(cx, "comment-failure"));
-    // タブを閉じても、書きかけは残る。
-    shown.close(cx);
-    shown.show(cx);
     fake.answer(answer(Ok(json!({}))));
     fake.take();
     shown.click(cx, "send-comment");
@@ -531,6 +564,114 @@ async fn a_comment_is_sent_once_and_kept_when_it_fails(cx: &mut TestAppContext) 
     assert_eq!(requests.len(), 2);
     shown.write(cx, "");
     assert_eq!(shown.written(cx).as_deref(), Some(""));
+
+    // 確かめて閉じたら、書きかけは捨てる。
+    shown.write(cx, "二つ目");
+    shown.close(cx);
+    shown.show(cx);
+    shown.write(cx, "");
+    assert_eq!(shown.written(cx).as_deref(), Some(""));
+}
+
+/// ラベルの一覧を開き、先頭の、選んである `bug` を外して閉じる。
+fn remove_label(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+    let frame = |cx: &mut TestAppContext, key: Option<&str>| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            match key {
+                Some(key) => window.press(key, cx),
+                None => window.click("choose-labels", cx),
+            }
+        })
+        .unwrap();
+    };
+    frame(cx, None);
+    cx.run_until_parked();
+    frame(cx, Some("enter"));
+    cx.run_until_parked();
+    // 変更の答えは、次に進めるまで届かない。
+    frame(cx, Some("escape"));
+}
+
+#[gpui_kit::test]
+async fn labels_are_changed_from_the_page(cx: &mut TestAppContext) {
+    let answer = |changing: Result<Value>, permission: &'static str| {
+        move |variables: &Value| {
+            if !variables["ids"].is_null() {
+                changing.clone()
+            } else if !variables["query"].is_null() {
+                Ok(json!({ "repository": { "found": { "totalCount": 0, "nodes": [] } } }))
+            } else {
+                let mut data = issue(&timeline(0, &[], None));
+                data["repository"]["viewerPermission"] = permission.into();
+                Ok(data)
+            }
+        }
+    };
+    let fake = Fake::init(cx, answer(Err(Failure::RateLimited), "TRIAGE"));
+    let (_project, github, handle, page) = open_page(cx, ItemKind::Issue).await;
+    let told = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    cx.update(|cx| {
+        let told = told.clone();
+        cx.subscribe(&github, move |_, event, _| match event {
+            GithubEvent::Changed(changed) => {
+                assert_eq!(*changed, id(ItemKind::Issue));
+                told.borrow_mut().push("changed");
+            }
+            GithubEvent::Notice(_) => told.borrow_mut().push("notice"),
+            _ => {}
+        })
+        .detach();
+    });
+    let labels = |cx: &mut TestAppContext| {
+        page.read_with(cx, |page, cx| {
+            let (_, picker) = page
+                .pickers
+                .iter()
+                .find(|(field, _)| *field == Field::Labels)
+                .unwrap();
+            picker.read(cx).selected().len()
+        })
+    };
+    let change = json!({ "id": "I_1", "ids": ["L1"] });
+    fake.take();
+
+    // 失敗したら元に戻して知らせ、読み直す。
+    remove_label(cx, handle);
+    assert_eq!(labels(cx), 0);
+    // 送っている間は、開けない。
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("choose-labels", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let sent = fake.take();
+    assert_eq!(sent[0]["query"], "");
+    assert_eq!(sent[1], change);
+    assert_eq!(sent[2]["number"], 7);
+    assert_eq!(sent.len(), 3, "{sent:?}");
+    assert_eq!(labels(cx), 1);
+    assert_eq!(std::mem::take(&mut *told.borrow_mut()), ["notice"]);
+
+    // 変えられたら、ほかの画面にも伝えて、読み直す。
+    fake.answer(answer(Ok(json!({})), "TRIAGE"));
+    remove_label(cx, handle);
+    cx.run_until_parked();
+    let sent = fake.take();
+    assert_eq!(sent[1], change);
+    assert_eq!(sent[2]["number"], 7);
+    assert_eq!(sent.len(), 3, "{sent:?}");
+    assert_eq!(std::mem::take(&mut *told.borrow_mut()), ["changed"]);
+
+    // 権限がなければ、開けない。
+    fake.answer(answer(Ok(json!({})), "READ"));
+    page.update(cx, DetailPage::load);
+    cx.run_until_parked();
+    fake.take();
+    remove_label(cx, handle);
+    cx.run_until_parked();
+    assert_eq!(fake.take(), Vec::<Value>::new());
 }
 
 #[gpui_kit::test]

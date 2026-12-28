@@ -113,8 +113,13 @@ fn every_key_of_every_scheme_reaches_its_operation(cx: &mut TestAppContext) {
                             continue;
                         }
                         is_somewhere = true;
-                        // ログの検索欄の中では、同じ意味の部品のキーに任せる。
-                        if (operation.id, place) == ("searchCommits", "Git の検索欄") {
+                        // 一覧の検索欄の中では、同じ意味の部品のキーに任せる。
+                        if [
+                            ("searchCommits", "Git の検索欄"),
+                            ("searchGithub", "GitHub の一覧の検索欄"),
+                        ]
+                        .contains(&(operation.id, place))
+                        {
                             continue;
                         }
                         let text = assigned.keys.text();

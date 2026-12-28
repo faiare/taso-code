@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::github::client::{Failure, Request, Result};
-use crate::github::label::Label;
+use crate::github::fields::{self, Choice, ChoiceValue, Field, fields_of};
 use crate::github::{ItemId, ItemKind};
 use crate::localization::tr;
 
@@ -16,11 +16,12 @@ pub const PAGE: usize = 50;
 /// 1 回に読める上限（GitHub の決まり）。
 const MAX_PAGE: usize = 100;
 
+/// `$field` は、リポジトリの欄と、`item` として読む項目。
 macro_rules! item_query {
     ($field:literal, $timeline:expr, $($item:tt)*) => {
         concat!(
             "query($owner: String!, $name: String!, $number: Int!, $first: Int!, $after: String) { \
-             repository(owner: $owner, name: $name) { item: ",
+             repository(owner: $owner, name: $name) { ",
             $field,
             "(number: $number) { ",
             $($item)*,
@@ -50,26 +51,26 @@ macro_rules! comments_and_reviews {
 
 macro_rules! common_fields {
     () => {
-        "id title body state createdAt author { login } labels(first: 50) { nodes { name color } } \
-         assignees(first: 20) { nodes { login } } milestone { title } "
+        "id title body state createdAt author { login } labels(first: 50) { nodes { id name color description } } \
+         assignees(first: 20) { nodes { id login name } } milestone { title } "
     };
 }
 
 const ISSUE: &str = item_query!(
-    "issue",
+    "viewerPermission item: issue",
     comments!(),
     concat!(common_fields!(), "stateReason")
 );
-const ISSUE_CONVERSATION: &str = item_query!("issue", comments!(), "");
+const ISSUE_CONVERSATION: &str = item_query!("item: issue", comments!(), "");
 const PULL_REQUEST: &str = item_query!(
-    "pullRequest",
+    "viewerPermission item: pullRequest",
     comments_and_reviews!(),
     concat!(
         common_fields!(),
         "isDraft baseRefName headRefName isCrossRepository headRepositoryOwner { login } \
          additions deletions changedFiles mergeable \
-         reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login } \
-         ... on Bot { login } ... on Mannequin { login } ... on Team { name } } } } \
+         reviewRequests(first: 100) { nodes { requestedReviewer { __typename ... on User { id login name } \
+         ... on Bot { id login } ... on Team { id name } } } } \
          latestOpinionatedReviews(first: 20) { nodes { author { login } state } } \
          latestReviews(first: 20) { nodes { author { login } state } } \
          commits(last: 1) { nodes { commit { statusCheckRollup { state \
@@ -78,7 +79,8 @@ const PULL_REQUEST: &str = item_query!(
          ... on StatusContext { context state targetUrl } } } } } } }"
     )
 );
-const PULL_REQUEST_CONVERSATION: &str = item_query!("pullRequest", comments_and_reviews!(), "");
+const PULL_REQUEST_CONVERSATION: &str =
+    item_query!("item: pullRequest", comments_and_reviews!(), "");
 
 /// コメントの投稿。
 pub const ADD_COMMENT: &str = "mutation($subject: ID!, $body: String!) { \
@@ -115,16 +117,63 @@ fn request(query: &'static str, id: &ItemId, first: usize, after: Option<&str>) 
     }
 }
 
+impl Item {
+    /// `field` に選んであるもの。
+    pub fn chosen(&self, field: Field) -> &[Choice] {
+        self.choices
+            .iter()
+            .find(|(own, _)| *own == field)
+            .map_or(&[], |(_, choices)| choices)
+    }
+}
+
 /// [`item`] の応答を読む。
 pub fn read_item(kind: ItemKind, answer: Result<Value>) -> Result<Item> {
     let data = answer?;
     let value = &data["repository"]["item"];
     let mut item = Item::deserialize(value).map_err(unreadable)?;
+    let can_edit = fields::can_edit(&data["repository"]);
+    for field in fields_of(kind) {
+        let (choices, is_complete) = choices(*field, value);
+        if can_edit && is_complete {
+            item.editable.push(*field);
+        }
+        item.choices.push((*field, choices));
+    }
     item.conversation_count = item.timeline_items.filtered_count;
     if kind == ItemKind::PullRequest {
         item.pull = Some(Pull::deserialize(value).map_err(unreadable)?);
     }
     Ok(item)
+}
+
+/// `item` の `field` に選んであるものと、すべてを読めたか。
+fn choices(field: Field, item: &Value) -> (Vec<Choice>, bool) {
+    let nodes = |name: &str| {
+        item[name]["nodes"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice)
+    };
+    match field {
+        Field::Labels => (
+            nodes("labels").iter().filter_map(Choice::label).collect(),
+            true,
+        ),
+        Field::Assignees => (
+            nodes("assignees").iter().filter_map(Choice::user).collect(),
+            true,
+        ),
+        Field::Reviewers => {
+            let requests = nodes("reviewRequests");
+            let choices: Vec<Choice> = requests
+                .iter()
+                .filter_map(|request| Choice::reviewer(&request["requestedReviewer"]))
+                .collect();
+            // 外すには残す全員を送り直すので、読めない相手がいると、消してしまう。
+            let is_complete = choices.len() == requests.len();
+            (choices, is_complete)
+        }
+    }
 }
 
 /// [`conversation`] の応答を読む。
@@ -153,12 +202,6 @@ fn unreadable(error: serde_json::Error) -> Failure {
 #[serde(bound = "T: Deserialize<'de>")]
 pub struct Nodes<T> {
     nodes: Vec<Option<T>>,
-}
-
-impl<T> Default for Nodes<T> {
-    fn default() -> Self {
-        Self { nodes: Vec::new() }
-    }
 }
 
 impl<T> Nodes<T> {
@@ -210,13 +253,17 @@ pub struct Item {
     pub state_reason: Option<StateReason>,
     pub created_at: String,
     pub author: Option<Actor>,
-    pub labels: Option<Nodes<Label>>,
-    pub assignees: Nodes<Actor>,
     pub milestone: Option<Milestone>,
     pub timeline_items: Timeline,
     /// 読んでいないものも含めた、会話の数。
     #[serde(skip)]
     pub conversation_count: usize,
+    /// 選んである、ラベル・担当・レビュー担当者。
+    #[serde(skip)]
+    pub choices: Vec<(Field, Vec<Choice>)>,
+    /// 変えられる項目。
+    #[serde(skip)]
+    pub editable: Vec<Field>,
     /// プルリクエストのときだけ。
     #[serde(skip)]
     pub pull: Option<Pull>,
@@ -235,7 +282,6 @@ pub struct Pull {
     pub deletions: u64,
     pub changed_files: u64,
     pub mergeable: Mergeable,
-    review_requests: Option<Nodes<ReviewRequest>>,
     latest_opinionated_reviews: Option<Nodes<LatestReview>>,
     latest_reviews: Option<Nodes<LatestReview>>,
     commits: Nodes<PullCommit>,
@@ -250,19 +296,6 @@ pub enum Mergeable {
     /// GitHub がまだ確かめている。
     #[serde(other)]
     Unknown,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ReviewRequest {
-    requested_reviewer: Option<Reviewer>,
-}
-
-/// 利用者は `login`、チームは `name`。
-#[derive(Deserialize)]
-struct Reviewer {
-    login: Option<SharedString>,
-    name: Option<SharedString>,
 }
 
 #[derive(Deserialize)]
@@ -353,27 +386,25 @@ impl Pull {
         (head.into(), self.base_ref_name.clone().into())
     }
 
-    /// レビュー担当者と結果。まだレビューしていなければ `None`。
-    pub fn reviewers(&self) -> Vec<(SharedString, Option<ReviewState>)> {
-        let requested = self.review_requests.iter().flat_map(Nodes::iter);
-        let requested = requested.filter_map(|request| {
-            let reviewer = request.requested_reviewer.as_ref()?;
-            let name = reviewer.login.clone().or_else(|| reviewer.name.clone())?;
-            Some((name, None))
-        });
+    /// レビューした人と、最後の結果。`requested` は、レビューを頼んである（頼み直した）相手で、除く。
+    pub fn reviews(&self, requested: &[Choice]) -> Vec<(SharedString, ReviewState)> {
+        let mut reviews: Vec<(SharedString, ReviewState)> = Vec::new();
         // 承認か変更の要求の後にコメントしても、結果は変わらない。
-        let reviews = [&self.latest_opinionated_reviews, &self.latest_reviews]
+        for review in [&self.latest_opinionated_reviews, &self.latest_reviews]
             .into_iter()
             .flatten()
             .flat_map(Nodes::iter)
-            .map(|review| (login(review.author.as_ref()), Some(review.state)));
-        let mut reviewers: Vec<(SharedString, Option<ReviewState>)> = Vec::new();
-        for (name, state) in requested.chain(reviews) {
-            if !reviewers.iter().any(|(known, _)| *known == name) {
-                reviewers.push((name, state));
+        {
+            let name = login(review.author.as_ref());
+            let is_requested = requested.iter().any(|choice| match &choice.value {
+                ChoiceValue::User { login, .. } | ChoiceValue::Bot { login } => *login == *name,
+                ChoiceValue::Label { .. } | ChoiceValue::Team { .. } => false,
+            });
+            if !is_requested && !reviews.iter().any(|(known, _)| *known == name) {
+                reviews.push((name, review.state));
             }
         }
-        reviewers
+        reviews
     }
 
     pub fn checks(&self) -> Option<&Checks> {

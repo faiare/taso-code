@@ -6,14 +6,14 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use gpui_kit::{AppContext as _, Context, EventEmitter, Task};
+use gpui_kit::{App, AppContext as _, Context, EventEmitter, Task};
 
 use crate::file_watcher::FileChanges;
 use crate::git::graph::{self, GraphRow};
 use crate::git::{
-    Blame, CommitDetails, Comparison, GitError, HistoryTarget, LogScope, Operation, PathHistory,
-    Ref, Reload, Repository, Snapshot, Stash, StashFiles, TreeStatus, UnmergedBranch,
-    WorkingChanges, Worktree,
+    Blame, BranchDifference, CommitDetails, Comparison, GitError, HistoryTarget, LogScope,
+    Operation, PathHistory, Ref, Reload, Repository, Snapshot, Stash, StashFiles, TreeStatus,
+    UnmergedBranch, WorkingChanges, Worktree,
 };
 use crate::localization::tr;
 use crate::notifications::Notice;
@@ -374,6 +374,17 @@ impl GitState {
     ) -> Task<crate::git::Result<CommitDetails>> {
         let repository = self.repository.clone();
         cx.background_spawn(async move { repository.commit_details(&oid) })
+    }
+
+    /// コミット `base` から分かれた後に `head` までで変わったものを、バックグラウンドで読む。
+    pub fn branch_difference(
+        &self,
+        base: String,
+        head: String,
+        cx: &App,
+    ) -> Task<crate::git::Result<BranchDifference>> {
+        let repository = self.repository.clone();
+        cx.background_spawn(async move { repository.branch_difference(&base, &head) })
     }
 
     /// スタッシュの一覧をバックグラウンドで読む。

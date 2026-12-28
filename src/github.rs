@@ -9,6 +9,7 @@ mod changes;
 pub mod client;
 mod create;
 mod detail;
+mod fields;
 mod guidance;
 mod label;
 mod list;
@@ -27,12 +28,16 @@ actions!(
     github,
     [
         /// 見せている一覧か詳細を、GitHub から読み直す。
-        Refresh
+        Refresh,
+        /// 一覧の検索欄に移る。
+        FocusSearch,
     ]
 );
 
 /// 一覧のツールウィンドウと、詳細・作成のタブのキーの文脈。
 pub const CONTEXT: &str = "GitHub";
+/// 一覧のツールウィンドウだけのキーの文脈。[`CONTEXT`] と同じ要素に付ける。
+pub const LIST: &str = "GitHubList";
 
 /// issue かプルリクエストか。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -56,6 +61,11 @@ impl RepositoryId {
             owner: owner.to_owned(),
             name: name.to_owned(),
         })
+    }
+
+    /// 同じリポジトリか。GitHub は、大文字と小文字を区別しない。
+    pub fn is_same(&self, other: &Self) -> bool {
+        self.owner.eq_ignore_ascii_case(&other.owner) && self.name.eq_ignore_ascii_case(&other.name)
     }
 }
 

@@ -156,6 +156,17 @@ impl Snapshot {
     }
 }
 
+/// 先のブランチにまだない、元のブランチの変更。GitHub がプルリクエストに含めるものと同じ。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchDifference {
+    /// 2 つのブランチが分かれたコミット。
+    pub merge_base: String,
+    pub commits: usize,
+    /// コミットが 1 つだけなら、その件名。
+    pub subject: Option<String>,
+    pub files: Vec<ChangedFile>,
+}
+
 /// 作業ツリーを持つ Git のリポジトリ。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Repository {
@@ -475,6 +486,48 @@ impl Repository {
         };
         details.set_changes(log::parse_name_status(&changes));
         Ok(details)
+    }
+
+    /// コミット `base` から分かれた後に、コミット `head` までで変わったもの。
+    pub fn branch_difference(&self, base: &str, head: &str) -> Result<BranchDifference> {
+        let merge_base = self
+            .run_allowing_failure(["merge-base", base, head])
+            .map(|oid| oid.trim().to_owned())
+            .ok_or_else(|| {
+                GitError::new(tr!(
+                    "2 つのブランチに共通のコミットがありません",
+                    "The two branches have no commit in common",
+                    "두 브랜치에 공통된 커밋이 없습니다"
+                ))
+            })?;
+        let range = format!("{base}..{head}");
+        let commits = self
+            .run(["rev-list", "--count", &range, "--"])?
+            .trim()
+            .parse()
+            .unwrap_or(0);
+        let subject = if commits == 1 {
+            let subject = self.run(["log", "--format=%s", &range, "--"])?;
+            Some(subject.trim().to_owned())
+        } else {
+            None
+        };
+        let files = log::parse_name_status(&self.run([
+            "diff-tree",
+            "-r",
+            "-z",
+            "-M",
+            "--name-status",
+            "--no-commit-id",
+            &merge_base,
+            head,
+        ])?);
+        Ok(BranchDifference {
+            merge_base,
+            commits,
+            subject,
+            files,
+        })
     }
 
     /// 今のブランチで `target` を変えたコミットを、新しい方から `limit` 件読む。ファイルなら、
@@ -971,6 +1024,43 @@ mod tests {
         };
         let file = files.iter().find(|file| file.path() == path);
         Comparison::new(revisions, file.expect("changed file").clone())
+    }
+
+    #[test]
+    fn a_branch_difference_leaves_out_what_only_the_base_has() {
+        let dir = init();
+        git(dir.path(), &["switch", "-q", "-c", "feature"]);
+        commit(dir.path(), "a.txt", "Add a");
+        git(dir.path(), &["switch", "-q", "main"]);
+        commit(dir.path(), "main.txt", "Only on main");
+        let repo = Repository::discover(dir.path()).unwrap();
+        let oid = |rev: &str| git(dir.path(), &["rev-parse", rev]).trim().to_owned();
+        let difference = || {
+            repo.branch_difference(&oid("main"), &oid("feature"))
+                .unwrap()
+        };
+        let paths = |files: &[super::ChangedFile]| -> Vec<String> {
+            files.iter().map(|file| file.path().to_owned()).collect()
+        };
+
+        let one = difference();
+        assert_eq!(one.commits, 1);
+        assert_eq!(one.subject.as_deref(), Some("Add a"));
+        assert_eq!(one.merge_base, oid("main~1"));
+        assert_eq!(paths(&one.files), ["a.txt"]);
+
+        git(dir.path(), &["switch", "-q", "feature"]);
+        commit(dir.path(), "b.txt", "Add b");
+        let two = difference();
+        assert_eq!((two.commits, two.subject), (2, None));
+        assert_eq!(paths(&two.files), ["a.txt", "b.txt"]);
+
+        git(dir.path(), &["switch", "-q", "--orphan", "unrelated"]);
+        commit(dir.path(), "c.txt", "Unrelated");
+        assert!(
+            repo.branch_difference(&oid("main"), &oid("unrelated"))
+                .is_err()
+        );
     }
 
     /// 最新から `ix` 番目のコミットでの `path` の比較。

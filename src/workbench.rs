@@ -1595,6 +1595,16 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_change(event, window, cx);
+    }
+
+    /// 変更の一覧で選んだものを開く。
+    fn open_change(
+        &mut self,
+        event: &ChangeListEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let GitIntegration::Repository { state, .. } = &self.git else {
             return;
         };
