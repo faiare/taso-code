@@ -877,6 +877,49 @@ async fn bodies_far_from_the_view_are_released(cx: &mut TestAppContext) {
     assert_eq!(body(cx, 2), None);
 }
 
+/// 1 度に見える件数が残しておく件数より多くても、本文を作り直し続けないこと。
+#[gpui_kit::test]
+async fn bodies_in_a_tall_view_are_not_made_again_and_again(cx: &mut TestAppContext) {
+    // 見えるのは 1 行だけで、解析は別のスレッドになる大きさ。
+    let body = format!("LGTM\n\n<!-- {} -->", "a".repeat(6 * 1024));
+    let nodes: Vec<Value> = (0..150).map(|ix| comment(ix, &body)).collect();
+    Fake::init(cx, move |_| Ok(issue(&timeline(150, &nodes, None))));
+    let (_project, _github, handle, page) = open_page(cx, ItemKind::Issue).await;
+    cx.simulate_window_resize(handle, size(px(900.), px(6000.)));
+
+    let bodies = |cx: &mut TestAppContext| -> Vec<_> {
+        page.read_with(cx, |page, _| {
+            let bodies = page.entries.iter().map(|entry| entry.body.as_ref());
+            bodies.map(|body| body.map(Entity::entity_id)).collect()
+        })
+    };
+    // 終わらないときに止まらないよう、進める回数を限る。
+    let settle = |cx: &mut TestAppContext| (0..20_000).any(|_| !cx.executor().tick());
+    for distance in [0., 1500., 1500., -900., 100_000., -100_000.] {
+        scroll(cx, handle, &page, distance);
+        assert!(settle(cx), "{distance}");
+        let made = bodies(cx);
+        assert!(made.iter().flatten().count() > KEPT_BODIES, "{distance}");
+        for _ in 0..5 {
+            scroll(cx, handle, &page, 0.);
+            assert!(settle(cx), "{distance}");
+        }
+        assert_eq!(bodies(cx), made, "{distance}");
+        // 見えているものは、どれも解析が済んで描けている。
+        page.read_with(cx, |page, cx| {
+            let shown: Vec<_> = page.shown_entries().collect();
+            assert!(shown.len() > KEPT_BODIES, "{shown:?}");
+            for ix in shown {
+                let body = page.entries[ix].body.as_ref();
+                assert!(
+                    body.is_some_and(|body| !body.read(cx).is_pending(cx)),
+                    "{ix}"
+                );
+            }
+        });
+    }
+}
+
 /// 大きい本文は別のスレッドで解析されるので、その間も高さが変わらないこと。
 #[gpui_kit::test]
 async fn going_back_to_released_bodies_does_not_move_the_page(cx: &mut TestAppContext) {

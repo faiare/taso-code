@@ -9,6 +9,7 @@ mod header;
 
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -37,8 +38,8 @@ use draft::{Draft, Sent};
 
 /// 見える範囲の外にも描いておく高さ。
 const OVERDRAW: f32 = 400.;
-/// 本文の部品を残しておく、最後に作ったものからの件数。これより離れたものは手放し、また見えるときに作る。
-/// 1 度に描く件数（見える分と [`OVERDRAW`]）より多くする。
+/// 本文の部品を残しておく、見えている範囲の遠いほうの端からの件数。これより離れたものは手放し、また
+/// 見えるときに作る。見えているものは、これより多くても残す。
 const KEPT_BODIES: usize = 60;
 /// 手放した本文のうち、見えている行の前後で先に作り直しておく件数。
 const PREPARED_BODIES: usize = 2;
@@ -548,7 +549,7 @@ impl DetailPage {
             )
     }
 
-    fn render_row(&mut self, ix: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let row = div().w_full().px_4();
         match ix {
             0 => row
@@ -600,7 +601,12 @@ impl DetailPage {
         card(author, date, None, Some(content), cx)
     }
 
-    fn render_entry(&mut self, ix: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_entry(
+        &mut self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let entry = &self.entries[ix];
         let (author, date) = (entry.author.clone(), entry.date.clone());
         let note = entry.review.map(|(state, comments)| {
@@ -641,7 +647,7 @@ impl DetailPage {
 
     /// 大きい本文は解析に時間がかかる。リストは、高さの分かっている行を見えるまで描かないので、戻るときに
     /// 空のまま見えないよう、近くの行の本文を先に作り直す。
-    fn prepare_bodies_near(&mut self, ix: usize, window: &Window, cx: &mut Context<Self>) {
+    fn prepare_bodies_near(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let end = (ix + PREPARED_BODIES + 1).min(self.entries.len());
         for near in ix.saturating_sub(PREPARED_BODIES)..end {
             let entry = &self.entries[near];
@@ -652,21 +658,57 @@ impl DetailPage {
         }
     }
 
-    /// `ix` 件目の本文の部品を作り、大きく離れたものを手放す。
+    /// 見えている会話。高さを測っていない行は含まない。
+    fn shown_entries(&self) -> Range<usize> {
+        let bottom = self.list.viewport_bounds().bottom();
+        let top = self.list.logical_scroll_top().item_ix;
+        let shown = (top..self.list.item_count())
+            .take_while(|row| {
+                let bounds = self.list.bounds_for_item(*row);
+                bounds.is_some_and(|bounds| bounds.top() < bottom)
+            })
+            .count();
+        let entry = |row: usize| row.saturating_sub(LEADING_ROWS).min(self.entries.len());
+        entry(top)..entry(top + shown)
+    }
+
+    /// `ix` 件目の本文の部品を作り、描き終えたら、大きく離れたものを手放す。
     ///
     /// 部品は、文の長さの数十倍のメモリを使う。増えるのは作るときだけなので、必ずここで作る。
-    fn make_body(&mut self, ix: usize, window: &Window, cx: &mut Context<Self>) -> Entity<Body> {
-        for (other, entry) in self.entries.iter_mut().enumerate() {
-            if other.abs_diff(ix) > KEPT_BODIES
+    fn make_body(
+        &mut self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<Body> {
+        let body = self.body(&self.entries[ix].markdown, cx);
+        self.entries[ix].body = Some(body.clone());
+        cx.defer_in(window, |this, window, cx| {
+            this.release_far_bodies(window, cx);
+        });
+        body
+    }
+
+    /// 見えているものから大きく離れた本文を手放す。
+    ///
+    /// 見えているものと、その前後の先に作るものは、何件あっても残す。手放すと、次に描くときに作り直し、
+    /// その解析が終わるとまた描くので、止まらなくなる。リストは見えている行も描かずに済ませることがある
+    /// ので、描いた行でなく、描き終えたリストの位置で決める。
+    fn release_far_bodies(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let shown = self.shown_entries();
+        let start = shown
+            .end
+            .saturating_sub(KEPT_BODIES)
+            .min(shown.start.saturating_sub(PREPARED_BODIES));
+        let end = (shown.start + KEPT_BODIES).max(shown.end + PREPARED_BODIES);
+        for (ix, entry) in self.entries.iter_mut().enumerate() {
+            if !(start..end).contains(&ix)
                 && let Some(body) = &entry.body
                 && !body.read(cx).is_in_use(window, cx)
             {
                 entry.body = None;
             }
         }
-        let body = self.body(&self.entries[ix].markdown, cx);
-        self.entries[ix].body = Some(body.clone());
-        body
     }
 
     fn render_more(&self, cx: &mut Context<Self>) -> impl IntoElement {
