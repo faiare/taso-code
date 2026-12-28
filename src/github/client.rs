@@ -1,7 +1,7 @@
 //! `gh api` の呼び出し。利用者の `gh` で、github.com だけに送る。
 //!
-//! `gh` は認証情報を更新することがあり、途中で強制終了すると失われうる。SIGKILL で止めず、
-//! 終わるのを待つ（[`child_process::run_to_end`]）。自動では送り直さない（二重に投稿しないため）。
+//! `gh` は認証情報を更新することがあり、途中で止めると失われうる（SIGTERM でも後始末をしない）。
+//! 終わるのを待ち、アプリが先に終わっても止めない（[`child_process::run_to_end`]）。自動では送り直さない（二重に投稿しないため）。
 
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
@@ -10,11 +10,12 @@ use std::sync::Arc;
 use gpui_kit::{App, AppContext as _, Global, Task};
 use serde_json::{Value, json};
 
+use crate::app_data;
+use crate::child_process::{self, Overdue};
 use crate::localization::{tr, tr_format};
 use crate::lsp::servers;
 use crate::settings::Settings;
 use crate::shutdown::{self, Shutdown};
-use crate::{app_data, child_process};
 
 /// `gh` が、ログインしていないときに返す終了コード。
 const NOT_AUTHENTICATED: i32 = 4;
@@ -130,15 +131,19 @@ pub fn gh() -> Transport {
         if let Ok(path) = std::env::join_paths(&environment.search_path) {
             command.env("PATH", path);
         }
-        let output =
-            child_process::run_to_end(&mut command, input.as_deref(), &environment.shutdown)
-                .map_err(|error| {
-                    Failure::Other(tr_format!(
-                        "gh を実行できません: {error}",
-                        "Couldn't run gh: {error}",
-                        "gh를 실행할 수 없습니다: {error}"
-                    ))
-                })?;
+        let output = child_process::run_to_end(
+            &mut command,
+            input.as_deref(),
+            &environment.shutdown,
+            Overdue::Leave,
+        )
+        .map_err(|error| {
+            Failure::Other(tr_format!(
+                "gh を実行できません: {error}",
+                "Couldn't run gh: {error}",
+                "gh를 실행할 수 없습니다: {error}"
+            ))
+        })?;
         read(request, &output)
     })
 }
@@ -155,7 +160,9 @@ fn prepare(command: &mut Command, request: &Request) -> Option<String> {
         // 送る先と出力を、利用者の環境変数に左右させない。
         .env_remove("GH_REPO")
         .env_remove("GH_HOST")
+        // 送った文が、エラーの文に出る。`gh` は `DEBUG` も見る。
         .env_remove("GH_DEBUG")
+        .env_remove("DEBUG")
         .env_remove("GH_FORCE_TTY")
         .stdin(Stdio::null());
     match request {
@@ -242,7 +249,10 @@ mod tests {
 
     use serde_json::{Value, json};
 
-    use super::{Environment, Failure, Request, Result, gh};
+    use std::process::Command;
+
+    use super::{Environment, Failure, Request, Result, gh, prepare};
+    use crate::child_process::tests::wait_for;
     use crate::shutdown::Shutdown;
 
     fn query() -> Request {
@@ -285,6 +295,45 @@ mod tests {
             "api --hostname github.com graphql --input -"
         );
         assert_eq!(read("cwd").trim(), "/");
+    }
+
+    #[test]
+    fn a_request_in_progress_is_not_cut_off_when_the_app_quits() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("gh");
+        let started = dir.path().join("started");
+        let script = format!(
+            "#!/bin/sh\necho > '{}'\nsleep 2\necho '{{\"data\":1}}'\n",
+            started.display()
+        );
+        fs::write(&program, script).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        let shutdown = Shutdown::default();
+        let environment = Environment {
+            search_path: vec![dir.path().to_path_buf(), "/bin".into(), "/usr/bin".into()],
+            shutdown: shutdown.clone(),
+        };
+        let worker = std::thread::spawn(move || gh()(&query(), &environment));
+        wait_for("gh の起動", || started.exists().then_some(()));
+
+        shutdown.finish();
+
+        assert!(!worker.is_finished(), "終了を待つ上限より長くかかる");
+        assert_eq!(worker.join().unwrap(), Ok(json!(1)));
+    }
+
+    #[test]
+    fn debug_output_is_never_asked_for() {
+        let mut command = Command::new("gh");
+        prepare(&mut command, &query());
+        for name in ["GH_DEBUG", "DEBUG"] {
+            assert!(
+                command
+                    .get_envs()
+                    .any(|(key, value)| key == name && value.is_none()),
+                "{name}"
+            );
+        }
     }
 
     #[test]
