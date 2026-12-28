@@ -9,25 +9,23 @@ use serde_json::{Value, json};
 use crate::git::ChangeKind;
 use crate::github::ItemId;
 use crate::github::client::{Failure, Request, Result};
-use crate::localization::tr;
 
 /// 1 回に読むファイルの数（GitHub の上限）。
 pub const FILES_PER_PAGE: usize = 100;
 /// GitHub が返すファイルの数の上限。
 pub const MAX_FILES: usize = 3000;
 
-const OVERVIEW: &str = "\
+const HEAD: &str = "\
 query($owner: String!, $name: String!, $number: Int!) {
-  repository(owner: $owner, name: $name) {
-    pullRequest(number: $number) { id title headRefOid changedFiles viewerDidAuthor }
-  }
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) { headRefOid } }
 }";
 
 const THREADS: &str = "\
-query($owner: String!, $name: String!, $number: Int!, $after: String) {
+query($owner: String!, $name: String!, $number: Int!, $after: String, $overview: Boolean!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
       headRefOid
+      ... @include(if: $overview) { id title changedFiles viewerDidAuthor }
       reviews(states: PENDING, first: 1) { nodes { id comments { totalCount } } }
       reviewThreads(first: 50, after: $after) {
         pageInfo { hasNextPage endCursor }
@@ -282,9 +280,10 @@ fn target(id: &ItemId) -> Value {
     })
 }
 
-pub fn overview(id: &ItemId) -> Request {
+/// いちばん新しい版。
+pub fn head(id: &ItemId) -> Request {
     Request::GraphQl {
-        query: OVERVIEW,
+        query: HEAD,
         variables: target(id),
     }
 }
@@ -300,9 +299,20 @@ pub fn files(id: &ItemId, page: usize) -> Request {
     }
 }
 
+/// 状態と、スレッドの最初のページ。
+pub fn start(id: &ItemId) -> Request {
+    threads_with(id, None, true)
+}
+
+/// スレッドの、`after` の次のページ。
 pub fn threads(id: &ItemId, after: Option<&str>) -> Request {
+    threads_with(id, after, false)
+}
+
+fn threads_with(id: &ItemId, after: Option<&str>, overview: bool) -> Request {
     let mut variables = target(id);
     variables["after"] = after.into();
+    variables["overview"] = overview.into();
     Request::GraphQl {
         query: THREADS,
         variables,
@@ -362,8 +372,14 @@ fn mutation(query: &'static str, input: &Value) -> Request {
     }
 }
 
-pub fn read_overview(mut data: Value) -> Result<Overview> {
-    decode(data["repository"]["pullRequest"].take())
+pub fn read_head(mut data: Value) -> Result<String> {
+    decode(data["repository"]["pullRequest"]["headRefOid"].take())
+}
+
+pub fn read_start(data: Value) -> Result<(Overview, ThreadsPage)> {
+    let overview = Overview::deserialize(&data["repository"]["pullRequest"])
+        .map_err(|_| Failure::unreadable())?;
+    Ok((overview, read_threads(data)?))
 }
 
 /// 変更されたファイルの 1 ページ。
@@ -483,7 +499,7 @@ pub fn read_review_id(data: &Value) -> Result<String> {
     data["addPullRequestReview"]["pullRequestReview"]["id"]
         .as_str()
         .map(str::to_owned)
-        .ok_or_else(unreadable)
+        .ok_or_else(Failure::unreadable)
 }
 
 /// [`add_reply`] が、送られずに GitHub にたまったか。
@@ -492,16 +508,5 @@ pub fn is_reply_pending(data: &Value) -> bool {
 }
 
 fn decode<T: DeserializeOwned>(data: Value) -> Result<T> {
-    serde_json::from_value(data).map_err(|_| unreadable())
-}
-
-fn unreadable() -> Failure {
-    Failure::Other(
-        tr!(
-            "GitHub の応答を読めません",
-            "Couldn't read the response from GitHub",
-            "GitHub의 응답을 읽을 수 없습니다"
-        )
-        .to_owned(),
-    )
+    serde_json::from_value(data).map_err(|_| Failure::unreadable())
 }

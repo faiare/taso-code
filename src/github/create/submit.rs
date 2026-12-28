@@ -8,7 +8,6 @@ use serde_json::{Value, json};
 use crate::github::client::{self, Failure, Request};
 use crate::github::fields::{self, Choice, Field};
 use crate::github::{ItemId, ItemKind, RepositoryId};
-use crate::localization::tr;
 use crate::trust::Trust;
 
 const CREATE_ISSUE: &str = "mutation($repository:ID!,$title:String!,$body:String!,\
@@ -108,7 +107,7 @@ pub async fn create(draft: Draft, trust: &Trust, cx: &mut AsyncApp) -> client::R
     let data = cx.update(|cx| client::send(request, trust, cx)).await?;
     let item = &data["created"]["item"];
     let (Some(node), Some(number)) = (item["id"].as_str(), item["number"].as_u64()) else {
-        return Err(unreadable());
+        return Err(Failure::unreadable());
     };
     let mut missed = Vec::new();
     for (field, choices) in &draft.fields {
@@ -140,16 +139,5 @@ async fn repository_id(
     data["repository"]["id"]
         .as_str()
         .map(str::to_owned)
-        .ok_or_else(unreadable)
-}
-
-pub fn unreadable() -> Failure {
-    Failure::Other(
-        tr!(
-            "GitHub の応答を読めません",
-            "Couldn't read the response from GitHub",
-            "GitHub의 응답을 읽을 수 없습니다"
-        )
-        .to_owned(),
-    )
+        .ok_or_else(Failure::unreadable)
 }

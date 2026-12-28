@@ -17,7 +17,7 @@ use crate::git::Repository;
 use crate::git::test_repo::init;
 use crate::git_state::GitState;
 use crate::github::client::{self, Failure, Request};
-use crate::github::{Github, GithubEvent, GithubStore, ItemId, ItemKind, RepositoryId};
+use crate::github::{Github, GithubEvent, GithubStore, ItemId, ItemKind, Refresh, RepositoryId};
 use crate::trust::TrustStore;
 
 const HEAD: &str = "1111111111111111111111111111111111111111";
@@ -37,6 +37,10 @@ struct Server {
     refuse: Option<&'static str>,
     /// ファイルを読まれる直前に、1 つずつ届くプッシュ。新しい版と、そのファイル。
     pushes: VecDeque<(&'static str, Vec<Value>)>,
+    /// `pushes` が、ファイルを読まれた直後に届くか。
+    is_push_after: bool,
+    /// プッシュが続き、ファイルがいつも、版を読んだときと違う版になるか。
+    is_unstable: bool,
     requests: Vec<Request>,
 }
 
@@ -53,6 +57,8 @@ impl FakeGithub {
             pending: None,
             refuse: None,
             pushes: VecDeque::new(),
+            is_push_after: false,
+            is_unstable: false,
             requests: Vec::new(),
         })))
     }
@@ -67,12 +73,22 @@ impl FakeGithub {
         let query = match request {
             Request::Get { path } => {
                 let page: usize = path.rsplit('=').next().unwrap().parse().unwrap();
-                if let Some((head, files)) = server.pushes.pop_front() {
+                let push = server.pushes.pop_front();
+                let is_push_after = server.is_push_after;
+                if let Some((head, files)) = push.clone().filter(|_| !is_push_after) {
                     (server.head, server.files) = (head, files);
                 }
-                let head = server.head;
+                let head = if server.is_unstable {
+                    NEWER
+                } else {
+                    server.head
+                };
                 let files = server.files.chunks(100).nth(page - 1).unwrap_or_default();
-                return Ok(files.iter().map(|file| with_version(file, head)).collect());
+                let answer = files.iter().map(|file| with_version(file, head)).collect();
+                if let Some((head, files)) = push.filter(|_| is_push_after) {
+                    (server.head, server.files) = (head, files);
+                }
+                return Ok(answer);
             }
             Request::GraphQl { query, .. } => *query,
         };
@@ -90,24 +106,21 @@ impl FakeGithub {
                 _ => json!({}),
             });
         }
-        let pull_request = if query.contains("reviewThreads") {
-            let pending = server
-                .pending
-                .map(|count| json!({ "id": "PENDING", "comments": { "totalCount": count } }));
-            json!({
-                "headRefOid": server.head,
-                "reviews": { "nodes": pending.into_iter().collect::<Vec<_>>() },
-                "reviewThreads": {
-                    "pageInfo": { "hasNextPage": false, "endCursor": null },
-                    "nodes": server.threads,
-                },
-            })
-        } else {
-            json!({
-                "id": "PR", "title": "Improve", "headRefOid": server.head,
-                "changedFiles": server.files.len(), "viewerDidAuthor": server.is_own,
-            })
-        };
+        if !query.contains("pullRequest(") {
+            return Err(Failure::Other("unexpected query".into()));
+        }
+        let pending = server
+            .pending
+            .map(|count| json!({ "id": "PENDING", "comments": { "totalCount": count } }));
+        let pull_request = json!({
+            "id": "PR", "title": "Improve", "headRefOid": server.head,
+            "changedFiles": server.files.len(), "viewerDidAuthor": server.is_own,
+            "reviews": { "nodes": pending.into_iter().collect::<Vec<_>>() },
+            "reviewThreads": {
+                "pageInfo": { "hasNextPage": false, "endCursor": null },
+                "nodes": server.threads,
+            },
+        });
         Ok(json!({ "repository": { "pullRequest": pull_request } }))
     }
 
@@ -177,8 +190,10 @@ struct Screen {
     handle: AnyWindowHandle,
     page: Entity<ChangesPage>,
     notices: Arc<Mutex<Vec<String>>>,
+    /// 画面が変わるたびの、見せているファイルとスレッドの数。
+    progress: Arc<Mutex<Vec<(usize, usize)>>>,
     _notices: Subscription,
-    _repository: tempfile::TempDir,
+    repository: tempfile::TempDir,
 }
 
 async fn open(cx: &mut TestAppContext, server: &FakeGithub) -> Screen {
@@ -218,10 +233,20 @@ async fn open(cx: &mut TestAppContext, server: &FakeGithub) -> Screen {
         ))),
         ..Default::default()
     };
+    let progress = Arc::new(Mutex::new(Vec::new()));
+    let seen = progress.clone();
     let (handle, page) = cx
         .update(|cx| {
             gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| ChangesPage::new(id, github, window, cx))
+                let page = cx.new(|cx| ChangesPage::new(id, github, window, cx));
+                cx.observe(&page, move |page, cx| {
+                    let page = page.read(cx);
+                    seen.lock()
+                        .unwrap()
+                        .push((page.files.len(), page.threads.len()));
+                })
+                .detach();
+                page
             })
         })
         .await
@@ -230,8 +255,9 @@ async fn open(cx: &mut TestAppContext, server: &FakeGithub) -> Screen {
         handle,
         page,
         notices,
+        progress,
         _notices: subscription,
-        _repository: repository,
+        repository,
     };
     screen.settle(cx);
     screen
@@ -286,6 +312,25 @@ impl Screen {
         self.settle(cx);
     }
 
+    /// レビューの種類を、キーだけで選ぶ。
+    fn choose_verdict(&self, cx: &mut TestAppContext, label: &str) {
+        self.click(cx, "verdict");
+        let downs = match label {
+            "承認" => 2,
+            "変更を要求" => 3,
+            _ => 1,
+        };
+        for _ in 0..downs {
+            self.frame(cx, |window, cx| window.press("down", cx));
+        }
+        self.frame(cx, |window, cx| window.press("enter", cx));
+        self.settle(cx);
+        let shown = self.frame(cx, |window, _| {
+            window.find("verdict").label().unwrap().to_owned()
+        });
+        assert_eq!(shown, format!("レビューの種類: {label}"));
+    }
+
     fn drafts(&self, cx: &TestAppContext) -> Vec<String> {
         cx.read(|cx| {
             let page = self.page.read(cx);
@@ -329,8 +374,10 @@ async fn files_and_their_threads_are_shown(cx: &mut TestAppContext) {
     );
     let screen = open(cx, &server).await;
 
-    // 最初のファイルを出し、解決済みは閉じておく。
+    // 最初のファイルを出し、解決済みと、この版の行にないものは閉じておく。
     assert!(screen.has(cx, "comment:C-open"));
+    assert!(!screen.has(cx, "comment:C-outdated"));
+    screen.click(cx, "toggle-loose-threads");
     assert!(screen.has(cx, "comment:C-outdated"));
     assert!(!screen.has(cx, "comment:C-resolved"));
     screen.click(cx, "toggle:resolved");
@@ -355,6 +402,7 @@ async fn files_and_their_threads_are_shown(cx: &mut TestAppContext) {
         notice(cx),
         "見ている版では、このファイルは変更されていません"
     );
+    screen.click(cx, "toggle-loose-threads");
     assert!(screen.has(cx, "comment:C-gone"));
 
     // 矢印キーでも選べる。
@@ -406,7 +454,7 @@ async fn queued_comments_go_in_one_review_of_the_version_in_view(cx: &mut TestAp
 
     screen.click(cx, "open-review");
     screen.type_text(cx, "summary");
-    screen.click(cx, "verdict-request-changes");
+    screen.choose_verdict(cx, "変更を要求");
     screen.click(cx, "submit-review");
 
     assert_eq!(
@@ -533,7 +581,7 @@ async fn with_a_pending_review_comments_join_it(cx: &mut TestAppContext) {
 
     screen.click(cx, "queue:0");
     screen.click(cx, "open-review");
-    screen.click(cx, "verdict-approve");
+    screen.choose_verdict(cx, "承認");
     screen.click(cx, "submit-review");
     assert_eq!(
         server.mutation_names(),
@@ -549,7 +597,7 @@ async fn an_own_pull_request_can_only_be_commented_on(cx: &mut TestAppContext) {
     let screen = open(cx, &server).await;
 
     screen.click(cx, "open-review");
-    assert!(!screen.has(cx, "verdict-approve"));
+    assert!(!screen.has(cx, "verdict"));
     // 送るものがなければ、理由を知らせる。
     screen.click(cx, "submit-review");
     assert_eq!(server.mutations(), []);
@@ -647,27 +695,46 @@ async fn a_push_while_files_are_read_never_mixes_versions(cx: &mut TestAppContex
     assert_eq!(server.mutations()[0].1["commitOID"], NEWER);
 }
 
-#[gpui_kit::test]
-async fn a_push_is_noticed_even_if_every_file_is_deleted(cx: &mut TestAppContext) {
+/// 版とファイルは並行して読むので、どちらが先に読まれても確かめられるように、順を変えて試す。
+#[gpui_kit::test(iterations = 16)]
+async fn a_push_before_deleted_files_are_read_is_noticed(cx: &mut TestAppContext) {
+    push_around_deleted_files(false, cx).await;
+}
+
+#[gpui_kit::test(iterations = 16)]
+async fn a_push_after_deleted_files_are_read_is_noticed(cx: &mut TestAppContext) {
+    push_around_deleted_files(true, cx).await;
+}
+
+async fn push_around_deleted_files(is_push_after: bool, cx: &mut TestAppContext) {
     // 消したファイルの応答には、読んだ版が入っていない。
     let deleted = |patch| vec![file("src/a.rs", "removed", Some(patch))];
     let server = FakeGithub::new(deleted("@@ -1,2 +0,0 @@\n-one\n-two"), Vec::new());
     let moved = deleted("@@ -1,3 +0,0 @@\n-zero\n-one\n-two");
-    server.set(|server| server.pushes = [(NEWER, moved)].into());
+    server.set(|server| {
+        server.pushes = [(NEWER, moved)].into();
+        server.is_push_after = is_push_after;
+    });
     let screen = open(cx, &server).await;
 
-    let range = DiffLineRange::new("src/a.rs", DiffSide::Original, 3, 3);
+    // 見ている差分と同じ版に送る。
+    let is_new = cx.read(|cx| {
+        let patch = screen.page.read(cx).files[0].patch.clone().unwrap();
+        patch.contains("zero")
+    });
+    let line = if is_new { 3 } else { 2 };
+    let range = DiffLineRange::new("src/a.rs", DiffSide::Original, line, line);
     screen.write(cx, &range, "two");
     screen.click(cx, "send-now:0");
 
-    assert_eq!(server.mutations()[0].1["commitOID"], NEWER);
+    let expected = if is_new { NEWER } else { HEAD };
+    assert_eq!(server.mutations()[0].1["commitOID"], expected);
 }
 
 #[gpui_kit::test]
 async fn files_of_an_unknown_version_are_not_shown(cx: &mut TestAppContext) {
-    let pushes = |heads: [&'static str; 6]| heads.map(|head| (head, moved_file()));
     let server = FakeGithub::new(one_file(), Vec::new());
-    server.set(|server| server.pushes = pushes(["a1", "a2", "a3", "a4", "a5", "a6"]).into());
+    server.set(|server| server.is_unstable = true);
     let screen = open(cx, &server).await;
 
     // 読むたびに版が変われば、決めた回数でやめる。
@@ -675,15 +742,12 @@ async fn files_of_an_unknown_version_are_not_shown(cx: &mut TestAppContext) {
     assert!(server.0.lock().unwrap().requests.len() < 10);
 
     // 落ち着いてから読み直せば出る。
-    server.set(|server| {
-        server.pushes.clear();
-        (server.head, server.files) = (HEAD, one_file());
-    });
+    server.set(|server| server.is_unstable = false);
     screen.click(cx, "refresh");
     assert!(screen.has(cx, "pr-file:src/a.rs"));
 
     // 読み直しで確かめられなければ、見ていた版のままにし、その版に送る。
-    server.set(|server| server.pushes = pushes(["b1", "b2", "b3", "b4", "b5", "b6"]).into());
+    server.set(|server| server.is_unstable = true);
     screen.click(cx, "refresh");
     assert!(screen.has(cx, "failure"));
     screen.write(cx, &lines("src/a.rs", 2, 2), "same version");
@@ -720,4 +784,133 @@ async fn text_that_hides_or_reorders_characters_is_pointed_out(cx: &mut TestAppC
         let row = window.find(name("pr-file:c\u{202e}txt.exe"));
         assert_eq!(row.label(), Some("c‹U+202E›txt.exe"));
     });
+}
+
+#[gpui_kit::test]
+async fn threads_without_a_line_are_drawn_a_few_at_a_time(cx: &mut TestAppContext) {
+    for count in [300, 2000] {
+        let threads = (0..count)
+            .map(|ix| thread(&format!("{ix}"), "src/a.rs", None, false))
+            .collect();
+        let server = FakeGithub::new(one_file(), threads);
+        let screen = open(cx, &server).await;
+        let drawn = |cx: &mut TestAppContext| -> Vec<usize> {
+            screen.frame(cx, |window, _| {
+                (0..count)
+                    .filter(|ix| window.try_find(name(&format!("comment:C-{ix}"))).is_some())
+                    .collect()
+            })
+        };
+
+        // 閉じている間は、数だけを出す。
+        assert_eq!(drawn(cx), [] as [usize; 0]);
+        let label = screen.frame(cx, |window, _| {
+            window.find("loose-threads").label().unwrap().to_owned()
+        });
+        assert!(label.contains(&count.to_string()), "{label}");
+
+        screen.click(cx, "toggle-loose-threads");
+        assert_eq!(drawn(cx), [0, 1, 2, 3, 4]);
+        screen.click(cx, "next-loose-threads");
+        assert_eq!(drawn(cx), [5, 6, 7, 8, 9]);
+
+        // 書きかけの返信は、ページを替えても閉じても、そのスレッドと一緒に見える。
+        screen.click(cx, "reply:7");
+        screen.type_text(cx, "answer");
+        screen.click(cx, "next-loose-threads");
+        assert_eq!(drawn(cx), [7, 10, 11, 12, 13, 14]);
+        screen.click(cx, "toggle-loose-threads");
+        assert_eq!(drawn(cx), [7]);
+        assert!(screen.has(cx, "draft-content:0") || screen.has(cx, "send-now:0"));
+        assert_eq!(screen.drafts(cx), ["answer"]);
+    }
+}
+
+#[gpui_kit::test]
+async fn refreshing_by_key_while_loading_does_not_start_again(cx: &mut TestAppContext) {
+    let server = FakeGithub::new(one_file(), Vec::new());
+    let screen = open(cx, &server).await;
+    server.set(|server| server.requests.clear());
+
+    let sent = || server.0.lock().unwrap().requests.len();
+    let refresh = |cx: &mut TestAppContext| {
+        screen.frame(cx, |window, cx| {
+            window.focus(&screen.page.read(cx).focus_handle.clone(), cx);
+            window.dispatch_action(Box::new(Refresh), cx);
+        });
+    };
+    refresh(cx);
+    // 1 つ送るたびに、読み終えていなければもう一度押す。
+    for _ in 0..20 {
+        let before = sent();
+        while sent() == before && cx.executor().tick() {}
+        if cx.read(|cx| screen.page.read(cx).load.is_none()) {
+            break;
+        }
+        refresh(cx);
+    }
+    screen.settle(cx);
+    let first = sent();
+    assert!(first <= 3, "{first}");
+
+    // 読み終えたら、また読み直せる。
+    refresh(cx);
+    screen.settle(cx);
+    assert!(sent() > first);
+}
+
+#[gpui_kit::test]
+async fn a_small_pull_request_takes_two_requests(cx: &mut TestAppContext) {
+    let server = FakeGithub::new(one_file(), vec![thread("a", "src/a.rs", Some(2), false)]);
+    let screen = open(cx, &server).await;
+    assert!(screen.has(cx, "comment:C-a"));
+    assert_eq!(server.0.lock().unwrap().requests.len(), 2);
+}
+
+#[gpui_kit::test]
+async fn comments_are_shown_before_every_file_is_read(cx: &mut TestAppContext) {
+    let files = (0..250)
+        .map(|ix| file(&format!("{ix:03}.txt"), "added", None))
+        .collect();
+    let threads = vec![
+        thread("first", "000.txt", None, false),
+        thread("last", "249.txt", None, false),
+    ];
+    let server = FakeGithub::new(files, threads);
+    let screen = open(cx, &server).await;
+
+    let progress = screen.progress.lock().unwrap().clone();
+    // まだ読んでいないファイルを、変更にないファイルとして出さない。
+    assert!(progress.contains(&(100, 2)), "{progress:?}");
+    assert_eq!(progress.last(), Some(&(250, 2)));
+}
+
+#[gpui_kit::test(iterations = 8)]
+async fn reading_does_not_go_on_with_a_later_trust(cx: &mut TestAppContext) {
+    // 並行して読む間（1）と、続きのファイルを読む間（2・3）に取り消す。
+    for stop in 1..=3 {
+        let files = (0..250)
+            .map(|ix| file(&format!("{ix:03}.txt"), "added", None))
+            .collect();
+        let server = FakeGithub::new(files, Vec::new());
+        let screen = open(cx, &server).await;
+        let root = screen.repository.path().to_path_buf();
+        let sent = || server.0.lock().unwrap().requests.len();
+        assert_eq!(sent(), 4);
+
+        server.set(|server| server.requests.clear());
+        screen.update(cx, ChangesPage::reload);
+        while sent() < stop && cx.executor().tick() {}
+        cx.update(|cx| {
+            TrustStore::revoke(&root, cx);
+            TrustStore::trust(root, cx);
+        });
+        screen.settle(cx);
+        assert_eq!(sent(), stop);
+        cx.read(|cx| {
+            let page = screen.page.read(cx);
+            assert!(matches!(page.failure, Some(Failure::Revoked)));
+            assert!(page.load.is_none());
+        });
+    }
 }

@@ -28,7 +28,7 @@ use super::body::{Body, BodyEvent};
 use super::client::{self, Failure};
 use super::fields::{self, Chosen, Field, FieldPicker, Unsaved, fields_of};
 use super::visible::visible;
-use super::{CONTEXT, Github, GithubEvent, ItemId, ItemKind, Refresh, guidance};
+use super::{CONTEXT, Github, GithubEvent, ItemId, ItemKind, Refresh, date_time, guidance};
 use crate::localization::{self, plural, tr, tr_format};
 use crate::notifications::Notice;
 use crate::trust::Trust;
@@ -99,7 +99,7 @@ impl Entry {
             } => Self {
                 id,
                 author: data::login(author.as_ref()),
-                date: data::date(&created_at),
+                date: date_time(&created_at),
                 review: None,
                 markdown: body,
                 body: None,
@@ -116,7 +116,7 @@ impl Entry {
             } => Self {
                 id,
                 author: data::login(author.as_ref()),
-                date: data::date(submitted_at.as_deref().unwrap_or(&created_at)),
+                date: date_time(submitted_at.as_deref().unwrap_or(&created_at)),
                 review: Some((state, comments.total_count)),
                 markdown: body,
                 body: None,
@@ -578,7 +578,7 @@ impl DetailPage {
             return div().into_any_element();
         };
         let author = data::login(item.author.as_ref());
-        let date = data::date(&item.created_at);
+        let date = date_time(&item.created_at);
         let content = if item.body.trim().is_empty() {
             div()
                 .text_sm()
