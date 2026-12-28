@@ -107,13 +107,23 @@ impl Drop for ProcessGroup {
     }
 }
 
+/// アプリを終えるときに、長引いているコマンドをどうするか。
+#[derive(Clone, Copy, Debug)]
+pub enum Overdue {
+    /// コマンドが起動したものごと、SIGTERM で止める。後始末をしてから終わるもの（`git`）に使う。
+    Terminate,
+    /// 自分で終わるのに任せる。SIGTERM でも、書きかけのまま終わるもの（`gh`）に使う。
+    Leave,
+}
+
 /// 途中で強制終了すると壊れる `command` を、`input` を標準入力に渡して実行する。
 ///
-/// アプリの終了を待たせ、長引いたら、`command` が起動したものごと SIGTERM で止める。
+/// アプリの終了を待たせ、長引いたら `overdue` に従う。
 pub fn run_to_end(
     command: &mut Command,
     input: Option<&str>,
     shutdown: &Shutdown,
+    overdue: Overdue,
 ) -> io::Result<Output> {
     // 新しいセッションの先頭にして、制御端末を持たせない。端末から起動したアプリの別のプロセス
     // グループのままだと、フックや `ssh` が `/dev/tty` を読んだときに SIGTTIN で止まり続ける。
@@ -130,8 +140,9 @@ pub fn run_to_end(
             Ok(())
         });
     }
-    output_with_input(command, input, |child| {
-        shutdown.hold_command(Pid::from_child(child))
+    output_with_input(command, input, |child| match overdue {
+        Overdue::Terminate => shutdown.hold_command(Pid::from_child(child)),
+        Overdue::Leave => shutdown.hold(),
     })
 }
 

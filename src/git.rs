@@ -27,7 +27,7 @@ use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use crate::child_process;
+use crate::child_process::{self, Overdue};
 use crate::localization::{tr, tr_format};
 use crate::shutdown::Shutdown;
 
@@ -901,7 +901,8 @@ fn run_change(command: &mut Command, input: Option<&str>, shutdown: &Shutdown) -
         // `gpg` に、使えない端末を教えない。画面に出す pinentry がなければ失敗する。
         .env_remove("GPG_TTY");
     finished(
-        &child_process::run_to_end(command, input, shutdown).map_err(|error| cannot_run(&error))?,
+        &child_process::run_to_end(command, input, shutdown, Overdue::Terminate)
+            .map_err(|error| cannot_run(&error))?,
     )
 }
 
