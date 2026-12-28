@@ -18,8 +18,8 @@ struct Drafts(HashMap<ItemId, Entity<Draft>>);
 
 impl Global for Drafts {}
 
-#[derive(Default)]
 pub struct Draft {
+    id: ItemId,
     text: String,
     /// 見せている画面の数。
     pages: usize,
@@ -38,11 +38,23 @@ impl Draft {
         if let Some(draft) = cx.default_global::<Drafts>().0.get(id) {
             return draft.clone();
         }
-        let draft = cx.new(|_| Self::default());
+        let draft = cx.new(|_| Self {
+            id: id.clone(),
+            text: String::new(),
+            pages: 0,
+            sending: false,
+            failure: None,
+        });
         cx.default_global::<Drafts>()
             .0
             .insert(id.clone(), draft.clone());
         draft
+    }
+
+    /// 持っている書きかけの数。
+    #[cfg(test)]
+    pub fn count(cx: &mut App) -> usize {
+        cx.default_global::<Drafts>().0.len()
     }
 
     /// 画面に出した。
@@ -51,11 +63,16 @@ impl Draft {
     }
 
     /// 画面を閉じた。送っている文は、失敗したときのために残す。
-    pub fn closed(&mut self) {
+    pub fn closed(&mut self, cx: &mut App) {
         self.pages -= 1;
-        if self.pages == 0 && !self.sending {
-            self.text.clear();
-            self.failure = None;
+        if !self.sending {
+            self.forget_unless_shown(cx);
+        }
+    }
+
+    fn forget_unless_shown(&self, cx: &mut App) {
+        if self.pages == 0 {
+            cx.default_global::<Drafts>().0.remove(&self.id);
         }
     }
 
@@ -113,6 +130,7 @@ impl Draft {
                 match answer {
                     Ok(_) => {
                         this.text.clear();
+                        this.forget_unless_shown(cx);
                         cx.emit(Sent);
                     }
                     Err(failure) => this.failure = Some(failure),
