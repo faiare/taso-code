@@ -22,8 +22,6 @@ use gpui_kit::{
     ParentElement as _, Pixels, Render, Role, SharedString, StatefulInteractiveElement as _,
     Styled as _, TestSupportExt as _, Window, div, prelude::FluentBuilder as _, px, uniform_list,
 };
-use jiff::Timestamp;
-use jiff::tz::TimeZone;
 
 use super::api::{ChangedFile, Comment, Thread, Verdict};
 use super::review::{Draft, Target, comment_label, review_body_label};
@@ -34,7 +32,7 @@ use crate::git_log::ROW_HEIGHT;
 use crate::git_log::change_list::{change_color, indent};
 use crate::github::body::Body;
 use crate::github::visible::{has_hidden, visible};
-use crate::github::{CONTEXT, GithubEvent, Refresh, guidance};
+use crate::github::{CONTEXT, GithubEvent, Refresh, date_time, guidance};
 use crate::localization::{plural, tr, tr_format};
 use crate::selected_row;
 
@@ -379,7 +377,7 @@ impl ChangesPage {
                 h_flex()
                     .gap_2()
                     .child(div().font_semibold().text_sm().child(author))
-                    .child(muted(time_label(&comment.created_at), cx))
+                    .child(muted(date_time(&comment.created_at), cx))
                     .when(comment.is_pending(), |this| {
                         this.child(Tag::warning().outline().small().child(tr!(
                             "GitHub で未送信",
@@ -1114,18 +1112,6 @@ fn verdict_label(verdict: Verdict) -> &'static str {
         Verdict::Approve => tr!("承認", "Approve", "승인"),
         Verdict::RequestChanges => tr!("変更を要求", "Request changes", "변경 요청"),
     }
-}
-
-/// GitHub の時刻を、利用者の時間帯で書く。読めなければそのまま出す。
-fn time_label(time: &str) -> String {
-    time.parse::<Timestamp>().map_or_else(
-        |_| time.to_owned(),
-        |time| {
-            time.to_zoned_datetime(TimeZone::system())
-                .strftime("%Y/%m/%d %H:%M")
-                .to_string()
-        },
-    )
 }
 
 fn open_on_github(id: &'static str, url: String) -> Button {

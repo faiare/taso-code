@@ -50,6 +50,18 @@ pub enum Failure {
 }
 
 impl Failure {
+    /// 応答が、思っていた形でない。
+    pub fn unreadable() -> Self {
+        Self::Other(
+            tr!(
+                "GitHub の応答を読めません",
+                "Couldn't read the response from GitHub",
+                "GitHub의 응답을 읽을 수 없습니다"
+            )
+            .to_owned(),
+        )
+    }
+
     pub fn text(&self) -> String {
         match self {
             Self::NotInstalled => tr!(
@@ -210,14 +222,7 @@ fn read(request: &Request, output: &Output) -> Result<Value> {
             Request::GraphQl { .. } => body["data"].take(),
             Request::Get { .. } => body,
         }),
-        (true, None) => Err(Failure::Other(
-            tr!(
-                "GitHub の応答を読めません",
-                "Couldn't read the response from GitHub",
-                "GitHub의 응답을 읽을 수 없습니다"
-            )
-            .to_owned(),
-        )),
+        (true, None) => Err(Failure::unreadable()),
         (false, _) => {
             let message = String::from_utf8_lossy(&output.stderr);
             let status = output.status;

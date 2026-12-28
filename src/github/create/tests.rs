@@ -198,7 +198,13 @@ impl Opened {
     }
 
     fn can_create(&self, cx: &TestAppContext) -> bool {
-        cx.read(|cx| self.page.read(cx).draft(cx).is_some())
+        cx.read(|cx| {
+            let page = self.page.read(cx);
+            let can_create = page.can_create(cx);
+            // ボタンの有効・無効と、押したときに送れるかを食い違わせない。
+            assert_eq!(page.draft(cx).is_some(), can_create);
+            can_create
+        })
     }
 
     fn has_draft(&self, cx: &TestAppContext) -> bool {

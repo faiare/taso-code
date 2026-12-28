@@ -193,7 +193,7 @@ struct Screen {
     /// 画面が変わるたびの、見せているファイルとスレッドの数。
     progress: Arc<Mutex<Vec<(usize, usize)>>>,
     _notices: Subscription,
-    _repository: tempfile::TempDir,
+    repository: tempfile::TempDir,
 }
 
 async fn open(cx: &mut TestAppContext, server: &FakeGithub) -> Screen {
@@ -257,7 +257,7 @@ async fn open(cx: &mut TestAppContext, server: &FakeGithub) -> Screen {
         notices,
         progress,
         _notices: subscription,
-        _repository: repository,
+        repository,
     };
     screen.settle(cx);
     screen
@@ -883,4 +883,34 @@ async fn comments_are_shown_before_every_file_is_read(cx: &mut TestAppContext) {
     // まだ読んでいないファイルを、変更にないファイルとして出さない。
     assert!(progress.contains(&(100, 2)), "{progress:?}");
     assert_eq!(progress.last(), Some(&(250, 2)));
+}
+
+#[gpui_kit::test(iterations = 8)]
+async fn reading_does_not_go_on_with_a_later_trust(cx: &mut TestAppContext) {
+    // 並行して読む間（1）と、続きのファイルを読む間（2・3）に取り消す。
+    for stop in 1..=3 {
+        let files = (0..250)
+            .map(|ix| file(&format!("{ix:03}.txt"), "added", None))
+            .collect();
+        let server = FakeGithub::new(files, Vec::new());
+        let screen = open(cx, &server).await;
+        let root = screen.repository.path().to_path_buf();
+        let sent = || server.0.lock().unwrap().requests.len();
+        assert_eq!(sent(), 4);
+
+        server.set(|server| server.requests.clear());
+        screen.update(cx, ChangesPage::reload);
+        while sent() < stop && cx.executor().tick() {}
+        cx.update(|cx| {
+            TrustStore::revoke(&root, cx);
+            TrustStore::trust(root, cx);
+        });
+        screen.settle(cx);
+        assert_eq!(sent(), stop);
+        cx.read(|cx| {
+            let page = screen.page.read(cx);
+            assert!(matches!(page.failure, Some(Failure::Revoked)));
+            assert!(page.load.is_none());
+        });
+    }
 }

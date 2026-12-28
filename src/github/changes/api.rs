@@ -9,7 +9,6 @@ use serde_json::{Value, json};
 use crate::git::ChangeKind;
 use crate::github::ItemId;
 use crate::github::client::{Failure, Request, Result};
-use crate::localization::tr;
 
 /// 1 回に読むファイルの数（GitHub の上限）。
 pub const FILES_PER_PAGE: usize = 100;
@@ -378,8 +377,8 @@ pub fn read_head(mut data: Value) -> Result<String> {
 }
 
 pub fn read_start(data: Value) -> Result<(Overview, ThreadsPage)> {
-    let overview =
-        Overview::deserialize(&data["repository"]["pullRequest"]).map_err(|_| unreadable())?;
+    let overview = Overview::deserialize(&data["repository"]["pullRequest"])
+        .map_err(|_| Failure::unreadable())?;
     Ok((overview, read_threads(data)?))
 }
 
@@ -500,7 +499,7 @@ pub fn read_review_id(data: &Value) -> Result<String> {
     data["addPullRequestReview"]["pullRequestReview"]["id"]
         .as_str()
         .map(str::to_owned)
-        .ok_or_else(unreadable)
+        .ok_or_else(Failure::unreadable)
 }
 
 /// [`add_reply`] が、送られずに GitHub にたまったか。
@@ -509,16 +508,5 @@ pub fn is_reply_pending(data: &Value) -> bool {
 }
 
 fn decode<T: DeserializeOwned>(data: Value) -> Result<T> {
-    serde_json::from_value(data).map_err(|_| unreadable())
-}
-
-fn unreadable() -> Failure {
-    Failure::Other(
-        tr!(
-            "GitHub の応答を読めません",
-            "Couldn't read the response from GitHub",
-            "GitHub의 응답을 읽을 수 없습니다"
-        )
-        .to_owned(),
-    )
+    serde_json::from_value(data).map_err(|_| Failure::unreadable())
 }

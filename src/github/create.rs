@@ -186,7 +186,7 @@ impl CreatePage {
             _task: cx.spawn_in(window, async move |this, cx| {
                 let result = answer
                     .await
-                    .and_then(|data| Form::parse(&data).ok_or_else(submit::unreadable));
+                    .and_then(|data| Form::parse(&data).ok_or_else(Failure::unreadable));
                 this.update_in(cx, |this, window, cx| this.loaded(result, window, cx))
                     .ok();
             }),
@@ -374,13 +374,20 @@ impl CreatePage {
         self.follow_branches(window, cx);
     }
 
+    /// いま作れるか。描くたびに呼ぶので、本文を読まない（読むと、全文を複製する）。
+    fn can_create(&self, cx: &App) -> bool {
+        !self.sending
+            && self.form().is_some()
+            && !self.title.read(cx).value().trim().is_empty()
+            && self.pull.as_ref().is_none_or(Pull::is_ready)
+    }
+
     /// 作るもの。まだ作れなければ `None`。
     fn draft(&self, cx: &App) -> Option<Draft> {
-        let form = self.form()?;
-        let title = self.title.read(cx).value().trim().to_owned();
-        if title.is_empty() || self.sending {
+        if !self.can_create(cx) {
             return None;
         }
+        let form = self.form()?;
         let target = match &self.pull {
             Some(pull) => pull.target()?,
             None => Target::Issue {
@@ -396,7 +403,7 @@ impl CreatePage {
         Some(Draft {
             repository: self.repository.clone(),
             repository_id: form.repository_id.clone(),
-            title,
+            title: self.title.read(cx).value().trim().to_owned(),
             body: self.body.read(cx).value().to_string(),
             target,
             fields,
@@ -655,7 +662,7 @@ impl CreatePage {
                     .small()
                     .label(label)
                     .loading(self.sending)
-                    .disabled(self.draft(cx).is_none())
+                    .disabled(!self.can_create(cx))
                     .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),
             )
             .children(draft)
