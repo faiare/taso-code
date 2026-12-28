@@ -303,3 +303,16 @@ fn ordinary_bodies_are_not_shown_as_plain() {
         assert_ne!(rewrite(&source, &repository()), plain(&source), "{source}");
     }
 }
+
+/// 部品の解析は NUL を捨てるので、はさんでも、`table` は `p` のすぐ後にある。
+#[test]
+fn a_nul_does_not_hide_a_table_right_after_a_paragraph() {
+    let table = "<table><tr><td>x</td></tr></table>";
+    assert!(guard::is_safe(&format!("<p>a</p>b{table}")));
+    for between in ["", " ", "\0", "\0 \0"] {
+        assert!(
+            !guard::is_safe(&format!("<p>a</p>{between}{table}")),
+            "{between:?}"
+        );
+    }
+}

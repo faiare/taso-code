@@ -196,6 +196,8 @@ fn prepare(command: &mut Command, request: &Request) -> Option<String> {
         .env_remove("DEBUG")
         // `gh` は Go で書かれていて、これが付いていると、通信の記録にトークンまで出る。
         .env_remove("GODEBUG")
+        // どちらも、応答の JSON に色を付けうる。`CLICOLOR_FORCE` は `NO_COLOR` より優先される。
+        .env_remove("CLICOLOR_FORCE")
         .env_remove("GH_FORCE_TTY")
         .stdin(Stdio::null());
     match request {
@@ -390,10 +392,10 @@ mod tests {
     }
 
     #[test]
-    fn debug_output_is_never_asked_for() {
+    fn debug_and_colored_output_are_never_asked_for() {
         let mut command = Command::new("gh");
         prepare(&mut command, &query());
-        for name in ["GH_DEBUG", "DEBUG", "GODEBUG"] {
+        for name in ["GH_DEBUG", "DEBUG", "GODEBUG", "CLICOLOR_FORCE"] {
             assert!(
                 command
                     .get_envs()

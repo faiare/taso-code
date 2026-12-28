@@ -83,9 +83,11 @@ impl<'a> Nesting<'a> {
         Some(closed)
     }
 
-    /// 文があった。空白だけの文や、空白になりうる文字参照では、`p` のすぐ後のままとみなす。
+    /// 文があった。空白だけの文や、空白になりうる文字参照では、`p` のすぐ後のままとみなす。NUL は、部品の解析が
+    /// 捨てるので、空白と同じに扱う。
     pub fn text(&mut self, text: &str) {
-        if !text.contains('&') && !text.trim_ascii().is_empty() {
+        let is_blank = text.chars().all(|c| c == '\0' || c.is_ascii_whitespace());
+        if !text.contains('&') && !is_blank {
             self.follows_paragraph = false;
         }
     }
