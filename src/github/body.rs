@@ -3,6 +3,7 @@
 //! 外の画像は取りに行かず、リンクに書き換えて見せる。`#123` などの参照も、同じところでリンクにする
 //! （[`references`]）。
 
+mod guard;
 mod references;
 
 pub use references::web_url;
@@ -18,6 +19,7 @@ use gpui_kit::{
 use serde_json::json;
 
 use super::client::{self, Request};
+use super::visible::visible;
 use super::{ItemId, ItemKind, RepositoryId};
 use crate::localization::tr;
 use crate::markdown_preview::opens_link;
@@ -62,6 +64,7 @@ impl Body {
         trust: Trust,
         cx: &mut Context<Self>,
     ) -> Self {
+        let markdown = &references::reveal(markdown);
         let first = beginning(markdown);
         let mut this = Self {
             repository,
@@ -78,8 +81,7 @@ impl Body {
     fn set_markdown(&mut self, markdown: String, cx: &mut Context<Self>) {
         if markdown.len() <= SYNC_BYTES {
             let markdown = references::rewrite(&markdown, &self.repository);
-            self.text
-                .update(cx, |text, cx| text.set_text(&markdown, cx));
+            self.show(&markdown, cx);
             return;
         }
         let repository = self.repository.clone();
@@ -89,12 +91,29 @@ impl Body {
                 .await;
             this.update(cx, |this, cx| {
                 this.rewriting = None;
-                this.text
-                    .update(cx, |text, cx| text.set_text(&markdown, cx));
+                this.show(&markdown, cx);
                 cx.notify();
             })
             .ok();
         }));
+    }
+
+    /// 書き換えた文を、部品に渡す。
+    ///
+    /// 部品は、前の文に続きを足しただけの文だと、足した分だけを切り出して解析する。確かめたのは全体なので、
+    /// 前に空の行を置いて、必ず全体を解析させる。
+    fn show(&mut self, markdown: &str, cx: &mut Context<Self>) {
+        self.text.update(cx, |text, cx| {
+            let extends = {
+                let shown = text.rendered_text();
+                !shown.source().is_empty() && markdown.starts_with(shown.source())
+            };
+            if extends {
+                text.set_text(&format!("\n{markdown}"), cx);
+            } else {
+                text.set_text(markdown, cx);
+            }
+        });
     }
 
     fn show_whole(&mut self, cx: &mut Context<Self>) {
@@ -182,7 +201,7 @@ impl Render for Body {
             // 開けないリンクは、ただの文字にする。
             .link(|link, _| references::web_url(&link.url).map(|url| link.clone().url(url)))
             // 文字と行き先が食い違うリンクを、押す前に見分けられるように。
-            .link_tooltip(|url, window, cx| Tooltip::new(url.clone()).build(window, cx))
+            .link_tooltip(|url, window, cx| Tooltip::new(visible(url.clone())).build(window, cx))
             .on_link_click(move |url, event, _, cx| {
                 if opens_link(event) {
                     this.update(cx, |this, cx| this.click_link(url, cx)).ok();
@@ -204,5 +223,7 @@ impl Render for Body {
     }
 }
 
+#[cfg(test)]
+mod hostile_tests;
 #[cfg(test)]
 mod tests;

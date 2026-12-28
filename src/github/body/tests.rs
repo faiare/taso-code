@@ -4,14 +4,21 @@ use std::sync::Arc;
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 use serde_json::{Value, json};
 
-use super::references::{item_number, rewrite, rewrite_large, web_url};
+use super::references::{item_number, reveal, rewrite, rewrite_large, web_url};
 use super::{Body, BodyEvent, FIRST_BYTES, FIRST_LINES, beginning};
 use crate::github::client::{self, Failure};
 use crate::github::{ItemId, ItemKind, RepositoryId};
-use crate::trust::TrustStore;
+use crate::trust::{Trust, TrustStore};
 
 fn repository() -> RepositoryId {
     RepositoryId::parse("me/repo").unwrap()
+}
+
+/// 信頼したプロジェクトの印。
+pub fn trusted(cx: &mut TestAppContext) -> Trust {
+    let root = Path::new("/project");
+    cx.update(|cx| TrustStore::init_trusting(root, cx));
+    cx.read(|cx| TrustStore::current(root, cx))
 }
 
 fn rewritten(source: &str) -> String {
@@ -20,9 +27,7 @@ fn rewritten(source: &str) -> String {
 
 fn body(cx: &mut TestAppContext, markdown: &str) -> Entity<Body> {
     cx.update(gpui_kit::init);
-    let root = Path::new("/project");
-    cx.update(|cx| TrustStore::init_trusting(root, cx));
-    let trust = cx.read(|cx| TrustStore::current(root, cx));
+    let trust = trusted(cx);
     let body = cx.new(|cx| Body::new(markdown, repository(), trust, cx));
     cx.run_until_parked();
     body
@@ -116,7 +121,11 @@ fn images_become_links() {
 fn dollars_are_only_text() {
     for (source, expected) in [
         ("$5 or \\$6 or \\\\$7", "\\$5 or \\$6 or \\\\\\$7"),
-        ("`$a$` https://a.example/$a$", "`$a$` https://a.example/$a$"),
+        (
+            "`$a$` https://a.example/$a$",
+            "`$a$` [https\\:\\/\\/a\\.example\\/\\$a\\$](<https://a.example/$a$>)",
+        ),
+        ("<https://a.example/$a$>", "<https://a.example/$a$>"),
         (
             "[$a$](https://a.example/$)",
             "[\\$a\\$](https://a.example/$)",
@@ -124,6 +133,47 @@ fn dollars_are_only_text() {
     ] {
         assert_eq!(rewritten(source), expected);
     }
+}
+
+#[test]
+fn characters_that_reorder_or_hide_are_written_out() {
+    for (source, expected) in [
+        ("a\u{202e}b `c\u{2066}`", "a‹U+202E›b `c‹U+2066›`"),
+        ("a&#8238;b &#x202E; &rlm;", "a‹U+202E›b ‹U+202E› ‹U+200F›"),
+        // コードの中の文字参照は、書かれたまま出る。
+        ("`&#8238;`", "`&#8238;`"),
+        ("&amp;rlm;", "&amp;rlm;"),
+        // HTML では、`;` がなくても、0 がいくつ付いていても読まれる。
+        (
+            "<div>\na&#8238b&#x00000000202e;\n</div>",
+            "<div>\na‹U+202E›b‹U+202E›\n</div>",
+        ),
+        (
+            "![a&#8238;](https://a.example/x)",
+            "[🖼 a‹U\\+202E›](<https://a.example/x>)",
+        ),
+        (
+            "x <img alt='a&#8238;' src='https://a.example/x'>",
+            "x [🖼 a‹U\\+202E›](<https://a.example/x>)",
+        ),
+        // ボットが、通知を避けるために挟むもの。
+        (
+            "[@&#8203;a](https://a.example/)",
+            "[@&#8203;a](https://a.example/)",
+        ),
+        ("@\u{200b}a &copy;", "@\u{200b}a &copy;"),
+    ] {
+        assert_eq!(rewritten(&reveal(source)), expected, "{source}");
+    }
+}
+
+#[gpui_kit::test]
+fn a_body_shows_characters_that_reorder(cx: &mut TestAppContext) {
+    let body = body(cx, "a\u{202e}b");
+    cx.read(|cx| {
+        let text = body.read(cx).text.read(cx);
+        assert_eq!(text.rendered_text().source(), "a‹U+202E›b");
+    });
 }
 
 #[test]
@@ -136,6 +186,8 @@ fn html_keeps_only_known_tags() {
     );
     assert_eq!(rewritten("a <a href=\"javascript:x\">b</a>"), "a <a>b</a>");
     assert_eq!(rewritten("a <!-- secret --> b"), "a <!----> b");
+    // 行の始めでは、残りの行を HTML にしない。
+    assert_eq!(rewritten("</b>\\<div>"), "&#8203;\\<div>");
     assert_eq!(
         rewritten("<div>\n<b x=\"\n</div>"),
         "<div>\n&lt;b x=\"\n</div>"
@@ -225,8 +277,10 @@ fn the_rest_of_a_long_body_is_shown_on_request(cx: &mut TestAppContext) {
     body.update(cx, Body::show_whole);
     cx.run_until_parked();
 
-    let (text, more) = shown(cx);
+    let (first, (text, more)) = (text, shown(cx));
     assert!(!more && text.contains("/me/repo/issues/1)"), "{text}");
+    // 足した分だけでなく、確かめた全体を解析させる。
+    assert!(!text.starts_with(&first));
 }
 
 #[gpui_kit::test]
