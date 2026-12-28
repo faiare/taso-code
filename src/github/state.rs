@@ -7,6 +7,7 @@ use gpui_kit::{App, Context, Entity, EventEmitter, Subscription};
 use super::saved::{GithubStore, SavedGithub};
 use super::{ItemId, ItemKind, RepositoryId};
 use crate::git::GithubRemote;
+use crate::git_log::change_list::ChangeListEvent;
 use crate::git_state::GitState;
 use crate::notifications::Notice;
 
@@ -20,6 +21,10 @@ pub enum GithubEvent {
     OpenChanges(ItemId),
     /// 作成の画面を開く。
     Create(ItemKind),
+    /// 作成の画面から作った。その画面を閉じ、詳細を開く。
+    Created(ItemId),
+    /// 作成の画面の、手元の変更を開く。
+    LocalChange(ChangeListEvent),
     /// アプリから変えたか、作った。見せている画面は読み直す。
     Changed(ItemId),
     /// 利用者への知らせ。
