@@ -22,6 +22,7 @@ mod running;
 mod saved_panes;
 mod search;
 mod session;
+mod strip;
 mod tool_window;
 
 use gpui_kit::assets::IconName;
@@ -30,15 +31,15 @@ use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::resizable::{HandleEdge, resize_handle};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Placement, Selectable as _, Sizable as _,
-    StyledExt as _, TitleBar, WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, TitleBar,
+    WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
     AnyElement, App, AppContext as _, Axis, Context, Div, DragMoveEvent, Empty, Entity,
     EventEmitter, FocusHandle, Focusable as _, InteractiveElement as _, IntoElement,
     ModifiersChangedEvent, MouseButton, NavigationDirection, ParentElement as _, Pixels, Render,
-    SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription,
-    Task, Window, actions, div, prelude::FluentBuilder as _, px,
+    SharedString, StyleRefinement, Styled as _, Subscription, Task, Window, actions, div,
+    prelude::FluentBuilder as _, px,
 };
 
 use std::path::{Path, PathBuf};
@@ -90,6 +91,7 @@ use saved_panes::SavedPanes;
 use search::OpenSearch;
 use session::CurrentSession;
 pub use session::SessionStore;
+use strip::ToolStrip;
 use tool_window::ToolWindow;
 
 actions!(
@@ -114,6 +116,8 @@ pub struct Workbench {
     /// 信頼したプロジェクトか。信頼するまでは制限モードで、Git と言語サーバーを使わない。
     trusted: bool,
     layout: ToolWindowLayout,
+    /// 左と右の、アイコンの列。
+    strips: [Entity<ToolStrip>; 2],
     /// 辺ごとの、ツールウィンドウの枠のフォーカス（添字は `DockSide::index`）。中身のどこにフォーカスがあっても
     /// 含み、中身がフォーカスを受けない所をクリックしたときは、枠が受ける。
     dock_focus: [FocusHandle; 3],
@@ -192,9 +196,7 @@ impl Workbench {
         );
         let trusted = TrustStore::is_trusted(&root, cx);
         let panes = Self::initial_panes(&root, trusted, window, cx);
-        if panes.layout.is_open(ToolWindow::Terminal) {
-            Self::restore_terminal(window, cx);
-        }
+        Self::restore_terminal(&panes.layout, window, cx);
         // 開閉・移動・リサイズはどれも描き直しを頼むので、ここでまとめて覚える。
         let remember_panes = cx.observe_self(Self::remember_panes);
         Self::start_by_trust(&root, trusted, window, cx);
@@ -240,6 +242,7 @@ impl Workbench {
             name: name.into(),
             trusted,
             layout: panes.layout.clone(),
+            strips: ToolStrip::both(&panes.layout, cx),
             dock_focus: DockSide::ALL.map(|_| cx.focus_handle()),
             sizes: panes.sizes.clone(),
             log_panes: panes.log_panes,
@@ -402,7 +405,10 @@ impl Workbench {
     }
 
     /// 開いていたターミナルを起動する。
-    fn restore_terminal(window: &mut Window, cx: &mut Context<Self>) {
+    fn restore_terminal(layout: &ToolWindowLayout, window: &Window, cx: &mut Context<Self>) {
+        if !layout.is_open(ToolWindow::Terminal) {
+            return;
+        }
         // 通知を出せるよう、ウィンドウのルートができてから起動する。
         cx.defer_in(window, |this, window, cx| {
             this.terminal
@@ -1271,93 +1277,6 @@ impl Workbench {
             .child(self.render_run_controls(cx))
     }
 
-    fn render_strip(
-        &self,
-        id: &'static str,
-        zones: &[DockSide],
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        v_flex().id(id).h_full().flex_none().p_1().children(
-            zones
-                .iter()
-                .enumerate()
-                .map(|(ix, side)| self.render_strip_zone(*side, ix > 0, cx)),
-        )
-    }
-
-    /// ストリップのうち、ドロップすると `side` に置かれる区画。
-    fn render_strip_zone(
-        &self,
-        side: DockSide,
-        align_end: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        v_flex()
-            .id(side.key())
-            .flex_1()
-            .gap_1()
-            .rounded_md()
-            .when(align_end, gpui_kit::Styled::justify_end)
-            .drag_over::<DraggedToolWindow>(|style, _, _, cx| style.bg(cx.theme().drop_target))
-            .on_drop(
-                cx.listener(move |this, dragged: &DraggedToolWindow, _, cx| {
-                    this.layout.move_tool(dragged.0, side, None);
-                    cx.notify();
-                }),
-            )
-            .children(
-                self.layout
-                    .tools(side)
-                    .map(|tool| self.render_tool_button(tool, side, cx)),
-            )
-            .into_any_element()
-    }
-
-    fn render_tool_button(
-        &self,
-        tool: ToolWindow,
-        side: DockSide,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let open = self.layout.is_open(tool);
-        let tooltip_placement = if side == DockSide::Right {
-            Placement::Left
-        } else {
-            Placement::Right
-        };
-        // ドラッグはボタンを包む要素が受け持つ。ドロップすると、このアイコンの直前に並ぶ。
-        div()
-            .id(tool.key())
-            .rounded_md()
-            .border_t_2()
-            .border_color(gpui_kit::transparent_black())
-            .on_drag(DraggedToolWindow(tool), |dragged, _, _, cx| {
-                cx.new(|_| dragged.clone())
-            })
-            .drag_over::<DraggedToolWindow>(|style, _, _, cx| {
-                style.border_color(cx.theme().drag_border)
-            })
-            .on_drop(
-                cx.listener(move |this, dragged: &DraggedToolWindow, _, cx| {
-                    this.layout.move_tool(dragged.0, side, Some(tool));
-                    cx.notify();
-                }),
-            )
-            .child(
-                Button::new("toggle")
-                    .ghost()
-                    .icon(tool.icon())
-                    .selected(open)
-                    .toggled(open)
-                    .tooltip(tool.title())
-                    .tooltip_placement(tooltip_placement)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.toggle_tool(tool, window, cx);
-                    })),
-            )
-            .into_any_element()
-    }
-
     /// `side` で開いているツールウィンドウを、境界をドラッグして大きさを変えられる枠に入れて描く。
     /// 閉じていれば `None`。
     fn render_dock(
@@ -1867,11 +1786,7 @@ impl Render for Workbench {
                     .flex_none()
                     .border_r_1()
                     .border_color(cx.theme().border)
-                    .child(self.render_strip(
-                        "left-strip",
-                        &[DockSide::Left, DockSide::Bottom],
-                        cx,
-                    )),
+                    .child(ToolStrip::element(&self.strips[0])),
             )
             .child(dock_area)
             .child(
@@ -1880,7 +1795,7 @@ impl Render for Workbench {
                     .flex_none()
                     .border_l_1()
                     .border_color(cx.theme().border)
-                    .child(self.render_strip("right-strip", &[DockSide::Right], cx)),
+                    .child(ToolStrip::element(&self.strips[1])),
             );
 
         let element = Self::on_navigation(Self::on_run_actions(v_flex(), cx), cx);
@@ -1943,23 +1858,6 @@ struct ResizeDock(DockSide);
 impl Render for ResizeDock {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         Empty
-    }
-}
-
-/// ドラッグ中のツールウィンドウ。ドラッグ中はポインタに付いてアイコンを描く。
-#[derive(Clone)]
-struct DraggedToolWindow(ToolWindow);
-
-impl Render for DraggedToolWindow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .p_1p5()
-            .rounded_md()
-            .bg(cx.theme().popover)
-            .border_1()
-            .border_color(cx.theme().border)
-            .text_color(cx.theme().popover_foreground)
-            .child(self.0.icon())
     }
 }
 

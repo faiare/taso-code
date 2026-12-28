@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
@@ -9,9 +10,10 @@ use gpui_kit::{
 };
 use serde_json::{Value, json};
 
-use super::{Choice, ChoiceValue, Chosen, Field, FieldPicker, LIMIT, requests, save};
+use super::{Choice, ChoiceValue, Chosen, Field, FieldPicker, LIMIT, Unsaved, requests, save};
 use crate::github::RepositoryId;
 use crate::github::client::{self, Failure, Request};
+use crate::trust::{Trust, TrustStore};
 
 fn user(id: &str, login: &str) -> Choice {
     Choice {
@@ -35,6 +37,14 @@ fn variables(request: &Request) -> &Value {
         Request::GraphQl { variables, .. } => variables,
         Request::Get { .. } => panic!("not GraphQL"),
     }
+}
+
+fn trusted(cx: &mut TestAppContext) -> Trust {
+    let root = Path::new("/project");
+    cx.update(|cx| {
+        TrustStore::init_trusting(root, cx);
+        TrustStore::current(root, cx)
+    })
 }
 
 struct Opened {
@@ -67,6 +77,7 @@ async fn open(cx: &mut TestAppContext, selected: Vec<Choice>) -> Opened {
             cx,
         );
     });
+    let trust = trusted(cx);
     let (handle, picker) = cx
         .update(|cx| {
             gpui_kit::open_window(
@@ -80,7 +91,7 @@ async fn open(cx: &mut TestAppContext, selected: Vec<Choice>) -> Opened {
                 cx,
                 move |_, cx| {
                     let repository = RepositoryId::parse("me/repo").unwrap();
-                    cx.new(|_| FieldPicker::new(Field::Assignees, repository, selected))
+                    cx.new(|_| FieldPicker::new(Field::Assignees, repository, trust, selected))
                 },
             )
         })
@@ -253,25 +264,40 @@ async fn a_failure_stops_the_rest_and_nothing_is_sent_again(cx: &mut TestAppCont
     let sent = count.clone();
     cx.update(|cx| {
         client::init(
-            Arc::new(move |_, _| {
+            Arc::new(move |request, _| {
                 *sent.lock().unwrap() += 1;
+                if variables(request)["ids"] == json!(["2"]) {
+                    return Ok(Value::Null);
+                }
                 Err(Failure::Forbidden("no".into()))
             }),
             cx,
         );
     });
 
-    let result = save(
-        Field::Labels,
-        "I".into(),
-        &[user("1", "ann")],
-        &[user("2", "bob")],
-        &mut cx.to_async(),
-    )
-    .await;
+    let trust = trusted(cx);
+    // 足すほう（`added`）が先に送られる。`2` だけが届く。
+    for (added, is_partial, total) in [("3", false, 1), ("2", true, 3)] {
+        let result = save(
+            Field::Labels,
+            "I".into(),
+            &[user("1", "ann")],
+            &[user(added, "bob")],
+            &trust,
+            &mut cx.to_async(),
+        )
+        .await;
 
-    assert_eq!(result, Err(Failure::Forbidden("no".into())));
-    assert_eq!(*count.lock().unwrap(), 1);
+        let failure = Failure::Forbidden("no".into());
+        assert_eq!(
+            result,
+            Err(Unsaved {
+                failure,
+                is_partial
+            })
+        );
+        assert_eq!(*count.lock().unwrap(), total);
+    }
 }
 
 #[test]

@@ -10,6 +10,7 @@ use crate::git::GithubRemote;
 use crate::git_log::change_list::ChangeListEvent;
 use crate::git_state::GitState;
 use crate::notifications::Notice;
+use crate::trust::{Trust, TrustStore};
 
 #[derive(Clone)]
 pub enum GithubEvent {
@@ -34,6 +35,8 @@ pub enum GithubEvent {
 pub struct Github {
     root: PathBuf,
     git: Entity<GitState>,
+    /// 作ったときのプロジェクトの信頼。
+    trust: Trust,
     /// 利用者が選んだリモート。
     chosen: Option<String>,
     /// 最後に知らせた対象。
@@ -48,6 +51,7 @@ impl Github {
         let chosen = GithubStore::get(&root, cx).and_then(|saved| saved.remote.clone());
         let git_changes = cx.observe(&git, |this, _, cx| this.follow_remotes(cx));
         let mut this = Self {
+            trust: TrustStore::current(&root, cx),
             root,
             git,
             chosen,
@@ -61,6 +65,11 @@ impl Github {
     /// 対象のリポジトリ。GitHub のリモートがないか、まだ読んでいなければ `None`。
     pub fn repository(&self) -> Option<&RepositoryId> {
         self.repository.as_ref()
+    }
+
+    /// 通信に渡す、プロジェクトの信頼。
+    pub fn trust(&self) -> &Trust {
+        &self.trust
     }
 
     pub fn git(&self) -> &Entity<GitState> {
@@ -118,10 +127,12 @@ mod tests {
     use crate::git::Repository;
     use crate::git::test_repo::{git, init};
     use crate::git_state::GitState;
+    use crate::trust::TrustStore;
 
     fn open(cx: &mut TestAppContext, root: &Path) -> gpui_kit::Entity<Github> {
         let repository = Repository::discover(root).unwrap();
         let github = cx.update(|cx| {
+            TrustStore::init_trusting(root, cx);
             let state = cx.new(|cx| GitState::new(repository, cx));
             cx.new(|cx| Github::new(root.to_path_buf(), state, cx))
         });

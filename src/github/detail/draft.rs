@@ -11,6 +11,7 @@ use serde_json::json;
 use super::data::ADD_COMMENT;
 use crate::github::ItemId;
 use crate::github::client::{self, Failure, Request};
+use crate::trust::Trust;
 
 #[derive(Default)]
 struct Drafts(HashMap<ItemId, Entity<Draft>>);
@@ -90,7 +91,7 @@ impl Draft {
     }
 
     /// `subject`（issue かプルリクエストの ID）に投稿する。
-    pub fn send(&mut self, subject: &str, cx: &mut Context<Self>) {
+    pub fn send(&mut self, subject: &str, trust: &Trust, cx: &mut Context<Self>) {
         if !self.can_send() {
             return;
         }
@@ -102,6 +103,7 @@ impl Draft {
                 query: ADD_COMMENT,
                 variables: json!({ "subject": subject, "body": self.text }),
             },
+            trust,
             cx,
         );
         cx.spawn(async move |this, cx| {

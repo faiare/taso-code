@@ -20,6 +20,7 @@ use super::client::{self, Failure, Request};
 use super::label::Label;
 use super::{ItemKind, RepositoryId};
 use crate::localization::{tr, tr_format};
+use crate::trust::Trust;
 
 /// 1 度に読む候補の数。続きは、語を打って絞り込む。
 const LIMIT: usize = 50;
@@ -223,6 +224,7 @@ struct Listing {
 pub struct FieldPicker {
     field: Field,
     repository: RepositoryId,
+    trust: Trust,
     selected: Vec<Choice>,
     /// 候補に出さないユーザー。プルリクエストの作成者には、レビューを頼めない。
     excluded: Option<String>,
@@ -233,10 +235,16 @@ pub struct FieldPicker {
 impl EventEmitter<Chosen> for FieldPicker {}
 
 impl FieldPicker {
-    pub fn new(field: Field, repository: RepositoryId, selected: Vec<Choice>) -> Self {
+    pub fn new(
+        field: Field,
+        repository: RepositoryId,
+        trust: Trust,
+        selected: Vec<Choice>,
+    ) -> Self {
         Self {
             field,
             repository,
+            trust,
             selected,
             excluded: None,
             disabled: false,
@@ -325,6 +333,7 @@ impl FieldPicker {
             return;
         };
         listing.query = query;
+        let trust = self.trust.clone();
         listing
             .state
             .update(cx, |state, cx| state.set_loading(true, window, cx));
@@ -332,7 +341,7 @@ impl FieldPicker {
             if !delay.is_zero() {
                 cx.background_executor().timer(delay).await;
             }
-            let Ok(answer) = cx.update(|_, cx| client::send(request, cx)) else {
+            let Ok(answer) = cx.update(|_, cx| client::send(request, &trust, cx)) else {
                 return;
             };
             let result = answer.await;
@@ -547,6 +556,14 @@ fn added(before: &[Choice], after: &[Choice]) -> Vec<Choice> {
         .collect()
 }
 
+/// 項目を変え終えられなかった。
+#[derive(Debug, PartialEq, Eq)]
+pub struct Unsaved {
+    pub failure: Failure,
+    /// 一部は届いたか。
+    pub is_partial: bool,
+}
+
 /// issue かプルリクエスト `id`（GraphQL の ID）の `field` を、`before` から `after` に変える。
 ///
 /// ラベルと担当は、変えた分だけを送る（ほかの人が付けたものを消さないように）。途中で失敗したら、
@@ -556,10 +573,15 @@ pub async fn save(
     id: String,
     before: &[Choice],
     after: &[Choice],
+    trust: &Trust,
     cx: &mut AsyncApp,
-) -> client::Result<()> {
-    for request in requests(field, &id, before, after) {
-        cx.update(|cx| client::send(request, cx)).await?;
+) -> Result<(), Unsaved> {
+    for (sent, request) in requests(field, &id, before, after).into_iter().enumerate() {
+        let answer = cx.update(|cx| client::send(request, trust, cx)).await;
+        answer.map_err(|failure| Unsaved {
+            failure,
+            is_partial: sent > 0,
+        })?;
     }
     Ok(())
 }

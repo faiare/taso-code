@@ -259,11 +259,12 @@ impl ItemList {
         };
         let (kind, filter) = (self.kind, self.filter.clone());
         let after = self.cursors.last().cloned();
+        let trust = self.github.read(cx).trust().clone();
         self.loading = Some(cx.spawn(async move |this, cx| {
             let read = async |repository: &RepositoryId| {
                 let search = filter.search(kind, repository);
                 let request = response::request(kind, repository, &search, after.as_deref());
-                let data = cx.update(|cx| client::send(request, cx)).await?;
+                let data = cx.update(|cx| client::send(request, &trust, cx)).await?;
                 response::read(data, Timestamp::now(), &TimeZone::system())
             };
             let mut page = read(&target).await;
@@ -271,7 +272,7 @@ impl ItemList {
                 .as_ref()
                 .ok()
                 .and_then(|page| page.repository.clone())
-                .filter(|now| !is_same(now, &target));
+                .filter(|now| !now.is_same(&target));
             if let Some(now) = &renamed {
                 page = read(now).await;
             }
@@ -331,7 +332,13 @@ impl ItemList {
     }
 
     /// 読み直す。対象がなければ、リモートを読み直す。
+    ///
+    /// 始めた `gh` は途中で止めないので、キーを押し続けても重ねて起動しないよう、読んでいる間は
+    /// 何もしない。
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.loading.is_some() {
+            return;
+        }
         let github = self.github.read(cx);
         if github.repository().is_some() {
             self.load(cx);
@@ -805,7 +812,7 @@ fn loading(cx: &App) -> gpui_kit::Div {
 fn search_label() -> &'static str {
     tr!(
         "題と本文を検索（Enter）",
-        "Search title and body (Enter)",
+        "Search (press Enter)",
         "제목과 본문 검색(Enter)"
     )
 }
@@ -813,9 +820,4 @@ fn search_label() -> &'static str {
 /// リモートの名前と、そのリポジトリ。
 fn remote_label(remote: &GithubRemote) -> String {
     format!("{}: {}", remote.name(), remote.repository())
-}
-
-/// 名前の大文字と小文字は、GitHub では区別されない。
-fn is_same(a: &RepositoryId, b: &RepositoryId) -> bool {
-    a.owner.eq_ignore_ascii_case(&b.owner) && a.name.eq_ignore_ascii_case(&b.name)
 }

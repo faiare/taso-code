@@ -29,6 +29,7 @@ use super::client::{self, Failure, Request};
 use super::{Github, GithubEvent, ItemId};
 use crate::git_log::{Activate, SelectNext, SelectPrevious};
 use crate::localization::{self, tr_format};
+use crate::trust::Trust;
 
 /// 変更したファイルの一覧のキーの文脈。
 pub const LIST: &str = "GitHubChanges";
@@ -156,13 +157,14 @@ impl ChangesPage {
             return;
         }
         let id = self.id.clone();
+        let trust = self.github.read(cx).trust().clone();
         let is_first = self.overview.is_none();
         self.failure = None;
         self.is_stale = false;
         self.load = Some(cx.spawn_in(window, async move |this, cx| {
-            let mut result = read_files(&this, &id, is_first, cx).await;
+            let mut result = read_files(&this, &id, is_first, &trust, cx).await;
             if result.is_ok() {
-                result = read_review(&this, &id, cx).await;
+                result = read_review(&this, &id, &trust, cx).await;
             }
             this.update(cx, |this, cx| this.loaded(result, cx)).ok();
         }));
@@ -176,9 +178,10 @@ impl ChangesPage {
             return;
         }
         let id = self.id.clone();
+        let trust = self.github.read(cx).trust().clone();
         self.failure = None;
         self.load = Some(cx.spawn_in(window, async move |this, cx| {
-            let result = read_review(&this, &id, cx).await;
+            let result = read_review(&this, &id, &trust, cx).await;
             this.update(cx, |this, cx| this.loaded(result, cx)).ok();
         }));
     }
@@ -243,7 +246,8 @@ impl ChangesPage {
 
     /// コメントの本文。中のリンクで、ほかの issue・プルリクエストを開ける。
     fn new_body(&self, markdown: &str, cx: &mut Context<Self>) -> Entity<Body> {
-        let body = cx.new(|cx| Body::new(markdown, self.id.repository.clone(), cx));
+        let trust = self.github.read(cx).trust().clone();
+        let body = cx.new(|cx| Body::new(markdown, self.id.repository.clone(), trust, cx));
         cx.subscribe(&body, |this, _, event: &BodyEvent, cx| {
             let BodyEvent::Open(id) = event;
             let id = id.clone();
@@ -369,8 +373,12 @@ impl ChangesPage {
 }
 
 /// `request` を送る。タブを閉じても、送ったものは止めない。
-async fn ask(request: Request, cx: &mut AsyncWindowContext) -> client::Result<Value> {
-    let Ok(answer) = cx.update(|_, cx| client::send(request, cx)) else {
+async fn ask(
+    request: Request,
+    trust: &Trust,
+    cx: &mut AsyncWindowContext,
+) -> client::Result<Value> {
+    let Ok(answer) = cx.update(|_, cx| client::send(request, trust, cx)) else {
         // ウィンドウが閉じているので、どこにも出ない。
         return Err(Failure::Other(String::new()));
     };
@@ -382,12 +390,13 @@ async fn read_files(
     this: &WeakEntity<ChangesPage>,
     id: &ItemId,
     is_first: bool,
+    trust: &Trust,
     cx: &mut AsyncWindowContext,
 ) -> client::Result<()> {
-    let overview = api::read_overview(ask(api::overview(id), cx).await?)?;
+    let overview = api::read_overview(ask(api::overview(id), trust, cx).await?)?;
     let mut files = Vec::new();
     for page in 1..=MAX_FILES / FILES_PER_PAGE {
-        let data = ask(api::files(id, page), cx).await?;
+        let data = ask(api::files(id, page), trust, cx).await?;
         let mut read = cx
             .background_spawn(async move { api::read_files(data) })
             .await?;
@@ -415,12 +424,14 @@ async fn read_files(
 async fn read_review(
     this: &WeakEntity<ChangesPage>,
     id: &ItemId,
+    trust: &Trust,
     cx: &mut AsyncWindowContext,
 ) -> client::Result<()> {
     let mut threads = Vec::new();
     let mut after = None;
     loop {
-        let mut page = api::read_threads(ask(api::threads(id, after.as_deref()), cx).await?)?;
+        let mut page =
+            api::read_threads(ask(api::threads(id, after.as_deref()), trust, cx).await?)?;
         threads.append(&mut page.threads);
         after = page.next;
         if after.is_none() {

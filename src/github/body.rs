@@ -22,6 +22,7 @@ use super::client::{self, Request};
 use super::{ItemId, ItemKind, RepositoryId};
 use crate::localization::tr;
 use crate::markdown_preview::opens_link;
+use crate::trust::Trust;
 
 /// 初めに見せる本文の上限。残りは「続きを表示」で出す。
 const FIRST_BYTES: usize = 8 * 1024;
@@ -45,6 +46,7 @@ impl EventEmitter<BodyEvent> for Body {}
 pub struct Body {
     /// `#123` などの参照の起点。
     repository: RepositoryId,
+    trust: Trust,
     text: Entity<TextViewState>,
     /// 途中で切って見せているなら、全文。
     whole: Option<String>,
@@ -55,10 +57,16 @@ pub struct Body {
 }
 
 impl Body {
-    pub fn new(markdown: &str, repository: RepositoryId, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        markdown: &str,
+        repository: RepositoryId,
+        trust: Trust,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let first = beginning(markdown);
         let mut this = Self {
             repository,
+            trust,
             text: cx.new(|cx| TextViewState::markdown("", cx)),
             whole: (first.len() < markdown.len()).then(|| markdown.to_owned()),
             rewriting: None,
@@ -131,6 +139,7 @@ impl Body {
                     "number": number,
                 }),
             },
+            &self.trust,
             cx,
         );
         self.opening = Some(cx.spawn(async move |this, cx| {

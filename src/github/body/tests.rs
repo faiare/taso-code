@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::Arc;
 
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
@@ -7,6 +8,7 @@ use super::references::{item_number, rewrite, rewrite_large, web_url};
 use super::{Body, BodyEvent, FIRST_BYTES, FIRST_LINES, beginning};
 use crate::github::client::{self, Failure};
 use crate::github::{ItemId, ItemKind, RepositoryId};
+use crate::trust::TrustStore;
 
 fn repository() -> RepositoryId {
     RepositoryId::parse("me/repo").unwrap()
@@ -18,7 +20,10 @@ fn rewritten(source: &str) -> String {
 
 fn body(cx: &mut TestAppContext, markdown: &str) -> Entity<Body> {
     cx.update(gpui_kit::init);
-    let body = cx.new(|cx| Body::new(markdown, repository(), cx));
+    let root = Path::new("/project");
+    cx.update(|cx| TrustStore::init_trusting(root, cx));
+    let trust = cx.read(|cx| TrustStore::current(root, cx));
+    let body = cx.new(|cx| Body::new(markdown, repository(), trust, cx));
     cx.run_until_parked();
     body
 }

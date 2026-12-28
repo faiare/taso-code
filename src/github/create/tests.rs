@@ -17,6 +17,7 @@ use crate::github::client::{self, Failure, Request};
 use crate::github::fields::{Choice, ChoiceValue, Field};
 use crate::github::{Github, GithubEvent, GithubStore, ItemId, ItemKind, RepositoryId};
 use crate::test_wait::wait_until;
+use crate::trust::TrustStore;
 
 type Answer = Box<dyn Fn(&str, &Value) -> Option<client::Result<Value>> + Send + Sync>;
 
@@ -41,6 +42,7 @@ async fn open(
     cx.update(gpui_kit::init);
     cx.update(crate::keymap::init);
     cx.update(|cx| GithubStore::init_with_file(None, cx));
+    cx.update(|cx| TrustStore::init_trusting(dir, cx));
     let sent = Arc::<Mutex<Vec<(String, Value)>>>::default();
     let log = sent.clone();
     cx.update(|cx| {
