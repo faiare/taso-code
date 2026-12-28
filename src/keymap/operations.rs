@@ -27,8 +27,8 @@ use crate::workbench::git_actions::{
     ToggleBlame,
 };
 use crate::{
-    commit_panel, external_files, file_tree, file_window, git_log, run_tabs, settings, terminal,
-    terminal_tabs,
+    commit_panel, external_files, file_tree, file_window, git_log, github, run_tabs, settings,
+    terminal, terminal_tabs,
 };
 use crate::{welcome, workbench};
 
@@ -564,6 +564,20 @@ fn windows() -> Vec<Operation> {
             ],
         ),
         command(
+            "refreshGithub",
+            tr!(
+                "GitHub から読み直す",
+                "Refresh from GitHub",
+                "GitHub에서 새로 고침"
+            ),
+            [on(
+                github::CONTEXT,
+                github::Refresh,
+                os(&["cmd-r"], &["f5"]),
+                os(&["cmd-r"], &["f5"]),
+            )],
+        ),
+        command(
             "selectOpenFile",
             tr!(
                 "開いているファイルをツリーで表示",
@@ -892,6 +906,15 @@ fn tabs() -> Vec<Operation> {
             [on(git_log::CONTEXT, git_log::FocusSearch, find, find)],
         ),
         operation(
+            "searchGithub",
+            tr!(
+                "GitHub の一覧: 検索欄へ移動",
+                "GitHub list: Go to search field",
+                "GitHub 목록: 검색란으로 이동"
+            ),
+            [on(github::LIST, github::FocusSearch, find, find)],
+        ),
+        operation(
             "commitChanges",
             tr!("コミットを実行", "Commit changes", "변경 사항 커밋"),
             [
@@ -1081,6 +1104,16 @@ pub fn fixed() -> Vec<Fixed> {
         "Row selection in the commit panel",
         "커밋 패널의 행 선택"
     );
+    let pull = tr!(
+        "プルリクエストの変更の行の選択",
+        "Row selection in pull request changes",
+        "풀 리퀘스트 변경 사항의 행 선택"
+    );
+    let github = tr!(
+        "GitHub の一覧の行の選択",
+        "Row selection in the GitHub list",
+        "GitHub 목록의 행 선택"
+    );
     let external = tr!(
         "外部ファイルの行の操作",
         "Row actions in external files",
@@ -1115,9 +1148,15 @@ pub fn fixed() -> Vec<Fixed> {
         fixed(log, git_log::CONTEXT, "up", git_log::SelectPrevious),
         fixed(log, git_log::CONTEXT, "down", git_log::SelectNext),
         fixed(log, git_log::CONTEXT, "enter", git_log::Activate),
+        fixed(pull, github::CHANGES_LIST, "up", git_log::SelectPrevious),
+        fixed(pull, github::CHANGES_LIST, "down", git_log::SelectNext),
+        fixed(pull, github::CHANGES_LIST, "enter", git_log::Activate),
         fixed(commit, commit_panel::LIST, "up", git_log::SelectPrevious),
         fixed(commit, commit_panel::LIST, "down", git_log::SelectNext),
         fixed(commit, commit_panel::LIST, "enter", git_log::Activate),
+        fixed(github, github::LIST, "up", git_log::SelectPrevious),
+        fixed(github, github::LIST, "down", git_log::SelectNext),
+        fixed(github, github::LIST, "enter", git_log::Activate),
         fixed(
             external,
             external_files::CONTEXT,

@@ -113,8 +113,13 @@ fn every_key_of_every_scheme_reaches_its_operation(cx: &mut TestAppContext) {
                             continue;
                         }
                         is_somewhere = true;
-                        // ログの検索欄の中では、同じ意味の部品のキーに任せる。
-                        if (operation.id, place) == ("searchCommits", "Git の検索欄") {
+                        // 一覧の検索欄の中では、同じ意味の部品のキーに任せる。
+                        if [
+                            ("searchCommits", "Git の検索欄"),
+                            ("searchGithub", "GitHub の一覧の検索欄"),
+                        ]
+                        .contains(&(operation.id, place))
+                        {
                             continue;
                         }
                         let text = assigned.keys.text();
@@ -291,7 +296,11 @@ fn only_keys_that_meet_in_the_same_place_conflict(cx: &mut TestAppContext) {
         assert_eq!(found[0].operation, Some("duplicateLine"));
         assert_eq!(
             found[0].places,
-            ["エディタ", "ファイルのウィンドウのエディタ"]
+            [
+                "エディタ",
+                "GitHub のタブの入力欄",
+                "ファイルのウィンドウのエディタ"
+            ]
         );
         // どこでも効く操作は、どちらとも重なる。
         let found = conflicts::find(&operation("toggleGit"), &keys(&duplicate), cx);

@@ -9,6 +9,8 @@ use crate::localization::tr;
 pub enum ToolWindow {
     Project,
     Commit,
+    PullRequests,
+    Issues,
     ExternalFiles,
     Notifications,
     Git,
@@ -21,9 +23,11 @@ pub enum ToolWindow {
 
 impl ToolWindow {
     /// 起動時のアイコンの並びと置き場所。
-    pub const DEFAULT_PLACEMENT: [(Self, DockSide); 10] = [
+    pub const DEFAULT_PLACEMENT: [(Self, DockSide); 12] = [
         (Self::Project, DockSide::Left),
         (Self::Commit, DockSide::Left),
+        (Self::PullRequests, DockSide::Left),
+        (Self::Issues, DockSide::Left),
         (Self::ExternalFiles, DockSide::Left),
         (Self::Notifications, DockSide::Right),
         (Self::Git, DockSide::Bottom),
@@ -38,6 +42,8 @@ impl ToolWindow {
         match self {
             Self::Project => tr!("プロジェクト", "Project", "프로젝트"),
             Self::Commit => tr!("コミット", "Commit", "커밋"),
+            Self::PullRequests => tr!("プルリクエスト", "Pull requests", "풀 리퀘스트"),
+            Self::Issues => tr!("issue", "Issues", "이슈"),
             Self::ExternalFiles => tr!("外部ファイル", "External files", "외부 파일"),
             Self::Notifications => tr!("通知", "Notifications", "알림"),
             Self::Git => "Git",
@@ -54,6 +60,8 @@ impl ToolWindow {
         match self {
             Self::Project => IconName::Folder,
             Self::Commit => IconName::GitCommitHorizontal,
+            Self::PullRequests => IconName::GitPullRequest,
+            Self::Issues => IconName::CircleDot,
             Self::ExternalFiles => IconName::FolderInput,
             Self::Notifications => IconName::Bell,
             Self::Git => IconName::GitGraph,
@@ -70,6 +78,8 @@ impl ToolWindow {
         match self {
             Self::Project => "project",
             Self::Commit => "commit",
+            Self::PullRequests => "pull-requests",
+            Self::Issues => "issues",
             Self::ExternalFiles => "external-files",
             Self::Notifications => "notifications",
             Self::Git => "git",

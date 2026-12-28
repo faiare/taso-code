@@ -24,10 +24,24 @@ pub fn close_window(editor: &Entity<EditorTabs>, window: &mut Window, cx: &mut A
     }
 }
 
+/// 未保存のファイルを片付けた後に、ウィンドウを閉じる。GitHub に送っていない書きかけがあれば、
+/// 捨てるかを確かめる。
+fn close_without_files(editor: &Entity<EditorTabs>, window: &mut Window, cx: &mut App) {
+    if editor.read(cx).has_drafts(cx) {
+        unsaved_dialog::confirm_discard(|window, _| window.remove_window(), window, cx);
+    } else {
+        window.remove_window();
+    }
+}
+
 /// 未保存の変更がなければ `true`（そのまま閉じてよい）。あれば `false` を返し、保存してから
 /// ウィンドウを閉じる。自動では保存できない変更が残れば、保存するかを確かめる。
 fn close_if_saved(editor: &Entity<EditorTabs>, window: &mut Window, cx: &mut App) -> bool {
     if editor.read(cx).unsaved_count() == 0 {
+        if editor.read(cx).has_drafts(cx) {
+            close_without_files(editor, window, cx);
+            return false;
+        }
         return true;
     }
     let flush = editor.update(cx, |editor, cx| editor.flush(window, cx));
@@ -36,7 +50,7 @@ fn close_if_saved(editor: &Entity<EditorTabs>, window: &mut Window, cx: &mut App
         .spawn(cx, async move |cx| {
             flush.await;
             cx.update(|window, cx| match editor.read(cx).unsaved_count() {
-                0 => window.remove_window(),
+                0 => close_without_files(&editor, window, cx),
                 unsaved => confirm_close(&editor, unsaved, window, cx),
             })
             .ok();
@@ -47,6 +61,7 @@ fn close_if_saved(editor: &Entity<EditorTabs>, window: &mut Window, cx: &mut App
 
 /// 未保存の変更を保存するかを確かめ、選ばれたとおりに保存・破棄してからウィンドウを閉じる。
 fn confirm_close(editor: &Entity<EditorTabs>, unsaved: usize, window: &mut Window, cx: &mut App) {
+    let discarded = editor.clone();
     let editor = editor.downgrade();
     let files = plural(unsaved, "file has", "files have");
     unsaved_dialog::confirm(
@@ -64,15 +79,20 @@ fn confirm_close(editor: &Entity<EditorTabs>, unsaved: usize, window: &mut Windo
             let Ok(save) = editor.update(cx, |editor, cx| editor.save_all(window, cx)) else {
                 return;
             };
+            let editor = editor.clone();
             window
                 .spawn(cx, async move |cx| {
                     if save.await {
-                        cx.update(|window, _| window.remove_window()).ok();
+                        cx.update(|window, cx| match editor.upgrade() {
+                            Some(editor) => close_without_files(&editor, window, cx),
+                            None => window.remove_window(),
+                        })
+                        .ok();
                     }
                 })
                 .detach();
         },
-        |window, _| window.remove_window(),
+        move |window, cx| close_without_files(&discarded, window, cx),
         window,
         cx,
     );

@@ -46,7 +46,7 @@ mod references;
 #[cfg(test)]
 mod references_tests;
 mod ruby;
-mod servers;
+pub mod servers;
 mod snippet;
 mod swift;
 mod symbols;

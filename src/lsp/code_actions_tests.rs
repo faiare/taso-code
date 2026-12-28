@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use super::code_actions::ActionPlan;
 use super::multi_server_tests::{Fixture, Seen, Session, begin, diagnostics, publish, script};
 use super::tests::{logged, open_window, wait_until};
-use super::{LanguageServers, LanguageServersEvent, OfferedAction, uri};
+use super::{LanguageServers, LanguageServersEvent, OfferedAction, Server, ServerKind, uri};
 use crate::file_ops::{FileOperation, run_all};
 use crate::test_wait;
 
@@ -717,11 +717,13 @@ impl RustCase {
             editor,
         };
         opened.wait_ready(cx);
+        // 警告は、読み込みを終えた知らせより先に届く。その間は `preparing` も空なので、答えられるかを見る。
         wait_until(cx, |cx| {
             cx.update(|cx| {
                 let servers = opened.session.servers.read(cx);
+                let server = servers.servers.get(&ServerKind::RustAnalyzer);
                 !servers.documents[0].views[0].published.is_empty()
-                    && servers.preparing().is_empty()
+                    && matches!(server, Some(Server::Running(running)) if running.is_ready())
             })
         });
         (opened, log)

@@ -18,6 +18,11 @@ mod external_files;
 mod file_types;
 mod files;
 mod git_actions;
+mod github_changes;
+mod github_create;
+mod github_detail;
+mod github_list;
+mod github_trust;
 mod graphql_schemas;
 mod idle;
 mod indexes;
@@ -52,6 +57,7 @@ use gpui_kit::{
 use sha2::{Digest as _, Sha256};
 
 use crate::dependencies::registry;
+use crate::github::client::{self as github_client, Failure};
 use crate::lsp::ServerKind;
 use crate::lsp::tests::OnlyServers;
 use crate::terminal::Program;
@@ -93,6 +99,8 @@ fn start(cx: &mut TestAppContext, data_dir: &Path) {
         ]));
         // 依存の版を、本物のレジストリに尋ねない。
         registry::init(Arc::new(|requests| vec![None; requests.len()]), cx);
+        // 利用者の `gh` を動かさない。
+        github_client::init(Arc::new(|_, _| Err(Failure::NotInstalled)), cx);
         // ダイアログなどの動きは実時間で進むので、止めて位置を固定する。
         cx.set_reduce_motion(true);
     });
@@ -291,6 +299,24 @@ fn open_welcome(cx: &mut TestAppContext) -> Win {
         welcome_window(cx).is_some()
     });
     welcome_window(cx).expect("welcome window")
+}
+
+/// `window` のプロジェクトの GitHub の状態。
+fn github(cx: &mut TestAppContext, window: Win) -> Option<gpui_kit::Entity<crate::github::Github>> {
+    cx.update(|cx| {
+        let root = window
+            .0
+            .downcast::<gpui_kit::base::Root>()?
+            .entity(cx)
+            .ok()?;
+        let workbench = root
+            .read(cx)
+            .view()
+            .clone()
+            .downcast::<crate::workbench::Workbench>()
+            .ok()?;
+        workbench.read(cx).github().cloned()
+    })
 }
 
 /// `before` のほかに開いた、プロジェクトのウィンドウを待つ。ウェルカム画面が閉じるのも待つ。

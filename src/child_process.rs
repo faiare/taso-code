@@ -1,8 +1,10 @@
 //! アプリがどう終わっても残さない子プロセス。
 //!
-//! 言語サーバー・フォーマッタ・ダウンロードのコマンドと、`git grep` を起動する。シェルは
-//! `terminal::pty`、ほかの `git` は `git` モジュールが起動する。
+//! 言語サーバー・フォーマッタ・ダウンロードのコマンドと、`git grep` は [`ProcessGroup`] で起動し、
+//! アプリが終わるときに止める。途中で止めると壊れるもの（リポジトリを変える `git` と `gh`）は
+//! [`run_to_end`] で起動し、自分で終わるのを待つ。シェルは `terminal::pty` が起動する。
 
+use std::io::{self, Write as _};
 use std::os::unix::process::CommandExt as _;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 
@@ -10,6 +12,7 @@ use anyhow::{Result, anyhow};
 use rustix::process::{Pid, Signal, kill_process_group};
 
 use crate::localization::{tr, tr_format};
+use crate::shutdown::Shutdown;
 
 /// プログラムと、それが起動したプロセスをまとめて止めるためのプロセスグループ。落とすと止める。
 ///
@@ -102,6 +105,72 @@ impl Drop for ProcessGroup {
         }
         self.watchdog.wait().ok();
     }
+}
+
+/// アプリを終えるときに、長引いているコマンドをどうするか。
+#[derive(Clone, Copy, Debug)]
+pub enum Overdue {
+    /// コマンドが起動したものごと、SIGTERM で止める。後始末をしてから終わるもの（`git`）に使う。
+    Terminate,
+    /// 自分で終わるのに任せる。SIGTERM でも、書きかけのまま終わるもの（`gh`）に使う。
+    Leave,
+}
+
+/// 途中で強制終了すると壊れる `command` を、`input` を標準入力に渡して実行する。
+///
+/// アプリの終了を待たせ、長引いたら `overdue` に従う。
+pub fn run_to_end(
+    command: &mut Command,
+    input: Option<&str>,
+    shutdown: &Shutdown,
+    overdue: Overdue,
+) -> io::Result<Output> {
+    // 新しいセッションの先頭にして、制御端末を持たせない。端末から起動したアプリの別のプロセス
+    // グループのままだと、フックや `ssh` が `/dev/tty` を読んだときに SIGTTIN で止まり続ける。
+    // セッションの先頭はプロセスグループの先頭でもあるので、`Shutdown` はまとめて止められる。
+    #[expect(
+        unsafe_code,
+        reason = "fork と exec の間で、制御端末から切り離す（標準ライブラリに方法がない）"
+    )]
+    // SAFETY: `pre_exec` の中では、async-signal-safe な setsid だけを呼ぶ。メモリの確保も
+    // ロックもしない。
+    unsafe {
+        command.pre_exec(|| {
+            rustix::process::setsid()?;
+            Ok(())
+        });
+    }
+    output_with_input(command, input, |child| match overdue {
+        Overdue::Terminate => shutdown.hold_command(Pid::from_child(child)),
+        Overdue::Leave => shutdown.hold(),
+    })
+}
+
+/// `input` を標準入力に渡して実行する。`started` の返したものは、終わるまで持つ。
+pub fn output_with_input<T>(
+    command: &mut Command,
+    input: Option<&str>,
+    started: impl FnOnce(&Child) -> T,
+) -> io::Result<Output> {
+    if input.is_some() {
+        command.stdin(Stdio::piped());
+    }
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let _held = started(&child);
+    let stdin = child.stdin.take();
+    // 出力がたまっている間は入力を読まないプログラムがあるので、書くのと読むのを並行させる。
+    std::thread::scope(|scope| {
+        if let Some((mut stdin, input)) = stdin.zip(input) {
+            scope.spawn(move || {
+                // 読まずに終わったときの理由は、プログラムの出力で分かる。
+                stdin.write_all(input.as_bytes()).ok();
+            });
+        }
+        child.wait_with_output()
+    })
 }
 
 #[cfg(test)]

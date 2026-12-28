@@ -14,6 +14,7 @@ mod find_in_files;
 mod formatting;
 pub mod git_actions;
 mod git_popup;
+mod github;
 mod indexes;
 mod layout;
 mod refactoring;
@@ -21,6 +22,7 @@ mod running;
 mod saved_panes;
 mod search;
 mod session;
+mod strip;
 mod tool_window;
 
 use gpui_kit::assets::IconName;
@@ -29,15 +31,15 @@ use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::resizable::{HandleEdge, resize_handle};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Placement, Selectable as _, Sizable as _,
-    StyledExt as _, TitleBar, WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, TitleBar,
+    WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
     AnyElement, App, AppContext as _, Axis, Context, Div, DragMoveEvent, Empty, Entity,
     EventEmitter, FocusHandle, Focusable as _, InteractiveElement as _, IntoElement,
     ModifiersChangedEvent, MouseButton, NavigationDirection, ParentElement as _, Pixels, Render,
-    SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription,
-    Task, Window, actions, div, prelude::FluentBuilder as _, px,
+    SharedString, StyleRefinement, Styled as _, Subscription, Task, Window, actions, div,
+    prelude::FluentBuilder as _, px,
 };
 
 use std::path::{Path, PathBuf};
@@ -72,6 +74,7 @@ use crate::terminal::Program;
 use crate::terminal_tabs::{TerminalTabs, TerminalTabsEvent};
 use crate::text_search::{self, TextSearch};
 use crate::trust::TrustStore;
+use crate::unsaved_dialog;
 use crate::usages::{self, OpenUsage, Usages};
 use crate::window_closing;
 use crate::windows::{
@@ -81,12 +84,14 @@ use crate::windows::{
 use dock_sizes::DockSizes;
 use double_shift::DoubleShift;
 use git_popup::GitPopup;
+use github::GithubTools;
 use layout::{DockSide, ToolWindowLayout};
 pub use saved_panes::PaneStateStore;
 use saved_panes::SavedPanes;
 use search::OpenSearch;
 use session::CurrentSession;
 pub use session::SessionStore;
+use strip::ToolStrip;
 use tool_window::ToolWindow;
 
 actions!(
@@ -111,6 +116,8 @@ pub struct Workbench {
     /// 信頼したプロジェクトか。信頼するまでは制限モードで、Git と言語サーバーを使わない。
     trusted: bool,
     layout: ToolWindowLayout,
+    /// 左と右の、アイコンの列。
+    strips: [Entity<ToolStrip>; 2],
     /// 辺ごとの、ツールウィンドウの枠のフォーカス（添字は `DockSide::index`）。中身のどこにフォーカスがあっても
     /// 含み、中身がフォーカスを受けない所をクリックしたときは、枠が受ける。
     dock_focus: [FocusHandle; 3],
@@ -170,6 +177,7 @@ enum GitIntegration {
         log: Entity<GitLog>,
         /// コミットのツールウィンドウ。初めて開いたときに作る。
         commit: Option<(Entity<CommitPanel>, Subscription)>,
+        github: GithubTools,
         /// `.git` がプロジェクトの外にあるときの見張り。
         _outside_watcher: Option<(Entity<FileWatcher>, Subscription)>,
         _subscriptions: [Subscription; 4],
@@ -188,9 +196,7 @@ impl Workbench {
         );
         let trusted = TrustStore::is_trusted(&root, cx);
         let panes = Self::initial_panes(&root, trusted, window, cx);
-        if panes.layout.is_open(ToolWindow::Terminal) {
-            Self::restore_terminal(window, cx);
-        }
+        Self::restore_terminal(&panes.layout, window, cx);
         // 開閉・移動・リサイズはどれも描き直しを頼むので、ここでまとめて覚える。
         let remember_panes = cx.observe_self(Self::remember_panes);
         Self::start_by_trust(&root, trusted, window, cx);
@@ -236,6 +242,7 @@ impl Workbench {
             name: name.into(),
             trusted,
             layout: panes.layout.clone(),
+            strips: ToolStrip::both(&panes.layout, cx),
             dock_focus: DockSide::ALL.map(|_| cx.focus_handle()),
             sizes: panes.sizes.clone(),
             log_panes: panes.log_panes,
@@ -398,7 +405,10 @@ impl Workbench {
     }
 
     /// 開いていたターミナルを起動する。
-    fn restore_terminal(window: &mut Window, cx: &mut Context<Self>) {
+    fn restore_terminal(layout: &ToolWindowLayout, window: &Window, cx: &mut Context<Self>) {
+        if !layout.is_open(ToolWindow::Terminal) {
+            return;
+        }
         // 通知を出せるよう、ウィンドウのルートができてから起動する。
         cx.defer_in(window, |this, window, cx| {
             this.terminal
@@ -961,8 +971,25 @@ impl Workbench {
         });
     }
 
-    /// 信頼を取り消して、制限モードに戻す。
+    /// 信頼を取り消す。GitHub のタブも閉じるので、送っていない書きかけがあれば、先に捨てるかを
+    /// 確かめる。
     fn revoke_trust(&mut self, _: &RevokeTrust, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editor.read(cx).has_drafts(cx) {
+            self.restrict(window, cx);
+            return;
+        }
+        let this = cx.entity().downgrade();
+        unsaved_dialog::confirm_discard(
+            move |window, cx| {
+                this.update(cx, |this, cx| this.restrict(window, cx)).ok();
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// 信頼を取り消して、制限モードに戻す。
+    fn restrict(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         TrustStore::revoke(&self.root, cx);
         self.trusted = false;
         self.dependencies
@@ -970,7 +997,10 @@ impl Workbench {
         self.graphql_schemas
             .update(cx, |schemas, cx| schemas.set_trusted(false, cx));
         // 消える欄に、フォーカスを残さない。
-        if self.focused_tool(window, cx) == Some(ToolWindow::Commit) {
+        if matches!(
+            self.focused_tool(window, cx),
+            Some(ToolWindow::Commit | ToolWindow::PullRequests | ToolWindow::Issues)
+        ) {
             self.focus_handle.focus(window, cx);
         }
         self.git = GitIntegration::Restricted;
@@ -978,6 +1008,7 @@ impl Workbench {
         self.file_tree.update(cx, |tree, cx| tree.set_git(None, cx));
         self.editor.update(cx, |editor, cx| {
             editor.close_diffs(window, cx);
+            editor.close_github(window, cx);
             editor.keep_annotations(None, cx);
         });
         self.git_popup = None;
@@ -1067,7 +1098,10 @@ impl Workbench {
                     return;
                 }
                 this.git = match repository {
-                    Some(repository) => Self::attach_git(repository, this.log_panes, window, cx),
+                    Some(repository) => {
+                        let root = this.root.clone();
+                        Self::attach_git(root, repository, this.log_panes, window, cx)
+                    }
                     None => GitIntegration::None,
                 };
                 let state = match &this.git {
@@ -1086,6 +1120,7 @@ impl Workbench {
     }
 
     fn attach_git(
+        root: PathBuf,
         repository: Repository,
         log_panes: LogPaneSizes,
         window: &mut Window,
@@ -1133,10 +1168,12 @@ impl Workbench {
                 }
             }
         });
+        let github = GithubTools::new(root, &state, window, cx);
         GitIntegration::Repository {
             state,
             log,
             commit: None,
+            github,
             _outside_watcher: outside_watcher,
             _subscriptions: [redraw, notices, unmerged, log_events],
         }
@@ -1240,93 +1277,6 @@ impl Workbench {
             .child(self.render_run_controls(cx))
     }
 
-    fn render_strip(
-        &self,
-        id: &'static str,
-        zones: &[DockSide],
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        v_flex().id(id).h_full().flex_none().p_1().children(
-            zones
-                .iter()
-                .enumerate()
-                .map(|(ix, side)| self.render_strip_zone(*side, ix > 0, cx)),
-        )
-    }
-
-    /// ストリップのうち、ドロップすると `side` に置かれる区画。
-    fn render_strip_zone(
-        &self,
-        side: DockSide,
-        align_end: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        v_flex()
-            .id(side.key())
-            .flex_1()
-            .gap_1()
-            .rounded_md()
-            .when(align_end, gpui_kit::Styled::justify_end)
-            .drag_over::<DraggedToolWindow>(|style, _, _, cx| style.bg(cx.theme().drop_target))
-            .on_drop(
-                cx.listener(move |this, dragged: &DraggedToolWindow, _, cx| {
-                    this.layout.move_tool(dragged.0, side, None);
-                    cx.notify();
-                }),
-            )
-            .children(
-                self.layout
-                    .tools(side)
-                    .map(|tool| self.render_tool_button(tool, side, cx)),
-            )
-            .into_any_element()
-    }
-
-    fn render_tool_button(
-        &self,
-        tool: ToolWindow,
-        side: DockSide,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let open = self.layout.is_open(tool);
-        let tooltip_placement = if side == DockSide::Right {
-            Placement::Left
-        } else {
-            Placement::Right
-        };
-        // ドラッグはボタンを包む要素が受け持つ。ドロップすると、このアイコンの直前に並ぶ。
-        div()
-            .id(tool.key())
-            .rounded_md()
-            .border_t_2()
-            .border_color(gpui_kit::transparent_black())
-            .on_drag(DraggedToolWindow(tool), |dragged, _, _, cx| {
-                cx.new(|_| dragged.clone())
-            })
-            .drag_over::<DraggedToolWindow>(|style, _, _, cx| {
-                style.border_color(cx.theme().drag_border)
-            })
-            .on_drop(
-                cx.listener(move |this, dragged: &DraggedToolWindow, _, cx| {
-                    this.layout.move_tool(dragged.0, side, Some(tool));
-                    cx.notify();
-                }),
-            )
-            .child(
-                Button::new("toggle")
-                    .ghost()
-                    .icon(tool.icon())
-                    .selected(open)
-                    .toggled(open)
-                    .tooltip(tool.title())
-                    .tooltip_placement(tooltip_placement)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.toggle_tool(tool, window, cx);
-                    })),
-            )
-            .into_any_element()
-    }
-
     /// `side` で開いているツールウィンドウを、境界をドラッグして大きさを変えられる枠に入れて描く。
     /// 閉じていれば `None`。
     fn render_dock(
@@ -1391,7 +1341,10 @@ impl Workbench {
     fn render_tool_content(&self, tool: ToolWindow, cx: &Context<Self>) -> AnyElement {
         match tool {
             ToolWindow::Project => unless_changed(&self.file_tree),
-            ToolWindow::Git | ToolWindow::Commit => match &self.git {
+            ToolWindow::Git
+            | ToolWindow::Commit
+            | ToolWindow::PullRequests
+            | ToolWindow::Issues => match &self.git {
                 GitIntegration::Restricted => v_flex()
                     .size_full()
                     .items_center()
@@ -1407,6 +1360,12 @@ impl Workbench {
                 GitIntegration::Repository { commit, .. } if tool == ToolWindow::Commit => {
                     match commit {
                         Some((panel, _)) => unless_changed(panel),
+                        None => div().into_any_element(),
+                    }
+                }
+                GitIntegration::Repository { github, .. } if github::kind_of(tool).is_some() => {
+                    match github.list(tool) {
+                        Some(list) => unless_changed(list),
                         None => div().into_any_element(),
                     }
                 }
@@ -1521,6 +1480,14 @@ impl Workbench {
                     ..
                 },
             ) => panel.focus_handle(cx).focus(window, cx),
+            (
+                ToolWindow::PullRequests | ToolWindow::Issues,
+                GitIntegration::Repository { github, .. },
+            ) if github.list(tool).is_some() => {
+                if let Some(list) = github.list(tool) {
+                    list.focus_handle(cx).focus(window, cx);
+                }
+            }
             (ToolWindow::Terminal, _) => self
                 .terminal
                 .update(cx, |terminal, cx| terminal.focus_terminal(window, cx)),
@@ -1561,6 +1528,16 @@ impl Workbench {
     fn commit_panel_event(
         &mut self,
         _: &Entity<CommitPanel>,
+        event: &ChangeListEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_change(event, window, cx);
+    }
+
+    /// 変更の一覧で選んだものを開く。
+    fn open_change(
+        &mut self,
         event: &ChangeListEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1780,6 +1757,7 @@ fn unless_changed<V: Render>(view: &Entity<V>) -> AnyElement {
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.prepare_commit_panel(window, cx);
+        self.prepare_github(window, cx);
         // ストリップに挟まれた領域。ペインの大きさはこの領域の端からポインタまでの距離で決まる。
         let dock_area = v_flex()
             .id("dock-area")
@@ -1808,11 +1786,7 @@ impl Render for Workbench {
                     .flex_none()
                     .border_r_1()
                     .border_color(cx.theme().border)
-                    .child(self.render_strip(
-                        "left-strip",
-                        &[DockSide::Left, DockSide::Bottom],
-                        cx,
-                    )),
+                    .child(ToolStrip::element(&self.strips[0])),
             )
             .child(dock_area)
             .child(
@@ -1821,7 +1795,7 @@ impl Render for Workbench {
                     .flex_none()
                     .border_l_1()
                     .border_color(cx.theme().border)
-                    .child(self.render_strip("right-strip", &[DockSide::Right], cx)),
+                    .child(ToolStrip::element(&self.strips[1])),
             );
 
         let element = Self::on_navigation(Self::on_run_actions(v_flex(), cx), cx);
@@ -1887,23 +1861,6 @@ impl Render for ResizeDock {
     }
 }
 
-/// ドラッグ中のツールウィンドウ。ドラッグ中はポインタに付いてアイコンを描く。
-#[derive(Clone)]
-struct DraggedToolWindow(ToolWindow);
-
-impl Render for DraggedToolWindow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .p_1p5()
-            .rounded_md()
-            .bg(cx.theme().popover)
-            .border_1()
-            .border_color(cx.theme().border)
-            .text_color(cx.theme().popover_foreground)
-            .child(self.0.icon())
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
@@ -1946,6 +1903,7 @@ pub(crate) mod tests {
         cx.update(|cx| SessionStore::init_with_file(None, cx));
         cx.update(|cx| ExclusionStore::init_with_file(None, cx));
         cx.update(|cx| CommitPanelStore::init_with_file(None, cx));
+        cx.update(|cx| crate::github::GithubStore::init_with_file(None, cx));
         cx.update(|cx| crate::file_tree::SplitDirsStore::init_with_file(None, cx));
         cx.update(|cx| RunConfigurationStore::init_with_file(None, cx));
         if trusted {
@@ -2654,6 +2612,7 @@ pub(crate) mod tests {
         cx.update(|cx| SessionStore::init_with_file(None, cx));
         cx.update(|cx| ExclusionStore::init_with_file(None, cx));
         cx.update(|cx| CommitPanelStore::init_with_file(None, cx));
+        cx.update(|cx| crate::github::GithubStore::init_with_file(None, cx));
         cx.update(|cx| crate::file_tree::SplitDirsStore::init_with_file(None, cx));
         cx.update(|cx| RunConfigurationStore::init_with_file(None, cx));
         cx.update(|cx| crate::windows::init(Program::login_shell(), cx));

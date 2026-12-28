@@ -9,6 +9,7 @@ use crate::editor_tabs::RecentFilesStore;
 use crate::exclusions::ExclusionStore;
 use crate::file_tree::SplitDirsStore;
 use crate::file_types::FileTypeStore;
+use crate::github::GithubStore;
 use crate::recent_projects::RecentProjectsStore;
 use crate::run_configurations::RunConfigurationStore;
 use crate::settings::Settings;
@@ -17,8 +18,8 @@ use crate::trust::TrustStore;
 use crate::window_state::{FileWindowStateStore, WindowStateStore};
 use crate::workbench::{PaneStateStore, SessionStore};
 use crate::{
-    app_data, appearance, dependencies, file_watcher, keymap, languages, localization, shutdown,
-    windows,
+    app_data, appearance, dependencies, file_watcher, github, keymap, languages, localization,
+    shutdown, windows,
 };
 
 /// ウィンドウを開く前に、部品・キーの割り当て・保存した状態を用意する。
@@ -36,6 +37,7 @@ pub fn init(data_dir: Option<PathBuf>, shell: Program, cx: &mut App) {
     languages::grammars::init();
     file_watcher::init(cx);
     dependencies::registry::init(dependencies::registry::curl(), cx);
+    github::client::init(github::client::gh(), cx);
     RecentProjectsStore::init(cx);
     TrustStore::init(cx);
     WindowStateStore::init(cx);
@@ -48,5 +50,6 @@ pub fn init(data_dir: Option<PathBuf>, shell: Program, cx: &mut App) {
     RecentFilesStore::init(cx);
     RunConfigurationStore::init(cx);
     CommitPanelStore::init(cx);
+    GithubStore::init(cx);
     windows::init(shell, cx);
 }

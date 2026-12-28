@@ -20,6 +20,13 @@ gpui_kit::assets::icon_assets!(
         ListTree,
         RotateCcwClock,
         Tag,
+        // GitHub のツールウィンドウ。
+        CircleDot,
+        GitMerge,
+        GitPullRequest,
+        GitPullRequestClosed,
+        GitPullRequestDraft,
+        MessageSquare,
         // ファイルの種類。
         FileArchive,
         FileBraces,

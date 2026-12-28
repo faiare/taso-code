@@ -3,7 +3,7 @@
 
 use std::rc::Rc;
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::{App, ParentElement as _, SharedString, Styled as _, Window, div, px};
@@ -63,6 +63,39 @@ pub fn confirm(
             )
             .on_ok(move |_, window, cx| {
                 on_save(window, cx);
+                true
+            })
+    });
+}
+
+/// GitHub に送っていない書きかけを捨てるかを確かめる。
+pub fn confirm_discard(
+    on_discard: impl Fn(&mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let on_discard: Choice = Rc::new(on_discard);
+    window.open_alert_dialog(cx, move |alert, _, _| {
+        let on_discard = on_discard.clone();
+        alert
+            .title(tr!(
+                "書きかけの内容を捨てますか？",
+                "Discard what you wrote?",
+                "작성 중인 내용을 버리시겠습니까?"
+            ))
+            .description(tr!(
+                "GitHub にまだ送っていない文は、保存されません。",
+                "Text that hasn't been sent to GitHub is not saved.",
+                "GitHub에 아직 보내지 않은 글은 저장되지 않습니다."
+            ))
+            .confirm()
+            .ok_text(tr!("捨てる", "Discard", "버리기"))
+            .ok_variant(ButtonVariant::Danger)
+            .cancel_text(tr!("キャンセル", "Cancel", "취소"))
+            .on_ok(move |_, window, cx| {
+                // 閉じた後のタブやエディタにフォーカスを移せるよう、ダイアログを閉じてから行う。
+                let on_discard = on_discard.clone();
+                window.defer(cx, move |window, cx| on_discard(window, cx));
                 true
             })
     });

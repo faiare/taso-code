@@ -24,17 +24,16 @@ mod worktree;
 use std::ffi::OsStr;
 use std::fmt;
 use std::io::{Read as _, Write as _};
-use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Output, Stdio};
 
-use rustix::process::Pid;
-
+use crate::child_process::{self, Overdue};
 use crate::localization::{tr, tr_format};
 use crate::shutdown::Shutdown;
 
 pub use blame::Blame;
 pub use comparison::{Comparison, Revisions};
+pub use github::GithubRemote;
 pub use grep::{
     GrepCancel, GrepError, GrepFile, GrepLine, GrepQuery, GrepResult, GrepSource, grep,
 };
@@ -155,6 +154,17 @@ impl Snapshot {
             .or_else(|| self.remotes.first())
             .map(String::as_str)
     }
+}
+
+/// 先のブランチにまだない、元のブランチの変更。GitHub がプルリクエストに含めるものと同じ。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchDifference {
+    /// 2 つのブランチが分かれたコミット。
+    pub merge_base: String,
+    pub commits: usize,
+    /// コミットが 1 つだけなら、その件名。
+    pub subject: Option<String>,
+    pub files: Vec<ChangedFile>,
 }
 
 /// 作業ツリーを持つ Git のリポジトリ。
@@ -290,7 +300,7 @@ impl Repository {
             .and_then(|message| {
                 let mut command = git_command(&self.workdir);
                 command.args(["stripspace", "--strip-comments"]);
-                run_with_input(&mut command, Some(&message), |_| ()).ok()
+                run_with_input(&mut command, &message).ok()
             })
             .unwrap_or_default();
         Some(InProgress {
@@ -476,6 +486,48 @@ impl Repository {
         };
         details.set_changes(log::parse_name_status(&changes));
         Ok(details)
+    }
+
+    /// コミット `base` から分かれた後に、コミット `head` までで変わったもの。
+    pub fn branch_difference(&self, base: &str, head: &str) -> Result<BranchDifference> {
+        let merge_base = self
+            .run_allowing_failure(["merge-base", base, head])
+            .map(|oid| oid.trim().to_owned())
+            .ok_or_else(|| {
+                GitError::new(tr!(
+                    "2 つのブランチに共通のコミットがありません",
+                    "The two branches have no commit in common",
+                    "두 브랜치에 공통된 커밋이 없습니다"
+                ))
+            })?;
+        let range = format!("{base}..{head}");
+        let commits = self
+            .run(["rev-list", "--count", &range, "--"])?
+            .trim()
+            .parse()
+            .unwrap_or(0);
+        let subject = if commits == 1 {
+            let subject = self.run(["log", "--format=%s", &range, "--"])?;
+            Some(subject.trim().to_owned())
+        } else {
+            None
+        };
+        let files = log::parse_name_status(&self.run([
+            "diff-tree",
+            "-r",
+            "-z",
+            "-M",
+            "--name-status",
+            "--no-commit-id",
+            &merge_base,
+            head,
+        ])?);
+        Ok(BranchDifference {
+            merge_base,
+            commits,
+            subject,
+            files,
+        })
     }
 
     /// 今のブランチで `target` を変えたコミットを、新しい方から `limit` 件読む。ファイルなら、
@@ -848,54 +900,18 @@ fn run_change(command: &mut Command, input: Option<&str>, shutdown: &Shutdown) -
         .env("SSH_ASKPASS_REQUIRE", "force")
         // `gpg` に、使えない端末を教えない。画面に出す pinentry がなければ失敗する。
         .env_remove("GPG_TTY");
-    // 新しいセッションの先頭にして、制御端末を持たせない。端末から起動したアプリの別のプロセス
-    // グループのままだと、フックや `ssh` が `/dev/tty` を読んだときに SIGTTIN で止まり続ける。
-    // セッションの先頭はプロセスグループの先頭でもあるので、`Shutdown` はまとめて止められる。
-    #[expect(
-        unsafe_code,
-        reason = "fork と exec の間で、制御端末から切り離す（標準ライブラリに方法がない）"
-    )]
-    // SAFETY: `pre_exec` の中では、async-signal-safe な setsid だけを呼ぶ。メモリの確保も
-    // ロックもしない。
-    unsafe {
-        command.pre_exec(|| {
-            rustix::process::setsid()?;
-            Ok(())
-        });
-    }
-    run_with_input(command, input, |child| {
-        shutdown.hold_command(Pid::from_child(child))
-    })
+    finished(
+        &child_process::run_to_end(command, input, shutdown, Overdue::Terminate)
+            .map_err(|error| cannot_run(&error))?,
+    )
 }
 
-/// `input` を標準入力に渡して実行する。`started` の返したものは、終わるまで持つ。
-fn run_with_input<T>(
-    command: &mut Command,
-    input: Option<&str>,
-    started: impl FnOnce(&Child) -> T,
-) -> Result<String> {
-    if input.is_some() {
-        command.stdin(Stdio::piped());
-    }
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| cannot_run(&error))?;
-    let _held = started(&child);
-    let stdin = child.stdin.take();
-    // フックの出力がたまっている間は `git` が入力を読まないので、書くのと読むのを並行させる。
-    let output = std::thread::scope(|scope| {
-        if let Some((mut stdin, input)) = stdin.zip(input) {
-            scope.spawn(move || {
-                // 読まずに終わったときの理由は、`git` の出力で分かる。
-                stdin.write_all(input.as_bytes()).ok();
-            });
-        }
-        child.wait_with_output()
-    })
-    .map_err(|error| cannot_run(&error))?;
-    finished(&output)
+/// `input` を標準入力に渡して実行する。
+fn run_with_input(command: &mut Command, input: &str) -> Result<String> {
+    finished(
+        &child_process::output_with_input(command, Some(input), |_| ())
+            .map_err(|error| cannot_run(&error))?,
+    )
 }
 
 fn finished(output: &Output) -> Result<String> {
@@ -1009,6 +1025,43 @@ mod tests {
         };
         let file = files.iter().find(|file| file.path() == path);
         Comparison::new(revisions, file.expect("changed file").clone())
+    }
+
+    #[test]
+    fn a_branch_difference_leaves_out_what_only_the_base_has() {
+        let dir = init();
+        git(dir.path(), &["switch", "-q", "-c", "feature"]);
+        commit(dir.path(), "a.txt", "Add a");
+        git(dir.path(), &["switch", "-q", "main"]);
+        commit(dir.path(), "main.txt", "Only on main");
+        let repo = Repository::discover(dir.path()).unwrap();
+        let oid = |rev: &str| git(dir.path(), &["rev-parse", rev]).trim().to_owned();
+        let difference = || {
+            repo.branch_difference(&oid("main"), &oid("feature"))
+                .unwrap()
+        };
+        let paths = |files: &[super::ChangedFile]| -> Vec<String> {
+            files.iter().map(|file| file.path().to_owned()).collect()
+        };
+
+        let one = difference();
+        assert_eq!(one.commits, 1);
+        assert_eq!(one.subject.as_deref(), Some("Add a"));
+        assert_eq!(one.merge_base, oid("main~1"));
+        assert_eq!(paths(&one.files), ["a.txt"]);
+
+        git(dir.path(), &["switch", "-q", "feature"]);
+        commit(dir.path(), "b.txt", "Add b");
+        let two = difference();
+        assert_eq!((two.commits, two.subject), (2, None));
+        assert_eq!(paths(&two.files), ["a.txt", "b.txt"]);
+
+        git(dir.path(), &["switch", "-q", "--orphan", "unrelated"]);
+        commit(dir.path(), "c.txt", "Unrelated");
+        assert!(
+            repo.branch_difference(&oid("main"), &oid("unrelated"))
+                .is_err()
+        );
     }
 
     /// 最新から `ix` 番目のコミットでの `path` の比較。

@@ -668,7 +668,7 @@ pub fn search_path(path_var: Option<&OsStr>, home: Option<&Path>) -> Vec<PathBuf
     dirs
 }
 
-pub(super) fn find_executable(name: &str, search_path: &[PathBuf]) -> Option<PathBuf> {
+pub fn find_executable(name: &str, search_path: &[PathBuf]) -> Option<PathBuf> {
     let name = if cfg!(windows) {
         format!("{name}.exe")
     } else {
