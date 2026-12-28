@@ -18,6 +18,7 @@ use crate::github::body::Body;
 use crate::github::client::{Failure, Result};
 use crate::localization::{self, tr, tr_format};
 use crate::notifications::Notice;
+use crate::trust::Trust;
 
 /// 書きかけのコメント。
 pub struct Draft {
@@ -265,8 +266,9 @@ impl ChangesPage {
             }
             Target::Reply { thread, .. } => api::add_reply(thread, &body, None),
         };
+        let trust = self.github.read(cx).trust().clone();
         self.send(window, cx, async move |this, cx| {
-            let answer = ask(request, cx).await?;
+            let answer = ask(request, &trust, cx).await?;
             delivered(&this, &[id], cx);
             Ok(if api::is_reply_pending(&answer) {
                 Notice::info(tr!(
@@ -373,8 +375,13 @@ impl ChangesPage {
                 }
             }
         }
+        let trust = self.github.read(cx).trust().clone();
         self.send(window, cx, async move |this, cx| {
-            submit(&this, submission, cx).await?;
+            let mut has_arrived = false;
+            match submit(&this, submission, &trust, &mut has_arrived, cx).await {
+                Err(Failure::Revoked) if has_arrived => return Ok(interrupted()),
+                result => result?,
+            }
             this.update_in(cx, |this, window, cx| {
                 this.pending = None;
                 this.verdict = Verdict::Comment;
@@ -442,9 +449,12 @@ fn delivered(this: &WeakEntity<ChangesPage>, ids: &[u64], cx: &mut AsyncWindowCo
 ///
 /// 返信がなく、GitHub にためてあるレビューもなければ、1 回で送る。ほかは、GitHub のレビューに 1 つずつ
 /// 足してから送る。途中で失敗したら、足したものは GitHub にたまったまま残り、次はその続きから送れる。
+/// 1 つでも届いたら、`has_arrived` を立てる。
 async fn submit(
     this: &WeakEntity<ChangesPage>,
     submission: Submission,
+    trust: &Trust,
+    has_arrived: &mut bool,
     cx: &mut AsyncWindowContext,
 ) -> Result<()> {
     let Submission {
@@ -460,12 +470,23 @@ async fn submit(
     let review = match pending {
         None if replies.is_empty() => {
             let review = Some((verdict, body.as_ref()));
-            ask(api::add_review(&pull_request, &commit, &new, review), cx).await?;
+            ask(
+                api::add_review(&pull_request, &commit, &new, review),
+                trust,
+                cx,
+            )
+            .await?;
             delivered(this, &ids, cx);
             return Ok(());
         }
         None => {
-            let answer = ask(api::add_review(&pull_request, &commit, &new, None), cx).await?;
+            let answer = ask(
+                api::add_review(&pull_request, &commit, &new, None),
+                trust,
+                cx,
+            )
+            .await?;
+            *has_arrived = true;
             delivered(this, &ids, cx);
             let id = api::read_review_id(&answer)?;
             let review = PendingReview {
@@ -477,23 +498,41 @@ async fn submit(
         }
         Some(review) => {
             for (id, thread) in ids.into_iter().zip(&new) {
-                ask(api::add_thread(&review, thread), cx).await?;
+                ask(api::add_thread(&review, thread), trust, cx).await?;
+                *has_arrived = true;
                 delivered(this, &[id], cx);
             }
             review
         }
     };
     for (id, thread, body) in replies {
-        ask(api::add_reply(&thread, &body, Some(&review)), cx).await?;
+        ask(api::add_reply(&thread, &body, Some(&review)), trust, cx).await?;
+        *has_arrived = true;
         delivered(this, &[id], cx);
     }
-    ask(api::submit_review(&review, verdict, &body), cx).await?;
+    ask(api::submit_review(&review, verdict, &body), trust, cx).await?;
     Ok(())
+}
+
+/// レビューの途中で、信頼が取り消された。
+fn interrupted() -> Notice {
+    Notice::warning(tr!(
+        "プロジェクトの信頼を取り消したので、残りは送っていません。届いた分は、あなただけに見える未送信のレビューとして GitHub に残っています",
+        "The rest was not sent, because this project is no longer trusted. What arrived is kept on GitHub as a pending review that only you can see",
+        "프로젝트의 신뢰를 취소했으므로 나머지는 보내지 않았습니다. 도착한 내용은 본인에게만 보이는 대기 중인 리뷰로 GitHub에 남아 있습니다"
+    ))
+    .title(tr!(
+        "レビューの送信を途中でやめました",
+        "Stopped submitting the review",
+        "리뷰 제출을 중단했습니다"
+    ))
 }
 
 fn failed(failure: &Failure) -> Notice {
     let reason = failure.text();
     let message = match failure {
+        // タブも閉じたので、書いた文は残っていない。
+        Failure::Revoked => reason,
         // 通信が切れたときなどは、届いていることもある。
         Failure::Other(_) => tr_format!(
             "{reason}\n書いた文は残してあります。もう一度送る前に、届いていないかを GitHub で確かめてください",

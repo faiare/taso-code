@@ -21,6 +21,7 @@ use crate::github::client::{self, Failure, Request, Result};
 use crate::github::fields::Field;
 use crate::github::{Github, GithubEvent, GithubStore, ItemId, ItemKind, PageKey, RepositoryId};
 use crate::settings::{KeymapScheme, Settings};
+use crate::trust::TrustStore;
 
 /// `key` に、macOS なら ⌘、ほかは Ctrl を付ける。
 fn secondary(key: &str) -> String {
@@ -162,6 +163,7 @@ fn github(cx: &mut TestAppContext) -> (tempfile::TempDir, Entity<Github>) {
     let repository = Repository::discover(project.path()).unwrap();
     let github = cx.update(|cx| {
         GithubStore::init_with_file(None, cx);
+        TrustStore::init_trusting(project.path(), cx);
         let state = cx.new(|cx| GitState::new(repository, cx));
         cx.new(|cx| Github::new(project.path().to_path_buf(), state, cx))
     });

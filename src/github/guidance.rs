@@ -83,7 +83,7 @@ pub fn failure(failure: &Failure, cx: &App) -> Div {
             "Check the URL of the remote and the account shown by gh auth status",
             "원격 URL과 gh auth status에 표시되는 계정을 확인하십시오"
         )),
-        Failure::RateLimited | Failure::Other(_) => None,
+        Failure::RateLimited | Failure::Revoked | Failure::Other(_) => None,
     };
     message(failure.text(), cx)
         .children(text.map(remedy))

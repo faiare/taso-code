@@ -17,6 +17,7 @@ use crate::git::test_repo::init;
 use crate::git_state::GitState;
 use crate::github::client::{self, Failure, Request};
 use crate::github::{Github, GithubEvent, GithubStore, ItemId, ItemKind, RepositoryId};
+use crate::trust::TrustStore;
 
 const HEAD: &str = "1111111111111111111111111111111111111111";
 const NEWER: &str = "2222222222222222222222222222222222222222";
@@ -170,6 +171,7 @@ async fn open(cx: &mut TestAppContext, server: &FakeGithub) -> Screen {
     });
     let git = Repository::discover(&root).unwrap();
     let github = cx.update(|cx| {
+        TrustStore::init_trusting(&root, cx);
         let git = cx.new(|cx| GitState::new(git, cx));
         cx.new(|cx| Github::new(root, git, cx))
     });

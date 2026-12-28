@@ -35,6 +35,17 @@ impl GithubTools {
     ) -> Self {
         let state = cx.new(|cx| Github::new(root, git.clone(), cx));
         let events = cx.subscribe_in(&state, window, Workbench::github_event);
+        // 信頼を取り消して画面を片付けた後も、送っている途中だったものの結果を知らせる。
+        cx.subscribe_in(
+            &state,
+            window,
+            |this, _, event: &GithubEvent, window, cx| {
+                if let GithubEvent::Notice(notice) = event {
+                    this.show_notice(notice.clone(), window, cx);
+                }
+            },
+        )
+        .detach();
         Self {
             state,
             pulls: None,
@@ -103,10 +114,6 @@ impl Workbench {
                 };
                 PageKey::Create(repository, *kind)
             }
-            GithubEvent::Notice(notice) => {
-                self.show_notice(notice.clone(), window, cx);
-                return;
-            }
             GithubEvent::Created(id) => {
                 let form = PageKey::Create(id.repository.clone(), id.kind);
                 self.editor.update(cx, |editor, cx| {
@@ -118,7 +125,9 @@ impl Workbench {
                 self.open_change(event, window, cx);
                 return;
             }
-            GithubEvent::RepositoryChanged | GithubEvent::Changed(_) => return,
+            GithubEvent::RepositoryChanged | GithubEvent::Changed(_) | GithubEvent::Notice(_) => {
+                return;
+            }
         };
         self.editor.update(cx, |editor, cx| {
             editor.open_github(&key, github, window, cx);

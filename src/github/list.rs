@@ -259,11 +259,12 @@ impl ItemList {
         };
         let (kind, filter) = (self.kind, self.filter.clone());
         let after = self.cursors.last().cloned();
+        let trust = self.github.read(cx).trust().clone();
         self.loading = Some(cx.spawn(async move |this, cx| {
             let read = async |repository: &RepositoryId| {
                 let search = filter.search(kind, repository);
                 let request = response::request(kind, repository, &search, after.as_deref());
-                let data = cx.update(|cx| client::send(request, cx)).await?;
+                let data = cx.update(|cx| client::send(request, &trust, cx)).await?;
                 response::read(data, Timestamp::now(), &TimeZone::system())
             };
             let mut page = read(&target).await;
