@@ -198,18 +198,18 @@ impl ChangesPage {
             .gap_2()
             .child(muted(place, cx))
             .when(thread.is_resolved, |this| {
-                this.child(
-                    Tag::success()
-                        .small()
-                        .child(tr!("解決済み", "Resolved", "해결됨")),
-                )
+                this.child(Tag::success().outline().small().child(tr!(
+                    "解決済み",
+                    "Resolved",
+                    "해결됨"
+                )))
             })
             .when(thread.is_outdated, |this| {
-                this.child(
-                    Tag::warning()
-                        .small()
-                        .child(tr!("古い", "Outdated", "오래됨")),
-                )
+                this.child(Tag::warning().outline().small().child(tr!(
+                    "古い",
+                    "Outdated",
+                    "오래됨"
+                )))
             })
             .children(toggle)
     }
@@ -232,7 +232,7 @@ impl ChangesPage {
                     .child(div().font_semibold().text_sm().child(author))
                     .child(muted(time_label(&comment.created_at), cx))
                     .when(comment.is_pending(), |this| {
-                        this.child(Tag::warning().small().child(tr!(
+                        this.child(Tag::warning().outline().small().child(tr!(
                             "GitHub で未送信",
                             "Pending on GitHub",
                             "GitHub에서 대기 중"
@@ -298,7 +298,7 @@ impl ChangesPage {
         let key = id.to_string();
         v_flex()
             .gap_2()
-            .child(h_flex().child(Tag::info().small().child(tr!(
+            .child(h_flex().child(Tag::info().outline().small().child(tr!(
                 "レビューと一緒に送ります",
                 "Will be sent with the review",
                 "리뷰와 함께 전송됩니다"

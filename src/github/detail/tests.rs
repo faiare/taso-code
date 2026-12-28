@@ -352,19 +352,25 @@ fn a_pull_request_tells_who_reviewed_and_which_checks_failed() {
 fn only_what_can_be_changed_safely_is_editable() {
     let editable = |data: Value| {
         let item = data::read_item(ItemKind::PullRequest, Ok(data)).unwrap();
-        item.editable
+        (item.editable, item.has_hidden_reviewers)
     };
     let mut data = pull_request();
     // 見えない相手がいる間は、レビュー担当者を変えない。
-    assert_eq!(editable(data.clone()), [Field::Assignees, Field::Labels]);
+    assert_eq!(
+        editable(data.clone()),
+        (vec![Field::Assignees, Field::Labels], true)
+    );
     let requests = &mut data["repository"]["item"]["reviewRequests"]["nodes"];
     requests.as_array_mut().unwrap().pop();
     assert_eq!(
         editable(data.clone()),
-        [Field::Reviewers, Field::Assignees, Field::Labels]
+        (
+            vec![Field::Reviewers, Field::Assignees, Field::Labels],
+            false
+        )
     );
     data["repository"]["viewerPermission"] = "READ".into();
-    assert_eq!(editable(data), []);
+    assert_eq!(editable(data), (vec![], false));
 }
 
 #[test]
@@ -397,7 +403,7 @@ async fn a_pull_request_is_shown_and_its_changes_can_be_opened(cx: &mut TestAppC
     });
 
     assert_eq!(shown.label(cx, "detail-title").as_deref(), Some("題 #7"));
-    assert_eq!(shown.label(cx, "detail-state").as_deref(), Some("オープン"));
+    assert_eq!(shown.label(cx, "detail-state").as_deref(), Some("未解決"));
     assert_eq!(fake.take()[0]["number"], 7);
 
     shown.click(cx, "show-changes");

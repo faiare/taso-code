@@ -67,6 +67,18 @@ pub fn render(
             ),
         )
         .children(pickers.iter().map(|(_, picker)| picker.clone()))
+        .children(item.has_hidden_reviewers.then(|| {
+            div()
+                .id("hidden-reviewers")
+                .test_support()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(tr!(
+                    "見えないレビュー担当者がいます。ここで変えると外してしまうので、GitHub で変えてください。",
+                    "Some reviewers are hidden from you. Changing reviewers here would remove them, so change them on GitHub.",
+                    "볼 수 없는 리뷰어가 있습니다. 여기에서 변경하면 제외되므로 GitHub에서 변경하십시오."
+                ))
+        }))
         .children(rows)
         .into_any_element()
 }
@@ -192,7 +204,7 @@ fn state(item: &Item, cx: &App) -> (&'static str, Hsla) {
         (State::Open, _) if is_draft => {
             (tr!("下書き", "Draft", "초안"), cx.theme().muted_foreground)
         }
-        (State::Open, _) => (tr!("オープン", "Open", "열림"), cx.theme().success),
+        (State::Open, _) => (tr!("未解決", "Open", "열림"), cx.theme().success),
         (State::Merged, _) => (tr!("マージ済み", "Merged", "병합됨"), cx.theme().primary),
         (State::Closed, Some(StateReason::NotPlanned)) => (
             tr!(

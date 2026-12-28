@@ -138,6 +138,7 @@ pub fn read_item(kind: ItemKind, answer: Result<Value>) -> Result<Item> {
         if can_edit && is_complete {
             item.editable.push(*field);
         }
+        item.has_hidden_reviewers |= can_edit && !is_complete;
         item.choices.push((*field, choices));
     }
     item.conversation_count = item.timeline_items.filtered_count;
@@ -264,6 +265,9 @@ pub struct Item {
     /// 変えられる項目。
     #[serde(skip)]
     pub editable: Vec<Field>,
+    /// 変える権限はあるが、見えないレビュー担当者がいるので変えられない。
+    #[serde(skip)]
+    pub has_hidden_reviewers: bool,
     /// プルリクエストのときだけ。
     #[serde(skip)]
     pub pull: Option<Pull>,
