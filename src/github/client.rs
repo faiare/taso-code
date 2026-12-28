@@ -194,6 +194,8 @@ fn prepare(command: &mut Command, request: &Request) -> Option<String> {
         // 送った文が、エラーの文に出る。`gh` は `DEBUG` も見る。
         .env_remove("GH_DEBUG")
         .env_remove("DEBUG")
+        // `gh` は Go で書かれていて、これが付いていると、通信の記録にトークンまで出る。
+        .env_remove("GODEBUG")
         .env_remove("GH_FORCE_TTY")
         .stdin(Stdio::null());
     match request {
@@ -391,7 +393,7 @@ mod tests {
     fn debug_output_is_never_asked_for() {
         let mut command = Command::new("gh");
         prepare(&mut command, &query());
-        for name in ["GH_DEBUG", "DEBUG"] {
+        for name in ["GH_DEBUG", "DEBUG", "GODEBUG"] {
             assert!(
                 command
                     .get_envs()
