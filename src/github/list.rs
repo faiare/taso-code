@@ -806,7 +806,7 @@ fn loading(cx: &App) -> gpui_kit::Div {
 fn search_label() -> &'static str {
     tr!(
         "題と本文を検索（Enter）",
-        "Search title and body (Enter)",
+        "Search (press Enter)",
         "제목과 본문 검색(Enter)"
     )
 }
