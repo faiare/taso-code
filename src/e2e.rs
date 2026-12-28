@@ -18,6 +18,7 @@ mod external_files;
 mod file_types;
 mod files;
 mod git_actions;
+mod github_changes;
 mod github_create;
 mod github_list;
 mod graphql_schemas;
@@ -296,6 +297,24 @@ fn open_welcome(cx: &mut TestAppContext) -> Win {
         welcome_window(cx).is_some()
     });
     welcome_window(cx).expect("welcome window")
+}
+
+/// `window` のプロジェクトの GitHub の状態。
+fn github(cx: &mut TestAppContext, window: Win) -> Option<gpui_kit::Entity<crate::github::Github>> {
+    cx.update(|cx| {
+        let root = window
+            .0
+            .downcast::<gpui_kit::base::Root>()?
+            .entity(cx)
+            .ok()?;
+        let workbench = root
+            .read(cx)
+            .view()
+            .clone()
+            .downcast::<crate::workbench::Workbench>()
+            .ok()?;
+        workbench.read(cx).github().cloned()
+    })
 }
 
 /// `before` のほかに開いた、プロジェクトのウィンドウを待つ。ウェルカム画面が閉じるのも待つ。

@@ -19,6 +19,7 @@ mod state;
 
 use gpui_kit::actions;
 
+pub use changes::LIST as CHANGES_LIST;
 pub use list::ItemList;
 pub use page::{Page, PageKey};
 pub use saved::GithubStore;

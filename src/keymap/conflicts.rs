@@ -12,7 +12,7 @@ use crate::localization::tr;
 /// フォーカスを置ける場所の名前と、そこでの文脈（外側から順）。ビューの `key_context` を足したり
 /// 入れ子を変えたりしたら、ここも直す。
 #[expect(clippy::too_many_lines, reason = "場所を並べた表")]
-pub(super) fn places() -> [(&'static str, &'static [&'static str]); 28] {
+pub(super) fn places() -> [(&'static str, &'static [&'static str]); 29] {
     [
         (
             tr!("ウェルカム画面", "Welcome screen", "시작 화면"),
@@ -86,6 +86,14 @@ pub(super) fn places() -> [(&'static str, &'static [&'static str]); 28] {
                 "GitHub 탭 입력란"
             ),
             &["Root", "Workbench", "EditorTabs", "GitHub", "Input"],
+        ),
+        (
+            tr!(
+                "プルリクエストの変更の一覧",
+                "Pull request changes",
+                "풀 리퀘스트 변경 사항"
+            ),
+            &["Root", "Workbench", "EditorTabs", "GitHub", "GitHubChanges"],
         ),
         (
             tr!(

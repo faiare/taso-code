@@ -1,56 +1,433 @@
-//! プルリクエストの変更のタブ。
+//! プルリクエストの変更のタブ。左に変更したファイル、右に選んだファイルの差分とコメントを出す。
+//!
+//! 差分は、選んだファイルのものだけを解析して描く。ファイルとパッチを読む前と後で版を照らし、
+//! コメントとレビューには、必ず見ている版を付けて送る。
 
-use gpui_kit::component::v_flex;
+mod api;
+mod patch;
+mod review;
+#[cfg(test)]
+mod tests;
+mod tree;
+mod view;
+
+use std::collections::{HashMap, HashSet};
+
+use gpui_kit::component::diff::{DiffMode, DiffState};
+use gpui_kit::component::input::TextareaState;
 use gpui_kit::{
-    App, Context, Entity, FocusHandle, Focusable, InteractiveElement as _, IntoElement, Render,
-    SharedString, Styled as _, Window,
+    App, AppContext as _, AsyncWindowContext, Context, Entity, FocusHandle, Focusable,
+    ScrollStrategy, SharedString, Subscription, Task, UniformListScrollHandle, WeakEntity, Window,
 };
+use serde_json::Value;
 
-use super::{CONTEXT, Github, ItemId};
+use self::api::{ChangedFile, FILES_PER_PAGE, MAX_FILES, Overview, PendingReview, Thread, Verdict};
+use self::review::{Draft, review_body_label};
+use self::tree::Row;
+use super::body::Body;
+use super::client::{self, Failure, Request};
+use super::{Github, GithubEvent, ItemId};
+use crate::git_log::{Activate, SelectNext, SelectPrevious};
+use crate::localization::{self, tr_format};
 
+/// 変更したファイルの一覧のキーの文脈。
+pub const LIST: &str = "GitHubChanges";
+
+#[expect(clippy::struct_excessive_bools, reason = "互いに関わりのない状態")]
 pub struct ChangesPage {
     id: ItemId,
     github: Entity<Github>,
+    overview: Option<Overview>,
+    /// 変更したファイル。続けて、この版の変更にはなく、コメントだけがあるファイル。
+    files: Vec<ChangedFile>,
+    threads: Vec<Thread>,
+    /// GitHub にためてある、自分のレビュー。
+    pending: Option<PendingReview>,
+    /// 見ている版より新しい版がある。
+    is_behind: bool,
+    /// コメントを読み直す。見せているときに行う。
+    is_stale: bool,
+    load: Option<Task<()>>,
+    failure: Option<Failure>,
+
+    rows: Vec<Row>,
+    collapsed: HashSet<SharedString>,
+    /// 選んでいる行のパス。
+    selected: Option<SharedString>,
+    /// ファイルごとの、スレッドと書きかけのコメントの数。
+    comment_counts: HashMap<SharedString, usize>,
+    scroll_handle: UniformListScrollHandle,
+    shown: Option<Shown>,
+
+    /// 出したコメントの本文。コメントの ID ごとに、元の文とあわせて持つ。
+    bodies: HashMap<SharedString, (SharedString, Entity<Body>)>,
+    /// 開いている、解決済みのスレッド。
+    opened_threads: HashSet<SharedString>,
+
+    drafts: Vec<Draft>,
+    next_draft: u64,
+    is_review_open: bool,
+    review_body: Entity<TextareaState>,
+    verdict: Verdict,
+    is_sending: bool,
+
     focus_handle: FocusHandle,
+    _github_events: Subscription,
+}
+
+/// 右に出しているファイル。
+struct Shown {
+    file: ChangedFile,
+    content: Content,
+    _parse: Option<Task<()>>,
+}
+
+enum Content {
+    Parsing,
+    Diff(Entity<DiffState>),
+    Failed(SharedString),
 }
 
 impl ChangesPage {
     pub fn new(
         id: ItemId,
         github: Entity<Github>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self {
+        let github_events = cx.subscribe(&github, |this, _, event: &GithubEvent, cx| {
+            if matches!(event, GithubEvent::Changed(id) if *id == this.id) {
+                this.is_stale = true;
+                cx.notify();
+            }
+        });
+        let review_body = cx.new(|cx| {
+            let mut input = TextareaState::new(window, cx);
+            localization::set_placeholder(&mut input, review_body_label, window, cx);
+            input
+        });
+        let mut this = Self {
             id,
             github,
+            overview: None,
+            files: Vec::new(),
+            threads: Vec::new(),
+            pending: None,
+            is_behind: false,
+            is_stale: false,
+            load: None,
+            failure: None,
+            rows: Vec::new(),
+            collapsed: HashSet::new(),
+            selected: None,
+            comment_counts: HashMap::new(),
+            scroll_handle: UniformListScrollHandle::new(),
+            shown: None,
+            bodies: HashMap::new(),
+            opened_threads: HashSet::new(),
+            drafts: Vec::new(),
+            next_draft: 0,
+            is_review_open: false,
+            review_body,
+            verdict: Verdict::Comment,
+            is_sending: false,
             focus_handle: cx.focus_handle(),
-        }
+            _github_events: github_events,
+        };
+        this.reload(window, cx);
+        this
     }
 
     /// タブに出す名前。
     pub fn title(&self) -> SharedString {
         let number = self.id.number;
-        crate::localization::tr_format!(
+        tr_format!(
             "#{number} の変更",
             "Changes in #{number}",
             "#{number}의 변경 사항"
         )
         .into()
     }
+
+    /// すべてを読み直し、いちばん新しい版を見せる。書きかけのコメントは残す。
+    fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 送っている間に読むと、送る前の状態で上書きしうる。
+        if self.is_sending {
+            return;
+        }
+        let id = self.id.clone();
+        let is_first = self.overview.is_none();
+        self.failure = None;
+        self.is_stale = false;
+        self.load = Some(cx.spawn_in(window, async move |this, cx| {
+            let mut result = read_files(&this, &id, is_first, cx).await;
+            if result.is_ok() {
+                result = read_review(&this, &id, cx).await;
+            }
+            this.update(cx, |this, cx| this.loaded(result, cx)).ok();
+        }));
+        cx.notify();
+    }
+
+    /// コメントだけを読み直す。見ている版は変えない。
+    fn reload_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overview.is_none() {
+            self.reload(window, cx);
+            return;
+        }
+        let id = self.id.clone();
+        self.failure = None;
+        self.load = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = read_review(&this, &id, cx).await;
+            this.update(cx, |this, cx| this.loaded(result, cx)).ok();
+        }));
+    }
+
+    fn loaded(&mut self, result: client::Result<()>, cx: &mut Context<Self>) {
+        self.load = None;
+        self.failure = result.err();
+        cx.notify();
+    }
+
+    /// 一覧の行と、コメントの数を作り直す。出しているファイルの中身が変わっていれば、読み直す。
+    fn rebuild(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.comment_counts.clear();
+        let paths = self
+            .threads
+            .iter()
+            .map(|thread| &thread.path)
+            .chain(self.drafts.iter().map(|draft| draft.target.path()));
+        for path in paths {
+            *self.comment_counts.entry(path.clone()).or_default() += 1;
+        }
+        self.files.retain(|file| file.kind.is_some());
+        let known: HashSet<&SharedString> = self.files.iter().map(|file| &file.path).collect();
+        let absent: Vec<ChangedFile> = self
+            .comment_counts
+            .keys()
+            .filter(|path| !known.contains(path))
+            .map(|path| ChangedFile {
+                path: path.clone(),
+                old_path: None,
+                kind: None,
+                additions: 0,
+                deletions: 0,
+                patch: None,
+            })
+            .collect();
+        self.files.extend(absent);
+        self.rows = tree::rows(&self.files, &self.collapsed);
+
+        let shown = self.shown.as_ref().map(|shown| shown.file.path.clone());
+        let file = shown
+            .and_then(|path| self.file(&path))
+            .or_else(|| {
+                self.rows.iter().find_map(|row| match row {
+                    Row::File { ix, .. } => self.files.get(*ix),
+                    Row::Directory { .. } => None,
+                })
+            })
+            .cloned();
+        match file {
+            Some(file) if self.shown.as_ref().is_none_or(|shown| shown.file != file) => {
+                if self.selected.is_none() || self.selected_row().is_none() {
+                    self.selected = Some(file.path.clone());
+                }
+                self.show(file, window, cx);
+            }
+            Some(_) => {}
+            None => self.shown = None,
+        }
+        cx.notify();
+    }
+
+    fn file(&self, path: &str) -> Option<&ChangedFile> {
+        self.files.iter().find(|file| file.path.as_ref() == path)
+    }
+
+    /// `file` を右に出す。
+    fn show(&mut self, file: ChangedFile, window: &mut Window, cx: &mut Context<Self>) {
+        // 差分の中にあったフォーカスを、消える欄に残さない。
+        if self.focus_handle.contains_focused(window, cx) {
+            self.focus_handle.focus(window, cx);
+        }
+        self.bodies.clear();
+        let parsed = {
+            let file = file.clone();
+            cx.background_spawn(async move { patch::parse(&file) })
+        };
+        let parse = cx.spawn(async move |this, cx| {
+            let parsed = parsed.await;
+            this.update(cx, |this, cx| {
+                let content = match parsed {
+                    Ok(file) => Content::Diff(cx.new(|cx| {
+                        // コメントを読みやすい幅で出せるよう、1 列に並べる。
+                        DiffState::new([file], cx)
+                            .with_mode(DiffMode::Unified)
+                            .with_context_lines(None)
+                    })),
+                    Err(error) => Content::Failed(error.into()),
+                };
+                if let Some(shown) = &mut this.shown {
+                    shown.content = content;
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        self.shown = Some(Shown {
+            file,
+            content: Content::Parsing,
+            _parse: Some(parse),
+        });
+        cx.notify();
+    }
+
+    fn selected_row(&self) -> Option<usize> {
+        let selected = self.selected.as_ref()?;
+        self.rows.iter().position(|row| row.path() == selected)
+    }
+
+    /// `row` 行目を選ぶ。ファイルなら右に出す。
+    fn select(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(selected) = self.rows.get(row) else {
+            return;
+        };
+        self.selected = Some(selected.path().clone());
+        self.scroll_handle
+            .scroll_to_item(row, ScrollStrategy::Nearest);
+        if let Row::File { ix, .. } = selected
+            && let Some(file) = self.files.get(*ix).cloned()
+            && self.shown.as_ref().is_none_or(|shown| shown.file != file)
+        {
+            self.show(file, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn toggle_directory(&mut self, path: &SharedString, cx: &mut Context<Self>) {
+        if !self.collapsed.remove(path) {
+            self.collapsed.insert(path.clone());
+        }
+        self.rows = tree::rows(&self.files, &self.collapsed);
+        cx.notify();
+    }
+
+    fn select_previous(&mut self, _: &SelectPrevious, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus_handle.is_focused(window) {
+            cx.propagate();
+            return;
+        }
+        let row = self.selected_row().unwrap_or(self.rows.len());
+        if let Some(row) = row.checked_sub(1) {
+            self.select(row, window, cx);
+        }
+    }
+
+    fn select_next(&mut self, _: &SelectNext, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus_handle.is_focused(window) {
+            cx.propagate();
+            return;
+        }
+        self.select(self.selected_row().map_or(0, |row| row + 1), window, cx);
+    }
+
+    /// 選んでいるディレクトリを開閉するか、差分にフォーカスを移す。
+    fn activate(&mut self, _: &Activate, window: &mut Window, cx: &mut Context<Self>) {
+        // 入力欄やボタンで打った Enter は、そちらに任せる。
+        if !self.focus_handle.is_focused(window) {
+            cx.propagate();
+            return;
+        }
+        match self.selected_row().map(|row| self.rows[row].clone()) {
+            Some(Row::Directory { path, .. }) => self.toggle_directory(&path, cx),
+            Some(Row::File { .. }) => {
+                if let Some(Shown {
+                    content: Content::Diff(diff),
+                    ..
+                }) = &self.shown
+                {
+                    diff.focus_handle(cx).focus(window, cx);
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+/// `request` を送る。タブを閉じても、送ったものは止めない。
+async fn ask(request: Request, cx: &mut AsyncWindowContext) -> client::Result<Value> {
+    let Ok(answer) = cx.update(|_, cx| client::send(request, cx)) else {
+        // ウィンドウが閉じているので、どこにも出ない。
+        return Err(Failure::Other(String::new()));
+    };
+    answer.await
+}
+
+/// 版と、変更したファイルを読む。初めてなら、読めた分から見せる。
+async fn read_files(
+    this: &WeakEntity<ChangesPage>,
+    id: &ItemId,
+    is_first: bool,
+    cx: &mut AsyncWindowContext,
+) -> client::Result<()> {
+    let overview = api::read_overview(ask(api::overview(id), cx).await?)?;
+    let mut files = Vec::new();
+    for page in 1..=MAX_FILES / FILES_PER_PAGE {
+        let data = ask(api::files(id, page), cx).await?;
+        let mut read = cx
+            .background_spawn(async move { api::read_files(data) })
+            .await?;
+        let is_last = read.len() < FILES_PER_PAGE
+            || files.len() + read.len() >= overview.changed_files.min(MAX_FILES);
+        files.append(&mut read);
+        if is_first || is_last {
+            let (overview, files) = (overview.clone(), files.clone());
+            this.update_in(cx, |this, window, cx| {
+                this.overview = Some(overview);
+                this.is_behind = false;
+                this.files = files;
+                this.rebuild(window, cx);
+            })
+            .ok();
+        }
+        if is_last {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// コメントと、ためてあるレビューを読む。
+async fn read_review(
+    this: &WeakEntity<ChangesPage>,
+    id: &ItemId,
+    cx: &mut AsyncWindowContext,
+) -> client::Result<()> {
+    let mut threads = Vec::new();
+    let mut after = None;
+    loop {
+        let mut page = api::read_threads(ask(api::threads(id, after.as_deref()), cx).await?)?;
+        threads.append(&mut page.threads);
+        after = page.next;
+        if after.is_none() {
+            this.update_in(cx, |this, window, cx| {
+                this.threads = threads;
+                this.pending = page.pending;
+                this.is_behind = this
+                    .overview
+                    .as_ref()
+                    .is_some_and(|overview| overview.head != page.head);
+                this.rebuild(window, cx);
+            })
+            .ok();
+            return Ok(());
+        }
+    }
 }
 
 impl Focusable for ChangesPage {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
-    }
-}
-
-impl Render for ChangesPage {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        v_flex()
-            .key_context(CONTEXT)
-            .track_focus(&self.focus_handle)
-            .size_full()
     }
 }

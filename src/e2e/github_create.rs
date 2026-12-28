@@ -3,17 +3,16 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use gpui_kit::TestAppContext;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::input::AnyInputState;
-use gpui_kit::{Entity, TestAppContext};
 use serde_json::json;
 
-use super::{Dir, Win, open_file, open_trusted, secondary, start, wait_for};
+use super::{Dir, Win, github, open_file, open_trusted, secondary, start, wait_for};
 use crate::git::test_repo::git;
 use crate::github::client::{self, Failure, Request};
-use crate::github::{Github, GithubEvent, ItemKind};
+use crate::github::{GithubEvent, ItemKind};
 use crate::settings::{KeymapScheme, Settings};
-use crate::workbench::Workbench;
 
 /// 作るボタン。タブを出している間だけある。
 const CREATE: &str = "create-item";
@@ -43,18 +42,6 @@ fn open(cx: &mut TestAppContext, data: &Path) -> (Dir, Win) {
     let window = open_trusted(cx, &dir.path);
     window.wait(cx, "branch");
     (dir, window)
-}
-
-fn github(cx: &mut TestAppContext, window: Win) -> Option<Entity<Github>> {
-    cx.update(|cx| {
-        let root = window
-            .0
-            .downcast::<gpui_kit::base::Root>()?
-            .entity(cx)
-            .ok()?;
-        let workbench = root.read(cx).view().clone().downcast::<Workbench>().ok()?;
-        workbench.read(cx).github().cloned()
-    })
 }
 
 /// issue を作るタブを開き、題にフォーカスが移るまで待つ。

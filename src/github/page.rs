@@ -65,7 +65,8 @@ impl Page {
     pub fn has_draft(&self, cx: &App) -> bool {
         match &self.view {
             View::Create(view) => view.read(cx).has_draft(cx),
-            View::Detail(_) | View::Changes(_) => false,
+            View::Changes(view) => view.read(cx).has_draft(cx),
+            View::Detail(_) => false,
         }
     }
 
