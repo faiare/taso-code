@@ -15,7 +15,9 @@ mod page;
 mod saved;
 mod state;
 
-use gpui_kit::actions;
+use gpui_kit::{SharedString, actions};
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
 
 pub use changes::LIST as CHANGES_LIST;
 pub use list::ItemList;
@@ -86,5 +88,33 @@ impl ItemId {
         };
         let number = self.number;
         format!("https://github.com/{owner}/{name}/{kind}/{number}")
+    }
+}
+
+/// 応答の日時を、利用者の時間帯で書く。読めなければ、そのまま出す。
+fn date_time(text: &str) -> SharedString {
+    text.parse::<Timestamp>().map_or_else(
+        |_| text.to_owned().into(),
+        |time| {
+            time.to_zoned_datetime(TimeZone::system())
+                .strftime("%Y/%m/%d %H:%M")
+                .to_string()
+                .into()
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::date_time;
+
+    #[test]
+    fn a_date_that_can_not_be_read_is_shown_as_it_is() {
+        let date = date_time("2026-12-27T17:05:43Z");
+        // 時間帯で日と時が変わるので、変わらない所だけを見る。
+        assert!(date.starts_with("2026/12/2"), "{date}");
+        assert_eq!(date.len(), "2026/12/27 17:05".len());
+        assert_eq!(date_time("yesterday"), "yesterday");
+        assert_eq!(date_time(""), "");
     }
 }

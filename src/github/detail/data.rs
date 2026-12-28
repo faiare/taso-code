@@ -1,15 +1,12 @@
 //! 詳細の問い合わせと、応答の形。
 
 use gpui_kit::SharedString;
-use jiff::Timestamp;
-use jiff::tz::TimeZone;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::github::client::{Failure, Request, Result};
 use crate::github::fields::{self, Choice, ChoiceValue, Field, fields_of};
 use crate::github::{ItemId, ItemKind};
-use crate::localization::tr;
 
 /// 1 回に読む会話の数。
 pub const PAGE: usize = 50;
@@ -188,14 +185,7 @@ pub fn read_conversation(answer: Result<Value>) -> Result<Timeline> {
 #[expect(clippy::needless_pass_by_value, reason = "`map_err` に渡す")]
 fn unreadable(error: serde_json::Error) -> Failure {
     eprintln!("GitHub の応答を読めません: {error}");
-    Failure::Other(
-        tr!(
-            "GitHub の応答を読めません",
-            "Couldn't read the response from GitHub",
-            "GitHub의 응답을 읽을 수 없습니다"
-        )
-        .to_owned(),
-    )
+    Failure::unreadable()
 }
 
 /// 一覧の中身。消えたものや見えないものは `null` で届く。
@@ -522,18 +512,4 @@ pub enum Event {
 #[serde(rename_all = "camelCase")]
 pub struct Count {
     pub total_count: usize,
-}
-
-/// 応答の日時を、利用者の地域のものにする。
-pub fn date(text: &str) -> SharedString {
-    text.parse::<Timestamp>().map_or_else(
-        |_| SharedString::default(),
-        |time| {
-            TimeZone::system()
-                .to_datetime(time)
-                .strftime("%Y/%m/%d %H:%M")
-                .to_string()
-                .into()
-        },
-    )
 }

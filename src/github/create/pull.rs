@@ -238,17 +238,23 @@ impl Pull {
         }
     }
 
-    /// 作るもの。元のブランチが GitHub にないか、含まれるコミットがなければ `None`。
+    /// 作れるか。元のブランチが GitHub にないか、含まれるコミットがなければ作れない。
+    pub fn is_ready(&self) -> bool {
+        let is_pushed = matches!(&self.source, Some(Ok(source)) if source.push == Push::Done);
+        is_pushed
+            && self.base.is_some()
+            && !matches!(
+                self.difference,
+                Difference::Ready(0) | Difference::Reading { .. }
+            )
+    }
+
+    /// 作るもの。作れなければ `None`。
     pub fn target(&self) -> Option<Target> {
         let Some(Ok(source)) = &self.source else {
             return None;
         };
-        if source.push != Push::Done
-            || matches!(
-                self.difference,
-                Difference::Ready(0) | Difference::Reading { .. }
-            )
-        {
+        if !self.is_ready() {
             return None;
         }
         Some(Target::PullRequest {

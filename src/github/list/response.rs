@@ -10,7 +10,6 @@ use super::filter::search_name;
 use crate::github::client::{Failure, Request, Result};
 use crate::github::label::Label;
 use crate::github::{ItemKind, RepositoryId};
-use crate::localization::tr;
 
 /// 1 ページの件数。
 pub const PAGE_SIZE: usize = 30;
@@ -140,14 +139,7 @@ pub struct ItemPage {
 pub fn read(data: Value, now: Timestamp, zone: &TimeZone) -> Result<ItemPage> {
     let data: Data = serde_json::from_value(data).map_err(|error| {
         eprintln!("GitHub の一覧の応答を読めません: {error}");
-        Failure::Other(
-            tr!(
-                "GitHub の応答を読めません",
-                "Couldn't read the response from GitHub",
-                "GitHub의 응답을 읽을 수 없습니다"
-            )
-            .to_owned(),
-        )
+        Failure::unreadable()
     })?;
     let PageInfo {
         has_next_page,
