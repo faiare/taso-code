@@ -339,6 +339,19 @@ async fn a_created_item_is_looked_for_until_the_search_finds_it(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
+async fn refreshing_again_while_loading_asks_only_once(cx: &mut TestAppContext) {
+    let fake = FakeGithub::new(two);
+    let list = open(cx, ItemKind::Issue, ONE, &fake).await;
+    list.list.update(cx, |list, cx| {
+        for _ in 0..5 {
+            list.refresh(cx);
+        }
+    });
+    cx.run_until_parked();
+    assert_eq!(fake.count(), 2);
+}
+
+#[gpui_kit::test]
 async fn an_old_answer_does_not_replace_a_newer_one(cx: &mut TestAppContext) {
     let fake = FakeGithub::new(two);
     let list = open(cx, ItemKind::Issue, ONE, &fake).await;
