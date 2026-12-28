@@ -9,6 +9,7 @@ use crate::github::client::{self, Failure, Request};
 use crate::github::fields::{self, Choice, Field};
 use crate::github::{ItemId, ItemKind, RepositoryId};
 use crate::localization::tr;
+use crate::trust::Trust;
 
 const CREATE_ISSUE: &str = "mutation($repository:ID!,$title:String!,$body:String!,\
     $template:String){created:createIssue(input:{repositoryId:$repository,title:$title,\
@@ -58,7 +59,7 @@ pub struct Created {
     pub missed: Vec<(Field, Failure)>,
 }
 
-pub async fn create(draft: Draft, cx: &mut AsyncApp) -> client::Result<Created> {
+pub async fn create(draft: Draft, trust: &Trust, cx: &mut AsyncApp) -> client::Result<Created> {
     let (kind, request) = match &draft.target {
         Target::Issue { template } => (
             ItemKind::Issue,
@@ -82,7 +83,7 @@ pub async fn create(draft: Draft, cx: &mut AsyncApp) -> client::Result<Created> 
             let same_owner = owner.eq_ignore_ascii_case(&draft.repository.owner);
             // 同じ所有者のフォークは、所有者の名前では見分けられない。
             let head_id = if same_owner && !head_repository.is_same(&draft.repository) {
-                Some(repository_id(head_repository, cx).await?)
+                Some(repository_id(head_repository, trust, cx).await?)
             } else {
                 None
             };
@@ -104,15 +105,16 @@ pub async fn create(draft: Draft, cx: &mut AsyncApp) -> client::Result<Created> 
             )
         }
     };
-    let data = cx.update(|cx| client::send(request, cx)).await?;
+    let data = cx.update(|cx| client::send(request, trust, cx)).await?;
     let item = &data["created"]["item"];
     let (Some(node), Some(number)) = (item["id"].as_str(), item["number"].as_u64()) else {
         return Err(unreadable());
     };
     let mut missed = Vec::new();
     for (field, choices) in &draft.fields {
-        if let Err(failure) = fields::save(*field, node.to_owned(), &[], choices, cx).await {
-            missed.push((*field, failure));
+        let saved = fields::save(*field, node.to_owned(), &[], choices, trust, cx).await;
+        if let Err(unsaved) = saved {
+            missed.push((*field, unsaved.failure));
         }
     }
     Ok(Created {
@@ -125,12 +127,16 @@ pub async fn create(draft: Draft, cx: &mut AsyncApp) -> client::Result<Created> 
     })
 }
 
-async fn repository_id(repository: &RepositoryId, cx: &mut AsyncApp) -> client::Result<String> {
+async fn repository_id(
+    repository: &RepositoryId,
+    trust: &Trust,
+    cx: &mut AsyncApp,
+) -> client::Result<String> {
     let request = Request::GraphQl {
         query: REPOSITORY_ID,
         variables: json!({ "owner": repository.owner, "name": repository.name }),
     };
-    let data: Value = cx.update(|cx| client::send(request, cx)).await?;
+    let data: Value = cx.update(|cx| client::send(request, trust, cx)).await?;
     data["repository"]["id"]
         .as_str()
         .map(str::to_owned)

@@ -16,6 +16,7 @@ use crate::localization::{tr, tr_format};
 use crate::lsp::servers;
 use crate::settings::Settings;
 use crate::shutdown::{self, Shutdown};
+use crate::trust::Trust;
 
 /// `gh` が、ログインしていないときに返す終了コード。
 const NOT_AUTHENTICATED: i32 = 4;
@@ -42,6 +43,8 @@ pub enum Failure {
     /// リポジトリなどがないか、見る権限がない（GitHub は区別しない）。
     NotFound(String),
     RateLimited,
+    /// プロジェクトの信頼が取り消されたので、送らなかった。
+    Revoked,
     /// 通信の失敗など。変更を送ったときは、届いたかどうかが分からない。
     Other(String),
 }
@@ -65,6 +68,12 @@ impl Failure {
                 "GitHub の利用回数の上限に達しました。しばらく待ってから読み直してください",
                 "GitHub's rate limit was reached. Wait a while, then refresh",
                 "GitHub 사용 한도에 도달했습니다. 잠시 후 새로 고치십시오"
+            )
+            .to_owned(),
+            Self::Revoked => tr!(
+                "プロジェクトの信頼を取り消したので、送りませんでした",
+                "Not sent, because this project is no longer trusted",
+                "프로젝트의 신뢰를 취소했으므로 보내지 않았습니다"
             )
             .to_owned(),
             Self::Forbidden(message) => tr_format!(
@@ -103,8 +112,11 @@ pub fn init(transport: Transport, cx: &mut App) {
     cx.set_global(Enabled(transport));
 }
 
-/// `request` をバックグラウンドで送る。
-pub fn send(request: Request, cx: &App) -> Task<Result<Value>> {
+/// `request` をバックグラウンドで送る。通信はすべてここを通る。
+///
+/// `trust` は、送り始めたときのプロジェクトの信頼。取り消されていれば、何も起動せず
+/// [`Failure::Revoked`] を返す。すでに動いている `gh` は、終わるのを待つ。
+pub fn send(request: Request, trust: &Trust, cx: &App) -> Task<Result<Value>> {
     let Some(Enabled(transport)) = cx.try_global::<Enabled>() else {
         return Task::ready(Err(Failure::NotInstalled));
     };
@@ -118,7 +130,14 @@ pub fn send(request: Request, cx: &App) -> Task<Result<Value>> {
         search_path,
         shutdown: shutdown::of(cx),
     };
-    cx.background_spawn(async move { transport(&request, &environment) })
+    let trust = trust.clone();
+    cx.background_spawn(async move {
+        // 順番を待つ間に取り消されることもあるので、起動する直前に確かめる。
+        if !trust.is_valid() {
+            return Err(Failure::Revoked);
+        }
+        transport(&request, &environment)
+    })
 }
 
 /// 利用者の `gh` で通信する。
@@ -246,14 +265,55 @@ fn rejected(request: &Request, body: &Value) -> Option<Failure> {
 mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt as _;
+    use std::path::Path;
+    use std::process::Command;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use gpui_kit::TestAppContext;
     use serde_json::{Value, json};
 
-    use std::process::Command;
-
-    use super::{Environment, Failure, Request, Result, gh, prepare};
+    use super::{Environment, Failure, Request, Result, gh, init, prepare, send};
     use crate::child_process::tests::wait_for;
     use crate::shutdown::Shutdown;
+    use crate::trust::TrustStore;
+
+    #[gpui_kit::test]
+    async fn nothing_is_started_once_trust_is_revoked(cx: &mut TestAppContext) {
+        let count = Arc::<AtomicUsize>::default();
+        let started = count.clone();
+        let (one, two) = (Path::new("/one"), Path::new("/two"));
+        cx.update(|cx| {
+            crate::settings::Settings::init_with_file(None, cx);
+            TrustStore::init_trusting(one, cx);
+            TrustStore::trust(two.into(), cx);
+            init(
+                Arc::new(move |_, _| {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    Ok(Value::Null)
+                }),
+                cx,
+            );
+        });
+        // 頼んだ後、動き出す前に取り消す。
+        let (waiting, other, again) = cx.update(|cx| {
+            let first = TrustStore::current(one, cx);
+            let waiting = send(query(), &first, cx);
+            TrustStore::revoke(one, cx);
+            TrustStore::trust(one.into(), cx);
+            (
+                waiting,
+                send(query(), &TrustStore::current(two, cx), cx),
+                send(query(), &TrustStore::current(one, cx), cx),
+            )
+        });
+
+        assert_eq!(waiting.await, Err(Failure::Revoked));
+        // ほかのプロジェクトと、信頼し直した後のものは、止めない。
+        assert_eq!(other.await, Ok(Value::Null));
+        assert_eq!(again.await, Ok(Value::Null));
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+    }
 
     fn query() -> Request {
         Request::GraphQl {
