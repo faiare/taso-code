@@ -65,7 +65,7 @@ pub(super) fn places() -> [(&'static str, &'static [&'static str]); 27] {
         ),
         (
             tr!("GitHub の一覧", "GitHub list", "GitHub 목록"),
-            &["Root", "Workbench", "GitHub"],
+            &["Root", "Workbench", "GitHub GitHubList"],
         ),
         (
             tr!(
@@ -73,7 +73,7 @@ pub(super) fn places() -> [(&'static str, &'static [&'static str]); 27] {
                 "GitHub search field",
                 "GitHub 검색란"
             ),
-            &["Root", "Workbench", "GitHub", "Input"],
+            &["Root", "Workbench", "GitHub GitHubList", "Input"],
         ),
         (
             tr!("GitHub のタブ", "GitHub tab", "GitHub 탭"),

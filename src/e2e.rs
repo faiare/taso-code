@@ -18,6 +18,7 @@ mod external_files;
 mod file_types;
 mod files;
 mod git_actions;
+mod github_list;
 mod graphql_schemas;
 mod idle;
 mod indexes;
