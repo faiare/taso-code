@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 
 use super::client::{self, Failure, Request};
 use super::label::Label;
+use super::visible::visible;
 use super::{ItemKind, RepositoryId};
 use crate::localization::{tr, tr_format};
 
@@ -182,7 +183,7 @@ impl Choice {
             .text_xs()
             .truncate()
             .bg(cx.theme().muted)
-            .child(name.clone())
+            .child(visible(name.clone()))
             .into_any_element()
     }
 
@@ -408,7 +409,9 @@ impl FieldPicker {
     fn render_listing(&self, listing: &Listing, this: &WeakEntity<Self>) -> Command {
         let items = listing.choices.iter().map(|choice| {
             let checked = self.selected.iter().any(|own| own.id == choice.id);
-            let item = CommandItem::new().label(choice.title()).checked(checked);
+            let item = CommandItem::new()
+                .label(visible(choice.title()))
+                .checked(checked);
             match &choice.value {
                 ChoiceValue::Label { label, description } => {
                     let label = label.clone();
@@ -482,7 +485,7 @@ fn label_row(label: &Label, description: Option<&str>, cx: &App) -> AnyElement {
                 .truncate()
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
-                .children(description.map(str::to_owned)),
+                .children(description.map(|text| visible(text.to_owned()))),
         )
         .into_any_element()
 }

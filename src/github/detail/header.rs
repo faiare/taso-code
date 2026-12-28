@@ -10,6 +10,7 @@ use gpui_kit::{
 use super::data::{CheckState, Checks, Item, Mergeable, Pull, ReviewState, State, StateReason};
 use crate::github::ItemId;
 use crate::github::fields::{Field, FieldPicker};
+use crate::github::visible::visible;
 use crate::localization::{plural, tr, tr_format};
 
 /// 並べる失敗した検査の上限。残りは検査のページで見る。
@@ -22,7 +23,7 @@ pub fn render(
     cx: &App,
 ) -> AnyElement {
     let number = id.number;
-    let title = format!("{} #{number}", item.title);
+    let title = format!("{} #{number}", visible(item.title.clone()));
     let (state, color) = state(item, cx);
     let mut rows = Vec::new();
     if let Some(milestone) = &item.milestone {
@@ -90,7 +91,7 @@ fn pull_rows(id: &ItemId, item: &Item, pull: &Pull, cx: &App) -> Vec<AnyElement>
         let (result, color) = review_state(state, cx);
         h_flex()
             .gap_1()
-            .child(name)
+            .child(visible(name))
             .child(div().text_xs().text_color(color).child(result))
             .into_any_element()
     });
@@ -270,7 +271,7 @@ fn row(id: &'static str, name: &'static str, values: Vec<AnyElement>, cx: &App) 
 }
 
 fn text(text: impl Into<SharedString>) -> AnyElement {
-    div().max_w_full().child(text.into()).into_any_element()
+    div().max_w_full().child(visible(text)).into_any_element()
 }
 
 fn colored(text: impl Into<SharedString>, color: Hsla) -> AnyElement {
@@ -287,7 +288,7 @@ fn link(id: SharedString, label: SharedString, url: String) -> AnyElement {
         .small()
         .compact()
         .max_w_full()
-        .label(label)
+        .label(visible(label))
         .on_click(move |_, _, cx| cx.open_url(&url))
         .into_any_element()
 }

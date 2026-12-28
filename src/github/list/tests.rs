@@ -622,3 +622,16 @@ async fn only_the_visible_rows_are_drawn_and_they_fit_a_narrow_panel(cx: &mut Te
         }
     });
 }
+
+#[gpui_kit::test]
+async fn a_title_or_label_cannot_reorder_the_row(cx: &mut TestAppContext) {
+    let mut item = node(1, "Fix \u{202e}txt.exe");
+    item["labels"]["nodes"][0]["name"] = "bug\u{2066}".into();
+    let fake =
+        FakeGithub::new(move |_| Ok(answer("them/repo", 1, None, std::slice::from_ref(&item))));
+    let list = open(cx, ItemKind::Issue, ONE, &fake).await;
+
+    let label = list.label(cx, "github-item:1").unwrap();
+    assert!(label.starts_with("#1 Fix ‹U+202E›txt.exe\n"), "{label}");
+    assert!(label.contains("ラベル: bug‹U+2066›"), "{label}");
+}

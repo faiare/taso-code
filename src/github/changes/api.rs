@@ -366,7 +366,22 @@ pub fn read_overview(mut data: Value) -> Result<Overview> {
     decode(data["repository"]["pullRequest"].take())
 }
 
-pub fn read_files(data: Value) -> Result<Vec<ChangedFile>> {
+/// 変更されたファイルの 1 ページ。
+pub struct FilesPage {
+    pub files: Vec<ChangedFile>,
+    /// ファイルごとの、読んだ版。応答から分かるものだけ。
+    versions: Vec<String>,
+}
+
+impl FilesPage {
+    /// `head` の版のものか。応答から分からなければ `None`。1 つの応答は、1 つの版からできている。
+    pub fn is_of(&self, head: &str) -> Option<bool> {
+        let is_same = self.versions.iter().all(|version| version == head);
+        (!self.versions.is_empty()).then_some(is_same)
+    }
+}
+
+pub fn read_files(data: Value) -> Result<FilesPage> {
     #[derive(Deserialize)]
     struct File {
         filename: SharedString,
@@ -375,9 +390,19 @@ pub fn read_files(data: Value) -> Result<Vec<ChangedFile>> {
         additions: usize,
         deletions: usize,
         patch: Option<SharedString>,
+        contents_url: Option<String>,
     }
     let files: Vec<File> = decode(data)?;
-    Ok(files
+    let versions = files
+        .iter()
+        // 消したファイルの URL は、消す前の版を指す。
+        .filter(|file| matches!(file.status.as_str(), "added" | "modified" | "renamed"))
+        .filter_map(|file| {
+            let (_, version) = file.contents_url.as_ref()?.rsplit_once("?ref=")?;
+            Some(version.to_owned())
+        })
+        .collect();
+    let files = files
         .into_iter()
         .map(|file| {
             let kind = match file.status.as_str() {
@@ -397,7 +422,8 @@ pub fn read_files(data: Value) -> Result<Vec<ChangedFile>> {
                 patch: file.patch,
             }
         })
-        .collect())
+        .collect();
+    Ok(FilesPage { files, versions })
 }
 
 pub fn read_threads(mut data: Value) -> Result<ThreadsPage> {

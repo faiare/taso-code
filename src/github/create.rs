@@ -24,6 +24,7 @@ use gpui_kit::{
 
 use super::client::{self, Failure};
 use super::fields::{Field, FieldPicker, fields_of};
+use super::visible::visible;
 use super::{CONTEXT, Github, GithubEvent, ItemKind, Refresh, RepositoryId};
 use crate::localization::{self, tr, tr_format};
 use crate::notifications::Notice;
@@ -461,7 +462,7 @@ impl CreatePage {
                 Button::new(choosing.id())
                     .outline()
                     .small()
-                    .label(label)
+                    .label(visible(label))
                     .dropdown_caret(true)
                     .disabled(self.sending),
             );
@@ -687,7 +688,7 @@ fn choice_list(
 ) -> Command {
     let items: Vec<CommandItem> = names
         .iter()
-        .map(|name| CommandItem::new().label(name.clone()))
+        .map(|name| CommandItem::new().label(visible(name.clone())))
         .collect();
     Command::new(state)
         .items(items)

@@ -1,5 +1,6 @@
 //! 偽の通信で、変更のタブを操作する。
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use gpui_kit::component::diff::{DiffLineRange, DiffSide};
@@ -20,6 +21,7 @@ use crate::github::{Github, GithubEvent, GithubStore, ItemId, ItemKind, Reposito
 
 const HEAD: &str = "1111111111111111111111111111111111111111";
 const NEWER: &str = "2222222222222222222222222222222222222222";
+const BEFORE: &str = "0000000000000000000000000000000000000000";
 const PATCH: &str = "@@ -1,3 +1,3 @@\n one\n-two\n+2\n three\n@@ -20 +20 @@\n-old\n+new";
 
 /// 応答の中身と、届いた問い合わせ。
@@ -32,6 +34,8 @@ struct Server {
     pending: Option<usize>,
     /// 変更のうち、断るものの名前。
     refuse: Option<&'static str>,
+    /// ファイルを読まれる直前に、1 つずつ届くプッシュ。新しい版と、そのファイル。
+    pushes: VecDeque<(&'static str, Vec<Value>)>,
     requests: Vec<Request>,
 }
 
@@ -47,6 +51,7 @@ impl FakeGithub {
             threads,
             pending: None,
             refuse: None,
+            pushes: VecDeque::new(),
             requests: Vec::new(),
         })))
     }
@@ -61,8 +66,12 @@ impl FakeGithub {
         let query = match request {
             Request::Get { path } => {
                 let page: usize = path.rsplit('=').next().unwrap().parse().unwrap();
+                if let Some((head, files)) = server.pushes.pop_front() {
+                    (server.head, server.files) = (head, files);
+                }
+                let head = server.head;
                 let files = server.files.chunks(100).nth(page - 1).unwrap_or_default();
-                return Ok(files.into());
+                return Ok(files.iter().map(|file| with_version(file, head)).collect());
             }
             Request::GraphQl { query, .. } => *query,
         };
@@ -119,6 +128,19 @@ impl FakeGithub {
     fn mutation_names(&self) -> Vec<&'static str> {
         self.mutations().into_iter().map(|(name, _)| name).collect()
     }
+}
+
+/// 実物と同じように、版の入った URL を付ける。消したファイルの URL は、消す前の版を指す。
+fn with_version(file: &Value, head: &str) -> Value {
+    let version = if file["status"] == "removed" {
+        BEFORE
+    } else {
+        head
+    };
+    let mut file = file.clone();
+    file["contents_url"] =
+        format!("https://api.github.com/repos/me/repo/contents/a?ref={version}").into();
+    file
 }
 
 fn mutation_name(request: &Request) -> Option<&'static str> {
@@ -603,4 +625,97 @@ async fn a_failed_load_says_why(cx: &mut TestAppContext) {
     // 読めていたものは残す。
     assert!(screen.has(cx, "failure"));
     assert!(screen.has(cx, "pr-file:src/a.rs"));
+}
+
+/// 行がずれた、新しい版のファイル。
+fn moved_file() -> Vec<Value> {
+    let patch = "@@ -101,3 +101,3 @@\n one\n-two\n+2\n three";
+    vec![file("src/a.rs", "modified", Some(patch))]
+}
+
+#[gpui_kit::test]
+async fn a_push_while_files_are_read_never_mixes_versions(cx: &mut TestAppContext) {
+    let server = FakeGithub::new(one_file(), Vec::new());
+    server.set(|server| server.pushes = [(NEWER, moved_file())].into());
+    let screen = open(cx, &server).await;
+
+    screen.write(cx, &lines("src/a.rs", 102, 102), "moved");
+    screen.click(cx, "send-now:0");
+
+    assert_eq!(server.mutations()[0].1["commitOID"], NEWER);
+}
+
+#[gpui_kit::test]
+async fn a_push_is_noticed_even_if_every_file_is_deleted(cx: &mut TestAppContext) {
+    // 消したファイルの応答には、読んだ版が入っていない。
+    let deleted = |patch| vec![file("src/a.rs", "removed", Some(patch))];
+    let server = FakeGithub::new(deleted("@@ -1,2 +0,0 @@\n-one\n-two"), Vec::new());
+    let moved = deleted("@@ -1,3 +0,0 @@\n-zero\n-one\n-two");
+    server.set(|server| server.pushes = [(NEWER, moved)].into());
+    let screen = open(cx, &server).await;
+
+    let range = DiffLineRange::new("src/a.rs", DiffSide::Original, 3, 3);
+    screen.write(cx, &range, "two");
+    screen.click(cx, "send-now:0");
+
+    assert_eq!(server.mutations()[0].1["commitOID"], NEWER);
+}
+
+#[gpui_kit::test]
+async fn files_of_an_unknown_version_are_not_shown(cx: &mut TestAppContext) {
+    let pushes = |heads: [&'static str; 6]| heads.map(|head| (head, moved_file()));
+    let server = FakeGithub::new(one_file(), Vec::new());
+    server.set(|server| server.pushes = pushes(["a1", "a2", "a3", "a4", "a5", "a6"]).into());
+    let screen = open(cx, &server).await;
+
+    // 読むたびに版が変われば、決めた回数でやめる。
+    assert!(!screen.has(cx, "pr-file:src/a.rs"));
+    assert!(server.0.lock().unwrap().requests.len() < 10);
+
+    // 落ち着いてから読み直せば出る。
+    server.set(|server| {
+        server.pushes.clear();
+        (server.head, server.files) = (HEAD, one_file());
+    });
+    screen.click(cx, "refresh");
+    assert!(screen.has(cx, "pr-file:src/a.rs"));
+
+    // 読み直しで確かめられなければ、見ていた版のままにし、その版に送る。
+    server.set(|server| server.pushes = pushes(["b1", "b2", "b3", "b4", "b5", "b6"]).into());
+    screen.click(cx, "refresh");
+    assert!(screen.has(cx, "failure"));
+    screen.write(cx, &lines("src/a.rs", 2, 2), "same version");
+    screen.click(cx, "send-now:0");
+    assert_eq!(server.mutations()[0].1["commitOID"], HEAD);
+}
+
+#[gpui_kit::test]
+async fn text_that_hides_or_reorders_characters_is_pointed_out(cx: &mut TestAppContext) {
+    let hidden = "@@ -1,2 +1,2 @@\n let a = 1;\n-old\n+if admin\u{202e} \u{2066}// check\u{2069}";
+    let fine = "@@ -1 +1,2 @@\n-\u{feff}one\n+שלום \u{200f}(1)\n+👨\u{200d}👩\u{200d}👧 ❤\u{fe0f}";
+    let server = FakeGithub::new(
+        vec![
+            file("a.rs", "modified", Some(hidden)),
+            file("b.rs", "modified", Some(fine)),
+            file("c\u{202e}txt.exe", "modified", Some(PATCH)),
+        ],
+        Vec::new(),
+    );
+    let screen = open(cx, &server).await;
+
+    let warning = screen.frame(cx, |window, _| {
+        window
+            .try_find("hidden-text")
+            .and_then(|warning| warning.label().map(str::to_owned))
+    });
+    let warning = warning.expect("警告が出る");
+    assert!(warning.contains("+2"), "{warning}");
+    screen.click(cx, "pr-file:b.rs");
+    assert!(!screen.has(cx, "hidden-text"));
+
+    // 名前は、並びを変えられない形で出す。
+    screen.frame(cx, |window, _| {
+        let row = window.find(name("pr-file:c\u{202e}txt.exe"));
+        assert_eq!(row.label(), Some("c‹U+202E›txt.exe"));
+    });
 }

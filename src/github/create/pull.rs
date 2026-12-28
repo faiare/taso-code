@@ -15,6 +15,7 @@ use crate::git::{BranchDifference, Operation, RefKind, Revisions};
 use crate::git_log::change_list::{ChangeList, ChangeListEvent, Section, SectionKind};
 use crate::git_log::change_rows::ChangeLayout;
 use crate::git_state::GitState;
+use crate::github::visible::visible;
 use crate::github::{Github, GithubEvent, RepositoryId};
 use crate::localization::{plural, tr, tr_format};
 use crate::{git_dialogs, git_log};
@@ -302,7 +303,7 @@ impl Pull {
             Ok(source) => source,
             Err(problem) => return Some(note("source-problem", problem_text(*problem), cx)),
         };
-        let branch = &source.branch;
+        let branch = visible(source.branch.clone());
         let (operation, ahead) = match &source.push {
             Push::Done => return None,
             Push::Diverged => {

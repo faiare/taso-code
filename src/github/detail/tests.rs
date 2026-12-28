@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::input::AnyInputState;
 use gpui_kit::test::TestEventExt as _;
-use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Bounds, ElementId, Entity, MouseButton, TestAppContext,
     WindowBounds, WindowOptions, point, px, size,
@@ -385,6 +385,23 @@ fn an_unexpected_response_is_a_failure() {
         read(issue(&timeline(0, &[], None))),
         Some(Failure::Other(_))
     ));
+}
+
+#[gpui_kit::test]
+async fn a_title_cannot_reorder_the_heading_or_the_tab(cx: &mut TestAppContext) {
+    let mut data = issue(&timeline(0, &[], None));
+    data["repository"]["item"]["title"] = "a\u{202e}b".into();
+    let _fake = Fake::init(cx, move |_| Ok(data.clone()));
+    let shown = Shown::open(cx, ItemKind::Issue).await;
+
+    let title = shown.label(cx, "detail-title");
+    assert_eq!(title.as_deref(), Some("a‹U+202E›b #7"));
+    let tabs = cx
+        .update_window(shown.handle, |_, window, _| {
+            window.find_all_by_label("#7 a‹U+202E›b").len()
+        })
+        .unwrap();
+    assert_eq!(tabs, 1);
 }
 
 #[gpui_kit::test]

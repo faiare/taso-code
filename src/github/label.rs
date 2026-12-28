@@ -3,6 +3,8 @@
 use gpui_kit::{IntoElement, ParentElement as _, SharedString, Styled as _, div, px, rgb};
 use serde::Deserialize;
 
+use super::visible::visible;
+
 /// 読めない色のラベルに使う灰色。
 const UNKNOWN: u32 = 0x0088_8888;
 
@@ -37,7 +39,7 @@ impl Label {
             } else {
                 0x00ff_ffff
             }))
-            .child(self.name.clone())
+            .child(visible(self.name.clone()))
     }
 }
 

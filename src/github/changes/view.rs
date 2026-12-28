@@ -3,7 +3,9 @@
 use std::ops::Range;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::diff::{Diff, DiffAnnotation, DiffFile, DiffLinePosition, DiffState};
+use gpui_kit::component::diff::{
+    Diff, DiffAnnotation, DiffFile, DiffLinePosition, DiffSide, DiffState,
+};
 use gpui_kit::component::input::Textarea;
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::radio::{Radio, RadioGroup};
@@ -30,6 +32,7 @@ use crate::git::{ChangeKind, short_rev};
 use crate::git_log::ROW_HEIGHT;
 use crate::git_log::change_list::{change_color, indent};
 use crate::github::body::Body;
+use crate::github::visible::{has_hidden, visible};
 use crate::github::{CONTEXT, GithubEvent, Refresh, guidance};
 use crate::localization::{plural, tr, tr_format};
 use crate::selected_row;
@@ -44,6 +47,8 @@ fn thread_card(id: &str) -> ElementId {
 fn draft_card(id: u64) -> ElementId {
     ElementId::Name(format!("draft:{id}").into())
 }
+/// 警告に並べる行の数の上限。
+const HIDDEN_LINES: usize = 5;
 
 impl ChangesPage {
     /// 差分に挟むもの。行がこの版の差分になければ、ファイルの先頭に出す。
@@ -224,7 +229,7 @@ impl ChangesPage {
         v_flex()
             .id(named("comment", &comment.id))
             .test_support()
-            .aria_label(comment.body.clone())
+            .aria_label(visible(comment.body.clone()))
             .gap_1()
             .child(
                 h_flex()
@@ -420,7 +425,7 @@ impl ChangesPage {
                 div().flex_1().min_w_0().truncate().children(
                     self.overview
                         .as_ref()
-                        .map(|overview| format!("{} #{number}", overview.title)),
+                        .map(|overview| format!("{} #{number}", visible(overview.title.clone()))),
                 ),
             )
             .children(
@@ -669,7 +674,7 @@ impl ChangesPage {
             .rounded_none()
             .text_sm()
             .role(Role::ListItem)
-            .accessibility_label(path.clone())
+            .accessibility_label(visible(path.clone()))
             .aria_selected(is_selected);
         if is_selected {
             item = selected_row::highlight(item, self.focus_handle.is_focused(window), cx);
@@ -691,7 +696,7 @@ impl ChangesPage {
                             .min_w_0()
                             .gap_2()
                             .child(Icon::new(icon).xsmall())
-                            .child(div().min_w_0().truncate().child(name.clone())),
+                            .child(div().min_w_0().truncate().child(visible(name.clone()))),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.focus_handle.focus(window, cx);
@@ -726,7 +731,13 @@ impl ChangesPage {
             .min_w_0()
             .gap_2()
             .child(div().flex_none().w_3().text_color(color).child(letter))
-            .child(div().flex_1().min_w_0().truncate().child(name.to_owned()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(visible(name.to_owned())),
+            )
             .when(comments > 0, |this| {
                 let noun = plural(comments, "comment", "comments");
                 this.child(
@@ -781,7 +792,7 @@ impl ChangesPage {
         let adding = page.clone();
         let file = shown.file.clone();
         let url = self.files_url();
-        Diff::new(diff)
+        let diff = Diff::new(diff)
             .size_full()
             .annotations(self.annotations(diff.read(cx), &file.path))
             .render_annotation(move |annotation, _, cx| {
@@ -796,6 +807,21 @@ impl ChangesPage {
                         .ok();
                 })
             })
+            .when(has_hidden(&shown.file.path), |this| {
+                // 部品の見出しは、名前をそのまま描く。
+                this.render_header(|file, _, _| {
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(visible(file.path().clone()))
+                })
+            });
+        v_flex()
+            .size_full()
+            .children(
+                (!shown.hidden_lines.is_empty()).then(|| render_hidden(&shown.hidden_lines, cx)),
+            )
+            .child(div().flex_1().min_h_0().child(diff))
             .into_any_element()
     }
 
@@ -954,6 +980,41 @@ fn open_on_github(id: &'static str, url: String) -> Button {
         .outline()
         .label(tr!("GitHub で開く", "Open on GitHub", "GitHub에서 열기"))
         .on_click(move |_, _, cx| cx.open_url(&url))
+}
+
+/// 並びを変える文字か見えない文字があるという警告。消した行は「−」、ほかは「+」の付いた番号で示す。
+fn render_hidden(lines: &[(DiffSide, usize)], cx: &App) -> impl IntoElement + use<> {
+    let mut places: Vec<String> = lines
+        .iter()
+        .take(HIDDEN_LINES)
+        .map(|(side, line)| match side {
+            DiffSide::Original => format!("−{line}"),
+            DiffSide::Modified => format!("+{line}"),
+        })
+        .collect();
+    if lines.len() > HIDDEN_LINES {
+        places.push("…".to_owned());
+    }
+    let places = places.join(", ");
+    let text = tr_format!(
+        "文字の並びを変える文字か、見えない文字があります。見た目と実際の中身が違うことがあります（行: {places}）",
+        "This diff has characters that reorder or hide text. What you see may differ from the actual content (lines: {places})",
+        "글자의 순서를 바꾸는 문자나 보이지 않는 문자가 있습니다. 보이는 것과 실제 내용이 다를 수 있습니다(줄: {places})"
+    );
+    div()
+        .id("hidden-text")
+        .role(Role::Alert)
+        .test_support()
+        .aria_label(text.clone())
+        .flex_none()
+        .w_full()
+        .px_3()
+        .py_1()
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .text_xs()
+        .text_color(cx.theme().warning)
+        .child(text)
 }
 
 /// 行のないファイルの、行の代わりに出す理由。

@@ -3,12 +3,13 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    App, Hsla, IntoElement, ParentElement as _, Pixels, Styled as _, div,
+    App, Hsla, IntoElement, ParentElement as _, Pixels, SharedString, Styled as _, div,
     prelude::FluentBuilder as _, px,
 };
 
 use super::response::{Checks, Item, ItemState, Review};
 use crate::github::ItemKind;
+use crate::github::visible::visible;
 use crate::localization::{plural, tr, tr_format};
 
 /// 題と、番号などの行。
@@ -49,7 +50,7 @@ pub fn content(item: &Item, kind: ItemKind, cx: &App) -> impl IntoElement {
             v_flex()
                 .flex_1()
                 .min_w_0()
-                .child(div().w_full().truncate().child(item.title.clone()))
+                .child(div().w_full().truncate().child(visible(item.title.clone())))
                 .child(facts(item, cx))
                 .when(has_tags(item), |this| this.child(tags(item, muted))),
         )
@@ -210,7 +211,7 @@ fn checks(checks: Checks, cx: &App) -> (IconName, Hsla, &'static str) {
 }
 
 /// アイコンや切り詰めた所も含めた、行の説明。読み上げと、ポインタを置いたときに出す。
-pub fn description(item: &Item, kind: ItemKind, cx: &App) -> String {
+pub fn description(item: &Item, kind: ItemKind, cx: &App) -> SharedString {
     let number = item.number;
     let title = &item.title;
     let mut lines = vec![format!("#{number} {title}")];
@@ -256,5 +257,5 @@ pub fn description(item: &Item, kind: ItemKind, cx: &App) -> String {
             "댓글 {count}개"
         ));
     }
-    lines.join("\n")
+    visible(lines.join("\n"))
 }

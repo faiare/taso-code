@@ -1,7 +1,7 @@
 //! プルリクエストの変更のタブ。左に変更したファイル、右に選んだファイルの差分とコメントを出す。
 //!
-//! 差分は、選んだファイルのものだけを解析して描く。ファイルとパッチを読む前と後で版を照らし、
-//! コメントとレビューには、必ず見ている版を付けて送る。
+//! 差分は、選んだファイルのものだけを解析して描く。版を確かめたファイルだけを見せ、コメントとレビューには、
+//! 必ず見ている版を付けて送る。
 
 mod api;
 mod patch;
@@ -13,7 +13,7 @@ mod view;
 
 use std::collections::{HashMap, HashSet};
 
-use gpui_kit::component::diff::{DiffMode, DiffState};
+use gpui_kit::component::diff::{DiffMode, DiffSide, DiffState};
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::{
     App, AppContext as _, AsyncWindowContext, Context, Entity, FocusHandle, Focusable,
@@ -28,10 +28,13 @@ use super::body::{Body, BodyEvent};
 use super::client::{self, Failure, Request};
 use super::{Github, GithubEvent, ItemId};
 use crate::git_log::{Activate, SelectNext, SelectPrevious};
-use crate::localization::{self, tr_format};
+use crate::localization::{self, tr, tr_format};
 
 /// 変更したファイルの一覧のキーの文脈。
 pub const LIST: &str = "GitHubChanges";
+
+/// 読んでいる間に版が変わったときに、読み直す回数の上限（初めの 1 回を含む）。
+const LOAD_ATTEMPTS: usize = 3;
 
 #[expect(clippy::struct_excessive_bools, reason = "互いに関わりのない状態")]
 pub struct ChangesPage {
@@ -78,6 +81,8 @@ pub struct ChangesPage {
 /// 右に出しているファイル。
 struct Shown {
     file: ChangedFile,
+    /// 並びを変える文字か見えない文字のある行。
+    hidden_lines: Vec<(DiffSide, usize)>,
     content: Content,
     _parse: Option<Task<()>>,
 }
@@ -267,10 +272,10 @@ impl ChangesPage {
         self.bodies.clear();
         let parsed = {
             let file = file.clone();
-            cx.background_spawn(async move { patch::parse(&file) })
+            cx.background_spawn(async move { (patch::parse(&file), patch::hidden_lines(&file)) })
         };
         let parse = cx.spawn(async move |this, cx| {
-            let parsed = parsed.await;
+            let (parsed, hidden_lines) = parsed.await;
             this.update(cx, |this, cx| {
                 let content = match parsed {
                     Ok(file) => Content::Diff(cx.new(|cx| {
@@ -283,6 +288,7 @@ impl ChangesPage {
                 };
                 if let Some(shown) = &mut this.shown {
                     shown.content = content;
+                    shown.hidden_lines = hidden_lines;
                 }
                 cx.notify();
             })
@@ -290,6 +296,7 @@ impl ChangesPage {
         });
         self.shown = Some(Shown {
             file,
+            hidden_lines: Vec::new(),
             content: Content::Parsing,
             _parse: Some(parse),
         });
@@ -378,37 +385,85 @@ async fn ask(request: Request, cx: &mut AsyncWindowContext) -> client::Result<Va
 }
 
 /// 版と、変更したファイルを読む。初めてなら、読めた分から見せる。
+///
+/// 読んでいる間にプッシュされると、ファイルは新しい版のものになる。行コメントが違う行に付かないよう、
+/// 版を確かめられたものだけを見せる。
 async fn read_files(
     this: &WeakEntity<ChangesPage>,
     id: &ItemId,
     is_first: bool,
     cx: &mut AsyncWindowContext,
 ) -> client::Result<()> {
-    let overview = api::read_overview(ask(api::overview(id), cx).await?)?;
+    for _ in 0..LOAD_ATTEMPTS {
+        let overview = api::read_overview(ask(api::overview(id), cx).await?)?;
+        if let Some(files) = read_version(this, id, &overview, is_first, cx).await? {
+            show_files(this, overview, files, cx);
+            return Ok(());
+        }
+    }
+    Err(Failure::Other(
+        tr!(
+            "読んでいる間に、新しいコミットが続けて届きました。しばらくしてから読み直してください",
+            "New commits kept arriving while loading. Refresh in a moment",
+            "불러오는 동안 새로운 커밋이 계속 도착했습니다. 잠시 후 새로 고치십시오"
+        )
+        .to_owned(),
+    ))
+}
+
+/// `overview` の版の、変更したファイル。途中で違う版になれば `None`。
+async fn read_version(
+    this: &WeakEntity<ChangesPage>,
+    id: &ItemId,
+    overview: &Overview,
+    is_first: bool,
+    cx: &mut AsyncWindowContext,
+) -> client::Result<Option<Vec<ChangedFile>>> {
     let mut files = Vec::new();
+    let mut is_known = true;
     for page in 1..=MAX_FILES / FILES_PER_PAGE {
         let data = ask(api::files(id, page), cx).await?;
         let mut read = cx
             .background_spawn(async move { api::read_files(data) })
             .await?;
-        let is_last = read.len() < FILES_PER_PAGE
-            || files.len() + read.len() >= overview.changed_files.min(MAX_FILES);
-        files.append(&mut read);
-        if is_first || is_last {
-            let (overview, files) = (overview.clone(), files.clone());
-            this.update_in(cx, |this, window, cx| {
-                this.overview = Some(overview);
-                this.is_behind = false;
-                this.files = files;
-                this.rebuild(window, cx);
-            })
-            .ok();
+        match read.is_of(&overview.head) {
+            Some(false) => return Ok(None),
+            Some(true) => {}
+            None => is_known = false,
         }
+        let is_last = read.files.len() < FILES_PER_PAGE
+            || files.len() + read.files.len() >= overview.changed_files.min(MAX_FILES);
+        files.append(&mut read.files);
         if is_last {
             break;
         }
+        if is_first && is_known {
+            show_files(this, overview.clone(), files.clone(), cx);
+        }
     }
-    Ok(())
+    if !is_known {
+        // 消したファイルだけのときなど。読み終えた後も同じ版なら、その版のもの。
+        let after = api::read_overview(ask(api::overview(id), cx).await?)?;
+        if after.head != overview.head {
+            return Ok(None);
+        }
+    }
+    Ok(Some(files))
+}
+
+fn show_files(
+    this: &WeakEntity<ChangesPage>,
+    overview: Overview,
+    files: Vec<ChangedFile>,
+    cx: &mut AsyncWindowContext,
+) {
+    this.update_in(cx, |this, window, cx| {
+        this.overview = Some(overview);
+        this.is_behind = false;
+        this.files = files;
+        this.rebuild(window, cx);
+    })
+    .ok();
 }
 
 /// コメントと、ためてあるレビューを読む。
