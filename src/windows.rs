@@ -476,6 +476,29 @@ fn quit(cx: &mut App) {
     cx.quit();
 }
 
+/// 未保存のファイルを片付けた後に終える。GitHub に送っていない書きかけがあれば、捨てるかを確かめる。
+fn quit_without_files(cx: &mut App) {
+    let drafts = cx
+        .global::<Windows>()
+        .views
+        .iter()
+        .find_map(|(window, view)| {
+            view.editor(cx)
+                .filter(|editor| editor.read(cx).has_drafts(cx))
+                .and_then(|_| handle(*window, cx))
+        });
+    let Some(window) = drafts else {
+        quit(cx);
+        return;
+    };
+    window
+        .update(cx, |_, window, cx| {
+            window.activate_window();
+            unsaved_dialog::confirm_discard(|_, cx| quit(cx), window, cx);
+        })
+        .ok();
+}
+
 /// 開いているすべてのプロジェクトの言語サーバー。制限モードのプロジェクトにはない。
 pub fn language_servers(cx: &App) -> Vec<Entity<LanguageServers>> {
     cx.global::<Windows>()
@@ -486,15 +509,6 @@ pub fn language_servers(cx: &App) -> Vec<Entity<LanguageServers>> {
             EditorWindow::Files(_) => None,
         })
         .collect()
-}
-
-/// `window` のプロジェクトの GitHub の状態。
-#[cfg(test)]
-pub fn github(window: AnyWindowHandle, cx: &App) -> Option<Entity<crate::github::Github>> {
-    match cx.global::<Windows>().views.get(&window.window_id())? {
-        EditorWindow::Project(view) => view.upgrade()?.read(cx).github(),
-        EditorWindow::Files(_) => None,
-    }
 }
 
 /// 未保存の変更があるウィンドウと、そのエディタ。
@@ -540,7 +554,7 @@ fn save_and_quit(cx: &mut App) {
 fn quit_if_saved(cx: &mut App) {
     let unsaved = unsaved_windows(cx);
     let Some((first, _)) = unsaved.first().cloned() else {
-        quit_if_sent(cx);
+        quit_without_files(cx);
         return;
     };
     let count: usize = unsaved
@@ -566,7 +580,8 @@ fn quit_if_saved(cx: &mut App) {
                     let unsaved = unsaved.clone();
                     cx.defer(move |cx| save_all_and_quit(&unsaved, cx));
                 },
-                |_, cx| cx.defer(quit_if_sent),
+                // このウィンドウの更新の中なので、外に出てから確かめる。
+                |_, cx| cx.defer(quit_without_files),
                 window,
                 cx,
             );
@@ -592,33 +607,10 @@ fn save_all_and_quit(unsaved: &[(AnyWindowHandle, Entity<EditorTabs>)], cx: &mut
         }
         // 保存できなかったファイルがあれば、通知を見せたまま終えない。
         if all {
-            cx.update(quit_if_sent);
+            cx.update(quit_without_files);
         }
     })
     .detach();
-}
-
-/// GitHub に送っていない文がなければ終える。あれば、そのウィンドウを前面に出して、捨てるかを確かめる。
-fn quit_if_sent(cx: &mut App) {
-    let unsent = cx
-        .global::<Windows>()
-        .views
-        .iter()
-        .find(|(_, view)| {
-            view.editor(cx)
-                .is_some_and(|editor| editor.read(cx).has_unsent(cx))
-        })
-        .and_then(|(window, _)| handle(*window, cx));
-    let Some(window) = unsent else {
-        quit(cx);
-        return;
-    };
-    window
-        .update(cx, |_, window, cx| {
-            window.activate_window();
-            unsaved_dialog::confirm_unsent(|_, cx| quit(cx), window, cx);
-        })
-        .ok();
 }
 
 /// ウェルカム画面を開く。開いていれば前面に出す。

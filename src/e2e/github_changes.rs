@@ -1,24 +1,28 @@
 //! プルリクエストの変更のタブを、アプリ全体で使うシナリオ。
 
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use gpui_kit::TestAppContext;
 use gpui_kit::test::TestWindowExt as _;
-use serde_json::json;
+use serde_json::{Value, json};
 
-use super::{Dir, open_trusted, secondary, start};
+use super::{Dir, Win, github, open_trusted, secondary, start};
 use crate::git::test_repo::git;
 use crate::github::client::{self, Request};
 use crate::github::{GithubEvent, ItemId, ItemKind, RepositoryId};
-use crate::windows;
+use crate::trust::TrustStore;
+use crate::windows::RevokeTrust;
 
 const TAB: &str = "close:github:Changes(ItemId { repository: RepositoryId { owner: \"me\", name: \"repo\" }, kind: PullRequest, number: 5 })";
 
-#[gpui_kit::test]
-fn a_line_is_commented_on_and_closing_asks_before_losing_it(cx: &mut TestAppContext) {
-    let data = Dir::empty();
-    start(cx, &data.path);
-    let sent = Arc::new(Mutex::new(Vec::new()));
+/// 送った変更の入力。
+type Sent = Arc<Mutex<Vec<Value>>>;
+
+/// プルリクエストの変更のタブを開き、行へのコメントを 1 つためる。
+fn open_with_a_queued_comment(cx: &mut TestAppContext, data: &Path) -> (Dir, Win, Sent) {
+    start(cx, data);
+    let sent = Sent::default();
     let log = sent.clone();
     cx.update(|cx| {
         client::init(
@@ -56,9 +60,7 @@ fn a_line_is_commented_on_and_closing_asks_before_losing_it(cx: &mut TestAppCont
     let window = open_trusted(cx, &dir.path);
     window.wait(cx, "branch");
 
-    let github = cx
-        .read(|cx| windows::github(window.0, cx))
-        .expect("trusted project has GitHub");
+    let github = github(cx, window).expect("trusted project has GitHub");
     github.update(cx, |_, cx| {
         cx.emit(GithubEvent::OpenChanges(ItemId {
             repository: RepositoryId::parse("me/repo").unwrap(),
@@ -80,6 +82,13 @@ fn a_line_is_commented_on_and_closing_asks_before_losing_it(cx: &mut TestAppCont
     window.input(cx, "looks good");
     window.click(cx, "queue:0");
     window.wait(cx, "edit:0");
+    (dir, window, sent)
+}
+
+#[gpui_kit::test]
+fn a_line_is_commented_on_and_closing_asks_before_losing_it(cx: &mut TestAppContext) {
+    let data = Dir::empty();
+    let (_dir, window, sent) = open_with_a_queued_comment(cx, &data.path);
 
     // ⌘W でもウィンドウを閉じるときも、確かめる。
     window.press(cx, &secondary("w"));
@@ -104,4 +113,33 @@ fn a_line_is_commented_on_and_closing_asks_before_losing_it(cx: &mut TestAppCont
     }
     window.click(cx, TAB);
     window.wait_gone(cx, TAB);
+}
+
+#[gpui_kit::test]
+fn revoking_trust_asks_before_losing_a_comment(cx: &mut TestAppContext) {
+    let data = Dir::empty();
+    let (dir, window, sent) = open_with_a_queued_comment(cx, &data.path);
+    let revoke = |cx: &mut TestAppContext| {
+        window.frame(cx, |window, cx| {
+            window.dispatch_action(Box::new(RevokeTrust), cx);
+        });
+        window.wait(cx, "ok");
+    };
+    let is_trusted = |cx: &mut TestAppContext| cx.read(|cx| TrustStore::is_trusted(&dir.path, cx));
+
+    // やめたら、信頼もコメントも残る。
+    revoke(cx);
+    window.click(cx, "cancel");
+    window.wait_dialog_closed(cx, "ok");
+    assert!(is_trusted(cx));
+    assert!(window.has(cx, "edit:0"));
+    assert!(github(cx, window).is_some());
+
+    revoke(cx);
+    assert!(is_trusted(cx));
+    window.click(cx, "ok");
+    window.wait_gone(cx, TAB);
+    assert!(!is_trusted(cx));
+    assert!(github(cx, window).is_none());
+    assert_eq!(*sent.lock().unwrap(), [] as [Value; 0]);
 }

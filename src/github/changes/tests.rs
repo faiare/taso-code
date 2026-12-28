@@ -404,7 +404,7 @@ async fn queued_comments_go_in_one_review_of_the_version_in_view(cx: &mut TestAp
     );
     assert_eq!(screen.drafts(cx), [] as [&str; 0]);
     assert!(!screen.has(cx, "review-form"));
-    assert!(!cx.read(|cx| screen.page.read(cx).has_unsent(cx)));
+    assert!(!cx.read(|cx| screen.page.read(cx).has_draft(cx)));
     assert_eq!(screen.notices(), ["レビューを送りました"]);
 }
 
@@ -453,7 +453,7 @@ async fn a_failed_comment_is_kept_and_not_sent_again(cx: &mut TestAppContext) {
     let notices = screen.notices();
     assert_eq!(notices.len(), 1);
     assert!(notices[0].contains("connection reset"), "{notices:?}");
-    assert!(cx.read(|cx| screen.page.read(cx).has_unsent(cx)));
+    assert!(cx.read(|cx| screen.page.read(cx).has_draft(cx)));
 }
 
 #[gpui_kit::test]

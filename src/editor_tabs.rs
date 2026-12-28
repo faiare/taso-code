@@ -637,23 +637,36 @@ impl EditorTabs {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let ix = self.position_of_github(key).unwrap_or_else(|| {
+        let open = self
+            .tabs
+            .position(|tab| matches!(tab, OpenTab::Github(page) if page.key() == key));
+        let ix = open.unwrap_or_else(|| {
             let page = Page::new(key, github, window, cx);
             self.tabs.insert(OpenTab::Github(page))
         });
         self.activate(ix, window, cx);
     }
 
-    fn position_of_github(&self, key: &PageKey) -> Option<usize> {
-        self.tabs
-            .position(|tab| matches!(tab, OpenTab::Github(page) if page.key() == key))
+    /// GitHub の `key` の画面を、確かめずに閉じる。
+    pub fn close_github_page(
+        &mut self,
+        key: &PageKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.remove_where(
+            |tab| matches!(tab, OpenTab::Github(page) if page.key() == key),
+            cx,
+        ) {
+            self.show_active(true, window, cx);
+        }
     }
 
-    /// GitHub に送っていない文のあるタブがあるか。
-    pub fn has_unsent(&self, cx: &App) -> bool {
+    /// 閉じると失う、GitHub に送っていない書きかけがあるか。
+    pub fn has_drafts(&self, cx: &App) -> bool {
         self.tabs
             .iter()
-            .any(|tab| matches!(tab, OpenTab::Github(page) if page.has_unsent(cx)))
+            .any(|tab| matches!(tab, OpenTab::Github(page) if page.has_draft(cx)))
     }
 
     /// GitHub のタブをすべて閉じる。
@@ -1714,18 +1727,14 @@ impl EditorTabs {
     /// 保存するかを確かめる。
     fn request_close(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(OpenTab::Github(page)) = self.tabs.get(ix)
-            && page.has_unsent(cx)
+            && page.has_draft(cx)
         {
             let key = page.key().clone();
             let this = cx.entity().downgrade();
-            unsaved_dialog::confirm_unsent(
+            unsaved_dialog::confirm_discard(
                 move |window, cx| {
-                    this.update(cx, |this, cx| {
-                        if let Some(ix) = this.position_of_github(&key) {
-                            this.close(ix, window, cx);
-                        }
-                    })
-                    .ok();
+                    this.update(cx, |this, cx| this.close_github_page(&key, window, cx))
+                        .ok();
                 },
                 window,
                 cx,

@@ -73,6 +73,7 @@ use crate::terminal::Program;
 use crate::terminal_tabs::{TerminalTabs, TerminalTabsEvent};
 use crate::text_search::{self, TextSearch};
 use crate::trust::TrustStore;
+use crate::unsaved_dialog;
 use crate::usages::{self, OpenUsage, Usages};
 use crate::window_closing;
 use crate::windows::{
@@ -964,8 +965,25 @@ impl Workbench {
         });
     }
 
-    /// 信頼を取り消して、制限モードに戻す。
+    /// 信頼を取り消す。GitHub のタブも閉じるので、送っていない書きかけがあれば、先に捨てるかを
+    /// 確かめる。
     fn revoke_trust(&mut self, _: &RevokeTrust, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editor.read(cx).has_drafts(cx) {
+            self.restrict(window, cx);
+            return;
+        }
+        let this = cx.entity().downgrade();
+        unsaved_dialog::confirm_discard(
+            move |window, cx| {
+                this.update(cx, |this, cx| this.restrict(window, cx)).ok();
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// 信頼を取り消して、制限モードに戻す。
+    fn restrict(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         TrustStore::revoke(&self.root, cx);
         self.trusted = false;
         self.dependencies
@@ -1591,6 +1609,16 @@ impl Workbench {
     fn commit_panel_event(
         &mut self,
         _: &Entity<CommitPanel>,
+        event: &ChangeListEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_change(event, window, cx);
+    }
+
+    /// 変更の一覧で選んだものを開く。
+    fn open_change(
+        &mut self,
         event: &ChangeListEvent,
         window: &mut Window,
         cx: &mut Context<Self>,

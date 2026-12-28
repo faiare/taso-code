@@ -12,7 +12,7 @@ use crate::localization::tr;
 /// フォーカスを置ける場所の名前と、そこでの文脈（外側から順）。ビューの `key_context` を足したり
 /// 入れ子を変えたりしたら、ここも直す。
 #[expect(clippy::too_many_lines, reason = "場所を並べた表")]
-pub(super) fn places() -> [(&'static str, &'static [&'static str]); 28] {
+pub(super) fn places() -> [(&'static str, &'static [&'static str]); 29] {
     [
         (
             tr!("ウェルカム画面", "Welcome screen", "시작 화면"),
@@ -65,7 +65,7 @@ pub(super) fn places() -> [(&'static str, &'static [&'static str]); 28] {
         ),
         (
             tr!("GitHub の一覧", "GitHub list", "GitHub 목록"),
-            &["Root", "Workbench", "GitHub"],
+            &["Root", "Workbench", "GitHub GitHubList"],
         ),
         (
             tr!(
@@ -73,7 +73,7 @@ pub(super) fn places() -> [(&'static str, &'static [&'static str]); 28] {
                 "GitHub search field",
                 "GitHub 검색란"
             ),
-            &["Root", "Workbench", "GitHub", "Input"],
+            &["Root", "Workbench", "GitHub GitHubList", "Input"],
         ),
         (
             tr!("GitHub のタブ", "GitHub tab", "GitHub 탭"),
@@ -94,6 +94,21 @@ pub(super) fn places() -> [(&'static str, &'static [&'static str]); 28] {
                 "풀 리퀘스트 변경 사항"
             ),
             &["Root", "Workbench", "EditorTabs", "GitHub", "GitHubChanges"],
+        ),
+        (
+            tr!(
+                "プルリクエストに含まれる変更",
+                "Changes in a new pull request",
+                "풀 리퀘스트에 포함된 변경 사항"
+            ),
+            &[
+                "Root",
+                "Workbench",
+                "EditorTabs",
+                "GitHub",
+                "GitLog",
+                "GitChanges",
+            ],
         ),
         (
             tr!("コミットの画面", "Commit panel", "커밋 패널"),

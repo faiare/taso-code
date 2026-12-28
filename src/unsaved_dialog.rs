@@ -1,5 +1,5 @@
 //! 自動では保存できない変更を捨てるかもしれない操作（タブ・ウィンドウを閉じる、終了する）の
-//! 前に出す確認。GitHub に送っていない文を捨てるかもしれないときの確認も出す。
+//! 前に出す確認。
 
 use std::rc::Rc;
 
@@ -68,8 +68,8 @@ pub fn confirm(
     });
 }
 
-/// GitHub に送っていない文を捨てて続けるかを確かめる。キャンセルなら何もしない。
-pub fn confirm_unsent(
+/// GitHub に送っていない書きかけを捨てるかを確かめる。
+pub fn confirm_discard(
     on_discard: impl Fn(&mut Window, &mut App) + 'static,
     window: &mut Window,
     cx: &mut App,
@@ -79,21 +79,23 @@ pub fn confirm_unsent(
         let on_discard = on_discard.clone();
         alert
             .title(tr!(
-                "GitHub に送っていないコメントがあります",
-                "You have comments not sent to GitHub",
-                "GitHub에 보내지 않은 댓글이 있습니다"
+                "書きかけの内容を捨てますか？",
+                "Discard what you wrote?",
+                "작성 중인 내용을 버리시겠습니까?"
             ))
             .description(tr!(
-                "閉じると、書いたコメントは失われます。",
-                "Your comments will be lost if you close.",
-                "닫으면 작성한 댓글이 사라집니다."
+                "GitHub にまだ送っていない文は、保存されません。",
+                "Text that hasn't been sent to GitHub is not saved.",
+                "GitHub에 아직 보내지 않은 글은 저장되지 않습니다."
             ))
             .confirm()
-            .ok_text(tr!("捨てて閉じる", "Discard and close", "삭제하고 닫기"))
+            .ok_text(tr!("捨てる", "Discard", "버리기"))
             .ok_variant(ButtonVariant::Danger)
             .cancel_text(tr!("キャンセル", "Cancel", "취소"))
             .on_ok(move |_, window, cx| {
-                on_discard(window, cx);
+                // 閉じた後のタブやエディタにフォーカスを移せるよう、ダイアログを閉じてから行う。
+                let on_discard = on_discard.clone();
+                window.defer(cx, move |window, cx| on_discard(window, cx));
                 true
             })
     });

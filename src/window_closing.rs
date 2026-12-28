@@ -1,7 +1,7 @@
 //! エディタのあるウィンドウを、未保存の変更を失わずに閉じる。プロジェクトのウィンドウと、
 //! 単体のファイルのウィンドウが使う。
 
-use gpui_kit::{App, Entity, WeakEntity, Window};
+use gpui_kit::{App, Entity, Window};
 
 use crate::editor_tabs::EditorTabs;
 use crate::localization::{plural, tr, tr_format};
@@ -24,22 +24,12 @@ pub fn close_window(editor: &Entity<EditorTabs>, window: &mut Window, cx: &mut A
     }
 }
 
-/// GitHub に送っていない文がなければ `true`（そのまま閉じてよい）。あれば `false` を返し、
-/// 捨ててウィンドウを閉じるかを確かめる。
-fn close_if_sent(editor: &Entity<EditorTabs>, window: &mut Window, cx: &mut App) -> bool {
-    if !editor.read(cx).has_unsent(cx) {
-        return true;
-    }
-    unsaved_dialog::confirm_unsent(|window, _| window.remove_window(), window, cx);
-    false
-}
-
-/// 保存し終えたウィンドウを閉じる。GitHub に送っていない文があれば確かめる。
-fn close_saved(editor: &WeakEntity<EditorTabs>, window: &mut Window, cx: &mut App) {
-    let may_close = editor
-        .upgrade()
-        .is_none_or(|editor| close_if_sent(&editor, window, cx));
-    if may_close {
+/// 未保存のファイルを片付けた後に、ウィンドウを閉じる。GitHub に送っていない書きかけがあれば、
+/// 捨てるかを確かめる。
+fn close_without_files(editor: &Entity<EditorTabs>, window: &mut Window, cx: &mut App) {
+    if editor.read(cx).has_drafts(cx) {
+        unsaved_dialog::confirm_discard(|window, _| window.remove_window(), window, cx);
+    } else {
         window.remove_window();
     }
 }
@@ -48,7 +38,11 @@ fn close_saved(editor: &WeakEntity<EditorTabs>, window: &mut Window, cx: &mut Ap
 /// ウィンドウを閉じる。自動では保存できない変更が残れば、保存するかを確かめる。
 fn close_if_saved(editor: &Entity<EditorTabs>, window: &mut Window, cx: &mut App) -> bool {
     if editor.read(cx).unsaved_count() == 0 {
-        return close_if_sent(editor, window, cx);
+        if editor.read(cx).has_drafts(cx) {
+            close_without_files(editor, window, cx);
+            return false;
+        }
+        return true;
     }
     let flush = editor.update(cx, |editor, cx| editor.flush(window, cx));
     let editor = editor.clone();
@@ -56,7 +50,7 @@ fn close_if_saved(editor: &Entity<EditorTabs>, window: &mut Window, cx: &mut App
         .spawn(cx, async move |cx| {
             flush.await;
             cx.update(|window, cx| match editor.read(cx).unsaved_count() {
-                0 => close_saved(&editor.downgrade(), window, cx),
+                0 => close_without_files(&editor, window, cx),
                 unsaved => confirm_close(&editor, unsaved, window, cx),
             })
             .ok();
@@ -67,8 +61,8 @@ fn close_if_saved(editor: &Entity<EditorTabs>, window: &mut Window, cx: &mut App
 
 /// 未保存の変更を保存するかを確かめ、選ばれたとおりに保存・破棄してからウィンドウを閉じる。
 fn confirm_close(editor: &Entity<EditorTabs>, unsaved: usize, window: &mut Window, cx: &mut App) {
-    let editor = editor.downgrade();
     let discarded = editor.clone();
+    let editor = editor.downgrade();
     let files = plural(unsaved, "file has", "files have");
     unsaved_dialog::confirm(
         tr_format!(
@@ -89,13 +83,16 @@ fn confirm_close(editor: &Entity<EditorTabs>, unsaved: usize, window: &mut Windo
             window
                 .spawn(cx, async move |cx| {
                     if save.await {
-                        cx.update(|window, cx| close_saved(&editor, window, cx))
-                            .ok();
+                        cx.update(|window, cx| match editor.upgrade() {
+                            Some(editor) => close_without_files(&editor, window, cx),
+                            None => window.remove_window(),
+                        })
+                        .ok();
                     }
                 })
                 .detach();
         },
-        move |window, cx| close_saved(&discarded, window, cx),
+        move |window, cx| close_without_files(&discarded, window, cx),
         window,
         cx,
     );

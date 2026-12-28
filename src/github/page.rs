@@ -61,6 +61,15 @@ impl Page {
         }
     }
 
+    /// 閉じると失う、書きかけの文があるか。
+    pub fn has_draft(&self, cx: &App) -> bool {
+        match &self.view {
+            View::Create(view) => view.read(cx).has_draft(cx),
+            View::Changes(view) => view.read(cx).has_draft(cx),
+            View::Detail(_) => false,
+        }
+    }
+
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
         match &self.view {
             View::Detail(view) => view.focus_handle(cx),
@@ -68,14 +77,6 @@ impl Page {
             View::Create(view) => view.focus_handle(cx),
         }
         .focus(window, cx);
-    }
-
-    /// 閉じると失う、GitHub に送っていない文があるか。
-    pub fn has_unsent(&self, cx: &App) -> bool {
-        match &self.view {
-            View::Changes(view) => view.read(cx).has_unsent(cx),
-            View::Detail(_) | View::Create(_) => false,
-        }
     }
 
     pub fn render(&self) -> AnyElement {

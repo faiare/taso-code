@@ -76,7 +76,7 @@ struct Submission {
 
 impl ChangesPage {
     /// 閉じると失う、送っていない文があるか。
-    pub fn has_unsent(&self, cx: &App) -> bool {
+    pub fn has_draft(&self, cx: &App) -> bool {
         self.is_sending
             || self.drafts.iter().any(|draft| !draft.is_blank(cx))
             || !self.review_body.read(cx).value().trim().is_empty()

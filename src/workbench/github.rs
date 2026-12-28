@@ -27,11 +27,6 @@ pub(super) fn kind_of(tool: ToolWindow) -> Option<ItemKind> {
 }
 
 impl GithubTools {
-    #[cfg(test)]
-    pub(super) fn state(&self) -> &Entity<Github> {
-        &self.state
-    }
-
     pub(super) fn new(
         root: PathBuf,
         git: &Entity<GitState>,
@@ -57,11 +52,11 @@ impl GithubTools {
 }
 
 impl Workbench {
-    /// プロジェクトの GitHub の状態。画面の外から、開くタブを指示するテストが使う。
+    /// プロジェクトの GitHub の状態。
     #[cfg(test)]
-    pub fn github(&self) -> Option<Entity<Github>> {
+    pub fn github(&self) -> Option<&Entity<Github>> {
         match &self.git {
-            GitIntegration::Repository { github, .. } => Some(github.state().clone()),
+            GitIntegration::Repository { github, .. } => Some(&github.state),
             _ => None,
         }
     }
@@ -110,6 +105,17 @@ impl Workbench {
             }
             GithubEvent::Notice(notice) => {
                 self.show_notice(notice.clone(), window, cx);
+                return;
+            }
+            GithubEvent::Created(id) => {
+                let form = PageKey::Create(id.repository.clone(), id.kind);
+                self.editor.update(cx, |editor, cx| {
+                    editor.close_github_page(&form, window, cx);
+                });
+                PageKey::Detail(id.clone())
+            }
+            GithubEvent::LocalChange(event) => {
+                self.open_change(event, window, cx);
                 return;
             }
             GithubEvent::RepositoryChanged | GithubEvent::Changed(_) => return,
