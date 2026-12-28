@@ -96,6 +96,15 @@ fn nested(n: usize) -> Vec<String> {
         format!("<!X$ [^$a] {}$", wrap("**a ", " b**")),
         format!("<!X$ [^$a]\n$$\n{}\n$$", wrap("- ", "")),
         "[^1]: a [^1]\n".repeat(n),
+        // 部品は HTML を縮めてから解析し直す。縮めると、省ける閉じるタグが消えて入れ子が変わる。
+        wrap("<dd><li></li>", ""),
+        wrap("<li><dd></dd>", ""),
+        // 対の合わない `</p>` は段落を作り、書式の要素が作り直される。
+        format!("<div>{}", wrap("<sub></p></sub></p>", "")),
+        format!("<div>{}", wrap("<b><p></b>", "")),
+        wrap("<p>a</p><table><tr><td>", ""),
+        wrap("<div align=\"center\">", ""),
+        wrap("<dl><dd>", ""),
     ]
 }
 
@@ -116,9 +125,11 @@ fn the_deepest_allowed_bodies_are_parsed_and_drawn() {
         "> ",
         "- ",
         "<div>",
-        "<table><td>",
+        "<div align=\"center\">",
+        "<table><tr><td>",
         "<details><b>",
         "<ul><li>",
+        "<dl><dd>",
     ];
     let deepest = units.map(|unit| {
         (1..guard::MAX_DEPTH)
@@ -139,75 +150,98 @@ fn the_deepest_allowed_bodies_are_parsed_and_drawn() {
     draw(deepest.into());
 }
 
-/// 乱数で作った本文でも、書き換えた結果は必ず守りに通る。
+/// 本文を作る部品。
+const PIECES: [&str; 78] = [
+    "a",
+    " ",
+    "\n",
+    "\n\n",
+    "\\",
+    "$",
+    "$$",
+    "`",
+    "```\n",
+    "*",
+    "**",
+    "_",
+    "~~",
+    "[",
+    "]",
+    "](",
+    ")",
+    "![",
+    "[^a]",
+    "[^a]: ",
+    "[a]: ",
+    "> ",
+    "- ",
+    "1. ",
+    "# ",
+    "|",
+    "\n|-|\n",
+    "<",
+    ">",
+    "&lt;",
+    "&#60;",
+    "<!--",
+    "-->",
+    "<!X",
+    "<?",
+    "?>",
+    "<![CDATA[",
+    "]]>",
+    "<div>",
+    "</div>",
+    "\\<div>",
+    "<b>",
+    "</b>",
+    "\\<b>",
+    "<li>",
+    "<dd>",
+    "</li>",
+    "<table>",
+    "<td>",
+    "</table>",
+    "<details>\n",
+    "<pre>",
+    "<script>",
+    "</x>",
+    "<x>",
+    "<img src=x>",
+    "<iframe src=\"x\">",
+    "<a href=\"https://a.example/$\">",
+    "</a>",
+    "https://a.example/$b$",
+    "#12",
+    "@me",
+    "\t",
+    "あ",
+    "</p>",
+    "<p>",
+    "<sub>",
+    "</sub>",
+    "</dd>",
+    "<dl>",
+    "<dt>",
+    "<ul>",
+    "</ul>",
+    "<tr>",
+    "</td>",
+    "<a>",
+    "<h1>",
+    "<hr>",
+];
+
+/// 閉じるタグを省けるものと、対が合わないと補われるもの。
+const TAGS: [&str; 16] = [
+    "<b>", "</b>", "<dd>", "</dd>", "<div>", "</div>", "<dl>", "</dl>", "<li>", "</li>", "<p>",
+    "</p>", "<sub>", "</sub>", "<ul>", "</ul>",
+];
+
+/// 乱数で作った並びを何百回も重ねて、部品に解析させる。重ねるたびに深くなる形が残っていれば、スタックが
+/// あふれる。守りの数え方の誤りも見つかるよう、守り自身では確かめない。
 #[test]
-fn whatever_is_written_the_result_is_safe() {
-    const PIECES: [&str; 64] = [
-        "a",
-        " ",
-        "\n",
-        "\n\n",
-        "\\",
-        "$",
-        "$$",
-        "`",
-        "```\n",
-        "*",
-        "**",
-        "_",
-        "~~",
-        "[",
-        "]",
-        "](",
-        ")",
-        "![",
-        "[^a]",
-        "[^a]: ",
-        "[a]: ",
-        "> ",
-        "- ",
-        "1. ",
-        "# ",
-        "|",
-        "\n|-|\n",
-        "<",
-        ">",
-        "&lt;",
-        "&#60;",
-        "<!--",
-        "-->",
-        "<!X",
-        "<?",
-        "?>",
-        "<![CDATA[",
-        "]]>",
-        "<div>",
-        "</div>",
-        "\\<div>",
-        "<b>",
-        "</b>",
-        "\\<b>",
-        "<li>",
-        "<dd>",
-        "</li>",
-        "<table>",
-        "<td>",
-        "</table>",
-        "<details>\n",
-        "<pre>",
-        "<script>",
-        "</x>",
-        "<x>",
-        "<img src=x>",
-        "<iframe src=\"x\">",
-        "<a href=\"https://a.example/$\">",
-        "</a>",
-        "https://a.example/$b$",
-        "#12",
-        "@me",
-        "\t",
-        "あ",
-    ];
+fn whatever_is_repeated_the_view_can_parse_it() {
     let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
     let mut random = |limit: usize| {
         seed ^= seed << 13;
@@ -215,16 +249,18 @@ fn whatever_is_written_the_result_is_safe() {
         seed ^= seed << 17;
         usize::try_from(seed >> 33).unwrap() % limit
     };
-    for _ in 0..4_000 {
-        // 少ない種類を重ねるほうが、深くなりやすい。
-        let kinds: Vec<&str> = (0..=random(6)).map(|_| PIECES[random(64)]).collect();
-        let source: String = (0..=random(60))
-            .map(|_| kinds[random(kinds.len())])
-            .collect();
-        let text = rewrite(&source, &repository());
-        assert!(guard::is_safe(&text), "{source:?}\n{text:?}");
-        assert!(guard::is_safe(&plain(&source)), "{source:?}");
-    }
+    let sources = (0..600).map(|ix| {
+        // 半分は、閉じるタグを省けるものと対の合わないものだけのブロックにする。
+        let pieces: &[&str] = if ix % 2 == 0 { &TAGS } else { &PIECES };
+        let mut pick = |most| -> String {
+            (0..=random(most))
+                .map(|_| pieces[random(pieces.len())])
+                .collect()
+        };
+        let start = if ix % 2 == 0 { "<div>" } else { "" }.to_owned() + &pick(2);
+        start + &pick(4).repeat(300)
+    });
+    parse(sources.collect());
 }
 
 /// 書かれたまま見せる形は、どの本文でも守りに通る。

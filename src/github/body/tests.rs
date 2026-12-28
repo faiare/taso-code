@@ -4,7 +4,7 @@ use std::sync::Arc;
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 use serde_json::{Value, json};
 
-use super::references::{item_number, reveal, rewrite, rewrite_large, web_url};
+use super::references::{item_number, plain, reveal, rewrite, rewrite_large, web_url};
 use super::{Body, BodyEvent, FIRST_BYTES, FIRST_LINES, beginning};
 use crate::github::client::{self, Failure};
 use crate::github::{ItemId, ItemKind, RepositoryId};
@@ -335,4 +335,62 @@ fn a_link_to_the_same_repository_opens_in_the_app(cx: &mut TestAppContext) {
     click(cx, "file:///etc/passwd");
     assert_eq!(cx.opened_url().as_deref(), Some("https://a.example/"));
     assert_eq!(opened.take(), []);
+}
+
+/// 部品は、縮めてから解析し直す。閉じるタグが省かれても入れ子が変わらない形に直す。
+#[test]
+fn html_is_rewritten_so_that_its_nesting_is_as_written() {
+    for (source, expected) in [
+        // 正しいものは、変えない。
+        (
+            "<table>\n<tr><td><p>a</p></td></tr>\n</table>",
+            "<table>\n<tr><td><p>a</p></td></tr>\n</table>",
+        ),
+        (
+            "<ul>\n<li>a<li>b\n</ul>",
+            "<ul>\n<li>a</li><li>b\n</li></ul>",
+        ),
+        (
+            "<table><td>a<td>b<tr><td>c</table>",
+            "<table><tr><td>a</td><td>b</td></tr><tr><td>c</td></tr></table>",
+        ),
+        ("<p>a<div>b</div></p>", "<p>a</p><div>b</div><!---->"),
+        // 置けない所のものは、同じように改行される `div` に替える。
+        ("<div><li>a</li></div>", "<div><div>a</div></div>"),
+        (
+            "<div><b><p>a</p></b></div>",
+            "<div><b><div>a</div></b></div>",
+        ),
+        (
+            "<p>a</p>\n<table><tr><td>b</table>",
+            "<p>a</p>\n<div><table><tr><td>b</td></tr></table></div>",
+        ),
+        ("<div>a</b></p></div>", "<div>a<!----><!----></div>"),
+        // 前のブロックで開いたものを閉じるタグは、そのまま。
+        (
+            "<div align=\"center\">\n\na\n\n</div>",
+            "<div align=\"center\">\n\na\n\n</div>",
+        ),
+        // 文の中のタグは、1 つずつ別に解析される。
+        ("a <p>b</p> <td>", "a <p>b</p> <td>"),
+    ] {
+        assert_eq!(rewritten(source), expected, "{source}");
+    }
+}
+
+/// 書き換えで、コードや定義だったものが文に変わると、見えない文字が隠れたまま出てしまう。
+#[test]
+fn hidden_characters_do_not_appear_by_rewriting() {
+    for source in [
+        "<!X>\n    &#8238;gpj.exe",
+        "<!X>\n[x]:&#8238;gpj.exe",
+        "<!X>\n    <p>&#8238;gpj.exe</p>",
+    ] {
+        let text = rewritten(source);
+        assert!(!text.contains("\u{202e}"));
+        assert_eq!(text, plain(source), "{source}");
+    }
+    // 折り返してよい所を示す文字は、そのまま。
+    let source = "a\u{200b}b &#8203; c&shy;d";
+    assert_eq!(rewritten(source), source);
 }
