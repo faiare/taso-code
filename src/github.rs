@@ -14,6 +14,7 @@ mod list;
 mod page;
 mod saved;
 mod state;
+mod visible;
 
 use gpui_kit::actions;
 

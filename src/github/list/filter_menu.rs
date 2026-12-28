@@ -10,6 +10,7 @@ use gpui_kit::{App, Context, Entity, SharedString, Styled as _, Window, px};
 use super::ItemList;
 use super::filter::{Filter, ME, ReviewFilter, StateFilter, shown_name, typed_name};
 use crate::github::ItemKind;
+use crate::github::visible::visible;
 use crate::localization::{tr, tr_format};
 use crate::name_dialog::{self, NamePrompt};
 
@@ -118,7 +119,7 @@ fn item(
     change: impl Fn(&mut Filter) + 'static,
 ) -> PopupMenuItem {
     let list = list.clone();
-    PopupMenuItem::new(label)
+    PopupMenuItem::new(visible(label))
         .checked(checked)
         .on_click(move |_, _, cx| list.update(cx, |list, cx| list.change_filter(&change, cx)))
 }
@@ -247,7 +248,7 @@ pub fn chips(list: &ItemList, cx: &Context<ItemList>) -> Vec<Button> {
             .xsmall()
             .max_w_full()
             .icon(gpui_kit::component::IconName::Close)
-            .label(label)
+            .label(visible(label))
             .tooltip(tr!(
                 "この絞り込みを解除",
                 "Clear this filter",

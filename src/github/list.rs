@@ -29,9 +29,8 @@ use gpui_kit::component::{
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, ElementId, Entity,
     FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyContext, MouseButton,
-    ParentElement as _, Render, Role, ScrollStrategy, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
-    div, prelude::FluentBuilder as _, px, size,
+    ParentElement as _, Render, Role, ScrollStrategy, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, TestSupportExt as _, Window, div, prelude::FluentBuilder as _, px, size,
 };
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -557,7 +556,7 @@ impl ItemList {
     ) -> AnyElement {
         let number = item.number;
         let selected = self.selected == Some(number);
-        let description = SharedString::from(row::description(item, self.kind, cx));
+        let description = row::description(item, self.kind, cx);
         let tooltip = description.clone();
         let this = cx.entity().downgrade();
         let url = self.id(number, cx).map(|id| id.url());

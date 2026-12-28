@@ -8,6 +8,7 @@ use gpui_kit::component::diff::{DiffFile, DiffLineRange, DiffParseOptions, DiffS
 
 use super::api::ChangedFile;
 use crate::git::ChangeKind;
+use crate::github::visible::has_hidden;
 use crate::languages;
 use crate::localization::{tr, tr_format};
 
@@ -100,6 +101,42 @@ pub fn is_in_one_hunk(patch: &str, range: &DiffLineRange) -> bool {
         };
         contains(range.side(), range.start()) && contains(range.end_side(), range.end())
     })
+}
+
+/// 並びを変える文字か、見えない文字のある行。変えていない行は、変更の後の行で表す。
+pub fn hidden_lines(file: &ChangedFile) -> Vec<(DiffSide, usize)> {
+    let mut found = Vec::new();
+    let (mut old, mut new) = (0, 0);
+    for line in file.patch.as_deref().unwrap_or_default().lines() {
+        if let Some((old_lines, new_lines)) = hunk_lines(line) {
+            (old, new) = (old_lines.start, new_lines.start);
+            // 見出しに続く、関数の名前など。
+            if has_hidden(line) {
+                found.push((DiffSide::Modified, new));
+            }
+            continue;
+        }
+        let mut characters = line.chars();
+        let position = match characters.next() {
+            Some('-') => (DiffSide::Original, old),
+            Some('\\') => continue,
+            _ => (DiffSide::Modified, new),
+        };
+        if position.0 == DiffSide::Original {
+            old += 1;
+        } else {
+            new += 1;
+            if !line.starts_with('+') {
+                old += 1;
+            }
+        }
+        // ファイルの先頭に付く BOM はよくあるので、数えない。
+        let text = characters.as_str();
+        if has_hidden(text.strip_prefix('\u{feff}').unwrap_or(text)) {
+            found.push(position);
+        }
+    }
+    found
 }
 
 /// hunk の見出しなら、変更の前と後の行の範囲。hunk の中の行は、必ず空白・`+`・`-` で始まる。

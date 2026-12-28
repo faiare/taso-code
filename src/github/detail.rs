@@ -25,6 +25,7 @@ use gpui_kit::{
 use super::body::{Body, BodyEvent};
 use super::client::{self, Failure};
 use super::fields::{self, Chosen, Field, FieldPicker, Unsaved, fields_of};
+use super::visible::visible;
 use super::{CONTEXT, Github, GithubEvent, ItemId, ItemKind, Refresh, guidance};
 use crate::localization::{self, plural, tr, tr_format};
 use crate::notifications::Notice;
@@ -305,7 +306,7 @@ impl DetailPage {
         if title.len() < item.title.len() {
             title.push('…');
         }
-        format!("#{number} {title}").into()
+        visible(format!("#{number} {title}"))
     }
 
     /// 閉じると失う、書きかけの文があるか。送っている途中の文も、届くまでは含める。
