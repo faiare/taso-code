@@ -5,6 +5,8 @@
 //! ごとに記録し、親や子のディレクトリには及ばない。
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui_kit::{App, BorrowAppContext as _, Global};
 
@@ -12,8 +14,28 @@ use crate::app_data::{self, SerialWriter};
 
 const WHAT: &str = "信頼したプロジェクトの一覧";
 
+/// 1 回の信頼の印。取り消すと無効になり、同じプロジェクトをもう一度信頼しても戻らない。
+///
+/// 信頼を前提に始めた処理に持たせ、続きを行う直前に確かめる。どのスレッドからも確かめられる。
+#[derive(Clone)]
+pub struct Trust(Arc<AtomicBool>);
+
+impl Trust {
+    fn new(valid: bool) -> Self {
+        Self(Arc::new(AtomicBool::new(valid)))
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    fn invalidate(&self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 pub struct TrustStore {
-    trusted: Vec<PathBuf>,
+    trusted: Vec<(PathBuf, Trust)>,
     writer: SerialWriter,
 }
 
@@ -29,7 +51,10 @@ impl TrustStore {
     pub fn init_with_file(file: Option<PathBuf>, cx: &mut App) {
         let trusted = file
             .as_deref()
-            .map_or_else(Vec::new, |file| app_data::load_paths(file, WHAT));
+            .map_or_else(Vec::new, |file| app_data::load_paths(file, WHAT))
+            .into_iter()
+            .map(|root| (root, Trust::new(true)))
+            .collect();
         cx.set_global(Self {
             trusted,
             writer: SerialWriter::new(file, WHAT),
@@ -45,33 +70,52 @@ impl TrustStore {
         .detach();
     }
 
+    /// どこにも保存せず、`root` だけを信頼した状態にする。
+    #[cfg(test)]
+    pub fn init_trusting(root: &Path, cx: &mut App) {
+        Self::init_with_file(None, cx);
+        Self::trust(root.to_path_buf(), cx);
+    }
+
     pub fn is_trusted(root: &Path, cx: &App) -> bool {
+        Self::current(root, cx).is_valid()
+    }
+
+    /// `root` の今の信頼の印。信頼していなければ、無効なもの。
+    pub fn current(root: &Path, cx: &App) -> Trust {
         cx.global::<Self>()
             .trusted
             .iter()
-            .any(|trusted| trusted == root)
+            .find(|(trusted, _)| trusted == root)
+            .map_or_else(|| Trust::new(false), |(_, trust)| trust.clone())
     }
 
     /// `root` を信頼して保存する。
     pub fn trust(root: PathBuf, cx: &mut App) {
-        let store = cx.global_mut::<Self>();
-        if store.trusted.contains(&root) {
+        if Self::is_trusted(&root, cx) {
             return;
         }
-        store.trusted.push(root);
+        let trusted = &mut cx.global_mut::<Self>().trusted;
+        trusted.push((root, Trust::new(true)));
         Self::save(cx);
     }
 
-    /// `root` の信頼を取り消して保存する。
+    /// `root` の信頼を取り消して保存する。配った印は、すべて無効になる。
     pub fn revoke(root: &Path, cx: &mut App) {
-        cx.global_mut::<Self>()
-            .trusted
-            .retain(|trusted| trusted != root);
+        cx.global_mut::<Self>().trusted.retain(|(trusted, trust)| {
+            let keep = trusted != root;
+            if !keep {
+                trust.invalidate();
+            }
+            keep
+        });
         Self::save(cx);
     }
 
     fn save(cx: &mut App) {
-        let text = app_data::serialize_paths(&cx.global::<Self>().trusted);
+        let trusted = &cx.global::<Self>().trusted;
+        let roots: Vec<PathBuf> = trusted.iter().map(|(root, _)| root.clone()).collect();
+        let text = app_data::serialize_paths(&roots);
         cx.update_global::<Self, _>(|store, cx| store.writer.write(text, cx));
     }
 }
@@ -110,5 +154,26 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "");
+    }
+
+    #[gpui_kit::test]
+    fn revoking_invalidates_only_what_was_handed_out_for_that_project(cx: &mut TestAppContext) {
+        let (one, two) = (Path::new("/one"), Path::new("/two"));
+        cx.update(|cx| {
+            TrustStore::init_trusting(one, cx);
+            assert!(!TrustStore::current(two, cx).is_valid());
+            TrustStore::trust(two.into(), cx);
+            let (first, other) = (TrustStore::current(one, cx), TrustStore::current(two, cx));
+            assert!(first.is_valid());
+
+            TrustStore::revoke(one, cx);
+            assert!(!first.is_valid());
+            assert!(other.is_valid());
+
+            // もう一度信頼しても、前の印は戻らない。
+            TrustStore::trust(one.into(), cx);
+            assert!(!first.is_valid());
+            assert!(TrustStore::current(one, cx).is_valid());
+        });
     }
 }

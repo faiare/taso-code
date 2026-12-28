@@ -14,6 +14,7 @@ use crate::git::test_repo::{git, init};
 use crate::git_state::GitState;
 use crate::github::client::{self, Failure, Request, Result};
 use crate::github::{Github, GithubEvent, GithubStore, ItemId, ItemKind};
+use crate::trust::TrustStore;
 
 type Answer = Box<dyn Fn(&Value) -> Result<Value> + Send>;
 
@@ -127,6 +128,7 @@ async fn open(
     let repository = Repository::discover(project.path()).unwrap();
     let root = project.path().to_path_buf();
     let github = cx.update(|cx| {
+        TrustStore::init_trusting(&root, cx);
         let git = cx.new(|cx| GitState::new(repository, cx));
         cx.new(|cx| Github::new(root, git, cx))
     });
@@ -336,6 +338,19 @@ async fn a_created_item_is_looked_for_until_the_search_finds_it(cx: &mut TestApp
         wait(cx);
     }
     assert_eq!(fake.count(), 4 + CATCH_UP_LIMIT, "出なければ、やめる");
+}
+
+#[gpui_kit::test]
+async fn refreshing_again_while_loading_asks_only_once(cx: &mut TestAppContext) {
+    let fake = FakeGithub::new(two);
+    let list = open(cx, ItemKind::Issue, ONE, &fake).await;
+    list.list.update(cx, |list, cx| {
+        for _ in 0..5 {
+            list.refresh(cx);
+        }
+    });
+    cx.run_until_parked();
+    assert_eq!(fake.count(), 2);
 }
 
 #[gpui_kit::test]

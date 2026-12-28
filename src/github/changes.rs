@@ -32,6 +32,7 @@ use super::client::{self, Failure, Request};
 use super::{Github, GithubEvent, ItemId, Refresh};
 use crate::git_log::{Activate, SelectNext, SelectPrevious};
 use crate::localization::{self, tr, tr_format};
+use crate::trust::Trust;
 
 /// 変更したファイルの一覧のキーの文脈。
 pub const LIST: &str = "GitHubChanges";
@@ -177,11 +178,12 @@ impl ChangesPage {
             return;
         }
         let id = self.id.clone();
+        let trust = self.github.read(cx).trust().clone();
         let is_first = self.overview.is_none();
         self.failure = None;
         self.is_stale = false;
         self.load = Some(cx.spawn_in(window, async move |this, cx| {
-            let result = read_all(&this, &id, is_first, cx).await;
+            let result = read_all(&this, &id, is_first, &trust, cx).await;
             this.update(cx, |this, cx| this.loaded(result, cx)).ok();
         }));
         cx.notify();
@@ -194,11 +196,12 @@ impl ChangesPage {
             return;
         }
         let id = self.id.clone();
+        let trust = self.github.read(cx).trust().clone();
         self.failure = None;
         self.load = Some(cx.spawn_in(window, async move |this, cx| {
             let result = async {
-                let first = api::read_threads(ask(api::threads(&id, None), cx).await?)?;
-                let threads = read_threads(&id, first, cx).await?;
+                let first = api::read_threads(ask(api::threads(&id, None), &trust, cx).await?)?;
+                let threads = read_threads(&id, first, &trust, cx).await?;
                 show_threads(&this, &threads, cx);
                 Ok(())
             }
@@ -268,7 +271,8 @@ impl ChangesPage {
 
     /// コメントの本文。中のリンクで、ほかの issue・プルリクエストを開ける。
     fn new_body(&self, markdown: &str, cx: &mut Context<Self>) -> Entity<Body> {
-        let body = cx.new(|cx| Body::new(markdown, self.id.repository.clone(), cx));
+        let trust = self.github.read(cx).trust().clone();
+        let body = cx.new(|cx| Body::new(markdown, self.id.repository.clone(), trust, cx));
         cx.subscribe(&body, |this, _, event: &BodyEvent, cx| {
             let BodyEvent::Open(id) = event;
             let id = id.clone();
@@ -397,8 +401,12 @@ impl ChangesPage {
 }
 
 /// `request` を送る。タブを閉じても、送ったものは止めない。
-async fn ask(request: Request, cx: &mut AsyncWindowContext) -> client::Result<Value> {
-    let Ok(answer) = cx.update(|_, cx| client::send(request, cx)) else {
+async fn ask(
+    request: Request,
+    trust: &Trust,
+    cx: &mut AsyncWindowContext,
+) -> client::Result<Value> {
+    let Ok(answer) = cx.update(|_, cx| client::send(request, trust, cx)) else {
         // ウィンドウが閉じているので、どこにも出ない。
         return Err(Failure::Other(String::new()));
     };
@@ -413,11 +421,15 @@ async fn read_all(
     this: &WeakEntity<ChangesPage>,
     id: &ItemId,
     is_first: bool,
+    trust: &Trust,
     cx: &mut AsyncWindowContext,
 ) -> client::Result<()> {
     for _ in 0..LOAD_ATTEMPTS {
         let mut other = cx.clone();
-        let (start, files) = futures::join!(ask(api::start(id), cx), read_page(id, 1, &mut other));
+        let (start, files) = futures::join!(
+            ask(api::start(id), trust, cx),
+            read_page(id, 1, trust, &mut other)
+        );
         let (overview, threads) = api::read_start(start?)?;
         let files = files?;
         let shows_early = is_first && files.is_of(&overview.head) == Some(true);
@@ -427,9 +439,9 @@ async fn read_all(
             show_threads(this, &threads, cx);
         }
         let (files, threads) = futures::join!(
-            read_files(this, id, &overview, files, shows_early, cx),
+            read_files(this, id, &overview, files, shows_early, trust, cx),
             async {
-                let threads = read_threads(id, threads, &mut other).await?;
+                let threads = read_threads(id, threads, trust, &mut other).await?;
                 if shows_early {
                     show_threads(this, &threads, &mut other);
                 }
@@ -456,9 +468,10 @@ async fn read_all(
 async fn read_page(
     id: &ItemId,
     page: usize,
+    trust: &Trust,
     cx: &mut AsyncWindowContext,
 ) -> client::Result<FilesPage> {
-    let data = ask(api::files(id, page), cx).await?;
+    let data = ask(api::files(id, page), trust, cx).await?;
     cx.background_spawn(async move { api::read_files(data) })
         .await
 }
@@ -477,12 +490,13 @@ async fn read_files(
     overview: &Overview,
     first: FilesPage,
     shows_early: bool,
+    trust: &Trust,
     cx: &mut AsyncWindowContext,
 ) -> client::Result<Option<Vec<ChangedFile>>> {
     let mut page = first;
     if page.is_of(&overview.head) != Some(true) {
         // `overview` より先に読まれたかもしれないので、前後で版を照らせるよう、後から読む。
-        page = read_page(id, 1, cx).await?;
+        page = read_page(id, 1, trust, cx).await?;
     }
     let mut files = Vec::new();
     let mut is_known = true;
@@ -500,11 +514,11 @@ async fn read_files(
         if shows_early && is_known && next > 2 {
             show_files(this, overview, files.clone(), false, cx);
         }
-        page = read_page(id, next, cx).await?;
+        page = read_page(id, next, trust, cx).await?;
     }
     if !is_known {
         // 消したファイルだけのときなど。読み終えた後も同じ版なら、その版のもの。
-        let head = api::read_head(ask(api::head(id), cx).await?)?;
+        let head = api::read_head(ask(api::head(id), trust, cx).await?)?;
         if head != overview.head {
             return Ok(None);
         }
@@ -534,10 +548,11 @@ fn show_files(
 async fn read_threads(
     id: &ItemId,
     mut page: ThreadsPage,
+    trust: &Trust,
     cx: &mut AsyncWindowContext,
 ) -> client::Result<ThreadsPage> {
     while let Some(after) = page.next.take() {
-        let next = api::read_threads(ask(api::threads(id, Some(&after)), cx).await?)?;
+        let next = api::read_threads(ask(api::threads(id, Some(&after)), trust, cx).await?)?;
         page.threads.extend(next.threads);
         page = ThreadsPage {
             threads: page.threads,

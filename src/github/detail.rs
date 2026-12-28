@@ -24,11 +24,12 @@ use gpui_kit::{
 
 use super::body::{Body, BodyEvent};
 use super::client::{self, Failure};
-use super::fields::{self, Chosen, Field, FieldPicker, fields_of};
+use super::fields::{self, Chosen, Field, FieldPicker, Unsaved, fields_of};
 use super::visible::visible;
 use super::{CONTEXT, Github, GithubEvent, ItemId, ItemKind, Refresh, guidance};
 use crate::localization::{self, plural, tr, tr_format};
 use crate::notifications::Notice;
+use crate::trust::Trust;
 use data::{Event, Item, ReviewState, Timeline};
 use draft::{Draft, Sent};
 
@@ -134,7 +135,8 @@ impl DetailPage {
         });
         cx.on_release(|this, cx| this.draft.update(cx, |draft, _| draft.closed()))
             .detach();
-        let pickers = Self::pickers(&id, cx);
+        let trust = github.read(cx).trust().clone();
+        let pickers = Self::pickers(&id, &trust, cx);
         let input = cx.new(|cx| {
             let mut input = TextareaState::new(window, cx)
                 .auto_grow(3, 12)
@@ -185,11 +187,16 @@ impl DetailPage {
         this
     }
 
-    fn pickers(id: &ItemId, cx: &mut Context<Self>) -> Vec<(Field, Entity<FieldPicker>)> {
+    fn pickers(
+        id: &ItemId,
+        trust: &Trust,
+        cx: &mut Context<Self>,
+    ) -> Vec<(Field, Entity<FieldPicker>)> {
         let new = |field: &Field| {
             let field = *field;
+            let trust = trust.clone();
             let picker = cx.new(|cx| {
-                let mut picker = FieldPicker::new(field, id.repository.clone(), Vec::new());
+                let mut picker = FieldPicker::new(field, id.repository.clone(), trust, Vec::new());
                 picker.set_disabled(true, cx);
                 picker
             });
@@ -216,17 +223,22 @@ impl DetailPage {
         let subject = item.id.clone();
         let id = self.id.clone();
         let github = self.github.clone();
+        let trust = github.read(cx).trust().clone();
         self.saving = true;
         self.update_pickers(cx);
         cx.spawn(async move |this, cx| {
             let Chosen { before, after } = chosen;
-            let result = fields::save(field, subject, &before, &after, cx).await;
+            let result = fields::save(field, subject, &before, &after, &trust, cx).await;
             this.update(cx, |this, cx| {
                 this.saving = false;
                 this.update_pickers(cx);
             })
             .ok();
-            let Err(failure) = result else {
+            let Err(Unsaved {
+                failure,
+                is_partial,
+            }) = result
+            else {
                 github.update(cx, |_, cx| cx.emit(GithubEvent::Changed(id)));
                 return;
             };
@@ -235,11 +247,20 @@ impl DetailPage {
             this.update(cx, Self::load).ok();
             github.update(cx, |_, cx| {
                 let name = field.title().to_lowercase();
-                let notice = Notice::error(failure.text()).title(tr_format!(
-                    "{name}を変更できません",
-                    "Couldn't change {name}",
-                    "{name}을(를) 변경할 수 없습니다"
-                ));
+                let title = if is_partial {
+                    tr_format!(
+                        "{name}の変更は、途中までしか届いていません",
+                        "Only part of the change to {name} was sent",
+                        "{name} 변경 사항이 일부만 전송되었습니다"
+                    )
+                } else {
+                    tr_format!(
+                        "{name}を変更できません",
+                        "Couldn't change {name}",
+                        "{name}을(를) 변경할 수 없습니다"
+                    )
+                };
+                let notice = Notice::error(failure.text()).title(title);
                 cx.emit(GithubEvent::Notice(notice));
             });
         })
@@ -295,7 +316,11 @@ impl DetailPage {
 
     /// 全体を読み直す。会話は、読んであった数だけ（1 回に読める上限まで）を読む。
     fn load(&mut self, cx: &mut Context<Self>) {
-        let answer = client::send(data::item(&self.id, self.entries.len()), cx);
+        let answer = client::send(
+            data::item(&self.id, self.entries.len()),
+            self.github.read(cx).trust(),
+            cx,
+        );
         // 失敗の前に始めた読み込みでは、投稿できたかを確かめられない。
         let verifies = self.draft.read(cx).failure().is_some();
         self.loading = Some(cx.spawn(async move |this, cx| {
@@ -357,7 +382,11 @@ impl DetailPage {
         let Some(next) = self.next.as_deref().filter(|_| self.loading.is_none()) else {
             return;
         };
-        let answer = client::send(data::conversation(&self.id, next), cx);
+        let answer = client::send(
+            data::conversation(&self.id, next),
+            self.github.read(cx).trust(),
+            cx,
+        );
         self.loading = Some(cx.spawn(async move |this, cx| {
             let answer = answer.await;
             this.update(cx, |this, cx| {
@@ -395,7 +424,9 @@ impl DetailPage {
         let Some(item) = &self.item else {
             return;
         };
-        self.draft.update(cx, |draft, cx| draft.send(&item.id, cx));
+        let trust = self.github.read(cx).trust().clone();
+        self.draft
+            .update(cx, |draft, cx| draft.send(&item.id, &trust, cx));
     }
 
     fn sent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -420,7 +451,8 @@ impl DetailPage {
     }
 
     fn body(&self, markdown: &str, cx: &mut Context<Self>) -> Entity<Body> {
-        let body = cx.new(|cx| Body::new(markdown, self.id.repository.clone(), cx));
+        let trust = self.github.read(cx).trust().clone();
+        let body = cx.new(|cx| Body::new(markdown, self.id.repository.clone(), trust, cx));
         cx.subscribe(&body, |this, _, event: &BodyEvent, cx| {
             let BodyEvent::Open(id) = event;
             let id = id.clone();

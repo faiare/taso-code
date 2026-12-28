@@ -113,10 +113,13 @@ impl CreatePage {
                 this.follow_branches(window, cx);
             })
         });
+        let trust = github.read(cx).trust().clone();
         let pickers = fields_of(kind)
             .iter()
             .map(|field| {
-                let picker = cx.new(|_| FieldPicker::new(*field, repository.clone(), Vec::new()));
+                let picker = cx.new(|_| {
+                    FieldPicker::new(*field, repository.clone(), trust.clone(), Vec::new())
+                });
                 (*field, picker)
             })
             .collect();
@@ -174,7 +177,11 @@ impl CreatePage {
 
     /// 雛形や既定のブランチを読む。書いた文は変えない。
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let answer = client::send(form::request(&self.repository, self.kind), cx);
+        let answer = client::send(
+            form::request(&self.repository, self.kind),
+            self.github.read(cx).trust(),
+            cx,
+        );
         self.form = Loading::Reading {
             _task: cx.spawn_in(window, async move |this, cx| {
                 let result = answer
@@ -405,9 +412,10 @@ impl CreatePage {
         self.update_pickers(cx);
         cx.notify();
         let github = self.github.clone();
+        let trust = github.read(cx).trust().clone();
         // 画面を閉じても、ラベルなどを付け終えるまで続ける。
         cx.spawn(async move |this, cx| {
-            let failure = match submit::create(draft, cx).await {
+            let failure = match submit::create(draft, &trust, cx).await {
                 Ok(created) => {
                     announce(&github, created, cx);
                     // このタブは閉じられる。それまでの間に、もう一度作らせない。
@@ -659,10 +667,18 @@ impl CreatePage {
 fn announce(github: &Entity<Github>, created: Created, cx: &mut AsyncApp) {
     let Created { id, missed } = created;
     let number = id.number;
-    github.update(cx, |_, cx| {
+    github.update(cx, |github, cx| {
         cx.emit(GithubEvent::Created(id.clone()));
         cx.emit(GithubEvent::Changed(id));
         if missed.is_empty() {
+            // 信頼を取り消していると詳細が開かないので、作れたことが分からない。
+            if !github.trust().is_valid() {
+                cx.emit(GithubEvent::Notice(Notice::success(tr_format!(
+                    "#{number} を作りました",
+                    "Created #{number}",
+                    "#{number}을(를) 만들었습니다"
+                ))));
+            }
             return;
         }
         let reasons: Vec<String> = missed

@@ -22,6 +22,7 @@ mod github_changes;
 mod github_create;
 mod github_detail;
 mod github_list;
+mod github_trust;
 mod graphql_schemas;
 mod idle;
 mod indexes;
