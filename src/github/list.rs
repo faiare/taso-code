@@ -159,11 +159,8 @@ impl ItemList {
             {
                 self.load(cx);
             }
-            GithubEvent::Changed(_)
-            | GithubEvent::Open(_)
-            | GithubEvent::OpenChanges(_)
-            | GithubEvent::Create(_)
-            | GithubEvent::Notice(_) => {}
+            // ほかは、画面を開く頼みなど。作ったときは `Changed` も届く。
+            _ => {}
         }
     }
 

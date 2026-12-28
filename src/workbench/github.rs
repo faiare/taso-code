@@ -52,6 +52,15 @@ impl GithubTools {
 }
 
 impl Workbench {
+    /// プロジェクトの GitHub の状態。
+    #[cfg(test)]
+    pub fn github(&self) -> Option<&Entity<Github>> {
+        match &self.git {
+            GitIntegration::Repository { github, .. } => Some(&github.state),
+            _ => None,
+        }
+    }
+
     /// 開いている一覧を作り、見えているかを伝える。描く前に呼ぶので、どう開いても（復元でも）届く。
     pub(super) fn prepare_github(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let GitIntegration::Repository { github, .. } = &mut self.git else {
@@ -96,6 +105,17 @@ impl Workbench {
             }
             GithubEvent::Notice(notice) => {
                 self.show_notice(notice.clone(), window, cx);
+                return;
+            }
+            GithubEvent::Created(id) => {
+                let form = PageKey::Create(id.repository.clone(), id.kind);
+                self.editor.update(cx, |editor, cx| {
+                    editor.close_github_page(&form, window, cx);
+                });
+                PageKey::Detail(id.clone())
+            }
+            GithubEvent::LocalChange(event) => {
+                self.open_change(event, window, cx);
                 return;
             }
             GithubEvent::RepositoryChanged | GithubEvent::Changed(_) => return,

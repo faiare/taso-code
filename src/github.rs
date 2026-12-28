@@ -9,6 +9,7 @@ mod changes;
 pub mod client;
 mod create;
 mod detail;
+mod fields;
 mod guidance;
 mod label;
 mod list;
@@ -60,6 +61,11 @@ impl RepositoryId {
             owner: owner.to_owned(),
             name: name.to_owned(),
         })
+    }
+
+    /// 同じリポジトリか。GitHub は、大文字と小文字を区別しない。
+    pub fn is_same(&self, other: &Self) -> bool {
+        self.owner.eq_ignore_ascii_case(&other.owner) && self.name.eq_ignore_ascii_case(&other.name)
     }
 }
 

@@ -647,6 +647,28 @@ impl EditorTabs {
         self.activate(ix, window, cx);
     }
 
+    /// GitHub の `key` の画面を、確かめずに閉じる。
+    pub fn close_github_page(
+        &mut self,
+        key: &PageKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.remove_where(
+            |tab| matches!(tab, OpenTab::Github(page) if page.key() == key),
+            cx,
+        ) {
+            self.show_active(true, window, cx);
+        }
+    }
+
+    /// 閉じると失う、GitHub に送っていない書きかけがあるか。
+    pub fn has_drafts(&self, cx: &App) -> bool {
+        self.tabs
+            .iter()
+            .any(|tab| matches!(tab, OpenTab::Github(page) if page.has_draft(cx)))
+    }
+
     /// GitHub のタブをすべて閉じる。
     pub fn close_github(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.remove_where(|tab| matches!(tab, OpenTab::Github(_)), cx) {
@@ -1704,6 +1726,21 @@ impl EditorTabs {
     /// `ix` のタブを閉じる。未保存の変更があれば保存してから閉じ、自動では保存できなければ、
     /// 保存するかを確かめる。
     fn request_close(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(OpenTab::Github(page)) = self.tabs.get(ix)
+            && page.has_draft(cx)
+        {
+            let key = page.key().clone();
+            let this = cx.entity().downgrade();
+            unsaved_dialog::confirm_discard(
+                move |window, cx| {
+                    this.update(cx, |this, cx| this.close_github_page(&key, window, cx))
+                        .ok();
+                },
+                window,
+                cx,
+            );
+            return;
+        }
         // 未保存の変更がなければ、確かめずに閉じる。
         let Some(file) = self.file(ix).filter(|file| file.revision.is_dirty()) else {
             self.close(ix, window, cx);
