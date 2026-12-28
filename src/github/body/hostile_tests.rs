@@ -9,8 +9,13 @@ use super::tests::trusted;
 use super::{Body, guard};
 use crate::github::RepositoryId;
 
-/// 部品が 4 KB を超える文を解析するスレッド（GCD）のスタック。
-const WORKER_STACK: usize = 512 * 1024;
+/// 部品が 4 KB を超える文を解析するスレッド（GCD）のスタック。GCD のない Linux では、最適化しないビルドが
+/// スタックを多く使うので、倍にする。
+const WORKER_STACK: usize = if cfg!(target_os = "macos") {
+    512 * 1024
+} else {
+    1024 * 1024
+};
 /// 描画する、画面のスレッドのスタック。
 const MAIN_STACK: usize = 8 * 1024 * 1024;
 
