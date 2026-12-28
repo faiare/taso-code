@@ -1095,6 +1095,11 @@ pub fn fixed() -> Vec<Fixed> {
         "Row selection in the commit panel",
         "커밋 패널의 행 선택"
     );
+    let pull = tr!(
+        "プルリクエストの変更の行の選択",
+        "Row selection in pull request changes",
+        "풀 리퀘스트 변경 사항의 행 선택"
+    );
     let external = tr!(
         "外部ファイルの行の操作",
         "Row actions in external files",
@@ -1129,6 +1134,9 @@ pub fn fixed() -> Vec<Fixed> {
         fixed(log, git_log::CONTEXT, "up", git_log::SelectPrevious),
         fixed(log, git_log::CONTEXT, "down", git_log::SelectNext),
         fixed(log, git_log::CONTEXT, "enter", git_log::Activate),
+        fixed(pull, github::CHANGES_LIST, "up", git_log::SelectPrevious),
+        fixed(pull, github::CHANGES_LIST, "down", git_log::SelectNext),
+        fixed(pull, github::CHANGES_LIST, "enter", git_log::Activate),
         fixed(commit, commit_panel::LIST, "up", git_log::SelectPrevious),
         fixed(commit, commit_panel::LIST, "down", git_log::SelectNext),
         fixed(commit, commit_panel::LIST, "enter", git_log::Activate),

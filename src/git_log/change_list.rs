@@ -20,8 +20,8 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClickEvent, Context, ElementId, Entity, EventEmitter,
     FocusHandle, Focusable, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    Render, Role, ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, UniformListScrollHandle, WeakEntity, Window, actions, div,
+    Pixels, Render, Role, ScrollStrategy, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, UniformListScrollHandle, WeakEntity, Window, actions, div,
     prelude::FluentBuilder as _, px, uniform_list,
 };
 
@@ -492,7 +492,7 @@ impl ChangeList {
             .h(px(ROW_HEIGHT))
             .w_full()
             .py_0()
-            .pl(px(8. + INDENT * usize_to_f32(depth)))
+            .pl(indent(depth))
             .pr_2()
             .rounded_none()
             .text_sm()
@@ -685,9 +685,10 @@ impl ChangeList {
 /// ツリーで 1 段深くなるごとの字下げ。
 const INDENT: f32 = 14.;
 
+/// ツリーの深さ `depth` の行の、左の余白。
 #[expect(clippy::cast_precision_loss, reason = "ディレクトリの深さは小さい")]
-fn usize_to_f32(value: usize) -> f32 {
-    value as f32
+pub fn indent(depth: usize) -> Pixels {
+    px(8. + INDENT * depth as f32)
 }
 
 /// 1 つのファイルをステージするときと、取り消すときの説明。
@@ -780,7 +781,8 @@ fn file_menu(
     git_menus::change_items(menu, state, comparison, cx)
 }
 
-fn change_color(kind: ChangeKind, cx: &App) -> gpui_kit::Hsla {
+/// 変更の種類を表す色。
+pub fn change_color(kind: ChangeKind, cx: &App) -> gpui_kit::Hsla {
     let theme = cx.theme();
     match kind {
         ChangeKind::Added | ChangeKind::Copied => theme.success,

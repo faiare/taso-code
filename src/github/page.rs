@@ -70,6 +70,14 @@ impl Page {
         .focus(window, cx);
     }
 
+    /// 閉じると失う、GitHub に送っていない文があるか。
+    pub fn has_unsent(&self, cx: &App) -> bool {
+        match &self.view {
+            View::Changes(view) => view.read(cx).has_unsent(cx),
+            View::Detail(_) | View::Create(_) => false,
+        }
+    }
+
     pub fn render(&self) -> AnyElement {
         match &self.view {
             View::Detail(view) => view.clone().into_any_element(),

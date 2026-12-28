@@ -1,9 +1,9 @@
 //! 自動では保存できない変更を捨てるかもしれない操作（タブ・ウィンドウを閉じる、終了する）の
-//! 前に出す確認。
+//! 前に出す確認。GitHub に送っていない文を捨てるかもしれないときの確認も出す。
 
 use std::rc::Rc;
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::{App, ParentElement as _, SharedString, Styled as _, Window, div, px};
@@ -63,6 +63,37 @@ pub fn confirm(
             )
             .on_ok(move |_, window, cx| {
                 on_save(window, cx);
+                true
+            })
+    });
+}
+
+/// GitHub に送っていない文を捨てて続けるかを確かめる。キャンセルなら何もしない。
+pub fn confirm_unsent(
+    on_discard: impl Fn(&mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let on_discard: Choice = Rc::new(on_discard);
+    window.open_alert_dialog(cx, move |alert, _, _| {
+        let on_discard = on_discard.clone();
+        alert
+            .title(tr!(
+                "GitHub に送っていないコメントがあります",
+                "You have comments not sent to GitHub",
+                "GitHub에 보내지 않은 댓글이 있습니다"
+            ))
+            .description(tr!(
+                "閉じると、書いたコメントは失われます。",
+                "Your comments will be lost if you close.",
+                "닫으면 작성한 댓글이 사라집니다."
+            ))
+            .confirm()
+            .ok_text(tr!("捨てて閉じる", "Discard and close", "삭제하고 닫기"))
+            .ok_variant(ButtonVariant::Danger)
+            .cancel_text(tr!("キャンセル", "Cancel", "취소"))
+            .on_ok(move |_, window, cx| {
+                on_discard(window, cx);
                 true
             })
     });

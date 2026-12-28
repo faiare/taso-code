@@ -27,6 +27,11 @@ pub(super) fn kind_of(tool: ToolWindow) -> Option<ItemKind> {
 }
 
 impl GithubTools {
+    #[cfg(test)]
+    pub(super) fn state(&self) -> &Entity<Github> {
+        &self.state
+    }
+
     pub(super) fn new(
         root: PathBuf,
         git: &Entity<GitState>,
@@ -52,6 +57,15 @@ impl GithubTools {
 }
 
 impl Workbench {
+    /// プロジェクトの GitHub の状態。画面の外から、開くタブを指示するテストが使う。
+    #[cfg(test)]
+    pub fn github(&self) -> Option<Entity<Github>> {
+        match &self.git {
+            GitIntegration::Repository { github, .. } => Some(github.state().clone()),
+            _ => None,
+        }
+    }
+
     /// 開いている一覧を作り、見えているかを伝える。描く前に呼ぶので、どう開いても（復元でも）届く。
     pub(super) fn prepare_github(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let GitIntegration::Repository { github, .. } = &mut self.git else {

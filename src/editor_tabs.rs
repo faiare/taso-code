@@ -637,14 +637,23 @@ impl EditorTabs {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let open = self
-            .tabs
-            .position(|tab| matches!(tab, OpenTab::Github(page) if page.key() == key));
-        let ix = open.unwrap_or_else(|| {
+        let ix = self.position_of_github(key).unwrap_or_else(|| {
             let page = Page::new(key, github, window, cx);
             self.tabs.insert(OpenTab::Github(page))
         });
         self.activate(ix, window, cx);
+    }
+
+    fn position_of_github(&self, key: &PageKey) -> Option<usize> {
+        self.tabs
+            .position(|tab| matches!(tab, OpenTab::Github(page) if page.key() == key))
+    }
+
+    /// GitHub に送っていない文のあるタブがあるか。
+    pub fn has_unsent(&self, cx: &App) -> bool {
+        self.tabs
+            .iter()
+            .any(|tab| matches!(tab, OpenTab::Github(page) if page.has_unsent(cx)))
     }
 
     /// GitHub のタブをすべて閉じる。
@@ -1704,6 +1713,25 @@ impl EditorTabs {
     /// `ix` のタブを閉じる。未保存の変更があれば保存してから閉じ、自動では保存できなければ、
     /// 保存するかを確かめる。
     fn request_close(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(OpenTab::Github(page)) = self.tabs.get(ix)
+            && page.has_unsent(cx)
+        {
+            let key = page.key().clone();
+            let this = cx.entity().downgrade();
+            unsaved_dialog::confirm_unsent(
+                move |window, cx| {
+                    this.update(cx, |this, cx| {
+                        if let Some(ix) = this.position_of_github(&key) {
+                            this.close(ix, window, cx);
+                        }
+                    })
+                    .ok();
+                },
+                window,
+                cx,
+            );
+            return;
+        }
         // 未保存の変更がなければ、確かめずに閉じる。
         let Some(file) = self.file(ix).filter(|file| file.revision.is_dirty()) else {
             self.close(ix, window, cx);
