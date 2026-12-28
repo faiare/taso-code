@@ -5,6 +5,7 @@ use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Context, TestAppContext};
 
 use super::references::{plain, rewrite, rewrite_large};
+use super::tests::trusted;
 use super::{Body, guard};
 use crate::github::RepositoryId;
 
@@ -47,10 +48,11 @@ fn draw(sources: Vec<String>) {
     on_stack(MAIN_STACK, move || {
         let mut cx = TestAppContext::single();
         cx.update(gpui_kit::init);
-        let window = cx.add_window(|_, cx| Body::new("", repository(), cx));
+        let trust = trusted(&mut cx);
+        let window = cx.add_window(|_, cx| Body::new("", repository(), trust.clone(), cx));
         for source in sources {
             let replace = |body: &mut Body, cx: &mut Context<Body>| {
-                *body = Body::new(&source, repository(), cx);
+                *body = Body::new(&source, repository(), trust.clone(), cx);
             };
             let steps: [Step; 2] = [&replace, &Body::show_whole];
             for step in steps {

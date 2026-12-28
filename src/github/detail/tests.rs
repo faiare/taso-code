@@ -5,18 +5,20 @@ use gpui_kit::component::input::AnyInputState;
 use gpui_kit::test::TestEventExt as _;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Bounds, ElementId, Entity, MouseButton, TestAppContext,
-    WindowBounds, WindowOptions, point, px, size,
+    AnyWindowHandle, AppContext as _, Bounds, ElementId, Entity, ListOffset, MouseButton,
+    TestAppContext, WindowBounds, WindowOptions, point, px, size,
 };
 use serde_json::{Value, json};
 
-use super::DetailPage;
 use super::data::{self, FailedCheck, ReviewState};
+use super::draft::Draft;
+use super::{DetailPage, LEADING_ROWS};
 use crate::editor_tabs::EditorTabs;
 use crate::editor_tabs::tests::{render, setup};
 use crate::git::Repository;
 use crate::git::test_repo::init;
 use crate::git_state::GitState;
+use crate::github::body::Body;
 use crate::github::client::{self, Failure, Request, Result};
 use crate::github::fields::Field;
 use crate::github::{Github, GithubEvent, GithubStore, ItemId, ItemKind, PageKey, RepositoryId};
@@ -502,15 +504,17 @@ async fn a_long_conversation_is_read_by_pages_and_drawn_only_where_visible(
     assert_eq!(fake.take()[0]["after"], "next");
 
     // 読み直しでは、読んであった数をまとめて読み、本文の部品を引き継ぐ。
-    let first = page
-        .read_with(cx, |page, _| page.entries[0].body.clone())
-        .unwrap();
+    let top = |cx: &mut TestAppContext| {
+        page.read_with(cx, |page, _| {
+            let top = page.list.logical_scroll_top().item_ix - LEADING_ROWS;
+            page.entries[top].body.clone().unwrap()
+        })
+    };
+    let first = top(cx);
     page.update(cx, DetailPage::load);
     cx.run_until_parked();
     assert_eq!(fake.take()[0]["first"], 60);
-    let kept = page
-        .read_with(cx, |page, _| page.entries[0].body.clone())
-        .unwrap();
+    let kept = top(cx);
     assert_eq!(first, kept);
 
     // 空白だけなら、書きかけとしない。
@@ -760,4 +764,218 @@ async fn the_keys_of_the_editor_do_not_change_the_comment_field(cx: &mut TestApp
         assert_eq!(fake.posted(), ["one\ntwo"], "{scheme:?}");
         assert_eq!(shown.written(cx).as_deref(), Some("one\ntwo"), "{scheme:?}");
     }
+}
+
+/// 番号の本文。`large` なら、部品が画面のスレッドでは解析しない大きさ。
+fn numbered(ix: usize, large: bool) -> String {
+    let words = format!("{ix} word ").repeat(if large { 150 } else { 6 });
+    format!("{words}\n\n").repeat(5)
+}
+
+/// 会話 `count` 件をすべて読んだ詳細を、`count` 件まで順に見せる。
+async fn read_through(
+    cx: &mut TestAppContext,
+    count: usize,
+    large: bool,
+) -> (tempfile::TempDir, AnyWindowHandle, Entity<DetailPage>) {
+    let nodes: Vec<Value> = (0..count)
+        .map(|ix| {
+            let mut body = numbered(ix, large);
+            if ix == 1 {
+                // 「続きを表示」が出る長さ。
+                body.push_str(&"line\n\n".repeat(200));
+            }
+            comment(ix, &body)
+        })
+        .collect();
+    Fake::init(cx, move |_| Ok(issue(&timeline(count, &nodes, None))));
+    let (project, _github, handle, page) = open_page(cx, ItemKind::Issue).await;
+    scroll_to_end(cx, handle, &page);
+    (project, handle, page)
+}
+
+/// 会話を `distance` だけ進めて描く。描くまで、別のスレッドの仕事は進めない。
+fn scroll(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    page: &Entity<DetailPage>,
+    distance: f32,
+) {
+    page.update(cx, |page, cx| {
+        page.list.scroll_by(px(distance));
+        cx.notify();
+    });
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+}
+
+/// 終わりまで、少しずつ見せる。
+fn scroll_to_end(cx: &mut TestAppContext, handle: AnyWindowHandle, page: &Entity<DetailPage>) {
+    let mut last = None;
+    loop {
+        let top = page.read_with(cx, |page, _| page.list.logical_scroll_top());
+        let top = (top.item_ix, top.offset_in_item);
+        if last == Some(top) {
+            return;
+        }
+        last = Some(top);
+        scroll(cx, handle, page, 300.);
+        cx.run_until_parked();
+    }
+}
+
+fn made_bodies(cx: &mut TestAppContext, page: &Entity<DetailPage>) -> Vec<usize> {
+    page.read_with(cx, |page, _| {
+        let entries = page.entries.iter().enumerate();
+        entries
+            .filter(|(_, entry)| entry.body.is_some())
+            .map(|(ix, _)| ix)
+            .collect()
+    })
+}
+
+#[gpui_kit::test]
+async fn bodies_far_from_the_view_are_released(cx: &mut TestAppContext) {
+    let (_project, handle, page) = read_through(cx, 100, false).await;
+    let made = made_bodies(cx, &page);
+    assert!(made.len() < 40, "{made:?}");
+    assert!(made.contains(&99) && !made.contains(&50));
+
+    // 開いた続きと、フォーカスのある本文は、離れても残す。
+    page.read_with(cx, |page, _| page.list.scroll_to(ListOffset::default()));
+    scroll(cx, handle, &page, 0.);
+    cx.run_until_parked();
+    let body = |cx: &mut TestAppContext, ix: usize| {
+        page.read_with(cx, |page, _| page.entries[ix].body.clone())
+    };
+    let (focused, opened) = (body(cx, 0).unwrap(), body(cx, 1).unwrap());
+    cx.update_window(handle, |_, window, cx| {
+        focused.update(cx, |body, cx| body.focus(window, cx));
+    })
+    .unwrap();
+    opened.update(cx, Body::show_whole);
+    scroll_to_end(cx, handle, &page);
+    assert_eq!(body(cx, 0), Some(focused));
+    assert_eq!(body(cx, 1), Some(opened));
+    assert_eq!(body(cx, 2), None);
+}
+
+/// 大きい本文は別のスレッドで解析されるので、その間も高さが変わらないこと。
+#[gpui_kit::test]
+async fn going_back_to_released_bodies_does_not_move_the_page(cx: &mut TestAppContext) {
+    let (_project, handle, page) = read_through(cx, 60, true).await;
+    let made = made_bodies(cx, &page);
+    assert!(made.len() < 40, "{made:?}");
+    let height = |cx: &mut TestAppContext| {
+        page.read_with(cx, |page, _| page.list.max_offset_for_scrollbar().y)
+    };
+    let expected = height(cx);
+    while page.read_with(cx, |page, _| page.list.logical_scroll_top().item_ix) > 0 {
+        // 描いた直後（解析の前）も、解析の後も、全体の高さは同じ。
+        scroll(cx, handle, &page, -300.);
+        assert_eq!(height(cx), expected);
+        // 見えるときには、もう解析が済んでいる。
+        page.read_with(cx, |page, cx| {
+            let top = page
+                .list
+                .logical_scroll_top()
+                .item_ix
+                .saturating_sub(LEADING_ROWS);
+            let body = page.entries[top].body.as_ref().unwrap();
+            assert!(!body.read(cx).is_pending(cx), "{top}");
+        });
+        cx.run_until_parked();
+        scroll(cx, handle, &page, 0.);
+        assert_eq!(height(cx), expected);
+    }
+}
+
+#[gpui_kit::test]
+async fn refreshing_while_reading_does_not_start_another(cx: &mut TestAppContext) {
+    let fake = Fake::init(cx, |_| Ok(issue(&timeline(0, &[], None))));
+    let shown = Shown::open(cx, ItemKind::Issue).await;
+    fake.take();
+    let key = if cfg!(target_os = "macos") {
+        secondary("r")
+    } else {
+        "f5".into()
+    };
+    cx.update_window(shown.handle, |_, window, cx| {
+        for _ in 0..20 {
+            window.press(&key, cx);
+        }
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(fake.take().len(), 1);
+    // 読み終えたら、また読める。
+    shown.press(cx, &key);
+    assert_eq!(fake.take().len(), 1);
+}
+
+#[gpui_kit::test]
+async fn a_hidden_page_is_read_again_only_when_it_is_shown(cx: &mut TestAppContext) {
+    let fake = Fake::init(cx, |variables| {
+        Ok(if variables["number"] == 7 {
+            issue(&timeline(0, &[], None))
+        } else {
+            json!({})
+        })
+    });
+    let shown = Shown::open(cx, ItemKind::Issue).await;
+    let front = PageKey::Create(id(ItemKind::Issue).repository, ItemKind::Issue);
+    cx.update_window(shown.handle, |_, window, cx| {
+        shown.tabs.update(cx, |tabs, cx| {
+            tabs.open_github(&front, &shown.github, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    render(cx, shown.handle);
+    fake.take();
+
+    for _ in 0..3 {
+        shown.github.update(cx, |_, cx| {
+            cx.emit(GithubEvent::Changed(id(ItemKind::Issue)));
+        });
+        cx.run_until_parked();
+        render(cx, shown.handle);
+    }
+    let reads = |fake: &Fake| fake.take().iter().filter(|it| it["number"] == 7).count();
+    assert_eq!(reads(&fake), 0);
+    shown.show(cx);
+    assert_eq!(reads(&fake), 1);
+}
+
+#[gpui_kit::test]
+async fn closed_drafts_are_forgotten(cx: &mut TestAppContext) {
+    let fake = Fake::init(cx, |variables| {
+        Ok(if variables["subject"].is_null() {
+            issue(&timeline(0, &[], None))
+        } else {
+            json!({})
+        })
+    });
+    let shown = Shown::open(cx, ItemKind::Issue).await;
+    shown.write(cx, "a");
+    shown.close(cx);
+    assert_eq!(cx.update(Draft::count), 0);
+
+    // 送っている途中で閉じたら、届くまでは残す。
+    shown.show(cx);
+    shown.write(cx, "b");
+    cx.update_window(shown.handle, |_, window, cx| {
+        window.press(&secondary("enter"), cx);
+    })
+    .unwrap();
+    cx.update_window(shown.handle, |_, window, cx| {
+        shown
+            .tabs
+            .update(cx, |tabs, cx| tabs.close_github(window, cx));
+    })
+    .unwrap();
+    assert_eq!(cx.update(Draft::count), 1);
+    cx.run_until_parked();
+    assert_eq!(fake.posted(), ["b"]);
+    assert_eq!(cx.update(Draft::count), 0);
 }

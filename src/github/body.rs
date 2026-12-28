@@ -13,8 +13,8 @@ use gpui_kit::component::text::{TextView, TextViewState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Sizable as _, v_flex};
 use gpui_kit::{
-    AppContext as _, Context, Entity, EventEmitter, ImageSource, IntoElement, ParentElement as _,
-    Render, Styled as _, Task, Window,
+    App, AppContext as _, Context, Entity, EventEmitter, ImageSource, IntoElement,
+    ParentElement as _, Render, Styled as _, Task, Window,
 };
 use serde_json::json;
 
@@ -50,6 +50,8 @@ pub struct Body {
     text: Entity<TextViewState>,
     /// 途中で切って見せているなら、全文。
     whole: Option<String>,
+    /// 「続きを表示」を押した。
+    is_opened: bool,
     /// 大きい本文の書き換え。
     rewriting: Option<Task<()>>,
     /// 押されたリンクの番号が、どちらのものかを尋ねている。次に押されたら置き換える。
@@ -69,6 +71,7 @@ impl Body {
             trust,
             text: cx.new(|cx| TextViewState::markdown("", cx)),
             whole: (first.len() < markdown.len()).then(|| markdown.to_owned()),
+            is_opened: false,
             rewriting: None,
             opening: None,
         };
@@ -114,8 +117,9 @@ impl Body {
         });
     }
 
-    fn show_whole(&mut self, cx: &mut Context<Self>) {
+    pub fn show_whole(&mut self, cx: &mut Context<Self>) {
         if let Some(whole) = self.whole.take() {
+            self.is_opened = true;
             self.set_markdown(whole, cx);
             cx.notify();
         }
@@ -164,9 +168,25 @@ impl Body {
         }));
     }
 
+    /// 大きい本文の解析を待っていて、まだ中身を描けないか。
+    pub fn is_pending(&self, cx: &App) -> bool {
+        self.rewriting.is_some() || self.text.read(cx).is_parsing()
+    }
+
+    /// 作り直すと失うもの（開いた続き・フォーカス）があるか。文字の選択は、見えなくなると部品が消す。
+    pub fn is_in_use(&self, window: &Window, cx: &App) -> bool {
+        self.is_opened || self.text.read(cx).focus_handle().is_focused(window)
+    }
+
+    #[cfg(test)]
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        let handle = self.text.read(cx).focus_handle().clone();
+        window.focus(&handle, cx);
+    }
+
     /// 書き換えた後の文と、続きがあるか。
     #[cfg(test)]
-    pub fn shown(&self, cx: &gpui_kit::App) -> (String, bool) {
+    pub fn shown(&self, cx: &App) -> (String, bool) {
         let text = self.text.read(cx).rendered_text();
         (text.source().to_owned(), self.whole.is_some())
     }
@@ -195,7 +215,7 @@ impl Render for Body {
         let text = TextView::new(&self.text)
             .selectable(true)
             // 見ただけで相手に伝わらないよう、外の画像を取りに行かない。
-            .image_source(|_| ImageSource::from(|_: &mut Window, _: &mut gpui_kit::App| None))
+            .image_source(|_| ImageSource::from(|_: &mut Window, _: &mut App| None))
             // 開けないリンクは、ただの文字にする。
             .link(|link, _| references::web_url(&link.url).map(|url| link.clone().url(url)))
             // 文字と行き先が食い違うリンクを、押す前に見分けられるように。

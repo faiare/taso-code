@@ -1,13 +1,15 @@
 //! issue・プルリクエストの詳細のタブ。
 //!
 //! 上から、題と状態（[`header`]）・本文・会話を 1 つのリストに並べ、見える分だけを描く。本文の部品も、
-//! 初めて見えたときに作る。下に、コメントを書く欄を置く。
+//! 見えるときに作り、大きく離れたら手放す。下に、コメントを書く欄を置く。
 
 mod data;
 mod draft;
 mod header;
 
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
@@ -17,8 +19,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, ListAlignment, ListState, ParentElement as _, Render,
-    Role, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    InteractiveElement as _, IntoElement, ListAlignment, ListState, ParentElement as _, Pixels,
+    Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
     TestSupportExt as _, Window, div, list, prelude::FluentBuilder as _, px,
 };
 
@@ -34,6 +36,11 @@ use draft::{Draft, Sent};
 
 /// 見える範囲の外にも描いておく高さ。
 const OVERDRAW: f32 = 400.;
+/// 本文の部品を残しておく、最後に作ったものからの件数。これより離れたものは手放し、また見えるときに作る。
+/// 1 度に描く件数（見える分と [`OVERDRAW`]）より多くする。
+const KEPT_BODIES: usize = 30;
+/// 手放した本文のうち、見えている行の前後で先に作り直しておく件数。
+const PREPARED_BODIES: usize = 2;
 /// タブに出す題の、文字数の上限。
 const TITLE_CHARS: usize = 24;
 /// リストの、会話より前の行（題と状態・本文）。
@@ -52,6 +59,8 @@ pub struct DetailPage {
     /// 最後の読み込みの失敗。
     failure: Option<Failure>,
     loading: Option<Task<()>>,
+    /// 読んだ後に変わった。見せているときに読み直す。
+    is_stale: bool,
     /// 投稿の後の読み直しで、末尾を見せる。
     reveal_end: bool,
     list: ListState,
@@ -72,8 +81,10 @@ struct Entry {
     /// レビューなら、その結果と、行に付けたコメントの数。
     review: Option<(ReviewState, usize)>,
     markdown: String,
-    /// 初めて見えたときに作る。
+    /// 見えるときに作り、大きく離れたら手放す。
     body: Option<Entity<Body>>,
+    /// 最後に描いた本文の高さ。作り直した本文の解析を待つ間、場所を空けておく。
+    height: Rc<Cell<Pixels>>,
 }
 
 impl Entry {
@@ -91,6 +102,7 @@ impl Entry {
                 review: None,
                 markdown: body,
                 body: None,
+                height: Rc::default(),
             },
             Event::PullRequestReview {
                 id,
@@ -107,6 +119,7 @@ impl Entry {
                 review: Some((state, comments.total_count)),
                 markdown: body,
                 body: None,
+                height: Rc::default(),
             },
         }
     }
@@ -132,7 +145,7 @@ impl DetailPage {
             draft.shown();
             draft.text().to_owned()
         });
-        cx.on_release(|this, cx| this.draft.update(cx, |draft, _| draft.closed()))
+        cx.on_release(|this, cx| this.draft.update(cx, |draft, cx| draft.closed(cx)))
             .detach();
         let trust = github.read(cx).trust().clone();
         let pickers = Self::pickers(&id, &trust, cx);
@@ -146,7 +159,8 @@ impl DetailPage {
         let subscriptions = [
             cx.subscribe(&github, |this, _, event: &GithubEvent, cx| {
                 if matches!(event, GithubEvent::Changed(id) if *id == this.id) {
-                    this.load(cx);
+                    this.is_stale = true;
+                    cx.notify();
                 }
             }),
             cx.observe(&draft, |_, _, cx| cx.notify()),
@@ -174,6 +188,7 @@ impl DetailPage {
             next: None,
             failure: None,
             loading: None,
+            is_stale: false,
             reveal_end: false,
             list: ListState::new(0, ListAlignment::Top, px(OVERDRAW)),
             pickers,
@@ -243,7 +258,11 @@ impl DetailPage {
             };
             picker.update(cx, |picker, cx| picker.set_selected(before, cx));
             // 一部だけが変わっていることがあるので、読み直す。
-            this.update(cx, Self::load).ok();
+            this.update(cx, |this, cx| {
+                this.is_stale = true;
+                cx.notify();
+            })
+            .ok();
             github.update(cx, |_, cx| {
                 let name = field.title().to_lowercase();
                 let title = if is_partial {
@@ -313,6 +332,13 @@ impl DetailPage {
         !self.draft.read(cx).text().trim().is_empty()
     }
 
+    /// 手で読み直す。キーを押し続けても、`gh` を重ねて起動しない。
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.loading.is_none() {
+            self.load(cx);
+        }
+    }
+
     /// 全体を読み直す。会話は、読んであった数だけ（1 回に読める上限まで）を読む。
     fn load(&mut self, cx: &mut Context<Self>) {
         let answer = client::send(
@@ -320,6 +346,7 @@ impl DetailPage {
             self.github.read(cx).trust(),
             cx,
         );
+        self.is_stale = false;
         // 失敗の前に始めた読み込みでは、投稿できたかを確かめられない。
         let verifies = self.draft.read(cx).failure().is_some();
         self.loading = Some(cx.spawn(async move |this, cx| {
@@ -360,10 +387,13 @@ impl DetailPage {
             .into_events()
             .map(|event| {
                 let mut entry = Entry::new(event);
-                entry.body = old
+                if let Some(old) = old
                     .remove(&entry.id)
                     .filter(|old| old.markdown == entry.markdown)
-                    .and_then(|old| old.body);
+                {
+                    entry.body = old.body;
+                    entry.height = old.height;
+                }
                 entry
             })
             .collect();
@@ -517,7 +547,7 @@ impl DetailPage {
             )
     }
 
-    fn render_row(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn render_row(&mut self, ix: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let row = div().w_full().px_4();
         match ix {
             0 => row
@@ -535,7 +565,7 @@ impl DetailPage {
             _ => match ix - LEADING_ROWS {
                 ix if ix < self.entries.len() => row
                     .pt_3()
-                    .child(self.render_entry(ix, cx))
+                    .child(self.render_entry(ix, window, cx))
                     .into_any_element(),
                 _ => row.py_3().child(self.render_more(cx)).into_any_element(),
             },
@@ -569,7 +599,7 @@ impl DetailPage {
         card(author, date, None, Some(content), cx)
     }
 
-    fn render_entry(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn render_entry(&mut self, ix: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let entry = &self.entries[ix];
         let (author, date) = (entry.author.clone(), entry.date.clone());
         let note = entry.review.map(|(state, comments)| {
@@ -589,11 +619,53 @@ impl DetailPage {
         let body = match &entry.body {
             _ if entry.markdown.trim().is_empty() => None,
             Some(body) => Some(body.clone()),
-            None => Some(self.body(&entry.markdown, cx)),
+            None => Some(self.make_body(ix, window, cx)),
         };
-        self.entries[ix].body.clone_from(&body);
-        let content = body.map(IntoElement::into_any_element);
+        self.prepare_bodies_near(ix, window, cx);
+        let content = body.map(|body| {
+            let height = self.entries[ix].height.clone();
+            let is_pending = body.read(cx).is_pending(cx);
+            div()
+                .when(is_pending, |this| this.min_h(height.get()))
+                .on_children_prepainted(move |bounds, _, _| {
+                    if let Some(bounds) = bounds.first().filter(|_| !is_pending) {
+                        height.set(bounds.size.height);
+                    }
+                })
+                .child(body)
+                .into_any_element()
+        });
         card(author, date, note, content, cx)
+    }
+
+    /// 大きい本文は解析に時間がかかる。リストは、高さの分かっている行を見えるまで描かないので、戻るときに
+    /// 空のまま見えないよう、近くの行の本文を先に作り直す。
+    fn prepare_bodies_near(&mut self, ix: usize, window: &Window, cx: &mut Context<Self>) {
+        let end = (ix + PREPARED_BODIES + 1).min(self.entries.len());
+        for near in ix.saturating_sub(PREPARED_BODIES)..end {
+            let entry = &self.entries[near];
+            // 高さがあるのは、1 度描いたものだけ。
+            if entry.body.is_none() && entry.height.get() > px(0.) {
+                self.make_body(near, window, cx);
+            }
+        }
+    }
+
+    /// `ix` 件目の本文の部品を作り、大きく離れたものを手放す。
+    ///
+    /// 部品は、文の長さの数十倍のメモリを使う。増えるのは作るときだけなので、必ずここで作る。
+    fn make_body(&mut self, ix: usize, window: &Window, cx: &mut Context<Self>) -> Entity<Body> {
+        for (other, entry) in self.entries.iter_mut().enumerate() {
+            if other.abs_diff(ix) > KEPT_BODIES
+                && let Some(body) = &entry.body
+                && !body.read(cx).is_in_use(window, cx)
+            {
+                entry.body = None;
+            }
+        }
+        let body = self.body(&self.entries[ix].markdown, cx);
+        self.entries[ix].body = Some(body.clone());
+        body
     }
 
     fn render_more(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -715,11 +787,15 @@ impl Focusable for DetailPage {
 
 impl Render for DetailPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 見えていないタブは描かれないので、見せるまで読み直さない。
+        if self.is_stale {
+            self.load(cx);
+        }
         let page = v_flex()
             .id("github-detail")
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
-            .on_action(cx.listener(|this, _: &Refresh, _, cx| this.load(cx)))
+            .on_action(cx.listener(|this, _: &Refresh, _, cx| this.refresh(cx)))
             .size_full()
             .child(self.render_toolbar(cx));
         if self.item.is_none() {
@@ -730,7 +806,7 @@ impl Render for DetailPage {
         }
         let rows = list(
             self.list.clone(),
-            cx.processor(|this, ix: usize, _, cx| this.render_row(ix, cx)),
+            cx.processor(|this, ix: usize, window, cx| this.render_row(ix, window, cx)),
         );
         page.children(self.failure.as_ref().map(|failure| {
             // 前に読んだものは見せたままにする。
