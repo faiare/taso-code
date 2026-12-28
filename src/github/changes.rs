@@ -21,12 +21,15 @@ use gpui_kit::{
 };
 use serde_json::Value;
 
-use self::api::{ChangedFile, FILES_PER_PAGE, MAX_FILES, Overview, PendingReview, Thread, Verdict};
+use self::api::{
+    ChangedFile, FILES_PER_PAGE, FilesPage, MAX_FILES, Overview, PendingReview, Thread,
+    ThreadsPage, Verdict,
+};
 use self::review::{Draft, review_body_label};
 use self::tree::Row;
 use super::body::{Body, BodyEvent};
 use super::client::{self, Failure, Request};
-use super::{Github, GithubEvent, ItemId};
+use super::{Github, GithubEvent, ItemId, Refresh};
 use crate::git_log::{Activate, SelectNext, SelectPrevious};
 use crate::localization::{self, tr, tr_format};
 
@@ -43,6 +46,8 @@ pub struct ChangesPage {
     overview: Option<Overview>,
     /// 変更したファイル。続けて、この版の変更にはなく、コメントだけがあるファイル。
     files: Vec<ChangedFile>,
+    /// `files` に続きがないか。初めて読んでいる間は、読めた分だけが入る。
+    is_whole: bool,
     threads: Vec<Thread>,
     /// GitHub にためてある、自分のレビュー。
     pending: Option<PendingReview>,
@@ -66,6 +71,8 @@ pub struct ChangesPage {
     bodies: HashMap<SharedString, (SharedString, Entity<Body>)>,
     /// 開いている、解決済みのスレッド。
     opened_threads: HashSet<SharedString>,
+    /// この版の行にないスレッドの、見せているページ（0 から）。閉じていれば `None`。
+    loose_page: Option<usize>,
 
     drafts: Vec<Draft>,
     next_draft: u64,
@@ -116,6 +123,7 @@ impl ChangesPage {
             github,
             overview: None,
             files: Vec::new(),
+            is_whole: false,
             threads: Vec::new(),
             pending: None,
             is_behind: false,
@@ -130,6 +138,7 @@ impl ChangesPage {
             shown: None,
             bodies: HashMap::new(),
             opened_threads: HashSet::new(),
+            loose_page: None,
             drafts: Vec::new(),
             next_draft: 0,
             is_review_open: false,
@@ -154,6 +163,13 @@ impl ChangesPage {
         .into()
     }
 
+    /// 利用者の求めで、すべてを読み直す。読んでいる間は、`gh` を重ねて動かさないよう何もしない。
+    fn refresh(&mut self, _: &Refresh, window: &mut Window, cx: &mut Context<Self>) {
+        if self.load.is_none() {
+            self.reload(window, cx);
+        }
+    }
+
     /// すべてを読み直し、いちばん新しい版を見せる。書きかけのコメントは残す。
     fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // 送っている間に読むと、送る前の状態で上書きしうる。
@@ -165,10 +181,7 @@ impl ChangesPage {
         self.failure = None;
         self.is_stale = false;
         self.load = Some(cx.spawn_in(window, async move |this, cx| {
-            let mut result = read_files(&this, &id, is_first, cx).await;
-            if result.is_ok() {
-                result = read_review(&this, &id, cx).await;
-            }
+            let result = read_all(&this, &id, is_first, cx).await;
             this.update(cx, |this, cx| this.loaded(result, cx)).ok();
         }));
         cx.notify();
@@ -183,7 +196,13 @@ impl ChangesPage {
         let id = self.id.clone();
         self.failure = None;
         self.load = Some(cx.spawn_in(window, async move |this, cx| {
-            let result = read_review(&this, &id, cx).await;
+            let result = async {
+                let first = api::read_threads(ask(api::threads(&id, None), cx).await?)?;
+                let threads = read_threads(&id, first, cx).await?;
+                show_threads(&this, &threads, cx);
+                Ok(())
+            }
+            .await;
             this.update(cx, |this, cx| this.loaded(result, cx)).ok();
         }));
     }
@@ -210,7 +229,8 @@ impl ChangesPage {
         let absent: Vec<ChangedFile> = self
             .comment_counts
             .keys()
-            .filter(|path| !known.contains(path))
+            // まだ読んでいないだけのファイルを、変更にないものとして出さない。
+            .filter(|path| self.is_whole && !known.contains(path))
             .map(|path| ChangedFile {
                 path: path.clone(),
                 old_path: None,
@@ -270,6 +290,7 @@ impl ChangesPage {
             self.focus_handle.focus(window, cx);
         }
         self.bodies.clear();
+        self.loose_page = None;
         let parsed = {
             let file = file.clone();
             cx.background_spawn(async move { (patch::parse(&file), patch::hidden_lines(&file)) })
@@ -384,20 +405,40 @@ async fn ask(request: Request, cx: &mut AsyncWindowContext) -> client::Result<Va
     answer.await
 }
 
-/// 版と、変更したファイルを読む。初めてなら、読めた分から見せる。
+/// ファイルとコメントを並行して読む。初めてなら、読めた分から見せる。
 ///
 /// 読んでいる間にプッシュされると、ファイルは新しい版のものになる。行コメントが違う行に付かないよう、
-/// 版を確かめられたものだけを見せる。
-async fn read_files(
+/// 版を確かめられたファイルだけを見せる。
+async fn read_all(
     this: &WeakEntity<ChangesPage>,
     id: &ItemId,
     is_first: bool,
     cx: &mut AsyncWindowContext,
 ) -> client::Result<()> {
     for _ in 0..LOAD_ATTEMPTS {
-        let overview = api::read_overview(ask(api::overview(id), cx).await?)?;
-        if let Some(files) = read_version(this, id, &overview, is_first, cx).await? {
-            show_files(this, overview, files, cx);
+        let mut other = cx.clone();
+        let (start, files) = futures::join!(ask(api::start(id), cx), read_page(id, 1, &mut other));
+        let (overview, threads) = api::read_start(start?)?;
+        let files = files?;
+        let shows_early = is_first && files.is_of(&overview.head) == Some(true);
+        if shows_early {
+            let is_whole = is_last(&files, 0, &overview);
+            show_files(this, &overview, files.files.clone(), is_whole, cx);
+            show_threads(this, &threads, cx);
+        }
+        let (files, threads) = futures::join!(
+            read_files(this, id, &overview, files, shows_early, cx),
+            async {
+                let threads = read_threads(id, threads, &mut other).await?;
+                if shows_early {
+                    show_threads(this, &threads, &mut other);
+                }
+                Ok(threads)
+            }
+        );
+        if let Some(files) = files? {
+            show_files(this, &overview, files, true, cx);
+            show_threads(this, &threads?, cx);
             return Ok(());
         }
     }
@@ -411,87 +452,113 @@ async fn read_files(
     ))
 }
 
-/// `overview` の版の、変更したファイル。途中で違う版になれば `None`。
-async fn read_version(
+/// 変更したファイルの `page` ページ目（1 から）。
+async fn read_page(
+    id: &ItemId,
+    page: usize,
+    cx: &mut AsyncWindowContext,
+) -> client::Result<FilesPage> {
+    let data = ask(api::files(id, page), cx).await?;
+    cx.background_spawn(async move { api::read_files(data) })
+        .await
+}
+
+/// `read` 件の後の `page` で、ファイルが終わるか。
+fn is_last(page: &FilesPage, read: usize, overview: &Overview) -> bool {
+    page.files.len() < FILES_PER_PAGE
+        || read + page.files.len() >= overview.changed_files.min(MAX_FILES)
+}
+
+/// `overview` の版の、変更したファイル。途中で違う版になれば `None`。`first` は、`overview` と並行して
+/// 読んだ最初のページ。
+async fn read_files(
     this: &WeakEntity<ChangesPage>,
     id: &ItemId,
     overview: &Overview,
-    is_first: bool,
+    first: FilesPage,
+    shows_early: bool,
     cx: &mut AsyncWindowContext,
 ) -> client::Result<Option<Vec<ChangedFile>>> {
+    let mut page = first;
+    if page.is_of(&overview.head) != Some(true) {
+        // `overview` より先に読まれたかもしれないので、前後で版を照らせるよう、後から読む。
+        page = read_page(id, 1, cx).await?;
+    }
     let mut files = Vec::new();
     let mut is_known = true;
-    for page in 1..=MAX_FILES / FILES_PER_PAGE {
-        let data = ask(api::files(id, page), cx).await?;
-        let mut read = cx
-            .background_spawn(async move { api::read_files(data) })
-            .await?;
-        match read.is_of(&overview.head) {
+    for next in 2.. {
+        match page.is_of(&overview.head) {
             Some(false) => return Ok(None),
             Some(true) => {}
             None => is_known = false,
         }
-        let is_last = read.files.len() < FILES_PER_PAGE
-            || files.len() + read.files.len() >= overview.changed_files.min(MAX_FILES);
-        files.append(&mut read.files);
-        if is_last {
+        let is_last = is_last(&page, files.len(), overview);
+        files.append(&mut page.files);
+        if is_last || files.len() >= MAX_FILES {
             break;
         }
-        if is_first && is_known {
-            show_files(this, overview.clone(), files.clone(), cx);
+        if shows_early && is_known && next > 2 {
+            show_files(this, overview, files.clone(), false, cx);
         }
+        page = read_page(id, next, cx).await?;
     }
     if !is_known {
         // 消したファイルだけのときなど。読み終えた後も同じ版なら、その版のもの。
-        let after = api::read_overview(ask(api::overview(id), cx).await?)?;
-        if after.head != overview.head {
+        let head = api::read_head(ask(api::head(id), cx).await?)?;
+        if head != overview.head {
             return Ok(None);
         }
     }
     Ok(Some(files))
 }
 
+/// ファイルを見せる。`is_whole` でなければ、まだ続きがある。
 fn show_files(
     this: &WeakEntity<ChangesPage>,
-    overview: Overview,
+    overview: &Overview,
     files: Vec<ChangedFile>,
+    is_whole: bool,
     cx: &mut AsyncWindowContext,
 ) {
     this.update_in(cx, |this, window, cx| {
-        this.overview = Some(overview);
+        this.overview = Some(overview.clone());
         this.is_behind = false;
         this.files = files;
+        this.is_whole = is_whole;
         this.rebuild(window, cx);
     })
     .ok();
 }
 
-/// コメントと、ためてあるレビューを読む。
-async fn read_review(
-    this: &WeakEntity<ChangesPage>,
+/// コメントを `page` から最後まで読む。
+async fn read_threads(
     id: &ItemId,
+    mut page: ThreadsPage,
     cx: &mut AsyncWindowContext,
-) -> client::Result<()> {
-    let mut threads = Vec::new();
-    let mut after = None;
-    loop {
-        let mut page = api::read_threads(ask(api::threads(id, after.as_deref()), cx).await?)?;
-        threads.append(&mut page.threads);
-        after = page.next;
-        if after.is_none() {
-            this.update_in(cx, |this, window, cx| {
-                this.threads = threads;
-                this.pending = page.pending;
-                this.is_behind = this
-                    .overview
-                    .as_ref()
-                    .is_some_and(|overview| overview.head != page.head);
-                this.rebuild(window, cx);
-            })
-            .ok();
-            return Ok(());
-        }
+) -> client::Result<ThreadsPage> {
+    while let Some(after) = page.next.take() {
+        let next = api::read_threads(ask(api::threads(id, Some(&after)), cx).await?)?;
+        page.threads.extend(next.threads);
+        page = ThreadsPage {
+            threads: page.threads,
+            ..next
+        };
     }
+    Ok(page)
+}
+
+/// コメントと、ためてあるレビューを見せる。
+fn show_threads(this: &WeakEntity<ChangesPage>, page: &ThreadsPage, cx: &mut AsyncWindowContext) {
+    this.update_in(cx, |this, window, cx| {
+        this.threads.clone_from(&page.threads);
+        this.pending.clone_from(&page.pending);
+        this.is_behind = this
+            .overview
+            .as_ref()
+            .is_some_and(|overview| overview.head != page.head);
+        this.rebuild(window, cx);
+    })
+    .ok();
 }
 
 impl Focusable for ChangesPage {

@@ -1,5 +1,6 @@
 //! 変更のタブの描画。
 
+use std::collections::HashSet;
 use std::ops::Range;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -8,7 +9,7 @@ use gpui_kit::component::diff::{
 };
 use gpui_kit::component::input::Textarea;
 use gpui_kit::component::list::ListItem;
-use gpui_kit::component::radio::{Radio, RadioGroup};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tag::Tag;
@@ -39,59 +40,86 @@ use crate::selected_row;
 
 const FILES_WIDTH: Pixels = px(280.);
 const INPUT_HEIGHT: Pixels = px(96.);
+/// 警告に並べる行の数の上限。
+const HIDDEN_LINES: usize = 5;
+/// 行に付かないスレッドを、1 度に描く数。部品はまとめて 1 行に描くので、多いとスクロールが重くなる。
+const LOOSE_PER_PAGE: usize = 5;
+/// 行に付かないスレッドをまとめた枠。
+const LOOSE_CARD: &str = "loose-card";
+
+const THREAD_CARD: &str = "thread:";
 
 fn thread_card(id: &str) -> ElementId {
-    ElementId::Name(format!("thread:{id}").into())
+    ElementId::Name(format!("{THREAD_CARD}{id}").into())
 }
 
 fn draft_card(id: u64) -> ElementId {
     ElementId::Name(format!("draft:{id}").into())
 }
-/// 警告に並べる行の数の上限。
-const HIDDEN_LINES: usize = 5;
 
 impl ChangesPage {
-    /// 差分に挟むもの。行がこの版の差分になければ、ファイルの先頭に出す。
-    fn annotations(&self, diff: &DiffState, path: &SharedString) -> Vec<DiffAnnotation> {
-        let place = |id: ElementId, position: Option<DiffLinePosition>| match position {
-            Some(position) if diff.has_line(&position) => DiffAnnotation::line(id, position),
-            _ => DiffAnnotation::file(id, path.clone()),
-        };
-        let threads = self
-            .threads
-            .iter()
-            .filter(|thread| thread.path == *path)
-            .map(|thread| {
-                let position = thread
-                    .side()
-                    .zip(thread.line)
-                    .map(|(side, line)| DiffLinePosition::new(path.clone(), side, line));
-                place(thread_card(&thread.id), position)
-            });
-        // 返信は、スレッドの中に出す。
-        let head = self.overview.as_ref().map(|overview| &overview.head);
-        let drafts = self
-            .drafts
-            .iter()
-            .filter_map(move |draft| match &draft.target {
-                Target::Lines { range, commit } if range.path() == path => {
-                    // 前の版の行番号は、この版の行とは合わない。
-                    let position = (Some(commit) == head).then(|| {
-                        DiffLinePosition::new(path.clone(), range.end_side(), range.end())
-                    });
-                    Some(place(draft_card(draft.id), position))
+    /// 差分に挟むものと、行に付かないスレッド。行に付かないものは、1 枚の枠にまとめてファイルの先頭に出す。
+    fn annotations(
+        &self,
+        diff: &DiffState,
+        path: &SharedString,
+    ) -> (Vec<DiffAnnotation>, Vec<usize>) {
+        let mut annotations = Vec::new();
+        let mut loose = Vec::new();
+        for (ix, thread) in self.threads.iter().enumerate() {
+            if thread.path != *path {
+                continue;
+            }
+            let position = thread
+                .side()
+                .zip(thread.line)
+                .map(|(side, line)| DiffLinePosition::new(path.clone(), side, line))
+                .filter(|position| diff.has_line(position));
+            match position {
+                Some(position) => {
+                    annotations.push(DiffAnnotation::line(thread_card(&thread.id), position));
                 }
-                _ => None,
-            });
-        threads.chain(drafts).collect()
+                None => loose.push(ix),
+            }
+        }
+        if !loose.is_empty() {
+            annotations.push(DiffAnnotation::file(LOOSE_CARD, path.clone()));
+        }
+        // 書きかけは、見落とさないよう、まとめずに出す。返信は、スレッドの中に出す。
+        let head = self.overview.as_ref().map(|overview| &overview.head);
+        annotations.extend(self.drafts.iter().filter_map(|draft| match &draft.target {
+            Target::Lines { range, commit } if range.path() == path => {
+                let id = draft_card(draft.id);
+                // 前の版の行番号は、この版の行とは合わない。
+                let position = (Some(commit) == head)
+                    .then(|| DiffLinePosition::new(path.clone(), range.end_side(), range.end()))
+                    .filter(|position| diff.has_line(position));
+                Some(match position {
+                    Some(position) => DiffAnnotation::line(id, position),
+                    None => DiffAnnotation::file(id, path.clone()),
+                })
+            }
+            _ => None,
+        }));
+        (annotations, loose)
     }
 
-    fn render_card(&mut self, id: &ElementId, cx: &mut Context<Self>) -> AnyElement {
-        if let Some(ix) = self
-            .threads
-            .iter()
-            .position(|thread| thread_card(&thread.id) == *id)
-        {
+    fn render_card(
+        &mut self,
+        id: &ElementId,
+        loose: &[usize],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let ElementId::Name(name) = id else {
+            return div().into_any_element();
+        };
+        if name.as_ref() == LOOSE_CARD {
+            return self.render_loose_threads(loose, cx);
+        }
+        let thread = name
+            .strip_prefix(THREAD_CARD)
+            .and_then(|id| self.threads.iter().position(|thread| thread.id == *id));
+        if let Some(ix) = thread {
             return self.render_thread(ix, cx);
         }
         self.drafts
@@ -105,6 +133,122 @@ impl ChangesPage {
                         .into_any_element()
                 },
             )
+    }
+
+    /// 行に付かないスレッド。閉じていれば数だけを、開けば 1 ページ分を出す。返信を書いている
+    /// スレッドは、いつでも出す。
+    fn render_loose_threads(&mut self, loose: &[usize], cx: &mut Context<Self>) -> AnyElement {
+        let count = loose.len();
+        let last = count.saturating_sub(1) / LOOSE_PER_PAGE;
+        let page = self.loose_page.map(|page| page.min(last));
+        let range = page.map_or(0..0, |page| {
+            let start = page * LOOSE_PER_PAGE;
+            start..(start + LOOSE_PER_PAGE).min(count)
+        });
+        let replying: HashSet<&SharedString> = self
+            .drafts
+            .iter()
+            .filter_map(|draft| match &draft.target {
+                Target::Reply { thread, .. } => Some(thread),
+                Target::Lines { .. } => None,
+            })
+            .collect();
+        let threads = || {
+            loose
+                .iter()
+                .enumerate()
+                .filter_map(|(place, ix)| Some((place, *ix, self.threads.get(*ix)?)))
+        };
+        let open = threads().filter(|(.., thread)| !thread.is_resolved).count();
+        let shown: Vec<usize> = threads()
+            .filter(|(place, _, thread)| range.contains(place) || replying.contains(&thread.id))
+            .map(|(_, ix, _)| ix)
+            .collect();
+        let threads: Vec<AnyElement> = shown
+            .into_iter()
+            .map(|ix| self.render_thread(ix, cx))
+            .collect();
+        v_flex()
+            .child(Self::render_loose_header(count, open, page, cx))
+            .children(threads)
+            .into_any_element()
+    }
+
+    /// 行に付かないスレッドの数と、開閉・ページのボタン。
+    fn render_loose_header(
+        count: usize,
+        open: usize,
+        page: Option<usize>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let threads = plural(count, "conversation", "conversations");
+        let text = tr_format!(
+            "この版の行に付いていない会話 {count} 件（未解決 {open} 件）",
+            "{count} {threads} not on a line of this version ({open} unresolved)",
+            "이 버전의 줄에 없는 대화 {count}개(미해결 {open}개)"
+        );
+        let turn = |id: &'static str, icon: IconName, label: &'static str, to: Option<usize>| {
+            Button::new(id)
+                .xsmall()
+                .ghost()
+                .icon(icon)
+                .accessibility_label(label)
+                .tooltip(label)
+                .disabled(to.is_none())
+                .on_click(cx.listener(move |this, _, _, cx| this.turn_loose_page(to, cx)))
+        };
+        let pages = page.filter(|_| count > LOOSE_PER_PAGE).map(|page| {
+            let first = page * LOOSE_PER_PAGE + 1;
+            let last = ((page + 1) * LOOSE_PER_PAGE).min(count);
+            h_flex()
+                .gap_1()
+                .child(turn(
+                    "previous-loose-threads",
+                    IconName::ChevronLeft,
+                    tr!("前の会話", "Previous conversations", "이전 대화"),
+                    page.checked_sub(1),
+                ))
+                .child(muted(format!("{first}–{last}"), cx))
+                .child(turn(
+                    "next-loose-threads",
+                    IconName::ChevronRight,
+                    tr!("次の会話", "Next conversations", "다음 대화"),
+                    (last < count).then_some(page + 1),
+                ))
+        });
+        let is_open = page.is_some();
+        card(cx).child(
+            h_flex()
+                .id("loose-threads")
+                .test_support()
+                .role(Role::Group)
+                .aria_label(text.clone())
+                .flex_wrap()
+                .gap_2()
+                .child(muted(text, cx))
+                .child(
+                    Button::new("toggle-loose-threads")
+                        .xsmall()
+                        .ghost()
+                        .label(if is_open {
+                            tr!("たたむ", "Hide", "접기")
+                        } else {
+                            tr!("表示", "Show", "표시")
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.turn_loose_page((!is_open).then_some(0), cx);
+                        })),
+                )
+                .children(pages),
+        )
+    }
+
+    /// 行に付かないスレッドの `page` を見せる。`None` なら閉じる。
+    fn turn_loose_page(&mut self, page: Option<usize>, cx: &mut Context<Self>) {
+        self.loose_page = page;
+        // 見終えたページの本文を、持ち続けない。見えているものは、描くときに作り直す。
+        self.bodies.clear();
+        cx.notify();
     }
 
     fn render_thread(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -470,7 +614,9 @@ impl ChangesPage {
                         Some(CONTEXT),
                     )
                     .disabled(self.is_sending || self.load.is_some())
-                    .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.refresh(&Refresh, window, cx);
+                    })),
             )
     }
 
@@ -539,17 +685,48 @@ impl ChangesPage {
         )
     }
 
+    /// レビューの種類を選ぶメニューのボタン。
+    fn render_verdict(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let this = cx.entity().downgrade();
+        let current = self.verdict;
+        let label = verdict_label(current);
+        Button::new("verdict")
+            .outline()
+            .small()
+            .label(label)
+            .accessibility_label(tr_format!(
+                "レビューの種類: {label}",
+                "Review type: {label}",
+                "리뷰 유형: {label}"
+            ))
+            .dropdown_caret(true)
+            .disabled(self.is_sending)
+            .dropdown_menu(move |menu, _, _| {
+                [Verdict::Comment, Verdict::Approve, Verdict::RequestChanges]
+                    .into_iter()
+                    .fold(menu, |menu, verdict| {
+                        let this = this.clone();
+                        menu.item(
+                            PopupMenuItem::new(verdict_label(verdict))
+                                .checked(verdict == current)
+                                .on_click(move |_, _, cx| {
+                                    this.update(cx, |this, cx| {
+                                        this.verdict = verdict;
+                                        cx.notify();
+                                    })
+                                    .ok();
+                                }),
+                        )
+                    })
+            })
+    }
+
     /// レビュー全体への本文と種類を選び、送る欄。
     fn render_review(&self, cx: &Context<Self>) -> impl IntoElement {
         let is_own = self
             .overview
             .as_ref()
             .is_some_and(|overview| overview.is_own);
-        let verdicts: &'static [Verdict] = if is_own {
-            &[Verdict::Comment]
-        } else {
-            &[Verdict::Comment, Verdict::Approve, Verdict::RequestChanges]
-        };
         let commit = short_rev(self.review_commit().unwrap_or_default());
         let queued = self.queued().count();
         let queued_noun = plural(queued, "comment", "comments");
@@ -575,25 +752,7 @@ impl ChangesPage {
                     .aria_label(review_body_label()),
             )
             .when(!is_own, |this| {
-                this.child(
-                    RadioGroup::horizontal("verdict")
-                        .disabled(self.is_sending)
-                        .selected_index(
-                            verdicts
-                                .iter()
-                                .position(|verdict| *verdict == self.verdict),
-                        )
-                        .children(verdicts.iter().map(|verdict| {
-                            let (id, label) = verdict_label(*verdict);
-                            Radio::new(id).label(label)
-                        }))
-                        .on_change(cx.listener(|this, ix: &usize, _, cx| {
-                            if let Some(verdict) = verdicts.get(*ix) {
-                                this.verdict = *verdict;
-                                cx.notify();
-                            }
-                        })),
-                )
+                this.child(h_flex().child(self.render_verdict(cx)))
             })
             .child(muted(
                 tr_format!(
@@ -792,11 +951,12 @@ impl ChangesPage {
         let adding = page.clone();
         let file = shown.file.clone();
         let url = self.files_url();
+        let (annotations, loose) = self.annotations(diff.read(cx), &file.path);
         let diff = Diff::new(diff)
             .size_full()
-            .annotations(self.annotations(diff.read(cx), &file.path))
+            .annotations(annotations)
             .render_annotation(move |annotation, _, cx| {
-                page.update(cx, |page, cx| page.render_card(annotation.id(), cx))
+                page.update(cx, |page, cx| page.render_card(annotation.id(), &loose, cx))
                     .unwrap_or_else(|_| div().into_any_element())
             })
             .notice(move |_: &DiffFile, _, cx| Some(render_notice(&file, &url, cx)))
@@ -880,7 +1040,7 @@ impl Render for ChangesPage {
                 .on_action(cx.listener(Self::select_previous))
                 .on_action(cx.listener(Self::select_next))
                 .on_action(cx.listener(Self::activate))
-                .on_action(cx.listener(|this, _: &Refresh, window, cx| this.reload(window, cx)))
+                .on_action(cx.listener(Self::refresh))
                 .size_full()
                 .child(self.render_toolbar(cx))
                 .child(self.render_banners(cx))
@@ -948,17 +1108,11 @@ fn line_label((start, end): (usize, usize)) -> String {
     }
 }
 
-fn verdict_label(verdict: Verdict) -> (&'static str, &'static str) {
+fn verdict_label(verdict: Verdict) -> &'static str {
     match verdict {
-        Verdict::Comment => (
-            "verdict-comment",
-            tr!("コメントだけ", "Comment only", "댓글만"),
-        ),
-        Verdict::Approve => ("verdict-approve", tr!("承認", "Approve", "승인")),
-        Verdict::RequestChanges => (
-            "verdict-request-changes",
-            tr!("変更を要求", "Request changes", "변경 요청"),
-        ),
+        Verdict::Comment => tr!("コメントだけ", "Comment only", "댓글만"),
+        Verdict::Approve => tr!("承認", "Approve", "승인"),
+        Verdict::RequestChanges => tr!("変更を要求", "Request changes", "변경 요청"),
     }
 }
 

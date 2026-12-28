@@ -16,18 +16,17 @@ pub const FILES_PER_PAGE: usize = 100;
 /// GitHub が返すファイルの数の上限。
 pub const MAX_FILES: usize = 3000;
 
-const OVERVIEW: &str = "\
+const HEAD: &str = "\
 query($owner: String!, $name: String!, $number: Int!) {
-  repository(owner: $owner, name: $name) {
-    pullRequest(number: $number) { id title headRefOid changedFiles viewerDidAuthor }
-  }
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) { headRefOid } }
 }";
 
 const THREADS: &str = "\
-query($owner: String!, $name: String!, $number: Int!, $after: String) {
+query($owner: String!, $name: String!, $number: Int!, $after: String, $overview: Boolean!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
       headRefOid
+      ... @include(if: $overview) { id title changedFiles viewerDidAuthor }
       reviews(states: PENDING, first: 1) { nodes { id comments { totalCount } } }
       reviewThreads(first: 50, after: $after) {
         pageInfo { hasNextPage endCursor }
@@ -282,9 +281,10 @@ fn target(id: &ItemId) -> Value {
     })
 }
 
-pub fn overview(id: &ItemId) -> Request {
+/// いちばん新しい版。
+pub fn head(id: &ItemId) -> Request {
     Request::GraphQl {
-        query: OVERVIEW,
+        query: HEAD,
         variables: target(id),
     }
 }
@@ -300,9 +300,20 @@ pub fn files(id: &ItemId, page: usize) -> Request {
     }
 }
 
+/// 状態と、スレッドの最初のページ。
+pub fn start(id: &ItemId) -> Request {
+    threads_with(id, None, true)
+}
+
+/// スレッドの、`after` の次のページ。
 pub fn threads(id: &ItemId, after: Option<&str>) -> Request {
+    threads_with(id, after, false)
+}
+
+fn threads_with(id: &ItemId, after: Option<&str>, overview: bool) -> Request {
     let mut variables = target(id);
     variables["after"] = after.into();
+    variables["overview"] = overview.into();
     Request::GraphQl {
         query: THREADS,
         variables,
@@ -362,8 +373,14 @@ fn mutation(query: &'static str, input: &Value) -> Request {
     }
 }
 
-pub fn read_overview(mut data: Value) -> Result<Overview> {
-    decode(data["repository"]["pullRequest"].take())
+pub fn read_head(mut data: Value) -> Result<String> {
+    decode(data["repository"]["pullRequest"]["headRefOid"].take())
+}
+
+pub fn read_start(data: Value) -> Result<(Overview, ThreadsPage)> {
+    let overview =
+        Overview::deserialize(&data["repository"]["pullRequest"]).map_err(|_| unreadable())?;
+    Ok((overview, read_threads(data)?))
 }
 
 /// 変更されたファイルの 1 ページ。
