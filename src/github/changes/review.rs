@@ -172,16 +172,17 @@ impl ChangesPage {
 
     /// 書いたコメントを、レビューと一緒に送るものにする。
     pub(super) fn queue(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let repository = self.id.repository.clone();
-        let Some(draft) = self.drafts.iter_mut().find(|draft| draft.id == id) else {
+        let Some(draft) = self.draft(id) else {
             return;
         };
         if draft.is_blank(cx) {
             draft.input.update(cx, |input, cx| input.focus(window, cx));
             return;
         }
-        let text = draft.text(cx);
-        draft.queued = Some(cx.new(|cx| Body::new(&text, repository, cx)));
+        let body = self.new_body(&draft.text(cx), cx);
+        if let Some(draft) = self.drafts.iter_mut().find(|draft| draft.id == id) {
+            draft.queued = Some(body);
+        }
         self.focus_handle.focus(window, cx);
         cx.notify();
     }

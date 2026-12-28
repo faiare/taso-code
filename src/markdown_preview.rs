@@ -358,7 +358,7 @@ impl Render for MarkdownPreview {
 }
 
 /// リンクを開く操作か。部品は右クリックも届ける。
-fn opens_link(event: &ClickEvent) -> bool {
+pub fn opens_link(event: &ClickEvent) -> bool {
     match event {
         ClickEvent::Mouse(click) => {
             matches!(click.up.button, MouseButton::Left | MouseButton::Middle)

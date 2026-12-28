@@ -24,7 +24,7 @@ use serde_json::Value;
 use self::api::{ChangedFile, FILES_PER_PAGE, MAX_FILES, Overview, PendingReview, Thread, Verdict};
 use self::review::{Draft, review_body_label};
 use self::tree::Row;
-use super::body::Body;
+use super::body::{Body, BodyEvent};
 use super::client::{self, Failure, Request};
 use super::{Github, GithubEvent, ItemId};
 use crate::git_log::{Activate, SelectNext, SelectPrevious};
@@ -239,6 +239,19 @@ impl ChangesPage {
             None => self.shown = None,
         }
         cx.notify();
+    }
+
+    /// コメントの本文。中のリンクで、ほかの issue・プルリクエストを開ける。
+    fn new_body(&self, markdown: &str, cx: &mut Context<Self>) -> Entity<Body> {
+        let body = cx.new(|cx| Body::new(markdown, self.id.repository.clone(), cx));
+        cx.subscribe(&body, |this, _, event: &BodyEvent, cx| {
+            let BodyEvent::Open(id) = event;
+            let id = id.clone();
+            this.github
+                .update(cx, |_, cx| cx.emit(GithubEvent::Open(id)));
+        })
+        .detach();
+        body
     }
 
     fn file(&self, path: &str) -> Option<&ChangedFile> {

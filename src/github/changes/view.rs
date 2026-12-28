@@ -15,10 +15,9 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, ElementId, Entity, InteractiveElement as _,
-    IntoElement, ParentElement as _, Pixels, Render, Role, SharedString,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div,
-    prelude::FluentBuilder as _, px, uniform_list,
+    AnyElement, App, Context, ElementId, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Pixels, Render, Role, SharedString, StatefulInteractiveElement as _,
+    Styled as _, TestSupportExt as _, Window, div, prelude::FluentBuilder as _, px, uniform_list,
 };
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -251,8 +250,7 @@ impl ChangesPage {
         {
             return body.clone();
         }
-        let repository = self.id.repository.clone();
-        let body = cx.new(|cx| Body::new(&comment.body, repository, cx));
+        let body = self.new_body(&comment.body, cx);
         self.bodies
             .insert(comment.id.clone(), (comment.body.clone(), body.clone()));
         body

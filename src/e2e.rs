@@ -20,6 +20,7 @@ mod files;
 mod git_actions;
 mod github_changes;
 mod github_create;
+mod github_detail;
 mod github_list;
 mod graphql_schemas;
 mod idle;

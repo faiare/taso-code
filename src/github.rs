@@ -2,8 +2,6 @@
 //!
 //! 通信は利用者の `gh` に任せ（[`client`]）、アプリは認証情報を持たない。信頼したプロジェクトでだけ使う。
 
-#![expect(dead_code, reason = "画面を実装し終えたら外す")]
-
 mod body;
 mod changes;
 pub mod client;

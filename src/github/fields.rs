@@ -244,6 +244,11 @@ impl FieldPicker {
         }
     }
 
+    /// 候補を出して、選んでいる途中か。
+    pub fn is_open(&self) -> bool {
+        self.listing.is_some()
+    }
+
     pub fn selected(&self) -> &[Choice] {
         &self.selected
     }
@@ -609,6 +614,14 @@ fn request_reviews(id: &str, reviewers: &[Choice], union: bool) -> Request {
             "union": union,
         }),
     }
+}
+
+/// 応答の `repository` の `viewerPermission` で、項目を変えられるか。
+pub fn can_edit(repository: &Value) -> bool {
+    matches!(
+        repository["viewerPermission"].as_str(),
+        Some("TRIAGE" | "WRITE" | "MAINTAIN" | "ADMIN")
+    )
 }
 
 /// `kind` で選べる項目。

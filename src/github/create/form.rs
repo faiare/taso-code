@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 
 use crate::github::client::Request;
-use crate::github::fields::Choice;
+use crate::github::fields::{self, Choice};
 use crate::github::{ItemKind, RepositoryId};
 
 const ISSUE: &str = "query($owner:String!,$name:String!){\
@@ -74,10 +74,7 @@ impl Form {
         });
         Some(Self {
             repository_id: repository["id"].as_str()?.to_owned(),
-            can_triage: matches!(
-                repository["viewerPermission"].as_str(),
-                Some("TRIAGE" | "WRITE" | "MAINTAIN" | "ADMIN")
-            ),
+            can_triage: fields::can_edit(repository),
             templates: issue.chain(pull_request).collect(),
             has_forms: items(&repository["object"]["entries"])
                 .filter_map(|entry| entry["name"].as_str())
