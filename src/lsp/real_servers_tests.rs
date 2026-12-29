@@ -447,6 +447,91 @@ async fn css_classes_of_the_project_are_completed_in_html(cx: &mut TestAppContex
     );
 }
 
+/// `offset` のホバーに `expected` が出るまで尋ねる。
+async fn hover_shows(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    editor: &Entity<EditorState>,
+    offset: usize,
+    expected: &str,
+) {
+    let mut shown = None;
+    for _ in 0..80 {
+        let task = cx
+            .update_window(window, |_, window, cx| {
+                let editor = editor.read(cx);
+                let text = editor.text().clone();
+                let provider = editor.lsp().hover_provider.clone()?;
+                Some(provider.hover(&text, offset, window, cx))
+            })
+            .unwrap();
+        if let Some(task) = task {
+            shown = task.await.ok().flatten();
+        }
+        if format!("{shown:?}").contains(expected) {
+            return;
+        }
+        // 起動や、Tailwind の一覧を作る途中。
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        cx.run_until_parked();
+    }
+    panic!("{expected} が出ない: {shown:?}");
+}
+
+/// HTML と CSS のサーバーの答えに隠れないことも確かめる。
+#[gpui_kit::test]
+#[ignore = "ネットワークを使う"]
+async fn tailwind_classes_show_their_css_on_hover(cx: &mut TestAppContext) {
+    let fixture = Fixture::empty();
+    fs::write(fixture.root.join("package.json"), "{\"private\": true}\n").unwrap();
+    let installed = std::process::Command::new("npm")
+        .args(["install", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .arg("tailwindcss@4.1.0")
+        .current_dir(&fixture.root)
+        .status()
+        .unwrap();
+    assert!(installed.success());
+    let styles = "@import \"tailwindcss\";\n.card {\n  @apply m-2;\n}\n";
+    let page = "<p class=\"p-4 w-[3px]\"></p>\n";
+    let styles_path = fixture.root.join("main.css");
+    let page_path = fixture.root.join("index.html");
+    fs::write(&styles_path, styles).unwrap();
+    fs::write(&page_path, page).unwrap();
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    cx.update(|cx| {
+        session.servers.update(cx, |servers, _| {
+            servers.base_search_path = servers::search_path(
+                std::env::var_os("PATH").as_deref(),
+                crate::app_data::home_dir().as_deref(),
+            );
+        });
+    });
+    let page_editor = session.open(cx, window, &page_path, page);
+    let packages = [Package::WebServers, Package::HtmlClassTasoLsp];
+    wait_until(cx, |_| {
+        packages
+            .iter()
+            .all(|package| session.count(|seen| offers(seen, *package)) == 1)
+    });
+    for package in packages {
+        cx.update(|cx| {
+            session
+                .servers
+                .update(cx, |servers, cx| servers.download(package, cx));
+        });
+    }
+    let at = |text: &str, name: &str| text.find(name).unwrap() + 1;
+    // HTML のサーバーも答えている。
+    hover_shows(cx, window, &page_editor, at(page, "p class"), "paragraph").await;
+    hover_shows(cx, window, &page_editor, at(page, "p-4"), "padding: ").await;
+    hover_shows(cx, window, &page_editor, at(page, "w-[3px]"), "width: 3px").await;
+
+    let styles_editor = session.open(cx, window, &styles_path, styles);
+    hover_shows(cx, window, &styles_editor, at(styles, ".card"), "card").await;
+    hover_shows(cx, window, &styles_editor, at(styles, "m-2"), "margin: ").await;
+}
+
 /// 使っていない `use` と、使っていないように見えて消してはいけない `use` のある `src/main.rs`。
 const RUST_IMPORTS: &str = r#"use std::collections::{
     BTreeMap,

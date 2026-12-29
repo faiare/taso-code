@@ -561,10 +561,10 @@ macro_rules! html_class_taso_lsp_artifact {
         Artifact {
             name: || "html-class-taso-lsp",
             slug: "html-class-taso-lsp",
-            version: "0.1.0",
+            version: "0.1.1",
             fetch: Fetch::File {
                 url: concat!(
-                    "https://github.com/faiare/html-class-taso-lsp/releases/download/v0.1.0/html-class-taso-lsp-0.1.0-",
+                    "https://github.com/faiare/html-class-taso-lsp/releases/download/v0.1.1/html-class-taso-lsp-0.1.1-",
                     $target,
                     ".tar.gz"
                 ),
@@ -573,7 +573,7 @@ macro_rules! html_class_taso_lsp_artifact {
             },
             source: Source::GitHub {
                 repository: "faiare/html-class-taso-lsp",
-                file: concat!("html-class-taso-lsp-0.1.0-", $target, ".tar.gz"),
+                file: concat!("html-class-taso-lsp-0.1.1-", $target, ".tar.gz"),
             },
             megabytes: $megabytes,
             purpose: || {
@@ -768,22 +768,22 @@ fn html_class_taso_lsp() -> Option<&'static Artifact> {
     static AARCH64_MACOS: Artifact = html_class_taso_lsp_artifact!(
         "aarch64-apple-darwin",
         2,
-        "6e8dc0a2bf36743ce20ba5ec805122a512557a87ca27313e38c5d8fb26232285"
+        "3edf82af5e4d966c5617472ca8002ff1516590a6e70b9c633dadc2567a8ac806"
     );
     static X86_64_MACOS: Artifact = html_class_taso_lsp_artifact!(
         "x86_64-apple-darwin",
         2,
-        "f74da0adc02478adf645537079286b91d4ee3b66f13a88c953da55af81aa49a0"
+        "c55674d0165a20e8e64326516144a46b7f6bebf7f85d31096320d471b72d3ecd"
     );
     static AARCH64_LINUX: Artifact = html_class_taso_lsp_artifact!(
         "aarch64-unknown-linux-gnu",
         2,
-        "38cec846c7833dc590eefe4ba6b0668294dfedb458dcfaeaa42af54db6254e1e"
+        "2bb1c3a1b07a1967dd565c2293222db389ea0dab4d65fd25018355d8f98c9f73"
     );
     static X86_64_LINUX: Artifact = html_class_taso_lsp_artifact!(
         "x86_64-unknown-linux-gnu",
         2,
-        "4ee78ca805d5a355b1c328bbf7bade10efbea7ce322ec30394127ac30319840b"
+        "6bc5bbf8e6640c9273d5a565fba0cbdb5bbc6333f03560ad90e6f7c4f422f5c5"
     );
     for_this_platform(&AARCH64_MACOS, &X86_64_MACOS, &AARCH64_LINUX, &X86_64_LINUX)
 }
