@@ -9,6 +9,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::{fmt, fs, io};
 
+use crate::app_bundle;
 use crate::localization::tr;
 
 pub use dialog::open;
@@ -32,14 +33,8 @@ impl Setup {
 
     /// アプリに同梱したスクリプト。
     fn script(&self) -> Result<PathBuf, Unavailable> {
-        let script = self
-            .executable
-            .parent()
-            .filter(|dir| dir.ends_with("Contents/MacOS"))
-            .and_then(Path::parent)
-            .map(|contents| contents.join("Resources/taso"))
-            .filter(|script| script.is_file())
-            .ok_or(Unavailable::NotBundled)?;
+        let script =
+            app_bundle::resource(&self.executable, "taso").ok_or(Unavailable::NotBundled)?;
         // ダウンロードしたまま開いたアプリは、起動のたびに変わる一時的な場所で動く。
         if script
             .components()

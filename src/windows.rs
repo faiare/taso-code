@@ -40,6 +40,7 @@ use crate::keymap::{self, Keymap};
 use crate::localization::{self, plural, tr, tr_format};
 use crate::lsp::LanguageServers;
 use crate::notifications::Notice;
+use crate::open_source_licenses;
 use crate::recent_projects::RecentProjectsStore;
 use crate::settings::Settings;
 use crate::terminal::Program;
@@ -67,6 +68,8 @@ actions!(
         CloseWindow,
         /// 設定の画面を開く。
         OpenSettings,
+        /// アプリに組み込んだオープンソースのライセンス文を開く。
+        ShowOpenSourceLicenses,
         /// アプリを終える。
         Quit,
         /// 開いているプロジェクトの信頼を取り消して、制限モードに戻す。プロジェクトのウィンドウが受ける。
@@ -180,6 +183,7 @@ pub fn init(shell: Program, cx: &mut App) {
     cx.on_action(|_: &OpenFiles, cx| prompt_for_files(cx));
     cx.on_action(|_: &InstallCommandLineTool, cx| cx.defer(install_command_line_tool));
     cx.on_action(|_: &OpenSettings, cx| cx.defer(settings_window::open));
+    cx.on_action(|_: &ShowOpenSourceLicenses, cx| cx.defer(show_open_source_licenses));
     // アクションはウィンドウの更新の中で届き、その間はそのウィンドウを読み書きできない。
     // 確認を出すのも保存するのも、更新が終わってから行う。
     cx.on_action(|_: &Quit, cx| cx.defer(save_and_quit));
@@ -220,6 +224,15 @@ fn menus() -> [Menu; 8] {
     [
         Menu::new(APP_NAME).items([
             MenuItem::action(tr!("設定…", "Settings…", "설정…"), OpenSettings),
+            MenuItem::separator(),
+            MenuItem::action(
+                tr!(
+                    "オープンソースライセンス",
+                    "Open source licenses",
+                    "오픈 소스 라이선스"
+                ),
+                ShowOpenSourceLicenses,
+            ),
             MenuItem::separator(),
             MenuItem::action(
                 tr_format!("{APP_NAME} を終了", "Quit {APP_NAME}", "{APP_NAME} 종료"),
@@ -935,6 +948,26 @@ fn install_command_line_tool(cx: &mut App) {
                 command_line_tool::open(setup, window, cx);
             })
             .ok();
+    }
+}
+
+fn show_open_source_licenses(cx: &mut App) {
+    if let Some(file) = open_source_licenses::file(cx) {
+        open_paths(vec![file.to_path_buf()], cx);
+    } else {
+        show_error(
+            tr!(
+                "ライセンス文はアプリに同梱するので、cargo run などで起動した\
+                 開発用のビルドにはありません。macos/bundle.sh で組み立てたアプリで開いてください",
+                "The licenses come bundled with the app, so a development build started with \
+                 cargo run or similar doesn't have them. Open them from an app built with \
+                 macos/bundle.sh",
+                "라이선스는 앱에 포함되므로 cargo run 등으로 실행한 개발용 빌드에는 없습니다. \
+                 macos/bundle.sh로 만든 앱에서 여세요"
+            )
+            .into(),
+            cx,
+        );
     }
 }
 

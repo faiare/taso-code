@@ -65,7 +65,8 @@ use crate::path_location::PathLocation;
 use crate::settings::Settings;
 use crate::tabs::Tabs;
 use crate::{
-    document, external_files, file_types, languages, shutdown, unopenable, unsaved_dialog,
+    document, external_files, file_types, languages, open_source_licenses, shutdown, unopenable,
+    unsaved_dialog,
 };
 use annotations::Annotations;
 use code_assist::ListFiles;
@@ -284,7 +285,7 @@ struct OpenFile {
     tab_size: TabSize,
     /// 大きいので、ハイライトと言語サーバーを使わずに開いているか。
     light: bool,
-    /// 外部ファイルなので、書き換えも保存もしないか。
+    /// 外部ファイルか同梱したライセンス文なので、書き換えも保存もしないか。
     readonly: bool,
     /// 折り返さないと重い行があるので、折り返しているか。
     wrapped: bool,
@@ -798,7 +799,8 @@ impl EditorTabs {
         let on_disk = fingerprint(&text);
         let light = text.len() > document::LIGHT_BYTES;
         let wrapped = document::needs_wrap(&text);
-        let readonly = external_files::contains(&path, cx);
+        let readonly =
+            external_files::contains(&path, cx) || open_source_licenses::is_bundled(&path, cx);
         let state = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
                 .language(if light { PLAIN_TEXT } else { language })
@@ -1397,8 +1399,21 @@ impl EditorTabs {
         self.active_file().is_some_and(|file| file.readonly)
     }
 
-    /// 外部ファイルなので、書き換えられないことを知らせる帯。
-    fn render_readonly_banner(cx: &Context<Self>) -> impl IntoElement {
+    /// `file` を書き換えられないことを知らせる帯。
+    fn render_readonly_banner(file: &OpenFile, cx: &Context<Self>) -> impl IntoElement {
+        let text = if open_source_licenses::is_bundled(&file.path, cx) {
+            tr!(
+                "アプリに同梱したファイルなので、読み取り専用です",
+                "This file comes bundled with the app, so it's read-only",
+                "앱에 포함된 파일이므로 읽기 전용입니다"
+            )
+        } else {
+            tr!(
+                "外部ファイルは読み取り専用です。中身を変えるには、同じ名前のファイルを追加して置き換えます",
+                "External files are read-only. To change one, add a file with the same name to replace it",
+                "외부 파일은 읽기 전용입니다. 내용을 바꾸려면 같은 이름의 파일을 추가해 바꾸세요"
+            )
+        };
         div()
             .id("readonly-file-banner")
             .test_support()
@@ -1410,11 +1425,7 @@ impl EditorTabs {
             .text_sm()
             .text_color(cx.theme().muted_foreground)
             .truncate()
-            .child(tr!(
-                "外部ファイルは読み取り専用です。中身を変えるには、同じ名前のファイルを追加して置き換えます",
-                "External files are read-only. To change one, add a file with the same name to replace it",
-                "외부 파일은 읽기 전용입니다. 내용을 바꾸려면 같은 이름의 파일을 추가해 바꾸세요"
-            ))
+            .child(text)
     }
 
     /// 前面のエディタの、語に重ねて出た説明のカードを閉じ、出そうとしているものも取りやめる。
@@ -2011,7 +2022,7 @@ impl Render for EditorTabs {
         let readonly = active
             .file()
             .filter(|file| file.readonly && file.shows_editor())
-            .map(|_| Self::render_readonly_banner(cx));
+            .map(|file| Self::render_readonly_banner(file, cx));
         let schemas = active
             .file()
             .filter(|file| file.shows_editor())

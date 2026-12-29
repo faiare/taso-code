@@ -28,6 +28,7 @@ mod idle;
 mod indexes;
 mod markdown;
 mod nesting;
+mod open_source_licenses;
 mod preview_tabs;
 mod projects;
 mod refactoring;

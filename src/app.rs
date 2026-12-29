@@ -19,7 +19,7 @@ use crate::window_state::{FileWindowStateStore, WindowStateStore};
 use crate::workbench::{PaneStateStore, SessionStore};
 use crate::{
     app_data, appearance, dependencies, file_watcher, github, keymap, languages, localization,
-    shutdown, windows,
+    open_source_licenses, shutdown, windows,
 };
 
 /// ウィンドウを開く前に、部品・キーの割り当て・保存した状態を用意する。
@@ -51,5 +51,6 @@ pub fn init(data_dir: Option<PathBuf>, shell: Program, cx: &mut App) {
     RunConfigurationStore::init(cx);
     CommitPanelStore::init(cx);
     GithubStore::init(cx);
+    open_source_licenses::init(std::env::current_exe().ok().as_deref(), cx);
     windows::init(shell, cx);
 }
