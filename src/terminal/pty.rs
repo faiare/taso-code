@@ -17,6 +17,7 @@ use std::time::Instant;
 use futures::SinkExt as _;
 use futures::channel::{mpsc as async_mpsc, oneshot};
 use rustix::fs::{Mode, OFlags};
+use rustix::io::Errno;
 use rustix::process::{
     Pid, Signal, WaitId, WaitIdOptions, kill_process_group, test_kill_process_group, waitid,
 };
@@ -363,7 +364,9 @@ fn kill_after_grace(child: &Mutex<Child>, mut groups: Vec<Pid>) {
     loop {
         // 回収するまでは、終わっていてもグループが残っているように見える。
         has_exited(child);
-        groups.retain(|group| test_kill_process_group(*group).is_ok());
+        // macOS では、終わって回収を待つプロセスだけのグループは EPERM になる。回収されて
+        // なくなるまで待つ。
+        groups.retain(|group| test_kill_process_group(*group) != Err(Errno::SRCH));
         if groups.is_empty() {
             return;
         }
