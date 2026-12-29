@@ -19,6 +19,8 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "target/release/$executable" "$app/Contents/MacOS/$executable"
 # ターミナルから開くコマンド。アプリの「コマンドラインツールを入れる…」がリンクする。
 install -m 755 macos/taso "$app/Contents/Resources/taso"
+# 組み込んだオープンソースのライセンス文。メニューから開く（名前は src/open_source_licenses.rs と揃える）。
+python3 macos/licenses/collect.py > "$app/Contents/Resources/THIRD_PARTY_LICENSES.txt"
 
 iconset=$(mktemp -d)/AppIcon.iconset
 mkdir -p "$iconset"

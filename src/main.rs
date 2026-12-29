@@ -1,4 +1,5 @@
 mod app;
+mod app_bundle;
 mod app_data;
 mod appearance;
 mod assets;
@@ -43,6 +44,7 @@ mod lsp;
 mod markdown_preview;
 mod name_dialog;
 mod notifications;
+mod open_source_licenses;
 mod path_location;
 mod problems;
 mod project_states;

@@ -18,8 +18,8 @@ use crate::settings::KeymapScheme;
 use crate::windows::{
     ClearAllIndexes, ClearProjectIndexes, CloseProject, CloseWindow, EditRunConfigurations,
     FindInFiles, InstallCommandLineTool, OpenFiles, OpenProject, OpenSettings, Quit, RecentFiles,
-    ReplaceInFiles, RevokeTrust, RunConfigured, SearchEverywhere, SelectOpenFile, StopRunning,
-    ToggleGit, ToggleProject, ToggleTerminal,
+    ReplaceInFiles, RevokeTrust, RunConfigured, SearchEverywhere, SelectOpenFile,
+    ShowOpenSourceLicenses, StopRunning, ToggleGit, ToggleProject, ToggleTerminal,
 };
 use crate::workbench::git_actions::{
     CommitFile, CompareChanges, CopyBranchName, CreateBranch, FetchRemotes, OpenGitPopup,
@@ -643,6 +643,15 @@ fn windows() -> Vec<Operation> {
                 "명령줄 도구 설치…"
             ),
             [on(ROOT, InstallCommandLineTool, &[], &[])],
+        ),
+        command(
+            "showOpenSourceLicenses",
+            tr!(
+                "オープンソースライセンス",
+                "Open source licenses",
+                "오픈 소스 라이선스"
+            ),
+            [on(ROOT, ShowOpenSourceLicenses, &[], &[])],
         ),
         // JetBrains ではファイルと操作で画面が分かれるが、ここでは 1 つの検索で探せる。
         operation(

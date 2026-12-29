@@ -24,7 +24,12 @@ To open a project directly, pass its path:
 cargo run --release -- path/to/project
 ```
 
-To build the macOS app, run `./macos/bundle.sh`. The app is written to `target/release`.
+To build the macOS app, install [cargo-about](https://github.com/EmbarkStudios/cargo-about), which collects the licenses of the dependencies, and run the script. The app is written to `target/release`.
+
+```sh
+cargo install cargo-about --version 0.9.3 --locked --features cli
+./macos/bundle.sh
+```
 
 The app can also install a `taso` command that opens directories and files from the terminal. Choose the only item in the ツール (Tools) menu.
 
@@ -39,3 +44,5 @@ It also means "level" or "layer" in Finnish. In old Japanese, *taso* (誰そ) me
 Licensed under either the [Apache License 2.0](LICENSE-APACHE) or the [MIT license](LICENSE-MIT), at your option.
 
 Unless you say otherwise, any contribution you submit for inclusion in this project will be dual-licensed as above, without any additional terms.
+
+The app includes other open source software. Its licenses come with the app: choose オープンソースライセンス (Open source licenses) in the app menu.

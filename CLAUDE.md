@@ -22,7 +22,7 @@ cargo test <名前の一部>      # 名前でテストを絞り込んで実行�
 cargo perf                  # 起動したアプリの RSS と CPU の退行テスト（`-- --nocapture` で実測値を表示）
 cargo clippy --all-targets --all-features -- -D warnings  # lint（警告もエラー扱い）
 cargo fmt                   # 整形
-./macos/bundle.sh           # release ビルドから macOS のアプリ（target/release/Taso Code.app）を組み立てる
+./macos/bundle.sh           # release ビルドから macOS のアプリ（target/release/Taso Code.app）を組み立てる（cargo-about が要る）
 ```
 
 - macOS でビルドするには Xcode が要る。Metal Toolchain は要らない（`gpui-kit` が GPUI の `runtime_shaders` を有効にしていて、シェーダーは起動時にコンパイルされる）。
