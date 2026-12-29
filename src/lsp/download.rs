@@ -55,6 +55,8 @@ pub enum Package {
     TerraformLs,
     /// gql-taso-lsp（GraphQL の言語サーバー）。
     GqlTasoLsp,
+    /// html-class-taso-lsp（CSS と Tailwind のクラス名の言語サーバー）。
+    HtmlClassTasoLsp,
 }
 
 /// 画面の文。言語が変わっても残らないよう、出すたびに作る。
@@ -221,6 +223,7 @@ pub fn artifact(package: Package) -> Option<&'static Artifact> {
         Package::Tombi => tombi(),
         Package::TerraformLs => terraform_ls(),
         Package::GqlTasoLsp => gql_taso_lsp(),
+        Package::HtmlClassTasoLsp => html_class_taso_lsp(),
     }
 }
 
@@ -553,6 +556,38 @@ macro_rules! gql_taso_lsp_artifact {
     };
 }
 
+macro_rules! html_class_taso_lsp_artifact {
+    ($target:literal, $megabytes:literal, $sha256:literal) => {
+        Artifact {
+            name: || "html-class-taso-lsp",
+            slug: "html-class-taso-lsp",
+            version: "0.1.0",
+            fetch: Fetch::File {
+                url: concat!(
+                    "https://github.com/faiare/html-class-taso-lsp/releases/download/v0.1.0/html-class-taso-lsp-0.1.0-",
+                    $target,
+                    ".tar.gz"
+                ),
+                digest: Digest::Sha256($sha256),
+                format: Format::WrappedTarGz,
+            },
+            source: Source::GitHub {
+                repository: "faiare/html-class-taso-lsp",
+                file: concat!("html-class-taso-lsp-0.1.0-", $target, ".tar.gz"),
+            },
+            megabytes: $megabytes,
+            purpose: || {
+                tr!(
+                    "CSS と Tailwind のクラス名の補完・ホバー・定義へ移動（Tailwind の設定を実行します）",
+                    "CSS and Tailwind class name completion, hover, go to definition (runs the Tailwind configuration)",
+                    "CSS 및 Tailwind 클래스 이름 자동 완성, 호버, 정의로 이동(Tailwind 설정을 실행합니다)"
+                )
+            },
+            marker: "html-class-taso-lsp",
+        }
+    };
+}
+
 macro_rules! terraform_ls_artifact {
     ($target:literal, $megabytes:literal, $sha256:literal) => {
         Artifact {
@@ -725,6 +760,30 @@ fn tombi() -> Option<&'static Artifact> {
         "x86_64-unknown-linux-musl",
         22,
         "5290a3849fdc877c1fc403ed424f2b065d3ff43fa34a40fa7d6df5432114c72d"
+    );
+    for_this_platform(&AARCH64_MACOS, &X86_64_MACOS, &AARCH64_LINUX, &X86_64_LINUX)
+}
+
+fn html_class_taso_lsp() -> Option<&'static Artifact> {
+    static AARCH64_MACOS: Artifact = html_class_taso_lsp_artifact!(
+        "aarch64-apple-darwin",
+        2,
+        "6e8dc0a2bf36743ce20ba5ec805122a512557a87ca27313e38c5d8fb26232285"
+    );
+    static X86_64_MACOS: Artifact = html_class_taso_lsp_artifact!(
+        "x86_64-apple-darwin",
+        2,
+        "f74da0adc02478adf645537079286b91d4ee3b66f13a88c953da55af81aa49a0"
+    );
+    static AARCH64_LINUX: Artifact = html_class_taso_lsp_artifact!(
+        "aarch64-unknown-linux-gnu",
+        2,
+        "38cec846c7833dc590eefe4ba6b0668294dfedb458dcfaeaa42af54db6254e1e"
+    );
+    static X86_64_LINUX: Artifact = html_class_taso_lsp_artifact!(
+        "x86_64-unknown-linux-gnu",
+        2,
+        "4ee78ca805d5a355b1c328bbf7bade10efbea7ce322ec30394127ac30319840b"
     );
     for_this_platform(&AARCH64_MACOS, &X86_64_MACOS, &AARCH64_LINUX, &X86_64_LINUX)
 }
@@ -1239,7 +1298,7 @@ mod tests {
         unpack, verify,
     };
 
-    const PACKAGES: [Package; 14] = [
+    const PACKAGES: [Package; 15] = [
         Package::RustAnalyzer,
         Package::Tsc,
         Package::Vtsls,
@@ -1254,6 +1313,7 @@ mod tests {
         Package::Tombi,
         Package::TerraformLs,
         Package::GqlTasoLsp,
+        Package::HtmlClassTasoLsp,
     ];
 
     #[test]
@@ -1261,6 +1321,7 @@ mod tests {
         for (package, name) in [
             (Package::PhpTasoLsp, "php-taso-lsp"),
             (Package::GqlTasoLsp, "gql-taso-lsp"),
+            (Package::HtmlClassTasoLsp, "html-class-taso-lsp"),
         ] {
             let Some(artifact) = artifact(package) else {
                 return;

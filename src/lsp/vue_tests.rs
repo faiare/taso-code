@@ -16,7 +16,7 @@ use lsp_types::{
 use serde_json::{Value, json};
 
 use super::multi_server_tests::{Fixture, OPEN, Seen, Session, arguments_file, opened, script};
-use super::tests::{Project, hold, logged, open_window, project, wait_until};
+use super::tests::{OnlyServers, Project, hold, logged, open_window, project, wait_until};
 use super::{LanguageServers, Move, Package, ServerKind, uri};
 use crate::file_ops::run_all;
 
@@ -206,6 +206,16 @@ fn put_cursor(cx: &mut TestAppContext, editor: &Entity<EditorState>, offset: usi
     });
 }
 
+/// クラス名のサーバーを使わず、Vue と TypeScript のものだけにする。
+fn only_vue(cx: &mut TestAppContext) {
+    let only = OnlyServers(&[
+        ServerKind::Vue,
+        ServerKind::VueTypeScript,
+        ServerKind::TypeScript,
+    ]);
+    cx.update(|cx| cx.set_global(only));
+}
+
 /// `text` の中の `name` の 2 文字目の位置。
 fn inside(text: &str, name: &str) -> usize {
     text.find(name).unwrap() + 1
@@ -213,6 +223,7 @@ fn inside(text: &str, name: &str) -> usize {
 
 #[gpui_kit::test]
 async fn a_vue_file_is_shown_to_the_vue_server_and_to_vtsls(cx: &mut TestAppContext) {
+    only_vue(cx);
     let vue = VueProject::new(&server(), &server());
     let window = open_window(cx).await;
     let session = vue.fixture.start(cx);
@@ -248,7 +259,10 @@ async fn the_download_of_the_two_vue_servers_is_asked_once(cx: &mut TestAppConte
 
     assert_eq!(
         *session.events.borrow(),
-        [Seen::Offer(vec![Package::VueServers])]
+        [Seen::Offer(vec![
+            Package::VueServers,
+            Package::HtmlClassTasoLsp
+        ])]
     );
 }
 
@@ -277,6 +291,7 @@ fn assert_one_notice(seen: &[Seen], name: &str, reason: &str) {
 
 #[gpui_kit::test]
 async fn a_missing_nodejs_is_reported_once_for_a_component(cx: &mut TestAppContext) {
+    only_vue(cx);
     let fixture = Fixture::empty();
     let seen = notices_on_opening(cx, &fixture, "a.vue").await;
     assert_one_notice(&seen, "Vue", "Node.js が見つかりません");
@@ -286,6 +301,7 @@ async fn a_missing_nodejs_is_reported_once_for_a_component(cx: &mut TestAppConte
 async fn a_missing_nodejs_is_reported_for_typescript_of_a_legacy_vue_project(
     cx: &mut TestAppContext,
 ) {
+    only_vue(cx);
     let fixture = Fixture::empty();
     write(
         &fixture.root.join("package.json"),
@@ -469,6 +485,7 @@ async fn a_tsserver_request_of_another_server_is_ignored(cx: &mut TestAppContext
 async fn typescript_of_a_legacy_vue_project_shares_vtsls_with_the_components(
     cx: &mut TestAppContext,
 ) {
+    only_vue(cx);
     let vue = VueProject::legacy(&server(), &server());
     let window = open_window(cx).await;
     let session = vue.fixture.start(cx);

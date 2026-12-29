@@ -13,7 +13,7 @@ paths:
   - サーバーは、その言語のファイルを最初に開いたときに、言語の枠（`ServerKind`）ごとに 1 つ起動する。探す順は、プロジェクト・設定で足したディレクトリ・`PATH`（GUI から起動すると入らない `~/.cargo/bin`・`~/.volta/bin`・Homebrew も足す）→ ダウンロード済み → 利用者に確かめてからダウンロード（`lsp/servers.rs`・`lsp/download.rs`）。前にダウンロードしたものと版が違うだけなら、確かめずに入れ替える。断られたら、そのウィンドウでは尋ね直さない。一緒に使うサーバーは `start` にまとめて渡し、確認を 1 つのダイアログにする。
   - サーバーは、見張り（`child_process.rs` の `ProcessGroup`）をリーダーにしたプロセスグループで起動する。止めるときは `shutdown`・`exit` を送り、少し待ってからグループごと止める。`Rc<LanguageServer>` はエディタの受け口なども持つので、止めるのは `LanguageServers` の `processes` から除いたとき（すべての参照がなくなるのを待たない）。標準入力が閉じても終わらないサーバーや孫のプロセスがあり、残ると macOS が「バックグラウンドで実行中」と出す。アプリが強制終了されても、見張りがパイプの切断に気づいて止める。
   - 1 つのファイルを複数のサーバーに見せられる。送った内容・診断はサーバーごとに持ち（`ServerView`）、エディタの受け口は 1 つずつなので `lsp/combined.rs` でまとめる（補完は合わせて、前のサーバーと同じ名前の候補を後のものから除き、ホバーと定義は先に届いた中身のある答え）。診断は位置の順に並べてからエディタに渡す。依存の脆弱性の警告と版の補完（`dependencies.md`）もここでまとめ、サーバーがなくても出す。
-  - rust-analyzer・php-taso-lsp・Vue・ty・terraform-ls・gql-taso-lsp・gopls・sourcekit-lsp・ruby-lsp には、見張りを `client/registerCapability` で登録させ（`ServerKind::registers_watchers`）、合う変更を `files_changed` で知らせる（`lsp/watched_files.rs`。glob は `lsp/watch_registrations.rs`）。rust-analyzer に自分で見張らせると、ディレクトリの数に応じて準備が数十秒延びる。yaml-language-server には登録させない（作業フォルダーの対応を宣言せずに引き受けると、初期化の途中で止まる）。
+  - rust-analyzer・php-taso-lsp・Vue・ty・terraform-ls・gql-taso-lsp・html-class-taso-lsp・gopls・sourcekit-lsp・ruby-lsp には、見張りを `client/registerCapability` で登録させ（`ServerKind::registers_watchers`）、合う変更を `files_changed` で知らせる（`lsp/watched_files.rs`。glob は `lsp/watch_registrations.rs`）。rust-analyzer に自分で見張らせると、ディレクトリの数に応じて準備が数十秒延びる。yaml-language-server には登録させない（作業フォルダーの対応を宣言せずに引き受けると、初期化の途中で止まる）。
     - 変更・登録は 1 つの列（`report_files`）に順に渡し、ディスクはバックグラウンドで読む。後から尋ねる要求が変更を追い越さないよう、`connect` は `changes_told` を待つ。
     - 登録したサーバーには、登録だけに従う。除くのは、`.git` の中（Git を使うたびに変わる）とプロジェクトの外だけ。登録してくるまでは、rust-analyzer と php-taso-lsp にだけ、決めたものを知らせる。
     - サーバーはファイルごとに頼んでくるので、移したディレクトリは中のファイルに直す。このとき、隠しディレクトリ・`node_modules`・cargo の出力先の中は調べない。
@@ -55,6 +55,9 @@ paths:
 - GraphQL のスキーマは、gql-taso-lsp がプロジェクトのファイルと設定（`.graphqlrc` など）と、利用者の足した外部ファイル（`external-files.md`）から集める。サーバーはネットワークを使わないので、URL だけで指定されたスキーマは、利用者が取得した外部ファイルで補う（この場合、サーバーは補完などに使うが、未知の名前は知らせない）。
   - TypeScript・JavaScript・Vue に埋め込んだ GraphQL（`` gql`…` `` など）は、開いたときと保存したときに本文を調べ（`lsp/embedded_graphql.rs`）、あるファイルだけを gql-taso-lsp にも見せる（ないプロジェクトで、ダウンロードを尋ねないため）。見つける書き方は、サーバーに合わせる。
   - 埋め込んだファイルでは、名前の変更と使用箇所を、カーソルが GraphQL の中なら gql-taso-lsp だけに、外ならそれ以外に尋ねる（`LanguageServers::kinds_at_cursor`）。整形には gql-taso-lsp を使わない。
+- CSS と Tailwind のクラス名は、html-class-taso-lsp が補完する（Node.js は要らない。公式の Tailwind のサーバーは、数百 MB を使い続けるので使わない）。Tailwind の一覧は、プロジェクトの Tailwind と設定を、書き込みもネットワークも使えない別のプロセスで動かして作るので、信頼が前提。
+  - HTML・スタイルシート・Vue・Blade は、いつも見せる。TypeScript・JavaScript・PHP は、クラス名を書く所のあるファイルだけを、埋め込んだ GraphQL と同じく、開いたときと保存したときに調べて見せる（`lsp/embedded_classes.rs`。見つける書き方は、サーバーに合わせる）。
+  - `p-4` のように数の続く名前があるので、数字で始まる語でも、このサーバーにだけは補完を尋ねる（`ServerKind::completes_numbers`）。
 
 ## TypeScript
 

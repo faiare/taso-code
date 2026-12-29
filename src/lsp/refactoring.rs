@@ -616,6 +616,7 @@ fn renames_symbols(kind: ServerKind) -> bool {
         | ServerKind::Ruby => true,
         ServerKind::Json
         | ServerKind::Laravel
+        | ServerKind::HtmlClass
         | ServerKind::Yaml
         | ServerKind::Dockerfile
         | ServerKind::Tombi
