@@ -55,7 +55,7 @@ paths:
 - GraphQL のスキーマは、gql-taso-lsp がプロジェクトのファイルと設定（`.graphqlrc` など）と、利用者の足した外部ファイル（`external-files.md`）から集める。サーバーはネットワークを使わないので、URL だけで指定されたスキーマは、利用者が取得した外部ファイルで補う（この場合、サーバーは補完などに使うが、未知の名前は知らせない）。
   - TypeScript・JavaScript・Vue に埋め込んだ GraphQL（`` gql`…` `` など）は、開いたときと保存したときに本文を調べ（`lsp/embedded_graphql.rs`）、あるファイルだけを gql-taso-lsp にも見せる（ないプロジェクトで、ダウンロードを尋ねないため）。見つける書き方は、サーバーに合わせる。
   - 埋め込んだファイルでは、名前の変更と使用箇所を、カーソルが GraphQL の中なら gql-taso-lsp だけに、外ならそれ以外に尋ねる（`LanguageServers::kinds_at_cursor`）。整形には gql-taso-lsp を使わない。
-- CSS と Tailwind のクラス名は、html-class-taso-lsp が補完する（Node.js は要らない。公式の Tailwind のサーバーは、数百 MB を使い続けるので使わない）。Tailwind の一覧は、プロジェクトの Tailwind と設定を、書き込みもネットワークも使えない別のプロセスで動かして作るので、信頼が前提。
+- CSS と Tailwind のクラス名は、html-class-taso-lsp が補完し、ホバーで CSS を見せる（Node.js は要らない。公式の Tailwind のサーバーは、数百 MB を使い続けるので使わない）。Tailwind の一覧とホバーの CSS は、プロジェクトの Tailwind と設定を、書き込みもネットワークも使えない別のプロセスで動かして作るので、信頼が前提。
   - HTML・スタイルシート・Vue・Blade は、いつも見せる。TypeScript・JavaScript・PHP は、クラス名を書く所のあるファイルだけを、埋め込んだ GraphQL と同じく、開いたときと保存したときに調べて見せる（`lsp/embedded_classes.rs`。見つける書き方は、サーバーに合わせる）。
   - `p-4` のように数の続く名前があるので、数字で始まる語でも、このサーバーにだけは補完を尋ねる（`ServerKind::completes_numbers`）。
 
