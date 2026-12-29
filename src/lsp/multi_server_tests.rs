@@ -21,7 +21,9 @@ use gpui_kit::{
 use lsp_types::{CompletionContext, CompletionResponse, CompletionTriggerKind, Position};
 use serde_json::{Value, json};
 
-use super::tests::{hold, logged, new_editor, open_tabs_window, open_window, wait_until};
+use super::tests::{
+    OnlyServers, hold, logged, new_editor, open_tabs_window, open_window, wait_until,
+};
 use super::{
     DownloadItem, DownloadOffer, Encoding, LanguageServers, LanguageServersEvent, Package,
     ServerKind, download, uri,
@@ -1023,6 +1025,7 @@ async fn dependency_warnings_and_versions_are_shown_without_node(cx: &mut TestAp
 #[gpui_kit::test]
 async fn a_server_of_another_version_is_replaced_without_asking(cx: &mut TestAppContext) {
     use std::os::unix::fs::PermissionsExt as _;
+    cx.update(|cx| cx.set_global(OnlyServers(&[ServerKind::Css])));
     let fixture = Fixture::empty();
     let log = fixture.root.with_file_name("css.log");
     script(&fixture.bin.join("node"), &log, &json!({}));
@@ -1554,7 +1557,7 @@ async fn laravel_lsp_is_rooted_at_an_app_in_a_subdirectory(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
-async fn opening_a_template_first_still_asks_for_both_downloads_at_once(cx: &mut TestAppContext) {
+async fn opening_a_template_first_still_asks_for_every_download_at_once(cx: &mut TestAppContext) {
     let fixture = Fixture::empty();
     make_app(&fixture.root);
     fixture.add_php_runtime();
@@ -1566,7 +1569,11 @@ async fn opening_a_template_first_still_asks_for_both_downloads_at_once(cx: &mut
     cx.run_until_parked();
     assert_eq!(
         *session.events.borrow(),
-        [Seen::Offer(vec![Package::PhpTasoLsp, Package::LaravelLsp])]
+        [Seen::Offer(vec![
+            Package::PhpTasoLsp,
+            Package::LaravelLsp,
+            Package::HtmlClassTasoLsp
+        ])]
     );
 }
 

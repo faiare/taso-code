@@ -18,9 +18,12 @@ mod dart;
 mod definitions;
 mod developer_tools;
 mod download;
+mod embedded_classes;
 mod embedded_graphql;
 mod external_schemas;
 mod formatting;
+#[cfg(test)]
+mod html_class_tests;
 mod index_dirs;
 mod laravel;
 mod moved_imports;
@@ -508,9 +511,7 @@ impl LanguageServers {
             return;
         }
         let mut kinds = self.kinds_for(&path, cx);
-        if self.embeds_graphql(&path, &editor, cx) {
-            kinds.push(ServerKind::GraphQl);
-        }
+        kinds.extend(self.embedded_kinds(&path, &editor, cx));
         self.offer_xcode_setup(&path, &editor, cx);
         self.show_to(&kinds, path, editor, cx);
     }
@@ -534,22 +535,48 @@ impl LanguageServers {
         kinds
     }
 
-    /// `path` が、GraphQL を埋め込んだ TypeScript などか。
-    fn embeds_graphql(&self, path: &Path, editor: &Entity<EditorState>, cx: &App) -> bool {
-        self.may_embed_graphql(path, cx)
-            && embedded_graphql::is_in(&editor.read(cx).text().to_string())
+    /// `path` の中身によって見せるサーバーのうち、いまの中身で要るもの（GraphQL を埋め込んだ
+    /// TypeScript や、クラス名を書いた JSX など）。
+    fn embedded_kinds(
+        &self,
+        path: &Path,
+        editor: &Entity<EditorState>,
+        cx: &App,
+    ) -> Vec<ServerKind> {
+        let mut kinds = self.embeddable_kinds(path, cx);
+        if !kinds.is_empty() {
+            let text = editor.read(cx).text().to_string();
+            kinds.retain(|kind| match kind {
+                ServerKind::GraphQl => embedded_graphql::is_in(&text),
+                _ => embedded_classes::is_in(&text),
+            });
+        }
+        kinds
     }
 
-    /// `path` が、GraphQL を埋め込める言語のファイルか。
-    fn may_embed_graphql(&self, path: &Path, cx: &App) -> bool {
-        #[cfg(test)]
-        if cx
-            .try_global::<tests::OnlyServers>()
-            .is_some_and(|only| !only.0.contains(&ServerKind::GraphQl))
-        {
-            return false;
-        }
-        embedded_graphql::is_host(file_types::language_of(Some(&self.root), path, cx))
+    /// `path` の言語で、中身によって見せるサーバー。
+    fn embeddable_kinds(&self, path: &Path, cx: &App) -> Vec<ServerKind> {
+        let language = file_types::language_of(Some(&self.root), path, cx);
+        [
+            (ServerKind::GraphQl, embedded_graphql::is_host(language)),
+            (ServerKind::HtmlClass, embedded_classes::is_host(language)),
+        ]
+        .into_iter()
+        .filter(|(kind, is_host)| *is_host && Self::is_allowed(*kind, cx))
+        .map(|(kind, _)| kind)
+        .collect()
+    }
+
+    /// テストで使うサーバーを絞っていれば、`kind` がその中にあるか。
+    #[cfg(test)]
+    fn is_allowed(kind: ServerKind, cx: &App) -> bool {
+        cx.try_global::<tests::OnlyServers>()
+            .is_none_or(|only| only.0.contains(&kind))
+    }
+
+    #[cfg(not(test))]
+    fn is_allowed(_: ServerKind, _: &App) -> bool {
+        true
     }
 
     /// `path` を見せるサーバー。
@@ -564,29 +591,30 @@ impl LanguageServers {
         else {
             return Vec::new();
         };
-        #[cfg(test)]
-        if cx
-            .try_global::<tests::OnlyServers>()
-            .is_some_and(|only| !only.0.contains(&kind))
-        {
+        if !Self::is_allowed(kind, cx) {
             return Vec::new();
         }
+        let mut kinds = vec![kind];
         match kind {
             // 型のことは vtsls が先に答える。Vue のサーバーは、そこに尋ねながら答える。
-            ServerKind::Vue => return vec![ServerKind::VueTypeScript, kind],
-            ServerKind::Php => {}
+            ServerKind::Vue => kinds.insert(0, ServerKind::VueTypeScript),
+            ServerKind::Php => {
+                if let Some(app) = laravel::app_dir(path, &self.root)
+                    && *self.laravel_app.get_or_insert_with(|| app.clone()) == app
+                {
+                    kinds.push(ServerKind::Laravel);
+                }
+            }
             ServerKind::Ruby => {
                 self.ruby_project
                     .get_or_insert_with(|| ruby::project_dir(path, &self.root));
-                return vec![kind];
             }
-            _ => return vec![kind],
+            _ => {}
         }
-        let mut kinds = vec![kind];
-        if let Some(app) = laravel::app_dir(path, &self.root)
-            && *self.laravel_app.get_or_insert_with(|| app.clone()) == app
+        if matches!(language, "html" | "css" | "vue" | "blade")
+            && Self::is_allowed(ServerKind::HtmlClass, cx)
         {
-            kinds.push(ServerKind::Laravel);
+            kinds.push(ServerKind::HtmlClass);
         }
         kinds
     }
@@ -609,8 +637,8 @@ impl LanguageServers {
         editor: Entity<EditorState>,
         cx: &mut Context<Self>,
     ) {
-        // いまは見せるサーバーがなくても、GraphQL を書き足すと要るもの（`saved`）は覚えておく。
-        if kinds.is_empty() && !self.may_embed_graphql(&path, cx) {
+        // いまは見せるサーバーがなくても、中身を書き足すと要るもの（`saved`）は覚えておく。
+        if kinds.is_empty() && self.embeddable_kinds(&path, cx).is_empty() {
             return;
         }
         let Some(uri) = uri::from_path(&path) else {
@@ -666,7 +694,7 @@ impl LanguageServers {
         }
     }
 
-    /// 保存したことを知らせる。GraphQL を書き足していたら、そのサーバーにも見せる。
+    /// 保存したことを知らせる。GraphQL やクラス名を書き足していたら、そのサーバーにも見せる。
     pub fn saved(&mut self, editor: &Entity<EditorState>, cx: &mut Context<Self>) {
         let Some(ix) = self
             .documents
@@ -689,14 +717,16 @@ impl LanguageServers {
                     text: None,
                 });
         }
-        if !document.is_shown_to(ServerKind::GraphQl)
-            && self.embeds_graphql(&document.path, editor, cx)
-        {
+        let mut added = self.embedded_kinds(&document.path, editor, cx);
+        added.retain(|kind| !document.is_shown_to(*kind));
+        if !added.is_empty() {
             let synced = editor.read(cx).text().clone();
-            self.documents[ix]
-                .views
-                .push(ServerView::new(ServerKind::GraphQl, synced));
-            self.request_servers(ix, &[ServerKind::GraphQl], cx);
+            self.documents[ix].views.extend(
+                added
+                    .iter()
+                    .map(|kind| ServerView::new(*kind, synced.clone())),
+            );
+            self.request_servers(ix, &added, cx);
         }
     }
 
@@ -1356,13 +1386,14 @@ impl LanguageServers {
             uri,
             running.encoding,
             running.trigger_characters.clone(),
-            // 埋め込んだ GraphQL の候補に、TypeScript の関数の `()` などを足さない。
-            if kind == ServerKind::GraphQl {
-                "graphql"
-            } else {
-                language
+            // 埋め込んだ GraphQL やクラス名の候補に、TypeScript の関数の `()` などを足さない。
+            match kind {
+                ServerKind::GraphQl => "graphql",
+                ServerKind::HtmlClass => "css",
+                _ => language,
             },
             running.completion_support,
+            kind.completes_numbers(),
         )));
         // 開く前に届いていた診断。変わらない限り、サーバーは送り直してこない。
         if let Some((encoding, diagnostics)) = self.unopened.take(&document.path, kind)

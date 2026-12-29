@@ -389,6 +389,64 @@ async fn ruby_is_checked_by_the_server_of_the_users_ruby(cx: &mut TestAppContext
     .await;
 }
 
+/// 診断を出さないサーバーなので、`check` を使わずに補完だけを確かめる。
+#[gpui_kit::test]
+#[ignore = "ネットワークを使う"]
+async fn css_classes_of_the_project_are_completed_in_html(cx: &mut TestAppContext) {
+    let fixture = Fixture::empty();
+    let styles = fixture.root.join("styles/main.css");
+    fs::create_dir_all(styles.parent().unwrap()).unwrap();
+    fs::write(styles, ".card-title {\n  color: red;\n}\n").unwrap();
+    let source = "<p class=\"card-t\"></p>\n";
+    let path = fixture.root.join("index.html");
+    fs::write(&path, source).unwrap();
+    let window = open_window(cx).await;
+    // `PATH` に Node.js がないので、HTML のサーバーは動かず、候補は html-class-taso-lsp のものだけ。
+    let session = fixture.start(cx);
+    let editor = session.open(cx, window, &path, source);
+    let package = Package::HtmlClassTasoLsp;
+    wait_until(cx, |_| session.count(|seen| offers(seen, package)) == 1);
+    cx.update(|cx| {
+        session
+            .servers
+            .update(cx, |servers, cx| servers.download(package, cx));
+    });
+    // 補完の受け口は、入れて起動した後に付く。
+    wait_until(cx, |cx| {
+        cx.update(|cx| editor.read(cx).lsp().completion_provider.is_some())
+    });
+
+    let offset = source.find("card-t").unwrap() + "card-t".len();
+    let mut labels = Vec::new();
+    for _ in 0..40 {
+        let task = cx
+            .update_window(window, |_, window, cx| {
+                let editor = editor.read(cx);
+                let text = editor.text().clone();
+                let provider = editor.lsp().completion_provider.clone().unwrap();
+                let context = CompletionContext {
+                    trigger_kind: CompletionTriggerKind::INVOKED,
+                    trigger_character: None,
+                };
+                provider.completions(&text, offset, context, window, cx)
+            })
+            .unwrap();
+        if let Ok(CompletionResponse::Array(items)) = task.await {
+            labels = items.into_iter().map(|item| item.label).collect();
+        }
+        if labels.iter().any(|label| label == "card-title") {
+            break;
+        }
+        // 起動や、スタイルシートの読み込みの途中。
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        cx.run_until_parked();
+    }
+    assert!(
+        labels.iter().any(|label| label == "card-title"),
+        "{labels:?}"
+    );
+}
+
 /// 使っていない `use` と、使っていないように見えて消してはいけない `use` のある `src/main.rs`。
 const RUST_IMPORTS: &str = r#"use std::collections::{
     BTreeMap,

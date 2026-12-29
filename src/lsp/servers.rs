@@ -51,6 +51,8 @@ pub enum ServerKind {
     /// GraphQL（gql-taso-lsp）。スキーマは、プロジェクトのファイルと、利用者の取り込んだ
     /// 外部ファイル（`external_files`）から集める。
     GraphQl,
+    /// HTML などに書く CSS と Tailwind のクラス名（html-class-taso-lsp）。その言語のサーバーと並べて使う。
+    HtmlClass,
     /// Go。利用者の gopls だけを使う。
     Gopls,
     /// Swift。開発ツールに入っている sourcekit-lsp だけを使う。
@@ -156,6 +158,7 @@ impl ServerKind {
             Self::Tombi => "Tombi",
             Self::Terraform => "terraform-ls",
             Self::GraphQl => "gql-taso-lsp",
+            Self::HtmlClass => "html-class-taso-lsp",
             Self::Gopls => "gopls",
             Self::SourceKit => "sourcekit-lsp",
             Self::Dart => "Dart",
@@ -185,6 +188,7 @@ impl ServerKind {
                 | Self::Ty
                 | Self::Terraform
                 | Self::GraphQl
+                | Self::HtmlClass
                 | Self::Gopls
                 | Self::SourceKit
                 | Self::Ruby
@@ -254,6 +258,11 @@ impl ServerKind {
                 | Self::Gopls
                 | Self::Dart
         )
+    }
+
+    /// 数字で始まる語の途中でも、補完を尋ねるか。`p-4` のように、`-` の後に数の続く名前を答えるもの。
+    pub fn completes_numbers(self) -> bool {
+        self == Self::HtmlClass
     }
 
     /// 進み具合の題 `title` が、プロジェクトの索引を作り始めた知らせか。
@@ -373,6 +382,7 @@ pub fn locate(
             Package::TerraformLs
         }
         ServerKind::GraphQl => Package::GqlTasoLsp,
+        ServerKind::HtmlClass => Package::HtmlClassTasoLsp,
     };
     let runtime = match find_runtime(package, search_path) {
         Ok(runtime) => runtime,
@@ -413,7 +423,8 @@ fn runtime(package: Package) -> Option<(&'static str, &'static str)> {
         | Package::Ty
         | Package::Tombi
         | Package::TerraformLs
-        | Package::GqlTasoLsp => None,
+        | Package::GqlTasoLsp
+        | Package::HtmlClassTasoLsp => None,
         Package::Vtsls
         | Package::VueServers
         | Package::WebServers
@@ -511,6 +522,7 @@ pub fn installed_launch(
         Package::Tombi => plain(dir.join("tombi"), &["lsp"]),
         Package::TerraformLs => plain(dir.join("terraform-ls"), &["serve"]),
         Package::GqlTasoLsp => plain(dir.join("gql-taso-lsp"), &[]),
+        Package::HtmlClassTasoLsp => plain(dir.join("html-class-taso-lsp"), &[]),
     }
 }
 
@@ -1085,6 +1097,63 @@ mod tests {
         assert!(ServerKind::GraphQl.registers_watchers());
         assert!(ServerKind::GraphQl.can_format(&[]));
         assert!(!ServerKind::GraphQl.wants_snippets());
+    }
+
+    #[test]
+    fn html_class_taso_lsp_is_downloaded_even_if_the_search_path_has_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let bin = root.join("bin");
+        make_executable(&bin.join("html-class-taso-lsp"));
+        let servers = root.join("servers");
+        assert_eq!(ServerKind::HtmlClass.name(), "html-class-taso-lsp");
+        assert_eq!(
+            locate(
+                ServerKind::HtmlClass,
+                &root.join("index.html"),
+                &root,
+                std::slice::from_ref(&bin),
+                Some(&servers)
+            ),
+            Located::Download(Package::HtmlClassTasoLsp)
+        );
+    }
+
+    #[test]
+    fn installed_html_class_taso_lsp_is_run_directly_without_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let servers = root.join("servers");
+        let program = servers
+            .join("html-class-taso-lsp")
+            .join(
+                download::artifact(Package::HtmlClassTasoLsp)
+                    .unwrap()
+                    .version,
+            )
+            .join("html-class-taso-lsp");
+        make_executable(&program);
+        let Located::Ready(launch) = locate(
+            ServerKind::HtmlClass,
+            &root.join("index.html"),
+            &root,
+            &[],
+            Some(&servers),
+        ) else {
+            panic!("インストールした html-class-taso-lsp を使わない");
+        };
+        assert_eq!(launch.program, program);
+        assert!(launch.args.is_empty(), "{:?}", launch.args);
+    }
+
+    #[test]
+    fn only_html_class_taso_lsp_is_asked_in_the_middle_of_numbers() {
+        assert!(ServerKind::HtmlClass.registers_watchers());
+        assert!(ServerKind::HtmlClass.completes_numbers());
+        assert!(!ServerKind::HtmlClass.wants_snippets());
+        for kind in [ServerKind::Html, ServerKind::Css, ServerKind::TypeScript] {
+            assert!(!kind.completes_numbers(), "{kind:?}");
+        }
     }
 
     #[test]

@@ -45,6 +45,8 @@ pub struct DocumentProvider {
     /// ハイライトの言語。
     language: &'static str,
     completion_support: CompletionSupport,
+    /// 数字で始まる語でも補完を尋ねるか（`ServerKind::completes_numbers`）。
+    completes_numbers: bool,
     /// 最後に尋ねた定義。
     definition: RefCell<Option<AskedDefinition>>,
 }
@@ -117,6 +119,7 @@ impl DocumentProvider {
         trigger_characters: Vec<String>,
         language: &'static str,
         completion_support: CompletionSupport,
+        completes_numbers: bool,
     ) -> Self {
         Self {
             server,
@@ -125,6 +128,7 @@ impl DocumentProvider {
             trigger_characters,
             language,
             completion_support,
+            completes_numbers,
             definition: RefCell::default(),
         }
     }
@@ -165,8 +169,8 @@ impl DocumentProvider {
         }
         let word = word_before(text, offset);
         if let Some(first) = word.chars().next() {
-            // 数を打っている間は、名前の候補を出さない。
-            return (!first.is_numeric()).then_some(invoked);
+            // 数を打っている間は、名前の候補を出さない（`p-4` のような名前を答えるサーバーを除く）。
+            return (self.completes_numbers || !first.is_numeric()).then_some(invoked);
         }
         let typed = text.chars_at(offset).reversed().next()?.to_string();
         self.trigger_characters
