@@ -25,7 +25,9 @@ use gpui_kit::{
 };
 
 use crate::editor_tabs::EditorTabs;
-use crate::git::{ChangeKind, ChangedFile, Head, Operation, Revisions, WorkingChanges};
+use crate::git::{
+    ChangeKind, ChangedFile, Head, Ongoing, OngoingKind, Operation, Revisions, WorkingChanges,
+};
 use crate::git_log::change_list::{ChangeList, ChangeListEvent, Section, SectionKind};
 use crate::git_log::change_rows::ChangeLayout;
 use crate::git_menus;
@@ -206,17 +208,13 @@ impl CommitPanel {
 
         let head = snapshot.head().oid();
         if let Some(amend) = &self.amend {
-            if head != Some(&*amend.oid) || changes.in_progress().is_some() {
+            if head != Some(&*amend.oid) || !self.can_amend() {
                 self.leave_amend(window, cx);
             } else if reloaded_all {
                 self.reread_published(amend.oid.clone(), cx);
             }
         }
-        self.offer_message(
-            changes.in_progress().map(|it| it.message.as_str()),
-            window,
-            cx,
-        );
+        self.offer_message(changes.ongoing().map(|it| it.message.as_str()), window, cx);
     }
 
     /// マージなどの途中なら、`git` の用意したメッセージを空の欄に入れる。手を加えないまま
@@ -274,7 +272,8 @@ impl CommitPanel {
     /// 直前のコミットを直せるか。マージなどの途中では、`git` が断る。
     fn can_amend(&self) -> bool {
         let snapshot = self.shown.snapshot();
-        snapshot.head().oid().is_some() && snapshot.changes().in_progress().is_none()
+        snapshot.head().oid().is_some()
+            && snapshot.changes().ongoing().is_none_or(|it| it.can_amend)
     }
 
     fn set_amend(&mut self, amend: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -361,6 +360,11 @@ impl CommitPanel {
         self.set_draft(draft, window, cx);
     }
 
+    fn is_ongoing(&self, kind: OngoingKind) -> bool {
+        let ongoing: Option<&Ongoing> = self.shown.snapshot().changes().ongoing();
+        ongoing.is_some_and(|ongoing| ongoing.kind == kind)
+    }
+
     /// 今コミットできない理由。
     fn obstacle(&self, push: bool, cx: &App) -> Option<&'static str> {
         let snapshot = self.shown.snapshot();
@@ -380,9 +384,16 @@ impl CommitPanel {
                 "Resolve the conflicts and stage the files as resolved.",
                 "충돌을 해결하고 해결됨으로 스테이지하세요."
             ))
+        } else if changes.ongoing().is_some_and(|it| !it.can_commit) {
+            Some(tr!(
+                "リベースの途中です。コミットせずに、ウィンドウの上の「続ける」で進めてください。",
+                "A rebase is in progress. Instead of committing, use “Continue” at the top of the window.",
+                "리베이스가 진행 중입니다. 커밋하지 말고 창 위쪽의 ‘계속’으로 진행하세요."
+            ))
         } else if changes.staged().is_empty()
             && amend.is_none()
-            && !changes.in_progress().is_some_and(|it| it.merging)
+            // マージは、違いがなくてもコミットできる。
+            && !self.is_ongoing(OngoingKind::Merge)
         {
             Some(tr!(
                 "コミットするファイルにチェックを付けてください。",
@@ -536,7 +547,9 @@ impl CommitPanel {
 
     /// 気づかないまま進めると困ること。
     fn cautions(&self) -> impl Iterator<Item = &'static str> {
-        let detached = matches!(self.shown.snapshot().head(), Head::Detached { .. });
+        // リベースの間は、いつもブランチを離れている。
+        let detached = matches!(self.shown.snapshot().head(), Head::Detached { .. })
+            && !self.is_ongoing(OngoingKind::Rebase);
         let published = self.amend.as_ref().is_some_and(|amend| amend.published);
         [
             published.then(|| {
@@ -688,7 +701,7 @@ fn sections(changes: &WorkingChanges) -> Vec<Section> {
 
 /// 開いているファイルの未保存の変更を保存してから、`operation` を（成功したら `next` も）実行する。
 /// 保存できない変更が残れば、知らせてやめる。返した処理は、実行を始めると終わる。
-fn save_then_run(
+pub fn save_then_run(
     editor: &Entity<EditorTabs>,
     state: &Entity<GitState>,
     operation: Operation,

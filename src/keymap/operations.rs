@@ -30,6 +30,7 @@ use crate::workbench::git_actions::{
     PullBranch, PushBranch, RollBackChanges, ShowBranches, ShowFileHistory, ShowWorktrees,
     ToggleBlame,
 };
+use crate::workbench::ongoing::{AbortOperation, ContinueOperation, ResolveConflicts};
 use crate::{
     commit_panel, external_files, file_tree, file_window, git_log, github, run_tabs, settings,
     terminal, terminal_tabs,
@@ -905,6 +906,33 @@ fn git() -> Vec<Operation> {
                 "Git: 새 브랜치…"
             ),
             [on(WORKBENCH, CreateBranch, &[], &[])],
+        ),
+        command(
+            "gitResolveConflicts",
+            tr!(
+                "Git: 競合を解決…",
+                "Git: Resolve conflicts…",
+                "Git: 충돌 해결…"
+            ),
+            [on(WORKBENCH, ResolveConflicts, &[], &[])],
+        ),
+        command(
+            "gitContinue",
+            tr!(
+                "Git: マージやリベースなどを続ける",
+                "Git: Continue merge, rebase, etc.",
+                "Git: 병합·리베이스 등 계속"
+            ),
+            [on(WORKBENCH, ContinueOperation, &[], &[])],
+        ),
+        command(
+            "gitAbort",
+            tr!(
+                "Git: マージやリベースなどを中止…",
+                "Git: Abort merge, rebase, etc.…",
+                "Git: 병합·리베이스 등 중단…"
+            ),
+            [on(WORKBENCH, AbortOperation, &[], &[])],
         ),
         command(
             "gitWorktrees",

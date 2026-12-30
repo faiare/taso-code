@@ -50,6 +50,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
 };
 
+use crate::conflict_view::ConflictView;
 use crate::debugger::Debugger;
 use crate::dependencies::{self, DependencyVersions};
 use crate::diff_view::DiffView;
@@ -240,6 +241,7 @@ enum OpenTab {
     Image(ImageFile),
     Unloaded(UnloadedFile),
     Diff(Entity<DiffView>),
+    Conflict(Entity<ConflictView>),
     /// GitHub の issue・プルリクエストの詳細か、作成の画面。
     Github(Page),
 }
@@ -249,14 +251,22 @@ impl OpenTab {
     fn file(&self) -> Option<&OpenFile> {
         match self {
             Self::File(file) => Some(file),
-            Self::Image(_) | Self::Unloaded(_) | Self::Diff(_) | Self::Github(_) => None,
+            Self::Image(_)
+            | Self::Unloaded(_)
+            | Self::Diff(_)
+            | Self::Conflict(_)
+            | Self::Github(_) => None,
         }
     }
 
     fn file_mut(&mut self) -> Option<&mut OpenFile> {
         match self {
             Self::File(file) => Some(file),
-            Self::Image(_) | Self::Unloaded(_) | Self::Diff(_) | Self::Github(_) => None,
+            Self::Image(_)
+            | Self::Unloaded(_)
+            | Self::Diff(_)
+            | Self::Conflict(_)
+            | Self::Github(_) => None,
         }
     }
 
@@ -266,7 +276,7 @@ impl OpenTab {
             Self::File(file) => Some(&file.path),
             Self::Image(file) => Some(&file.path),
             Self::Unloaded(file) => Some(&file.path),
-            Self::Diff(_) | Self::Github(_) => None,
+            Self::Diff(_) | Self::Conflict(_) | Self::Github(_) => None,
         }
     }
 
@@ -670,9 +680,39 @@ impl EditorTabs {
         self.activate(at, window, cx);
     }
 
-    /// 比較のタブをすべて閉じる。
+    /// `path`（リポジトリの最上位からの相対パス）の競合を解決するタブを開いて前面に出す。
+    pub fn open_conflict(
+        &mut self,
+        path: String,
+        git: &Entity<GitState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let open = self
+            .tabs
+            .position(|tab| matches!(tab, OpenTab::Conflict(view) if view.read(cx).path() == path));
+        let at = open.unwrap_or_else(|| {
+            let editor = cx.entity().downgrade();
+            let view = cx.new(|cx| ConflictView::new(path, git, editor, window, cx));
+            self.tabs.insert(OpenTab::Conflict(view))
+        });
+        self.activate(at, window, cx);
+    }
+
+    /// 前面の、競合を解決するタブのファイル。
+    pub fn active_conflict<'a>(&self, cx: &'a App) -> Option<&'a str> {
+        match self.tabs.active_item()? {
+            OpenTab::Conflict(view) => Some(view.read(cx).path()),
+            _ => None,
+        }
+    }
+
+    /// 比較と、競合を解決するタブをすべて閉じる。
     pub fn close_diffs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.remove_where(|tab| matches!(tab, OpenTab::Diff(_)), cx) {
+        if self.remove_where(
+            |tab| matches!(tab, OpenTab::Diff(_) | OpenTab::Conflict(_)),
+            cx,
+        ) {
             self.show_active(true, window, cx);
         }
     }
@@ -1041,6 +1081,9 @@ impl EditorTabs {
             Some(OpenTab::Diff(view)) if focus => {
                 view.update(cx, |view, cx| view.focus(window, cx));
             }
+            Some(OpenTab::Conflict(view)) if focus => {
+                view.update(cx, |view, cx| view.focus(window, cx));
+            }
             Some(OpenTab::Github(page)) if focus => page.focus(window, cx),
             // 画像には、フォーカスを受けるものがない。読んでいないファイルは、読み終えたら
             // ここからエディタに移す。
@@ -1098,7 +1141,7 @@ impl EditorTabs {
                     OpenTab::File(file) => EditorView::of(file.state.read(cx), file.layout()),
                     OpenTab::Image(_) => EditorView::default(),
                     OpenTab::Unloaded(file) => file.view,
-                    OpenTab::Diff(_) | OpenTab::Github(_) => return None,
+                    OpenTab::Diff(_) | OpenTab::Conflict(_) | OpenTab::Github(_) => return None,
                 };
                 Some(SavedTab {
                     path: tab.path()?.to_path_buf(),
@@ -1547,7 +1590,7 @@ impl EditorTabs {
                     file.path = path;
                     continue;
                 }
-                OpenTab::Diff(_) | OpenTab::Github(_) => continue,
+                OpenTab::Diff(_) | OpenTab::Conflict(_) | OpenTab::Github(_) => continue,
             };
             file.path = path;
             file.name = display_name(&file.path).into();
@@ -1998,6 +2041,7 @@ impl EditorTabs {
             OpenTab::Unloaded(_) => div().size_full().into_any_element(),
             OpenTab::Image(file) => file.view.clone().into_any_element(),
             OpenTab::Diff(view) => view.clone().into_any_element(),
+            OpenTab::Conflict(view) => view.clone().into_any_element(),
             OpenTab::Github(github) => github.render(),
         };
         element
@@ -2046,6 +2090,10 @@ impl EditorTabs {
                 let revisions = comparison.revisions();
                 let key = format!("diff:{revisions:?}:{}", comparison.file().path());
                 (title, key)
+            }
+            OpenTab::Conflict(view) => {
+                let view = view.read(cx);
+                (view.title(), format!("conflict:{}", view.path()))
             }
             OpenTab::Github(page) => (page.title(cx), format!("github:{:?}", page.key())),
         };

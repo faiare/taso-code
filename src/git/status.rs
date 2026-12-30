@@ -1,6 +1,7 @@
 //! コミットしていない変更。`git status` の出力から読む。
 
 use super::log::{ChangeKind, ChangedFile};
+use super::ongoing::Ongoing;
 use super::tree_status::compose;
 
 /// コミットしていない変更。同じファイルが両方に入ることもある。
@@ -9,33 +10,29 @@ pub struct WorkingChanges {
     staged: Vec<ChangedFile>,
     unstaged: Vec<ChangedFile>,
     ignored: Vec<String>,
-    in_progress: Option<InProgress>,
-}
-
-/// コミットすると終わる、途中の操作。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct InProgress {
-    /// マージの途中か。違いがなくてもコミットできる。
-    pub merging: bool,
-    /// `git` が用意したメッセージ。
-    pub message: String,
+    ongoing: Option<Ongoing>,
 }
 
 impl WorkingChanges {
-    /// マージやチェリーピックなどの途中なら、その様子。
-    pub fn in_progress(&self) -> Option<&InProgress> {
-        self.in_progress.as_ref()
+    /// マージやリベースなどの途中なら、その様子。
+    pub fn ongoing(&self) -> Option<&Ongoing> {
+        self.ongoing.as_ref()
     }
 
-    pub(super) fn set_in_progress(&mut self, in_progress: Option<InProgress>) {
-        self.in_progress = in_progress;
+    pub(super) fn set_ongoing(&mut self, ongoing: Option<Ongoing>) {
+        self.ongoing = ongoing;
+    }
+
+    /// 競合しているファイル。
+    pub fn conflicts(&self) -> impl Iterator<Item = &ChangedFile> {
+        self.unstaged
+            .iter()
+            .filter(|file| file.kind() == ChangeKind::Unmerged)
     }
 
     /// 競合しているファイルがあるか。
     pub fn has_conflicts(&self) -> bool {
-        self.unstaged
-            .iter()
-            .any(|file| file.kind() == ChangeKind::Unmerged)
+        self.conflicts().next().is_some()
     }
 
     /// ステージ済みの変更（HEAD とインデックスの違い）。

@@ -756,7 +756,11 @@ fn file_menu(
     };
     let menu = menu
         .item(emit(
-            tr!("変更前と比較", "Show diff", "차이 보기"),
+            if file.kind() == ChangeKind::Unmerged {
+                tr!("競合を解決", "Resolve conflicts", "충돌 해결")
+            } else {
+                tr!("変更前と比較", "Show diff", "차이 보기")
+            },
             |comparison| ChangeListEvent::Compare(comparison.clone()),
         ))
         .item(

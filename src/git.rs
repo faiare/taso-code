@@ -8,11 +8,13 @@
 
 mod blame;
 mod comparison;
+pub mod conflict;
 mod content;
 mod github;
 pub mod graph;
 mod grep;
 mod log;
+mod ongoing;
 mod operation;
 mod path_filter;
 mod refs;
@@ -42,12 +44,13 @@ pub use log::{
     ChangeKind, ChangedFile, Commit, CommitDetails, HistoryTarget, PathHistory, compact_age,
     relative_time,
 };
+pub use ongoing::{Ongoing, OngoingKind};
 pub use operation::{Operation, ResetMode, short_rev};
 pub use path_filter::PathFilter;
 pub use refs::{Head, LogScope, Ref, RefKind};
 pub use rollback::{Rollback, rollback};
 pub use stash::{Stash, StashFiles};
-pub use status::{InProgress, WorkingChanges};
+pub use status::WorkingChanges;
 pub use tree_status::{PathStatus, Stage, TreeStatus, compose};
 pub use worktree::Worktree;
 
@@ -279,35 +282,8 @@ impl Repository {
             "--ignored=matching",
             "--find-renames",
         ])?);
-        changes.set_in_progress(self.in_progress());
+        changes.set_ongoing(self.ongoing());
         Ok(changes)
-    }
-
-    /// マージ・チェリーピック・リバートの途中なら、その様子。途中でなければ `git` を呼ばない。
-    fn in_progress(&self) -> Option<InProgress> {
-        // 作業ツリー専用のものが先にある。
-        let dir = self.git_dirs.first()?;
-        let merging = dir.join("MERGE_HEAD").exists();
-        if !merging
-            && !["CHERRY_PICK_HEAD", "REVERT_HEAD"]
-                .iter()
-                .any(|name| dir.join(name).exists())
-        {
-            return None;
-        }
-        // 競合したファイルの一覧などの、コメントの行を除く。
-        let message = std::fs::read_to_string(dir.join("MERGE_MSG"))
-            .ok()
-            .and_then(|message| {
-                let mut command = git_command(&self.workdir);
-                command.args(["stripspace", "--strip-comments"]);
-                run_with_input(&mut command, &message).ok()
-            })
-            .unwrap_or_default();
-        Some(InProgress {
-            merging,
-            message: message.trim_end().to_owned(),
-        })
     }
 
     /// スタッシュを、新しい順に読む。
@@ -638,7 +614,19 @@ impl Repository {
                 shutdown,
             )
         };
+        let run_args = |args: &[&str]| run(args.iter().map(ToString::to_string).collect());
         match operation {
+            Operation::Stage { paths } => {
+                self.refuse_markers(paths)?;
+                run(operation.args())
+            }
+            Operation::Continue(kind) => self.proceed(*kind, run_args),
+            Operation::Abort(kind) => self.abort(*kind, run_args, shutdown),
+            Operation::TakeSide {
+                path,
+                side,
+                fingerprint,
+            } => self.take_side(path, *side, *fingerprint, run_args),
             // メッセージは直す前のコミットのものなので、ほかのコミットに付けない。
             Operation::Commit {
                 amend: Some(oid), ..
@@ -837,9 +825,8 @@ fn reload_for_git_file(path: &Path) -> Option<Reload> {
         "HEAD" | "packed-refs" | "refs" | "reftable" | "config" => Some(Reload::All),
         // いちばん新しいもののほかのスタッシュを消すと、これだけが変わる。
         "logs" if path.ends_with("refs/stash") => Some(Reload::All),
-        "index" | "info" | "MERGE_HEAD" | "CHERRY_PICK_HEAD" | "REVERT_HEAD" => {
-            Some(Reload::Changes)
-        }
+        "index" | "info" | "MERGE_HEAD" | "CHERRY_PICK_HEAD" | "REVERT_HEAD" | "rebase-merge"
+        | "rebase-apply" | "sequencer" => Some(Reload::Changes),
         _ => None,
     }
 }
@@ -1783,7 +1770,7 @@ mod tests {
         git(dir.path(), &["switch", "-q", "main"]);
         commit(dir.path(), "README.md", "On main");
         let repo = Repository::discover(dir.path()).unwrap();
-        assert_eq!(repo.changes().unwrap().in_progress(), None);
+        assert_eq!(repo.changes().unwrap().ongoing(), None);
         let error = repo
             .run_operation(&Operation::Merge {
                 rev: "topic".into(),
@@ -1794,9 +1781,9 @@ mod tests {
 
         let changes = repo.changes().unwrap();
         assert!(changes.has_conflicts());
-        let in_progress = changes.in_progress().unwrap();
-        assert!(in_progress.merging);
-        assert_eq!(in_progress.message, "Merge branch 'topic'");
+        let ongoing = changes.ongoing().unwrap();
+        assert_eq!(ongoing.kind, super::OngoingKind::Merge);
+        assert_eq!(ongoing.message, "Merge branch 'topic'");
 
         // 自分の側をそのまま選ぶと、HEAD との違いはなくなる。
         git(dir.path(), &["checkout", "-q", "--ours", "README.md"]);
@@ -1810,7 +1797,7 @@ mod tests {
                 .count(),
             2
         );
-        assert_eq!(repo.changes().unwrap().in_progress(), None);
+        assert_eq!(repo.changes().unwrap().ongoing(), None);
     }
 
     #[test]

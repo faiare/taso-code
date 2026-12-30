@@ -7,6 +7,7 @@ mod assist;
 mod child_process;
 mod command_line_tool;
 mod commit_panel;
+mod conflict_view;
 mod debugger;
 mod dependencies;
 mod diff_view;
