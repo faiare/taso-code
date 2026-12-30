@@ -5,7 +5,8 @@
 
 use anyhow::{Result, anyhow};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, FocusHandle, Subscription, Task, Window, actions,
+    AnyView, App, AppContext as _, Context, Entity, FocusHandle, Subscription, Task, Window,
+    actions,
 };
 
 use super::{EditorTabs, OpenFile};
@@ -25,7 +26,7 @@ actions!(
     ]
 );
 
-/// シンボルを尋ねる言語サーバー。
+/// シンボルや移動する先を尋ねる言語サーバー。
 pub enum SymbolServers {
     Available(Entity<LanguageServers>),
     /// 制限モードなので使わない。
@@ -34,9 +35,9 @@ pub enum SymbolServers {
     WithoutProject,
 }
 
-/// 開いている一覧。
+/// 重ねて出している一覧（ファイルの構造か、移動する先の候補）。
 pub(super) struct OpenStructure {
-    view: Entity<FileStructure>,
+    view: AnyView,
     /// 閉じたときにフォーカスを戻すところ。
     previous: Option<FocusHandle>,
     _events: Subscription,
@@ -62,10 +63,7 @@ impl EditorTabs {
         let name = display_name(&file.path);
         let cursor = editor.read(cx).cursor_position();
         let symbols = symbols_of(file, servers, cx);
-        let previous = match self.structure.take() {
-            Some(open) => open.previous,
-            None => window.focused(cx),
-        };
+        let previous = self.focus_under_overlay(window, cx);
         let view = cx.new(|cx| FileStructure::new(name, cursor, symbols, window, cx));
         let events = cx.subscribe_in(&view, window, move |this, _, event, window, cx| {
             this.close_structure(window, cx);
@@ -77,6 +75,24 @@ impl EditorTabs {
                 this.go_to(*position, window, cx);
             }
         });
+        self.show_overlay(view.into(), previous, events, cx);
+    }
+
+    /// 重ねて出す一覧を作る前に呼び、閉じたときにフォーカスを戻すところを得る。
+    pub(super) fn focus_under_overlay(&mut self, window: &Window, cx: &App) -> Option<FocusHandle> {
+        match self.structure.take() {
+            Some(open) => open.previous,
+            None => window.focused(cx),
+        }
+    }
+
+    pub(super) fn show_overlay(
+        &mut self,
+        view: AnyView,
+        previous: Option<FocusHandle>,
+        events: Subscription,
+        cx: &mut Context<Self>,
+    ) {
         self.structure = Some(OpenStructure {
             view,
             previous,
@@ -86,7 +102,7 @@ impl EditorTabs {
     }
 
     /// 開いている一覧。ウィンドウが、ほかのすべての上に重ねて描く。
-    pub fn structure(&self) -> Option<Entity<FileStructure>> {
+    pub fn structure(&self) -> Option<AnyView> {
         self.structure.as_ref().map(|open| open.view.clone())
     }
 

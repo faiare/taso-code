@@ -7,6 +7,7 @@
 //! 別のスレッドやプロセスから届くので、固定の時間は待たず、[`wait_for`] で条件を待つ。
 
 mod bookmarks;
+mod call_hierarchy;
 mod code_actions;
 mod code_assist;
 mod committing;
@@ -26,14 +27,18 @@ mod github_create;
 mod github_detail;
 mod github_list;
 mod github_trust;
+mod go_to_places;
 mod graphql_schemas;
 mod idle;
 mod indexes;
+mod inlay_hints;
 mod interactive_rebase;
 mod line_changes;
 mod local_history;
 mod markdown;
+mod name_colors;
 mod nesting;
+mod occurrences;
 mod open_source_licenses;
 mod partial_staging;
 mod preview_tabs;

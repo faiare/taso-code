@@ -458,7 +458,7 @@ pub fn installed_launch(
         Package::Tsc => native_typescript(dir.join("package/lib/tsc")),
         Package::Vtsls => Launch {
             // プロジェクトの TypeScript を使う（使わないと、vtsls に同梱のものになる）。
-            settings: json!({"vtsls": {"autoUseWorkspaceTsdk": true}}),
+            settings: vtsls_settings(&json!({"autoUseWorkspaceTsdk": true})),
             ..script(
                 "node_modules/@vtsls/language-server/bin/vtsls.js",
                 &["--stdio"],
@@ -551,8 +551,19 @@ fn rust_analyzer(program: PathBuf) -> Launch {
 
 fn gopls(program: PathBuf) -> Launch {
     Launch {
-        // スニペットを求めると、`.` の後に式を包む候補（`x.print!` など）を加える。
-        initialization_options: json!({"experimentalPostfixCompletions": false}),
+        initialization_options: json!({
+            // スニペットを求めると、`.` の後に式を包む候補（`x.print!` など）を加える。
+            "experimentalPostfixCompletions": false,
+            // 渡さないと、インレイヒントを何も出さない。
+            "hints": {
+                "assignVariableTypes": true,
+                "compositeLiteralFields": true,
+                "constantValues": true,
+                "functionTypeParameters": true,
+                "parameterNames": true,
+                "rangeVariableTypes": true,
+            },
+        }),
         ..plain(program, &[])
     }
 }
@@ -603,7 +614,7 @@ fn yaml_settings() -> Value {
 
 /// `dir` に入れた Vue のプラグインを、vtsls の tsserver に読ませる設定。
 fn vue_typescript_settings(dir: &Path, root: &Path) -> Value {
-    json!({"vtsls": {
+    vtsls_settings(&json!({
         "autoUseWorkspaceTsdk": !has_typescript_too_old_for_vue(root),
         "tsserver": {"globalPlugins": [{
             "name": "@vue/typescript-plugin",
@@ -613,7 +624,7 @@ fn vue_typescript_settings(dir: &Path, root: &Path) -> Value {
             // 渡さないと、プロジェクトの TypeScript を使うときに読まない。
             "enableForWorkspaceTypeScriptVersions": true,
         }]},
-    }})
+    }))
 }
 
 /// vtsls が使おうとする、プロジェクトの TypeScript が、Vue のプラグインの作るコード（`satisfies` を
@@ -641,10 +652,34 @@ pub fn typescript_kind(file: &Path, root: &Path) -> ServerKind {
     }
 }
 
+/// TypeScript に出させるインレイヒント。渡さないと、何も出さない。
+///
+/// 出すかどうかの設定は、尋ねるかどうかで効かせる（サーバーの設定は、起動した後に変えない）。
+fn typescript_hints() -> Value {
+    json!({
+        // 変数を渡す引数には出さない（名前から分かることが多く、行が長くなる）。
+        "parameterNames": {"enabled": "literals"},
+        "parameterTypes": {"enabled": true},
+        "variableTypes": {"enabled": true},
+        "propertyDeclarationTypes": {"enabled": true},
+        "functionLikeReturnTypes": {"enabled": true},
+        "enumMemberValues": {"enabled": true},
+    })
+}
+
+/// vtsls の設定 `vtsls` に、TypeScript と JavaScript のヒントの設定を足す。
+fn vtsls_settings(vtsls: &Value) -> Value {
+    let language = json!({"inlayHints": typescript_hints()});
+    json!({"vtsls": vtsls, "typescript": language, "javascript": language})
+}
+
 /// TypeScript 7 以降の `tsc`。
 fn native_typescript(program: PathBuf) -> Launch {
-    // 渡さないと、JSX の属性の候補に `=""` や `={}` を付けない。
-    let preferences = json!({"preferences": {"jsxAttributeCompletionStyle": "auto"}});
+    let preferences = json!({
+        // 渡さないと、JSX の属性の候補に `=""` や `={}` を付けない。
+        "preferences": {"jsxAttributeCompletionStyle": "auto"},
+        "inlayHints": typescript_hints(),
+    });
     Launch {
         settings: json!({"typescript": preferences, "javascript": preferences}),
         ..plain(program, &["--lsp", "--stdio"])
@@ -958,9 +993,14 @@ mod tests {
         assert_eq!(launch.program, bin.join("node"));
         assert_eq!(launch.args, [script.to_string_lossy().as_ref(), "--stdio"]);
         assert_eq!(
-            launch.settings,
-            json!({"vtsls": {"autoUseWorkspaceTsdk": true}})
+            launch.settings["vtsls"],
+            json!({"autoUseWorkspaceTsdk": true})
         );
+        // 渡さないと、インレイヒントを出さない。
+        for language in ["typescript", "javascript"] {
+            let hints = &launch.settings[language]["inlayHints"];
+            assert_eq!(hints["variableTypes"]["enabled"], json!(true));
+        }
     }
 
     #[test]

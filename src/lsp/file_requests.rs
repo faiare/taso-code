@@ -8,19 +8,38 @@ use futures::future::join_all;
 use gpui_kit::component::input::{EditorState, Rope};
 use gpui_kit::{AsyncApp, Entity, WeakEntity};
 use lsp_types::request::Request;
-use lsp_types::{OneOf, ServerCapabilities, TextDocumentIdentifier};
+use lsp_types::{
+    CallHierarchyServerCapability, ImplementationProviderCapability, OneOf, ServerCapabilities,
+    TextDocumentIdentifier, TypeDefinitionProviderCapability,
+};
 
 use super::client::ContentModified;
 use super::position::Encoding;
 use super::refactoring::ask;
-use super::{Document, LanguageServers, Running, Server, ServerKind};
+use super::{Document, LanguageServers, Running, Server, ServerKind, semantic_tokens};
 use crate::localization::tr;
 
 /// 開いているファイルについて、サーバーに尋ねられること。
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "サーバーが 1 つずつ宣言し、組み合わせに制約がない"
+)]
 pub(super) struct FileFeatures {
     /// シンボルの一覧（`textDocument/documentSymbol`）。
     pub(super) symbols: bool,
+    /// 実装へ移動（`textDocument/implementation`）。
+    pub(super) implementations: bool,
+    /// 型定義へ移動（`textDocument/typeDefinition`）。
+    pub(super) type_definitions: bool,
+    /// カーソルの位置と同じシンボル（`textDocument/documentHighlight`）。
+    pub(super) occurrences: bool,
+    /// インレイヒント（`textDocument/inlayHint`）。
+    pub(super) inlay_hints: bool,
+    /// 呼び出し階層（`textDocument/prepareCallHierarchy`）。
+    pub(super) call_hierarchy: bool,
+    /// 名前の種類（`textDocument/semanticTokens`）。答えられなければ `None`。
+    pub(super) semantic_tokens: Option<semantic_tokens::Declared>,
 }
 
 impl FileFeatures {
@@ -30,6 +49,29 @@ impl FileFeatures {
                 .document_symbol_provider
                 .as_ref()
                 .is_some_and(|provider| !matches!(provider, OneOf::Left(false))),
+            implementations: !matches!(
+                capabilities.implementation_provider,
+                None | Some(ImplementationProviderCapability::Simple(false))
+            ),
+            occurrences: capabilities
+                .document_highlight_provider
+                .as_ref()
+                .is_some_and(|provider| !matches!(provider, OneOf::Left(false))),
+            inlay_hints: capabilities
+                .inlay_hint_provider
+                .as_ref()
+                .is_some_and(|provider| !matches!(provider, OneOf::Left(false))),
+            semantic_tokens: semantic_tokens::Declared::from_server(
+                capabilities.semantic_tokens_provider.as_ref(),
+            ),
+            call_hierarchy: !matches!(
+                capabilities.call_hierarchy_provider,
+                None | Some(CallHierarchyServerCapability::Simple(false))
+            ),
+            type_definitions: !matches!(
+                capabilities.type_definition_provider,
+                None | Some(TypeDefinitionProviderCapability::Simple(false))
+            ),
         }
     }
 }
@@ -39,6 +81,9 @@ pub(super) struct Answer<T> {
     /// 尋ねたときの本文。答えの位置は、これの上で数える。
     pub(super) text: Rope,
     pub(super) encoding: Encoding,
+    pub(super) kind: ServerKind,
+    /// 答えたサーバーの宣言。
+    pub(super) features: FileFeatures,
     pub(super) result: T,
 }
 
@@ -124,6 +169,8 @@ async fn ask_server<R: Request>(
                 return Ok(Some(Answer {
                     text,
                     encoding,
+                    kind,
+                    features: connection.file_features,
                     result: answer?,
                 }));
             }

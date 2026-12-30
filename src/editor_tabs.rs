@@ -14,13 +14,18 @@ mod file_links;
 mod go_to_line;
 mod gutter;
 mod history;
+mod inlay_hints;
 mod latest;
 mod local_history;
+mod name_colors;
+mod occurrences;
 mod panes;
+mod places;
 mod preview;
 mod recent;
 mod revision;
 mod saved_tabs;
+mod servers;
 mod splits;
 mod structure;
 mod tentative;
@@ -54,6 +59,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
 };
 
+use crate::call_hierarchy::ShowCallHierarchy;
 use crate::conflict_view::ConflictView;
 use crate::debugger::Debugger;
 use crate::dependencies::{self, DependencyVersions};
@@ -98,11 +104,13 @@ pub use go_to_line::prompt_for_line;
 use history::{History, Place};
 pub use panes::SavedPanes;
 use panes::{PaneId, Panes, TabAt};
+pub use places::{GoToImplementation, GoToTypeDefinition};
 use preview::Shown;
 use recent::RecentFiles;
 pub use recent::RecentFilesStore;
 use revision::Revision;
 pub use saved_tabs::{EditorView, Layout, SavedTab, SavedTabs};
+use servers::Answers;
 use splits::PaneFocus;
 use structure::OpenStructure;
 pub use structure::{ShowStructure, SymbolServers};
@@ -237,7 +245,9 @@ pub struct EditorTabs {
     change_popup: Option<changes::Popup>,
     /// テストの行の、実行のボタン。
     tests: Option<TestMarks>,
-    /// 開いている、ファイルの構造の一覧。
+    /// 本文に重ねるものを尋ねる言語サーバー。
+    servers: Option<servers::Source>,
+    /// 開いている、ファイルの構造か、移動する先の候補の一覧。
     structure: Option<OpenStructure>,
     /// 行の左に出すブックマーク。プロジェクトのないウィンドウでは `None`。
     bookmarks: Option<bookmarks::Source>,
@@ -382,6 +392,8 @@ struct OpenFile {
     gutter: Option<Box<LineDecorationCollection>>,
     /// HEAD からの変更。Git で調べないファイルなら `None`。
     changes: Option<Box<Changes>>,
+    /// 言語サーバーに尋ねて、本文に重ねたもの。
+    answers: Box<Answers>,
     _changes: Subscription,
     _edits: Subscription,
     _selections: Subscription,
@@ -444,6 +456,7 @@ impl EditorTabs {
             git: None,
             change_popup: None,
             tests: None,
+            servers: None,
             structure: None,
             bookmarks: None,
             local_history: None,
@@ -955,6 +968,7 @@ impl EditorTabs {
             this.move_breakpoints(&state, event, cx);
             this.move_bookmarks(&state, event, cx);
             this.changes_edited(&state, cx);
+            this.answers_outdated(&state, cx);
             this.move_tests(&state, event, cx);
         });
         let selections = cx.observe(&state, |this, state, cx| {
@@ -966,6 +980,7 @@ impl EditorTabs {
             }
             this.see_selection(&state, cx);
             this.close_left_change_popup(&state, cx);
+            this.answers_moved(&state, cx);
         });
         cx.emit(EditorTabsEvent::Opened {
             path: path.clone(),
@@ -996,6 +1011,7 @@ impl EditorTabs {
             annotations: None,
             gutter,
             changes: None,
+            answers: Box::default(),
             _changes: changes,
             _edits: edits,
             _selections: selections,
@@ -1096,6 +1112,7 @@ impl EditorTabs {
     /// タブや分割が増減した後に、必ず呼ぶ。
     fn show_active(&mut self, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.watch_panes(window, cx);
+        self.consult_servers(cx);
         // CLI などから開くと、信頼の確認などのダイアログが出ていることがある。その裏のエディタに、
         // 打った文字を届けない。
         let focus = focus && !window.has_active_dialog(cx);
@@ -2217,8 +2234,20 @@ impl EditorTabs {
 /// エディタの右クリックのメニューに、プロジェクトのウィンドウだけが受ける操作を足す。
 fn with_project_items(menu: NativeMenu) -> NativeMenu {
     menu.menu(
+        tr!("実装へ移動", "Go to implementation", "구현으로 이동"),
+        Box::new(GoToImplementation),
+    )
+    .menu(
+        tr!("型定義へ移動", "Go to type definition", "타입 정의로 이동"),
+        Box::new(GoToTypeDefinition),
+    )
+    .menu(
         tr!("使用箇所を検索", "Find usages", "사용 위치 찾기"),
         Box::new(FindUsages),
+    )
+    .menu(
+        tr!("呼び出し階層", "Call hierarchy", "호출 계층 구조"),
+        Box::new(ShowCallHierarchy),
     )
     .menu(
         tr!("名前を変更…", "Rename…", "이름 바꾸기…"),

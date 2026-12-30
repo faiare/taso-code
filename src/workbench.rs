@@ -8,6 +8,7 @@
 //! ウィンドウの下端にはステータスバーを出す。
 
 pub mod bookmarks;
+mod calls;
 mod code_actions;
 mod debugging;
 mod dock_sizes;
@@ -51,6 +52,7 @@ use gpui_kit::{
 
 use std::path::{Path, PathBuf};
 
+use crate::call_hierarchy::CallHierarchy;
 use crate::commit_panel::{self, CommitPanel};
 use crate::dependencies::DependencyVersions;
 use crate::download_dialog;
@@ -154,6 +156,7 @@ pub struct Workbench {
     notifications: Entity<Notifications>,
     problems: Entity<Problems>,
     usages: Entity<Usages>,
+    calls: calls::Calls,
     external_files: Entity<ExternalFiles>,
     graphql_schemas: Entity<GraphqlSchemas>,
     text_search: Entity<TextSearch>,
@@ -262,6 +265,7 @@ impl Workbench {
             bookmarks: Self::new_bookmark_list(&root, &editor, window, cx),
             recording: Self::record_history(&root, &editor, &file_tree, &exclusions, cx),
             focus_handle,
+            calls: Self::new_calls(root.clone(), window, cx),
             name: display_name(&root).into(),
             root,
             trusted,
@@ -854,6 +858,8 @@ impl Workbench {
                     this.editor
                         .update(cx, |tabs, cx| tabs.jumped_within(editor, *from, cx));
                 }
+                // エディタが受ける。
+                LanguageServersEvent::AnswersOutdated => {}
                 LanguageServersEvent::ApplyAction(action) => {
                     this.apply_code_action(action.clone(), window, cx);
                 }
@@ -883,6 +889,9 @@ impl Workbench {
         });
         self.file_tree
             .update(cx, |tree, _| tree.set_updates_references(true));
+        self.editor.update(cx, |editor, cx| {
+            editor.set_language_servers(Some(servers.clone()), cx);
+        });
         self.language_servers = Some(LanguageIntegration {
             servers,
             _subscriptions: [events, notices],
@@ -1080,6 +1089,9 @@ impl Workbench {
                 problems.set_language_servers(None, cx);
             });
             self.usages.update(cx, Usages::clear);
+            self.calls.panel.update(cx, CallHierarchy::clear);
+            self.editor
+                .update(cx, |editor, cx| editor.set_language_servers(None, cx));
         }
         cx.notify();
     }
@@ -1460,6 +1472,8 @@ impl Workbench {
                 cx,
             ),
             ToolWindow::Usages => unless_changed(&self.usages),
+            ToolWindow::Calls if !self.trusted => calls::restricted(cx),
+            ToolWindow::Calls => unless_changed(&self.calls.panel),
             ToolWindow::ExternalFiles => unless_changed(&self.external_files),
             ToolWindow::Search if !self.trusted => text_search::message(
                 tr!(
@@ -1809,23 +1823,9 @@ impl Workbench {
     fn render_editor(&self) -> impl IntoElement {
         div().flex_1().min_w_0().h_full().child(self.editor.clone())
     }
-}
 
-/// `view` を親の大きさいっぱいに出し、変わらない間は前のフレームの描画を使い回す。
-///
-/// エディタでの入力やタブの開閉のたびに、行の多いパネルまで描き直さないため。`view` は、描画で
-/// 読むほかのエンティティが変わったら、自分で `notify` すること。
-fn unless_changed<V: Render>(view: &Entity<V>) -> AnyElement {
-    view.clone()
-        .cached(StyleRefinement::default().size_full())
-        .into_any_element()
-}
-
-impl Render for Workbench {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.prepare_commit_panel(window, cx);
-        self.prepare_todos(window, cx);
-        self.prepare_github(window, cx);
+    /// アイコンの列と、それに挟まれたエディタとペイン。
+    fn render_body(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         // ストリップに挟まれた領域。ペインの大きさはこの領域の端からポインタまでの距離で決まる。
         let dock_area = v_flex()
             .id("dock-area")
@@ -1844,7 +1844,7 @@ impl Render for Workbench {
             )
             .children(self.render_dock(DockSide::Bottom, window, cx));
 
-        let body = h_flex()
+        h_flex()
             .flex_1()
             .min_h_0()
             .w_full()
@@ -1864,8 +1864,25 @@ impl Render for Workbench {
                     .border_l_1()
                     .border_color(cx.theme().border)
                     .child(ToolStrip::element(&self.strips[1])),
-            );
+            )
+    }
+}
 
+/// `view` を親の大きさいっぱいに出し、変わらない間は前のフレームの描画を使い回す。
+///
+/// エディタでの入力やタブの開閉のたびに、行の多いパネルまで描き直さないため。`view` は、描画で
+/// 読むほかのエンティティが変わったら、自分で `notify` すること。
+fn unless_changed<V: Render>(view: &Entity<V>) -> AnyElement {
+    view.clone()
+        .cached(StyleRefinement::default().size_full())
+        .into_any_element()
+}
+
+impl Render for Workbench {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.prepare_commit_panel(window, cx);
+        self.prepare_todos(window, cx);
+        self.prepare_github(window, cx);
         let element = Self::on_navigation(
             Self::on_test_actions(
                 Self::on_debug_actions(Self::on_run_actions(v_flex(), cx), cx),
@@ -1916,13 +1933,16 @@ impl Render for Workbench {
                 editor_tabs::prompt_for_line(&this.editor, window, cx);
             }))
             .on_action(cx.listener(Self::show_structure))
+            .on_action(cx.listener(Self::go_to_implementation))
+            .on_action(cx.listener(Self::go_to_type_definition))
             .on_action(cx.listener(Self::find_usages))
+            .on_action(cx.listener(Self::show_calls))
             .on_action(cx.listener(Self::reformat_code))
             .on_action(cx.listener(Self::organize_imports))
             .child(self.render_title_bar(cx))
             .children(self.render_restricted_banner(cx))
             .children(self.render_ongoing_banner(cx))
-            .child(body)
+            .child(self.render_body(window, cx))
             .child(StatusBar::unless_changed(&self.status_bar))
             .children(self.search.as_ref().map(|open| open.view.clone()))
             .children(self.editor.read(cx).structure())
@@ -2096,6 +2116,7 @@ pub(crate) mod tests {
                     ToolWindow::Debug,
                     ToolWindow::Tests,
                     ToolWindow::Usages,
+                    ToolWindow::Calls,
                     ToolWindow::Search,
                     ToolWindow::Todo
                 ]
@@ -3317,18 +3338,32 @@ pub(crate) mod tests {
         cx: &mut TestAppContext,
         handle: AnyWindowHandle,
     ) -> Entity<crate::lsp::LanguageServers> {
+        let workbench = workbench(cx, handle);
+        cx.read(|cx| {
+            let language = workbench.read(cx).language_servers.as_ref();
+            language.expect("信頼したプロジェクト").servers.clone()
+        })
+    }
+
+    /// `handle` のプロジェクトのウィンドウのエディタ。
+    pub(crate) fn editor_tabs(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+    ) -> Entity<crate::editor_tabs::EditorTabs> {
+        let workbench = workbench(cx, handle);
+        cx.read(|cx| workbench.read(cx).editor.clone())
+    }
+
+    fn workbench(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Entity<Workbench> {
         cx.update_window(handle, |root, _, cx| {
             let root = root
                 .downcast::<gpui_kit::base::Root>()
                 .expect("window root");
-            let workbench = root
-                .read(cx)
+            root.read(cx)
                 .view()
                 .clone()
                 .downcast::<Workbench>()
-                .expect("workbench");
-            let language = workbench.read(cx).language_servers.as_ref();
-            language.expect("信頼したプロジェクト").servers.clone()
+                .expect("workbench")
         })
         .expect("window is open")
     }

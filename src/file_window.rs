@@ -15,12 +15,13 @@ use gpui_kit::{
 
 use crate::app_data::home_dir;
 use crate::editor_tabs::{
-    self, CloseTab, EditorTabs, EditorTabsEvent, GoBack, GoForward, GoToLine, ShowStructure,
-    SymbolServers,
+    self, CloseTab, EditorTabs, EditorTabsEvent, GoBack, GoForward, GoToImplementation, GoToLine,
+    GoToTypeDefinition, ShowStructure, SymbolServers,
 };
 use crate::file_ops::display_name;
 use crate::file_watcher::{FileChanges, FileWatcher};
 use crate::lost_focus;
+use crate::lsp::Goto;
 use crate::notifications::Notice;
 use crate::status_bar::StatusBar;
 use crate::welcome::display_path;
@@ -143,6 +144,18 @@ impl Render for FileWindow {
             .on_action(cx.listener(|this, _: &ShowStructure, window, cx| {
                 this.editor.update(cx, |editor, cx| {
                     editor.show_structure(SymbolServers::WithoutProject, window, cx);
+                });
+            }))
+            .on_action(cx.listener(|this, _: &GoToImplementation, window, cx| {
+                this.editor.update(cx, |editor, cx| {
+                    let servers = SymbolServers::WithoutProject;
+                    editor.go_to_place(Goto::Implementation, servers, window, cx);
+                });
+            }))
+            .on_action(cx.listener(|this, _: &GoToTypeDefinition, window, cx| {
+                this.editor.update(cx, |editor, cx| {
+                    let servers = SymbolServers::WithoutProject;
+                    editor.go_to_place(Goto::TypeDefinition, servers, window, cx);
                 });
             }))
             .on_action(cx.listener(|this, _: &GoBack, window, cx| {

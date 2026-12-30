@@ -28,14 +28,15 @@ use gpui_kit::component::input::{GoToDefinition, ShowCompletions, ShowHover, Tog
 
 use crate::app_data::home_dir;
 use crate::appearance;
+use crate::call_hierarchy::ShowCallHierarchy;
 use crate::command_line_tool;
 use crate::editor_tabs::{
     CompleteStatement, DeleteLine, DuplicateLine, EditorTabs, ExpandSelection, FindUsages,
-    FocusNextSplit, GoBack, GoForward, GoToLine, JoinLines, MoveLineDown, MoveLineUp,
-    MoveTabToNextSplit, NextChange, OrganizeImports, PreviousChange, ReformatCode, RenameSymbol,
-    ShowStructure, ShrinkSelection, SplitDown, SplitRight, StartNewLine, StartNewLineBefore,
-    ToggleBlockComment, ToggleBookmark, ToggleBreakpoint, ToggleCase, ToggleLineComment,
-    TogglePreview, ToggleSplitPreview,
+    FocusNextSplit, GoBack, GoForward, GoToImplementation, GoToLine, GoToTypeDefinition, JoinLines,
+    MoveLineDown, MoveLineUp, MoveTabToNextSplit, NextChange, OrganizeImports, PreviousChange,
+    ReformatCode, RenameSymbol, ShowStructure, ShrinkSelection, SplitDown, SplitRight,
+    StartNewLine, StartNewLineBefore, ToggleBlockComment, ToggleBookmark, ToggleBreakpoint,
+    ToggleCase, ToggleLineComment, TogglePreview, ToggleSplitPreview,
 };
 use crate::file_window::FileWindow;
 use crate::keymap::{self, Keymap};
@@ -341,8 +342,20 @@ fn menus() -> [Menu; 8] {
                 GoToDefinition,
             ),
             MenuItem::action(
+                tr!("実装へ移動", "Go to implementation", "구현으로 이동"),
+                GoToImplementation,
+            ),
+            MenuItem::action(
+                tr!("型定義へ移動", "Go to type definition", "타입 정의로 이동"),
+                GoToTypeDefinition,
+            ),
+            MenuItem::action(
                 tr!("使用箇所を検索", "Find usages", "사용 위치 찾기"),
                 FindUsages,
+            ),
+            MenuItem::action(
+                tr!("呼び出し階層", "Call hierarchy", "호출 계층 구조"),
+                ShowCallHierarchy,
             ),
             MenuItem::action(tr!("行へ移動…", "Go to line…", "줄로 이동…"), GoToLine),
             MenuItem::action(

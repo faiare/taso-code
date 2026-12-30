@@ -51,6 +51,8 @@ gpui_kit::assets::icon_assets!(
         Variable,
         // 使用箇所のツールウィンドウ。
         TextSearch,
+        // 呼び出し階層のツールウィンドウ。
+        Workflow,
         // ブックマークのツールウィンドウ。
         Bookmark,
         // TODO のツールウィンドウ。

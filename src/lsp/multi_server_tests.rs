@@ -175,6 +175,7 @@ impl Fixture {
                         Seen::Open(path.clone(), *encoding)
                     }
                     LanguageServersEvent::MovedWithin { from, .. } => Seen::MovedWithin(*from),
+                    LanguageServersEvent::AnswersOutdated => Seen::Outdated,
                     LanguageServersEvent::ApplyAction(action) => {
                         Seen::Apply(action.title().to_owned())
                     }
@@ -198,6 +199,8 @@ pub(super) enum Seen {
     Open(PathBuf, Encoding),
     /// 同じファイルの中で移動した。移動する前の位置。
     MovedWithin(Position),
+    /// サーバーが、本文に重ねるものを尋ね直すよう求めた。
+    Outdated,
     /// メニューで選ばれた候補の名前。
     Apply(String),
 }

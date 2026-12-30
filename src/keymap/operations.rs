@@ -7,14 +7,16 @@
 use gpui_kit::Action;
 use gpui_kit::component::input::{GoToDefinition, ShowCompletions, ShowHover, ToggleCodeActions};
 
+use crate::call_hierarchy::ShowCallHierarchy;
 use crate::debugger::panel as debug_panel;
 use crate::editor_tabs::{
     self, AcceptCompletion, CompleteStatement, DeleteLine, DuplicateLine, ExpandSelection,
-    FindUsages, FocusNextSplit, FocusPreviousSplit, GoBack, GoForward, GoToLine, JoinLines,
-    MoveLineDown, MoveLineUp, MoveTabToNextSplit, NextChange, OrganizeImports, PreviousChange,
-    ReformatCode, RenameSymbol, RevertChange, Save, ShowStructure, ShrinkSelection, SplitDown,
-    SplitRight, StartNewLine, StartNewLineBefore, ToggleBlockComment, ToggleBookmark,
-    ToggleBreakpoint, ToggleCase, ToggleLineComment, TogglePreview, ToggleSplitPreview,
+    FindUsages, FocusNextSplit, FocusPreviousSplit, GoBack, GoForward, GoToImplementation,
+    GoToLine, GoToTypeDefinition, JoinLines, MoveLineDown, MoveLineUp, MoveTabToNextSplit,
+    NextChange, OrganizeImports, PreviousChange, ReformatCode, RenameSymbol, RevertChange, Save,
+    ShowStructure, ShrinkSelection, SplitDown, SplitRight, StartNewLine, StartNewLineBefore,
+    ToggleBlockComment, ToggleBookmark, ToggleBreakpoint, ToggleCase, ToggleLineComment,
+    TogglePreview, ToggleSplitPreview,
 };
 use crate::local_history;
 use crate::localization::tr;
@@ -303,11 +305,33 @@ fn editing() -> Vec<Operation> {
             &["f12"],
         ),
         edit(
+            "goToImplementation",
+            tr!("実装へ移動", "Go to implementation", "구현으로 이동"),
+            GoToImplementation,
+            os(&["cmd-alt-b"], &["ctrl-alt-b"]),
+            os(&["cmd-f12"], &["ctrl-f12"]),
+        ),
+        // VS Code の公式にはキーがない。
+        edit(
+            "goToTypeDefinition",
+            tr!("型定義へ移動", "Go to type definition", "타입 정의로 이동"),
+            GoToTypeDefinition,
+            &["ctrl-shift-b"],
+            &["ctrl-shift-b"],
+        ),
+        edit(
             "findUsages",
             tr!("使用箇所を検索", "Find usages", "사용 위치 찾기"),
             FindUsages,
             &["alt-f7"],
             &["shift-f12"],
+        ),
+        edit(
+            "callHierarchy",
+            tr!("呼び出し階層", "Call hierarchy", "호출 계층 구조"),
+            ShowCallHierarchy,
+            &["ctrl-alt-h"],
+            &["shift-alt-h"],
         ),
         edit(
             "goToLine",

@@ -3,6 +3,7 @@
 //! プロジェクトを信頼したときだけ使う。サーバーは言語ごとに、その言語のファイルを
 //! 初めて開いたときに起動し、プロジェクトのウィンドウを閉じると止める。
 
+mod call_hierarchy;
 pub mod calls;
 mod cargo_checks;
 mod clangd;
@@ -16,6 +17,8 @@ mod combined;
 pub mod completion_items;
 mod dart;
 mod definitions;
+#[cfg(test)]
+mod definitions_tests;
 pub mod developer_tools;
 mod document_symbols;
 #[cfg(test)]
@@ -29,12 +32,14 @@ mod formatting;
 #[cfg(test)]
 mod html_class_tests;
 mod index_dirs;
+mod inlay_hints;
 mod laravel;
 mod moved_imports;
 #[cfg(test)]
 mod multi_server_tests;
 #[cfg(test)]
 mod new_servers_tests;
+mod occurrences;
 mod php_files;
 mod position;
 mod problems;
@@ -52,7 +57,10 @@ mod refactoring_tests;
 mod references;
 #[cfg(test)]
 mod references_tests;
+#[cfg(test)]
+mod refresh_tests;
 pub mod ruby;
+mod semantic_tokens;
 pub mod servers;
 mod snippet;
 mod swift;
@@ -86,7 +94,8 @@ use lsp_types::notification::{
     PublishDiagnostics, ShowMessage,
 };
 use lsp_types::request::{
-    DocumentDiagnosticRequest, RegisterCapability, Request, UnregisterCapability,
+    DocumentDiagnosticRequest, InlayHintRefreshRequest, RegisterCapability, Request,
+    SemanticTokensRefresh, UnregisterCapability,
 };
 use lsp_types::{
     ClientCapabilities, ClientInfo, CompletionClientCapabilities, CompletionItemCapability,
@@ -96,14 +105,16 @@ use lsp_types::{
     DidSaveTextDocumentParams, DocumentDiagnosticParams, DocumentDiagnosticReport,
     DocumentDiagnosticReportResult, DynamicRegistrationClientCapabilities, FileChangeType,
     FileEvent, GeneralClientCapabilities, GotoCapability, HoverClientCapabilities,
-    InitializeParams, InitializeResult, MarkupKind, MessageType, OneOf, PartialResultParams,
+    InitializeParams, InitializeResult, InlayHintClientCapabilities,
+    InlayHintWorkspaceClientCapabilities, MarkupKind, MessageType, OneOf, PartialResultParams,
     Position, PositionEncodingKind, ProgressParams, ProgressParamsValue, ProgressToken,
     PublishDiagnosticsClientCapabilities, PublishDiagnosticsParams, RenameClientCapabilities,
-    ResourceOperationKind, ShowMessageParams, SignatureHelpClientCapabilities,
-    TextDocumentClientCapabilities, TextDocumentContentChangeEvent, TextDocumentIdentifier,
-    TextDocumentItem, TextDocumentSyncCapability, TextDocumentSyncClientCapabilities,
-    TextDocumentSyncKind, Uri, VersionedTextDocumentIdentifier, WindowClientCapabilities,
-    WorkDoneProgress, WorkDoneProgressParams, WorkspaceEditClientCapabilities,
+    ResourceOperationKind, SemanticTokensWorkspaceClientCapabilities, ShowMessageParams,
+    SignatureHelpClientCapabilities, TextDocumentClientCapabilities,
+    TextDocumentContentChangeEvent, TextDocumentIdentifier, TextDocumentItem,
+    TextDocumentSyncCapability, TextDocumentSyncClientCapabilities, TextDocumentSyncKind, Uri,
+    VersionedTextDocumentIdentifier, WindowClientCapabilities, WorkDoneProgress,
+    WorkDoneProgressParams, WorkspaceEditClientCapabilities,
     WorkspaceFileOperationsClientCapabilities, WorkspaceFolder,
 };
 
@@ -119,21 +130,25 @@ use crate::notifications::Notice;
 use crate::settings::Settings;
 use crate::shutdown;
 use crate::{document, file_types};
+pub use call_hierarchy::{Call, CallDirection, Callable};
 use cargo_checks::CargoChecks;
 use client::{LanguageServer, ServerMessage, StopOnDrop};
 pub use code_actions::OfferedAction;
 use code_actions::{ActionSource, ActionSupport, Offers};
 use combined::CombinedProvider;
 use definitions::DefinitionSource;
+pub use definitions::{Goto, Place};
 pub use download::{Package, Progress as DownloadProgress, Source as DownloadSource, Text};
 use file_requests::FileFeatures;
 pub use index_dirs::{IndexDir, Unremoved, find as find_indexes, remove as remove_indexes};
+pub use occurrences::Occurrence;
 pub use position::{Encoding, to_editor as to_editor_position};
 pub use problems::{DiagnosticsChanged, Problem};
 use problems::{EDITOR_ENCODING, Unopened};
 use providers::{CompletionSupport, DocumentProvider};
 pub use refactoring::Symbol;
 pub use references::Reference;
+pub use semantic_tokens::NameToken;
 use servers::Located;
 pub use servers::ServerKind;
 pub use symbols::SymbolLocation;
@@ -157,6 +172,8 @@ pub enum LanguageServersEvent {
     /// サーバーが見つからないので、ダウンロードしてよいかを利用者に尋ねる。
     /// よければ [`LanguageServers::download`] を呼ぶ。
     OfferDownload(DownloadOffer),
+    /// 本文に重ねて出すもの（インレイヒントなど）を、サーバーが尋ね直すよう求めた。
+    AnswersOutdated,
     /// メニューで選ばれたコードアクションを適用する。
     ApplyAction(Rc<OfferedAction>),
 }
@@ -1499,18 +1516,8 @@ impl LanguageServers {
                             let Some(editor) = editor.upgrade() else {
                                 return;
                             };
-                            let from = editor.update(cx, |state, cx| {
-                                let from = state.cursor_position();
-                                let start = state.text().position_to_offset(&target.start);
-                                let end = state.text().position_to_offset(&target.end);
-                                state.set_selected_range(start..end, cx);
-                                center_cursor(state, cx);
-                                from
-                            });
-                            this.update(cx, |_, cx| {
-                                cx.emit(LanguageServersEvent::MovedWithin { editor, from });
-                            })
-                            .ok();
+                            this.update(cx, |_, cx| Self::move_within(editor, target, cx))
+                                .ok();
                         });
                         return true;
                     }
@@ -1542,6 +1549,20 @@ impl LanguageServers {
             lsp.show_document = Some(open_location);
             cx.notify();
         });
+    }
+
+    /// `editor` のファイルの中の `target`（エディタの単位）を選んで中央に寄せ、移動する前の位置を
+    /// 知らせる。
+    fn move_within(editor: Entity<EditorState>, target: lsp_types::Range, cx: &mut Context<Self>) {
+        let from = editor.update(cx, |state, cx| {
+            let from = state.cursor_position();
+            let start = state.text().position_to_offset(&target.start);
+            let end = state.text().position_to_offset(&target.end);
+            state.set_selected_range(start..end, cx);
+            center_cursor(state, cx);
+            from
+        });
+        cx.emit(LanguageServersEvent::MovedWithin { editor, from });
     }
 
     fn sync_edits(
@@ -1608,6 +1629,9 @@ impl LanguageServers {
                 }
                 SERVER_STATUS => self.track_loading(kind, &params, cx),
                 client::DIAGNOSTIC_REFRESH => self.pull_diagnostics(kind, cx),
+                InlayHintRefreshRequest::METHOD | SemanticTokensRefresh::METHOD => {
+                    cx.emit(LanguageServersEvent::AnswersOutdated);
+                }
                 ShowMessage::METHOD | client::SHOW_MESSAGE_REQUEST => {
                     show_message(kind, params, cx);
                 }
@@ -1746,21 +1770,26 @@ impl LanguageServers {
         self.readiness_changed(cx);
     }
 
-    /// `editor` のファイルの `offset` の定義を、いま使えるサーバーに尋ねる。見せていない
-    /// ファイルなら `None`。
-    fn ask_definition(
+    /// `editor` のファイルの `offset` の名前の `goto` の候補を、いま使えるサーバーに尋ねる。
+    /// 見せていないファイルなら `None`。
+    fn ask_places(
         &mut self,
         editor: EntityId,
+        goto: Goto,
         text: &Rope,
         offset: usize,
+        cx: &App,
     ) -> Option<definitions::Asked> {
-        let views: Vec<_> = self
+        let document = self
             .documents
             .iter()
-            .find(|document| document.editor.entity_id() == editor)?
-            .views
-            .iter()
-            .collect();
+            .find(|document| document.editor.entity_id() == editor)?;
+        let mut views: Vec<_> = document.views.iter().collect();
+        // 定義は、カーソルでなくマウスの位置でも尋ねるので、すべてのサーバーに任せる。
+        if goto != Goto::Definition {
+            let kinds = self.kinds_at_cursor(document, cx);
+            views.retain(|view| kinds.contains(&view.kind));
+        }
         let preparing = views.iter().any(|view| {
             self.servers
                 .get(&view.kind)
@@ -1768,14 +1797,23 @@ impl LanguageServers {
         });
         let providers: Vec<_> = views
             .iter()
-            .filter_map(|view| view.provider.clone())
+            .filter_map(|view| {
+                let supports = match (goto, self.servers.get(&view.kind)) {
+                    (Goto::Definition, _) => true,
+                    (Goto::Implementation, Some(Server::Running(running))) => {
+                        running.file_features.implementations
+                    }
+                    (Goto::TypeDefinition, Some(Server::Running(running))) => {
+                        running.file_features.type_definitions
+                    }
+                    _ => false,
+                };
+                Some((view.provider.clone()?, supports))
+            })
             .collect();
         let changed = preparing.then(|| self.wait_for_readiness());
         Some(definitions::Asked::new(
-            providers.into_iter(),
-            text,
-            offset,
-            changed,
+            goto, providers, text, offset, changed,
         ))
     }
 
@@ -2105,6 +2143,39 @@ fn initialize_params(kind: ServerKind, root: &Path, initialization_options: Valu
     params
 }
 
+fn workspace_capabilities(kind: ServerKind) -> lsp_types::WorkspaceClientCapabilities {
+    lsp_types::WorkspaceClientCapabilities {
+        // 書かずに `workspace_folders` を渡すと、terraform-ls が利用者への警告を出す。
+        workspace_folders: (kind == ServerKind::Terraform).then_some(true),
+        configuration: Some(true),
+        apply_edit: Some(true),
+        execute_command: Some(DynamicRegistrationClientCapabilities::default()),
+        workspace_edit: Some(WorkspaceEditClientCapabilities {
+            document_changes: Some(true),
+            resource_operations: Some(vec![ResourceOperationKind::Rename]),
+            ..Default::default()
+        }),
+        file_operations: Some(WorkspaceFileOperationsClientCapabilities {
+            will_rename: Some(true),
+            ..Default::default()
+        }),
+        semantic_tokens: Some(SemanticTokensWorkspaceClientCapabilities {
+            refresh_support: Some(true),
+        }),
+        inlay_hint: Some(InlayHintWorkspaceClientCapabilities {
+            refresh_support: Some(true),
+        }),
+        // 引き受けると、rust-analyzer は自分で見張らない（`watched_files`）。
+        did_change_watched_files: kind.registers_watchers().then_some(
+            DidChangeWatchedFilesClientCapabilities {
+                dynamic_registration: Some(true),
+                relative_pattern_support: Some(true),
+            },
+        ),
+        ..Default::default()
+    }
+}
+
 #[allow(deprecated)]
 fn typed_initialize_params(
     kind: ServerKind,
@@ -2136,30 +2207,7 @@ fn typed_initialize_params(
                 ..Default::default()
             }),
             // 設定を尋ねられたら答える（vtsls は、これがないと設定を尋ねない）。
-            workspace: Some(lsp_types::WorkspaceClientCapabilities {
-                // 書かずに `workspace_folders` を渡すと、terraform-ls が利用者への警告を出す。
-                workspace_folders: (kind == ServerKind::Terraform).then_some(true),
-                configuration: Some(true),
-                apply_edit: Some(true),
-                execute_command: Some(DynamicRegistrationClientCapabilities::default()),
-                workspace_edit: Some(WorkspaceEditClientCapabilities {
-                    document_changes: Some(true),
-                    resource_operations: Some(vec![ResourceOperationKind::Rename]),
-                    ..Default::default()
-                }),
-                file_operations: Some(WorkspaceFileOperationsClientCapabilities {
-                    will_rename: Some(true),
-                    ..Default::default()
-                }),
-                // 引き受けると、rust-analyzer は自分で見張らない（`watched_files`）。
-                did_change_watched_files: kind.registers_watchers().then_some(
-                    DidChangeWatchedFilesClientCapabilities {
-                        dynamic_registration: Some(true),
-                        relative_pattern_support: Some(true),
-                    },
-                ),
-                ..Default::default()
-            }),
+            workspace: Some(workspace_capabilities(kind)),
             // PHP のサーバーの索引の終わりを知るため（`track_indexing`）。
             window: Some(WindowClientCapabilities {
                 work_done_progress: Some(true),
@@ -2192,6 +2240,18 @@ fn typed_initialize_params(
                     link_support: Some(true),
                     ..Default::default()
                 }),
+                implementation: Some(GotoCapability {
+                    link_support: Some(true),
+                    ..Default::default()
+                }),
+                type_definition: Some(GotoCapability {
+                    link_support: Some(true),
+                    ..Default::default()
+                }),
+                document_highlight: Some(DynamicRegistrationClientCapabilities::default()),
+                inlay_hint: Some(InlayHintClientCapabilities::default()),
+                semantic_tokens: Some(semantic_tokens::client_capabilities()),
+                call_hierarchy: Some(DynamicRegistrationClientCapabilities::default()),
                 document_symbol: Some(document_symbols::client_capabilities()),
                 publish_diagnostics: Some(PublishDiagnosticsClientCapabilities {
                     // コードアクションを尋ねるときに、そのまま返す。
@@ -2243,7 +2303,7 @@ pub(crate) mod tests {
     const CONFIG_ENV: &str = "TASO_FAKE_LSP_CONFIG";
 
     /// 偽のサーバーがログに残すメソッド。
-    const RECORDED: [&str; 28] = [
+    const RECORDED: [&str; 37] = [
         "initialize",
         "textDocument/didOpen",
         "textDocument/didChange",
@@ -2254,7 +2314,16 @@ pub(crate) mod tests {
         "textDocument/signatureHelp",
         "textDocument/hover",
         "textDocument/definition",
+        "textDocument/implementation",
+        "textDocument/typeDefinition",
         "textDocument/diagnostic",
+        "textDocument/documentHighlight",
+        "textDocument/inlayHint",
+        "textDocument/prepareCallHierarchy",
+        "callHierarchy/incomingCalls",
+        "callHierarchy/outgoingCalls",
+        "textDocument/semanticTokens/full",
+        "textDocument/semanticTokens/range",
         "textDocument/documentSymbol",
         "textDocument/references",
         "textDocument/prepareRename",

@@ -281,6 +281,26 @@ impl SettingsView {
         Self::row(Item::Language, control, cx)
     }
 
+    fn render_inlay_hints(cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let control = Switch::new("inlay-hints")
+            .small()
+            .checked(Settings::shows_inlay_hints(cx))
+            .accessibility_label(title(Item::InlayHints))
+            .on_click(|shows, _, cx| Settings::set_shows_inlay_hints(*shows, cx));
+        v_flex()
+            .gap_2()
+            .child(Self::row(Item::InlayHints, control, cx))
+            .child(div().text_sm().text_color(muted).child(tr!(
+                "言語サーバーが推論した型や、呼び出しの引数の名前を、コードの間に薄い文字で出します。\
+                 ファイルの中身は変わりません。",
+                "Shows types inferred by the language server and the names of arguments in calls \
+                 as dim text within the code. The file itself isn't changed.",
+                "언어 서버가 추론한 타입과 호출의 인수 이름을 코드 사이에 흐린 글자로 표시합니다. \
+                 파일 내용은 바뀌지 않습니다."
+            )))
+    }
+
     fn render_preview_tabs(cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let control = Switch::new("preview-tabs")
@@ -837,6 +857,7 @@ impl SettingsView {
                 .gap_6()
                 .child(Self::render_display_language(cx))
                 .child(Self::render_preview_tabs(cx))
+                .child(Self::render_inlay_hints(cx))
                 .child(Self::render_dependency_versions(cx))
                 .into_any_element(),
             Category::Appearance => v_flex()
