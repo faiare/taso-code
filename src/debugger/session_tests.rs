@@ -6,6 +6,7 @@
 //! `cargo test debugger::session_tests -- --ignored` で実行する。
 
 mod chrome;
+mod csharp;
 mod go;
 mod node;
 mod php;

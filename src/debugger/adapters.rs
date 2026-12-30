@@ -5,6 +5,7 @@
 //! [`Language`] に尋ねることを足す。
 
 mod chrome;
+mod csharp;
 #[cfg(test)]
 mod fake;
 mod go;
@@ -35,6 +36,7 @@ pub static LANGUAGES: &[&dyn Language] = &[
     &python::Python,
     &rust::Rust,
     &go::Go,
+    &csharp::CSharp,
     #[cfg(test)]
     &fake::Fake,
 ];
