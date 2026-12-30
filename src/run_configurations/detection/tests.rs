@@ -368,6 +368,29 @@ fn go_commands_can_be_debugged() {
 }
 
 #[test]
+fn csharp_programs_can_be_debugged() {
+    let program = "<Project Sdk=\"Microsoft.NET.Sdk\"><OutputType>Exe</OutputType></Project>";
+    let dir = project(&[
+        ("tool.csproj", program),
+        (
+            "src/Api/Api.csproj",
+            "<Project Sdk=\"Microsoft.NET.Sdk.Web\" />",
+        ),
+        (
+            "src/Lib/Lib.csproj",
+            "<Project Sdk=\"Microsoft.NET.Sdk\" />",
+        ),
+    ]);
+    assert_eq!(
+        debug(dir.path()),
+        owned(&[
+            ("csharp", "tool", "", "project=tool.csproj"),
+            ("csharp", "Api (src/Api)", "src/Api", "project=Api.csproj"),
+        ])
+    );
+}
+
+#[test]
 fn compose_volumes_with_php_become_path_mappings() {
     let compose = "\
 services:

@@ -48,7 +48,7 @@ mod refactoring_tests;
 mod references;
 #[cfg(test)]
 mod references_tests;
-mod ruby;
+pub mod ruby;
 pub mod servers;
 mod snippet;
 mod swift;

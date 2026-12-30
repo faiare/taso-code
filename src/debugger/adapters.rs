@@ -6,6 +6,7 @@
 
 mod c;
 mod chrome;
+mod csharp;
 mod dart;
 #[cfg(test)]
 mod fake;
@@ -14,6 +15,7 @@ mod lldb;
 mod node;
 mod php;
 mod python;
+mod ruby;
 mod rust;
 mod swift;
 
@@ -36,10 +38,12 @@ pub static LANGUAGES: &[&dyn Language] = &[
     &node::Node,
     &chrome::Chrome,
     &python::Python,
+    &ruby::Ruby,
     &rust::Rust,
     &go::Go,
     &c::C,
     &swift::Swift,
+    &csharp::CSharp,
     &dart::Dart,
     #[cfg(test)]
     &fake::Fake,
