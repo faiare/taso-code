@@ -561,6 +561,7 @@ function helper() { throw new TypeError("boom"); }
             directory: root.to_path_buf(),
             scope,
             report: "/tmp/r.json".into(),
+            container: None,
         }
     }
 

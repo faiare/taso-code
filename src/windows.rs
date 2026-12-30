@@ -1232,6 +1232,7 @@ mod tests {
         cx.update(|cx| crate::exclusions::ExclusionStore::init_with_file(None, cx));
         cx.update(|cx| crate::commit_panel::CommitPanelStore::init_with_file(None, cx));
         cx.update(|cx| crate::github::GithubStore::init_with_file(None, cx));
+        cx.update(|cx| crate::test_runs::places::TestPlaceStore::init_with_file(None, cx));
         cx.update(|cx| crate::file_tree::SplitDirsStore::init_with_file(None, cx));
         cx.update(|cx| {
             crate::run_configurations::RunConfigurationStore::init_with_file(None, cx);

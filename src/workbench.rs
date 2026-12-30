@@ -1975,6 +1975,7 @@ pub(crate) mod tests {
         cx.update(|cx| ExclusionStore::init_with_file(None, cx));
         cx.update(|cx| CommitPanelStore::init_with_file(None, cx));
         cx.update(|cx| crate::github::GithubStore::init_with_file(None, cx));
+        cx.update(|cx| crate::test_runs::places::TestPlaceStore::init_with_file(None, cx));
         cx.update(|cx| crate::file_tree::SplitDirsStore::init_with_file(None, cx));
         cx.update(|cx| RunConfigurationStore::init_with_file(None, cx));
         cx.update(|cx| crate::debugger::BreakpointStore::init_with_file(None, cx));
@@ -2689,6 +2690,7 @@ pub(crate) mod tests {
         cx.update(|cx| ExclusionStore::init_with_file(None, cx));
         cx.update(|cx| CommitPanelStore::init_with_file(None, cx));
         cx.update(|cx| crate::github::GithubStore::init_with_file(None, cx));
+        cx.update(|cx| crate::test_runs::places::TestPlaceStore::init_with_file(None, cx));
         cx.update(|cx| crate::file_tree::SplitDirsStore::init_with_file(None, cx));
         cx.update(|cx| RunConfigurationStore::init_with_file(None, cx));
         cx.update(|cx| crate::debugger::BreakpointStore::init_with_file(None, cx));

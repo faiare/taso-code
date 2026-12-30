@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use tree_sitter::{Language, ParseOptions, Parser, Tree};
 
-use self::compose::Mount;
+pub use self::compose::{Mount, Service};
 use crate::app_data::home_dir;
 use crate::document::LIGHT_BYTES;
 use crate::path_location::PathLocation;
@@ -155,12 +155,23 @@ impl DockerFile {
 
 /// `directory` の Compose のファイルで、コンテナに見せているもの。ディスクを読む。
 pub fn mounts(directory: &Path) -> Vec<Mount> {
+    let services = compose_services(directory).into_iter();
+    services
+        .flat_map(|(_, services)| services)
+        .flat_map(|service| service.mounts)
+        .collect()
+}
+
+/// `directory` の直下の Compose のファイルと、そのサービス。ディスクを読む。
+pub fn compose_services(directory: &Path) -> Vec<(PathBuf, Vec<Service>)> {
     let home = home_dir();
     compose_files(directory)
         .into_iter()
         .take(MAX_COMPOSE_FILES)
-        .filter_map(|path| read_small(&path))
-        .flat_map(|source| compose::read(&source, directory, home.as_deref()).mounts)
+        .filter_map(|path| {
+            let read = compose::read(&read_small(&path)?, directory, home.as_deref());
+            Some((path, read.services))
+        })
         .collect()
 }
 

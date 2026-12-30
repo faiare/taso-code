@@ -1,10 +1,12 @@
 //! テストを見つけて実行し、結果を一覧で見せる。
 
+pub mod containers;
 pub mod frameworks;
 pub mod panel;
+pub mod places;
 pub mod runs;
 #[cfg(test)]
-mod tool_tests;
+pub mod tool_tests;
 mod tree;
 
 /// 端末に出した `bytes` から、色や位置の指定を除いた文。`\r` で書き直した行は、最後のものを残す。

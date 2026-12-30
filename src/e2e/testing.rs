@@ -88,7 +88,7 @@ fn wait_lines(cx: &mut TestAppContext, window: Win, lines: &[u32]) {
 }
 
 #[track_caller]
-fn wait_status(cx: &mut TestAppContext, window: Win, text: &str) {
+pub(super) fn wait_status(cx: &mut TestAppContext, window: Win, text: &str) {
     wait_for(cx, &format!("テストの状態「{text}」"), |cx| {
         window
             .label(cx, "test-status")
