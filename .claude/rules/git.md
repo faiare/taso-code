@@ -15,6 +15,7 @@ paths:
   - "src/commit_panel.rs"
   - "src/commit_panel/**"
   - "src/diff_view.rs"
+  - "src/diff_view/**"
 ---
 
 # Git
@@ -29,9 +30,10 @@ paths:
 
 ## 新旧の比較
 
-- 新旧の比較は `src/diff_view.rs` の `DiffView`（gpui-component の `Diff` を使う。読むだけ）。`EditorTabs` のタブに、編集中のファイルと並べて出す。何と何を比べるかと `git` の引数は `git/comparison.rs` で決める。
+- 新旧の比較は `src/diff_view.rs` の `DiffView`（gpui-component の `Diff` を使う。本文は編集できない）。`EditorTabs` のタブに、編集中のファイルと並べて出す。何と何を比べるかと `git` の引数は `git/comparison.rs` で決める。
   - パッチはファイル全体を含めて取り（畳んだ行を開けるように）、`MAX_PATCH_BYTES` を超えたら読むのをやめる。差分の書式に効く利用者の設定（外部の差分ツール・接頭辞など）は、引数で打ち消す。
   - コミットしていない変更の比較は、`GitState` を読み直すたびに追従する。信頼を取り消したら比較のタブを閉じる。
+  - 塊・行ごとのステージ（`diff_view/staging.rs`・`git/partial_stage.rs`）は、見ていたパッチのハッシュを操作に持たせ、当てる直前に読み直したものと違えば何もしない。パッチは `git` の出したバイト列から作る（画面のものは UTF-8 に直してあり、当てると中身が壊れうる）。
 
 ## 途中の操作と競合
 

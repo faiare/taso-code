@@ -28,7 +28,7 @@ use crate::windows::{
 use crate::workbench::git_actions::{
     CommitFile, CompareChanges, CopyBranchName, CreateBranch, FetchRemotes, OpenGitPopup,
     PullBranch, PushBranch, RollBackChanges, ShowBranches, ShowFileHistory, ShowWorktrees,
-    ToggleBlame,
+    ToggleBlame, ToggleLinesStaged,
 };
 use crate::workbench::ongoing::{AbortOperation, ContinueOperation, ResolveConflicts};
 use crate::{
@@ -44,6 +44,8 @@ pub const ROOT: &str = "Root";
 /// 届くが、受ける側が、エディタにフォーカスがあるときだけ行う。
 const EDITOR: &str = "EditorTabs > Input";
 const EDITOR_TABS: &str = editor_tabs::CONTEXT;
+/// ファイルの比較のタブ。
+const DIFF: &str = "EditorTabs > Diff";
 const WORKBENCH: &str = workbench::CONTEXT;
 const FILE_WINDOW: &str = file_window::CONTEXT;
 const TREE: &str = file_tree::CONTEXT;
@@ -786,7 +788,7 @@ fn windows() -> Vec<Operation> {
     ]
 }
 
-/// Git の操作。VS Code には、どれも公式の既定のキーがない。
+/// Git の操作。VS Code には、選択した行のステージのほかは、公式の既定のキーがない。
 #[expect(clippy::too_many_lines, reason = "操作を並べた表")]
 fn git() -> Vec<Operation> {
     // Linux の Ctrl+V は貼り付けなので、JetBrains の Windows・Linux と同じキーにする。
@@ -874,6 +876,21 @@ fn git() -> Vec<Operation> {
                 on(commit_panel::LIST, CompareChanges, diff, diff),
                 on(WORKBENCH, CompareChanges, &[], &[]),
             ],
+        ),
+        // JetBrains の「Git に追加」と、VS Code の「選択した範囲をステージする」のキー。
+        command(
+            "gitToggleLines",
+            tr!(
+                "Git: 選択した行のステージの切り替え",
+                "Git: Toggle staging of selected lines",
+                "Git: 선택한 줄의 스테이지 전환"
+            ),
+            [on(
+                DIFF,
+                ToggleLinesStaged,
+                os(&["cmd-alt-a"], &["ctrl-alt-a"]),
+                os(&["cmd-k cmd-alt-s"], &["ctrl-k ctrl-alt-s"]),
+            )],
         ),
         command(
             "gitHistory",

@@ -164,7 +164,7 @@ pub fn gh() -> Transport {
         }
         let output = child_process::run_to_end(
             &mut command,
-            input.as_deref(),
+            input.as_deref().map(str::as_bytes),
             &environment.shutdown,
             Overdue::Leave,
         )

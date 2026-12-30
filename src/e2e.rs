@@ -32,6 +32,7 @@ mod line_changes;
 mod markdown;
 mod nesting;
 mod open_source_licenses;
+mod partial_staging;
 mod preview_tabs;
 mod projects;
 mod refactoring;
