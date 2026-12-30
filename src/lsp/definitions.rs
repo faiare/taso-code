@@ -28,6 +28,7 @@ const RETRIES: usize = 3;
 pub enum Goto {
     Definition,
     Implementation,
+    TypeDefinition,
 }
 
 /// 移動する先の候補。
@@ -172,6 +173,11 @@ fn unsupported_reason(goto: Goto) -> &'static str {
             "このファイルの言語サーバーは、実装への移動に対応していません",
             "The language server for this file can't go to implementations",
             "이 파일의 언어 서버는 구현으로 이동을 지원하지 않습니다"
+        ),
+        Goto::TypeDefinition => tr!(
+            "このファイルの言語サーバーは、型定義への移動に対応していません",
+            "The language server for this file can't go to type definitions",
+            "이 파일의 언어 서버는 타입 정의로 이동을 지원하지 않습니다"
         ),
     }
 }

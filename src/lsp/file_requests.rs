@@ -10,6 +10,7 @@ use gpui_kit::{AsyncApp, Entity, WeakEntity};
 use lsp_types::request::Request;
 use lsp_types::{
     ImplementationProviderCapability, OneOf, ServerCapabilities, TextDocumentIdentifier,
+    TypeDefinitionProviderCapability,
 };
 
 use super::client::ContentModified;
@@ -25,6 +26,8 @@ pub(super) struct FileFeatures {
     pub(super) symbols: bool,
     /// 実装へ移動（`textDocument/implementation`）。
     pub(super) implementations: bool,
+    /// 型定義へ移動（`textDocument/typeDefinition`）。
+    pub(super) type_definitions: bool,
 }
 
 impl FileFeatures {
@@ -37,6 +40,10 @@ impl FileFeatures {
             implementations: !matches!(
                 capabilities.implementation_provider,
                 None | Some(ImplementationProviderCapability::Simple(false))
+            ),
+            type_definitions: !matches!(
+                capabilities.type_definition_provider,
+                None | Some(TypeDefinitionProviderCapability::Simple(false))
             ),
         }
     }

@@ -1,4 +1,4 @@
-//! カーソルの位置の名前の、実装へ移動する。
+//! カーソルの位置の名前の、実装か型定義へ移動する。
 //!
 //! 尋ね方と移り方は、定義へ移動と同じ（`lsp/definitions.rs`）。候補が 2 つ以上あれば選ばせる。
 
@@ -15,7 +15,9 @@ actions!(
     places,
     [
         /// カーソルの位置の名前の実装へ移動する。プロジェクトと単体のファイルのウィンドウが受ける。
-        GoToImplementation
+        GoToImplementation,
+        /// カーソルの位置の名前の型の定義へ移動する。同じウィンドウが受ける。
+        GoToTypeDefinition
     ]
 );
 
@@ -30,6 +32,11 @@ fn not_found(goto: Goto) -> Notice {
             "カーソルの位置の名前の実装が見つかりません",
             "No implementations found for the name at the caret",
             "커서 위치에 있는 이름의 구현을 찾을 수 없습니다"
+        ),
+        Goto::TypeDefinition => tr!(
+            "カーソルの位置の名前の型定義が見つかりません",
+            "No type definition found for the name at the caret",
+            "커서 위치에 있는 이름의 타입 정의를 찾을 수 없습니다"
         ),
     })
 }

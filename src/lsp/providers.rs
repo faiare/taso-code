@@ -17,8 +17,8 @@ use futures::{FutureExt as _, StreamExt as _, pin_mut, select_biased};
 use gpui_kit::component::input::{HoverProvider, Rope, RopeExt as _};
 use gpui_kit::{App, AppContext as _, BackgroundExecutor, Task, Window};
 use lsp_types::request::{
-    Completion, GotoDefinition, GotoImplementation, HoverRequest, Request, ResolveCompletionItem,
-    SignatureHelpRequest,
+    Completion, GotoDefinition, GotoImplementation, GotoTypeDefinition, HoverRequest, Request,
+    ResolveCompletionItem, SignatureHelpRequest,
 };
 use lsp_types::{
     CompletionContext, CompletionItem, CompletionParams, CompletionResponse, CompletionTextEdit,
@@ -297,6 +297,7 @@ impl DocumentProvider {
         match goto {
             Goto::Definition => self.definition(text, offset),
             Goto::Implementation => self.ask_places::<GotoImplementation>(text, offset),
+            Goto::TypeDefinition => self.ask_places::<GotoTypeDefinition>(text, offset),
         }
     }
 

@@ -11,10 +11,11 @@ use crate::debugger::panel as debug_panel;
 use crate::editor_tabs::{
     self, AcceptCompletion, CompleteStatement, DeleteLine, DuplicateLine, ExpandSelection,
     FindUsages, FocusNextSplit, FocusPreviousSplit, GoBack, GoForward, GoToImplementation,
-    GoToLine, JoinLines, MoveLineDown, MoveLineUp, MoveTabToNextSplit, NextChange, OrganizeImports,
-    PreviousChange, ReformatCode, RenameSymbol, RevertChange, Save, ShowStructure, ShrinkSelection,
-    SplitDown, SplitRight, StartNewLine, StartNewLineBefore, ToggleBlockComment, ToggleBreakpoint,
-    ToggleCase, ToggleLineComment, TogglePreview, ToggleSplitPreview,
+    GoToLine, GoToTypeDefinition, JoinLines, MoveLineDown, MoveLineUp, MoveTabToNextSplit,
+    NextChange, OrganizeImports, PreviousChange, ReformatCode, RenameSymbol, RevertChange, Save,
+    ShowStructure, ShrinkSelection, SplitDown, SplitRight, StartNewLine, StartNewLineBefore,
+    ToggleBlockComment, ToggleBreakpoint, ToggleCase, ToggleLineComment, TogglePreview,
+    ToggleSplitPreview,
 };
 use crate::localization::tr;
 use crate::settings::KeymapScheme;
@@ -303,6 +304,14 @@ fn editing() -> Vec<Operation> {
             GoToImplementation,
             os(&["cmd-alt-b"], &["ctrl-alt-b"]),
             os(&["cmd-f12"], &["ctrl-f12"]),
+        ),
+        // VS Code の公式にはキーがない。
+        edit(
+            "goToTypeDefinition",
+            tr!("型定義へ移動", "Go to type definition", "타입 정의로 이동"),
+            GoToTypeDefinition,
+            &["ctrl-shift-b"],
+            &["ctrl-shift-b"],
         ),
         edit(
             "findUsages",

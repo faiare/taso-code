@@ -1786,6 +1786,9 @@ impl LanguageServers {
                     (Goto::Implementation, Some(Server::Running(running))) => {
                         running.file_features.implementations
                     }
+                    (Goto::TypeDefinition, Some(Server::Running(running))) => {
+                        running.file_features.type_definitions
+                    }
                     _ => false,
                 };
                 Some((view.provider.clone()?, supports))
@@ -2214,6 +2217,10 @@ fn typed_initialize_params(
                     link_support: Some(true),
                     ..Default::default()
                 }),
+                type_definition: Some(GotoCapability {
+                    link_support: Some(true),
+                    ..Default::default()
+                }),
                 document_symbol: Some(document_symbols::client_capabilities()),
                 publish_diagnostics: Some(PublishDiagnosticsClientCapabilities {
                     // コードアクションを尋ねるときに、そのまま返す。
@@ -2265,7 +2272,7 @@ pub(crate) mod tests {
     const CONFIG_ENV: &str = "TASO_FAKE_LSP_CONFIG";
 
     /// 偽のサーバーがログに残すメソッド。
-    const RECORDED: [&str; 29] = [
+    const RECORDED: [&str; 30] = [
         "initialize",
         "textDocument/didOpen",
         "textDocument/didChange",
@@ -2277,6 +2284,7 @@ pub(crate) mod tests {
         "textDocument/hover",
         "textDocument/definition",
         "textDocument/implementation",
+        "textDocument/typeDefinition",
         "textDocument/diagnostic",
         "textDocument/documentSymbol",
         "textDocument/references",

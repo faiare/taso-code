@@ -1,4 +1,4 @@
-//! 実装へ移動する流れ。
+//! 実装と型定義へ移動する流れ。
 
 use std::fs;
 
@@ -12,7 +12,7 @@ use super::shortcuts::results;
 use super::tools::focused_editor;
 use super::wait_for_project_window;
 use super::{Dir, Win, keep_restricted, open_file, open_trusted, secondary, start, wait_for};
-use crate::lsp::tests::FakePhpServer;
+use crate::lsp::tests::{FakePhpServer, logged};
 use crate::windows;
 use crate::workbench::tests::language_servers;
 
@@ -71,7 +71,8 @@ fn able() -> Value {
     json!({
         "positionEncoding": "utf-16",
         "textDocumentSync": 2,
-        "implementationProvider": true
+        "implementationProvider": true,
+        "typeDefinitionProvider": true
     })
 }
 
@@ -116,14 +117,35 @@ fn one_of_several_implementations_is_chosen_and_can_be_undone_by_going_back(
 }
 
 #[gpui_kit::test]
+fn the_only_type_definition_is_opened_at_once(cx: &mut TestAppContext) {
+    let (project, data) = (project(), Dir::empty());
+    let answers = json!({"textDocument/typeDefinition": place(&project, "Shape.php", 1, 10)});
+    let (window, _php) = opened(cx, &project, &data, &able(), &answers);
+    set_cursor(cx, window, 2, 18);
+
+    window.press(cx, "ctrl-shift-b");
+    window.wait_label(cx, "selection-size", "5 文字、1 行を選択");
+    window.wait_label(cx, "cursor-position", "2 行、16 列");
+    window.click(cx, "go-back");
+    window.wait_label(cx, "cursor-position", "3 行、19 列");
+}
+
+#[gpui_kit::test]
 fn why_there_is_nowhere_to_go_is_told(cx: &mut TestAppContext) {
     let (project, data) = (project(), Dir::empty());
     let able = json!({"textDocumentSync": 2, "implementationProvider": true});
     let answers = json!({"textDocument/implementation": []});
-    let (window, _php) = opened(cx, &project, &data, &able, &answers);
+    let (window, php) = opened(cx, &project, &data, &able, &answers);
 
     window.press(cx, &implementation_key());
     wait_notice(cx, window, "カーソルの位置の名前の実装が見つかりません");
+    window.press(cx, "ctrl-shift-b");
+    wait_notice(
+        cx,
+        window,
+        "このファイルの言語サーバーは、型定義への移動に対応していません",
+    );
+    assert_eq!(logged(php.log(), "textDocument/typeDefinition").len(), 0);
 }
 
 #[gpui_kit::test]

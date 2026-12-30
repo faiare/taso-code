@@ -16,7 +16,7 @@ use gpui_kit::{
 use crate::app_data::home_dir;
 use crate::editor_tabs::{
     self, CloseTab, EditorTabs, EditorTabsEvent, GoBack, GoForward, GoToImplementation, GoToLine,
-    ShowStructure, SymbolServers,
+    GoToTypeDefinition, ShowStructure, SymbolServers,
 };
 use crate::file_ops::display_name;
 use crate::file_watcher::{FileChanges, FileWatcher};
@@ -150,6 +150,12 @@ impl Render for FileWindow {
                 this.editor.update(cx, |editor, cx| {
                     let servers = SymbolServers::WithoutProject;
                     editor.go_to_place(Goto::Implementation, servers, window, cx);
+                });
+            }))
+            .on_action(cx.listener(|this, _: &GoToTypeDefinition, window, cx| {
+                this.editor.update(cx, |editor, cx| {
+                    let servers = SymbolServers::WithoutProject;
+                    editor.go_to_place(Goto::TypeDefinition, servers, window, cx);
                 });
             }))
             .on_action(cx.listener(|this, _: &GoBack, window, cx| {

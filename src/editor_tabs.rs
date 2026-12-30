@@ -93,7 +93,7 @@ pub use go_to_line::prompt_for_line;
 use history::{History, Place};
 pub use panes::SavedPanes;
 use panes::{PaneId, Panes, TabAt};
-pub use places::GoToImplementation;
+pub use places::{GoToImplementation, GoToTypeDefinition};
 use preview::Shown;
 use recent::RecentFiles;
 pub use recent::RecentFilesStore;
@@ -2171,6 +2171,10 @@ fn with_project_items(menu: NativeMenu) -> NativeMenu {
     menu.menu(
         tr!("実装へ移動", "Go to implementation", "구현으로 이동"),
         Box::new(GoToImplementation),
+    )
+    .menu(
+        tr!("型定義へ移動", "Go to type definition", "타입 정의로 이동"),
+        Box::new(GoToTypeDefinition),
     )
     .menu(
         tr!("使用箇所を検索", "Find usages", "사용 위치 찾기"),

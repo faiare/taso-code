@@ -31,11 +31,11 @@ use crate::appearance;
 use crate::command_line_tool;
 use crate::editor_tabs::{
     CompleteStatement, DeleteLine, DuplicateLine, EditorTabs, ExpandSelection, FindUsages,
-    FocusNextSplit, GoBack, GoForward, GoToImplementation, GoToLine, JoinLines, MoveLineDown,
-    MoveLineUp, MoveTabToNextSplit, NextChange, OrganizeImports, PreviousChange, ReformatCode,
-    RenameSymbol, ShowStructure, ShrinkSelection, SplitDown, SplitRight, StartNewLine,
-    StartNewLineBefore, ToggleBlockComment, ToggleBreakpoint, ToggleCase, ToggleLineComment,
-    TogglePreview, ToggleSplitPreview,
+    FocusNextSplit, GoBack, GoForward, GoToImplementation, GoToLine, GoToTypeDefinition, JoinLines,
+    MoveLineDown, MoveLineUp, MoveTabToNextSplit, NextChange, OrganizeImports, PreviousChange,
+    ReformatCode, RenameSymbol, ShowStructure, ShrinkSelection, SplitDown, SplitRight,
+    StartNewLine, StartNewLineBefore, ToggleBlockComment, ToggleBreakpoint, ToggleCase,
+    ToggleLineComment, TogglePreview, ToggleSplitPreview,
 };
 use crate::file_window::FileWindow;
 use crate::keymap::{self, Keymap};
@@ -340,6 +340,10 @@ fn menus() -> [Menu; 8] {
             MenuItem::action(
                 tr!("実装へ移動", "Go to implementation", "구현으로 이동"),
                 GoToImplementation,
+            ),
+            MenuItem::action(
+                tr!("型定義へ移動", "Go to type definition", "타입 정의로 이동"),
+                GoToTypeDefinition,
             ),
             MenuItem::action(
                 tr!("使用箇所を検索", "Find usages", "사용 위치 찾기"),

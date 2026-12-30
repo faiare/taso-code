@@ -1,4 +1,4 @@
-//! 実装を尋ねる結合テスト。偽のサーバー（`super::tests::fake_language_server`）を動かす。
+//! 実装と型定義を尋ねる結合テスト。偽のサーバー（`super::tests::fake_language_server`）を動かす。
 
 use std::fs;
 use std::path::Path;
@@ -14,6 +14,7 @@ use super::tests::{hold, logged, new_editor, open_window, wait_until};
 use super::{Encoding, Goto, Place, uri};
 
 const IMPLEMENTATION: &str = "textDocument/implementation";
+const TYPE_DEFINITION: &str = "textDocument/typeDefinition";
 const TEXT: &str = "<?php\n/* 😀 */ hello();\n";
 
 fn range(line: u32, start: u32, end: u32) -> Range {
@@ -24,13 +25,14 @@ fn location(path: &Path, range: Range) -> Value {
     json!({"uri": uri::from_path(path).unwrap(), "range": range})
 }
 
-/// 実装に答えるサーバー。
+/// 実装と型定義に答えるサーバー。
 fn answering(results: &Value) -> Value {
     json!({
         "capabilities": {
             "positionEncoding": "utf-16",
             "textDocumentSync": 2,
-            "implementationProvider": true
+            "implementationProvider": true,
+            "typeDefinitionProvider": {}
         },
         "results": results
     })
@@ -77,11 +79,17 @@ fn php_only(config: &Value) -> Fixture {
 }
 
 #[gpui_kit::test]
-async fn implementations_are_asked_at_the_caret(cx: &mut TestAppContext) {
+async fn implementations_and_type_definitions_are_asked_at_the_caret(cx: &mut TestAppContext) {
     let fixture = Fixture::empty();
     let (own, other) = (fixture.root.join("web.php"), fixture.root.join("b.php"));
     fixture.install_php_server(&answering(&json!({
-        IMPLEMENTATION: [location(&own, range(1, 9, 14)), location(&other, range(3, 9, 14))]
+        IMPLEMENTATION: [location(&own, range(1, 9, 14)), location(&other, range(3, 9, 14))],
+        // `LocationLink` の形。
+        TYPE_DEFINITION: [{
+            "targetUri": uri::from_path(&other).unwrap(),
+            "targetRange": range(3, 0, 20),
+            "targetSelectionRange": range(3, 9, 14)
+        }]
     })));
     let (session, editor) = opened(cx, &fixture).await;
 
@@ -100,25 +108,32 @@ async fn implementations_are_asked_at_the_caret(cx: &mut TestAppContext) {
                 range: range(1, 8, 13),
                 encoding: Encoding::Utf32,
             },
-            in_other,
+            in_other.clone(),
         ]
     );
-    let asked = logged(&fixture.php_log, IMPLEMENTATION);
-    assert_eq!(asked.len(), 1);
-    assert_eq!(
-        asked[0]["params"]["position"],
-        json!({"line": 1, "character": 9})
-    );
+    let task = ask(cx, &session, &editor, Goto::TypeDefinition);
+    assert_eq!(finish(cx, task).unwrap(), [in_other]);
+    for method in [IMPLEMENTATION, TYPE_DEFINITION] {
+        let asked = logged(&fixture.php_log, method);
+        assert_eq!(asked.len(), 1);
+        assert_eq!(
+            asked[0]["params"]["position"],
+            json!({"line": 1, "character": 9})
+        );
+    }
 }
 
 #[gpui_kit::test]
 async fn servers_without_the_capability_are_not_asked(cx: &mut TestAppContext) {
     let fixture = php_only(&unable());
     let (session, editor) = opened(cx, &fixture).await;
-    let task = ask(cx, &session, &editor, Goto::Implementation);
-    let error = finish(cx, task).unwrap_err().to_string();
-    assert!(error.contains("対応していません"), "{error}");
+    for goto in [Goto::Implementation, Goto::TypeDefinition] {
+        let task = ask(cx, &session, &editor, goto);
+        let error = finish(cx, task).unwrap_err().to_string();
+        assert!(error.contains("対応していません"), "{error}");
+    }
     assert_eq!(logged(&fixture.php_log, IMPLEMENTATION).len(), 0);
+    assert_eq!(logged(&fixture.php_log, TYPE_DEFINITION).len(), 0);
 }
 
 #[gpui_kit::test]
