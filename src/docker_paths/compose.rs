@@ -33,6 +33,14 @@ pub fn is_compose(path: &Path) -> bool {
 pub struct Compose {
     pub references: Vec<Reference>,
     pub builds: Vec<Build>,
+    pub mounts: Vec<Mount>,
+}
+
+/// コンテナに見せている、手元のファイルかディレクトリ。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mount {
+    pub local: PathBuf,
+    pub container: String,
 }
 
 /// サービスのイメージの作り方。
@@ -231,7 +239,10 @@ impl<'a> Reader<'a> {
             let host = &written[..end];
             // ディレクトリを指す書き方でなければ、ボリュームの名前。
             if fixed_part(host, false).is_some_and(|host| host.path.starts_with(['.', '/', '~'])) {
-                self.add_written(host, range.start..range.start + end, self.directory);
+                let local = self.add_written(host, range.start..range.start + end, self.directory);
+                let rest = &written[end + 1..];
+                let container = first_colon(rest).map_or(rest, |end| &rest[..end]);
+                self.add_mount(local, container);
             }
             return;
         }
@@ -240,7 +251,26 @@ impl<'a> Reader<'a> {
         if kind.is_some_and(|(kind, _)| kind == "bind")
             && let Some(source) = value(&volume, "source").or_else(|| value(&volume, "src"))
         {
-            self.add(source);
+            let written = self.scalar(source);
+            let local = written
+                .and_then(|(written, range)| self.add_written(written, range, self.directory));
+            let target = value(&volume, "target")
+                .or_else(|| value(&volume, "destination"))
+                .or_else(|| value(&volume, "dst"));
+            if let Some((container, _)) = target.and_then(|target| self.scalar(target)) {
+                self.add_mount(local, container);
+            }
+        }
+    }
+
+    fn add_mount(&mut self, local: Option<PathBuf>, container: &str) {
+        let container = fixed_part(container, false)
+            .filter(|container| container.complete && container.path.starts_with('/'));
+        if let (Some(local), Some(container)) = (local, container) {
+            self.found.mounts.push(Mount {
+                local,
+                container: container.path,
+            });
         }
     }
 
@@ -517,6 +547,20 @@ services:
         required: false
     extends: a
 ";
+        let mounts = read(source, Path::new(DIRECTORY), Some(Path::new("/home/me"))).mounts;
+        let mounts: Vec<_> = mounts
+            .iter()
+            .map(|mount| (mount.local.display().to_string(), &*mount.container))
+            .collect();
+        assert_eq!(
+            mounts,
+            [
+                (at("./src"), "/app"),
+                (at("./data"), "/data"),
+                ("/home/me/.ssh".to_owned(), "/ssh"),
+                (at("./long"), "/long"),
+            ]
+        );
         assert_eq!(
             found(source),
             [

@@ -27,9 +27,9 @@ use lsp_types::{ApplyWorkspaceEditParams, WorkspaceEdit};
 use serde::Deserialize as _;
 use serde_json::{Value, json};
 
-use super::transport::{read_message, write_message};
 use crate::child_process::ProcessGroup;
 use crate::localization::{tr, tr_format};
+use crate::message_transport::{read_message, write_message};
 use crate::shutdown::{self, POLL, STOP_GRACE};
 
 /// サーバーから UI に知らせること。

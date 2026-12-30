@@ -49,13 +49,41 @@ gpui_kit::assets::icon_assets!(
         TextSearch,
         // 通知のツールウィンドウ。
         Trash,
+        // デバッグ。
+        ArrowDownToDot,
+        ArrowUpFromDot,
+        Bug,
+        Pause,
+        RedoDot,
+        StepForward,
     ]
 );
+
+/// ブレークポイントの印。Lucide には、塗りつぶした丸がない。
+pub const BREAKPOINT: &str = "icons/taso-breakpoint.svg";
+pub const BREAKPOINT_DISABLED: &str = "icons/taso-breakpoint-disabled.svg";
+pub const BREAKPOINT_CONDITIONAL: &str = "icons/taso-breakpoint-conditional.svg";
+
+/// アプリに自分で足すアイコン。
+const OWN_ICONS: [(&str, &[u8]); 3] = [
+    (BREAKPOINT, include_bytes!("assets/breakpoint.svg")),
+    (
+        BREAKPOINT_DISABLED,
+        include_bytes!("assets/breakpoint-disabled.svg"),
+    ),
+    (
+        BREAKPOINT_CONDITIONAL,
+        include_bytes!("assets/breakpoint-conditional.svg"),
+    ),
+];
 
 pub struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> gpui_kit::Result<Option<Cow<'static, [u8]>>> {
+        if let Some((_, bytes)) = OWN_ICONS.iter().find(|(name, _)| *name == path) {
+            return Ok(Some(Cow::Borrowed(bytes)));
+        }
         if let Some(bytes) = AppIcons.load(path)? {
             return Ok(Some(bytes));
         }

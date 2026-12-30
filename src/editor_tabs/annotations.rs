@@ -115,7 +115,7 @@ impl EditorTabs {
                     match result {
                         Ok((head, blame)) => {
                             let blame = Rc::new(blame);
-                            file.annotations = Some(Annotations::Shown { head, blame });
+                            file.annotations = Some(Box::new(Annotations::Shown { head, blame }));
                         }
                         Err(error) => {
                             file.annotations = None;
@@ -132,14 +132,14 @@ impl EditorTabs {
             }
         });
         if let Some(file) = self.file_of(&state) {
-            file.annotations = Some(Annotations::Reading { _task: task });
+            file.annotations = Some(Box::new(Annotations::Reading { _task: task }));
         }
     }
 
     /// `head` でない HEAD で調べた注釈を消す。
     pub fn keep_annotations(&mut self, current: Option<&str>, cx: &mut Context<Self>) {
         for file in self.tabs.iter_mut().filter_map(super::OpenTab::file_mut) {
-            if let Some(Annotations::Shown { head, .. }) = &file.annotations
+            if let Some(Annotations::Shown { head, .. }) = file.annotations.as_deref()
                 && head.as_deref() != current
             {
                 file.annotations = None;

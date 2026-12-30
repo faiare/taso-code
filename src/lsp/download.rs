@@ -108,12 +108,12 @@ impl Source {
     }
 }
 
-/// ダウンロードするもの。
+/// ダウンロードするもの（言語サーバーと、デバッグアダプタ）。
 pub struct Artifact {
     /// 確認のダイアログに出す名前。
     pub name: Text,
     /// インストール先のディレクトリの名前。
-    slug: &'static str,
+    pub slug: &'static str,
     pub version: &'static str,
     /// 確認のダイアログに出す取得元。
     pub source: Source,
@@ -121,13 +121,13 @@ pub struct Artifact {
     pub megabytes: u32,
     /// 何に使うか。確認のダイアログに出す。
     pub purpose: Text,
-    fetch: Fetch,
+    pub fetch: Fetch,
     /// インストール先のディレクトリから見た、インストールが済んだ印になるファイル。
     /// 1 つのファイルを取るもの（`Fetch::File`）では、そのファイルの置き場所でもある。
-    marker: &'static str,
+    pub marker: &'static str,
 }
 
-enum Fetch {
+pub enum Fetch {
     File {
         url: &'static str,
         digest: Digest,

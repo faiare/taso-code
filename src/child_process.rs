@@ -27,20 +27,20 @@ pub struct ProcessGroup {
 
 impl ProcessGroup {
     pub fn new() -> Result<Self> {
-        let watchdog = Command::new("/bin/sh")
+        let mut watchdog = Command::new("/bin/sh");
+        watchdog
             .args(["-c", "read -r _; kill -KILL 0"])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .process_group(0)
-            .spawn()
-            .map_err(|error| {
-                anyhow!(tr_format!(
-                    "子プロセスの見張りを起動できません: {error}",
-                    "Couldn't start the child process watchdog: {error}",
-                    "자식 프로세스 감시를 시작할 수 없습니다: {error}"
-                ))
-            })?;
+            .process_group(0);
+        let watchdog = spawn(&mut watchdog).map_err(|error| {
+            anyhow!(tr_format!(
+                "子プロセスの見張りを起動できません: {error}",
+                "Couldn't start the child process watchdog: {error}",
+                "자식 프로세스 감시를 시작할 수 없습니다: {error}"
+            ))
+        })?;
         Ok(Self {
             watchdog,
             program: None,
@@ -67,7 +67,7 @@ impl ProcessGroup {
 
     fn start(&self, command: &mut Command) -> Result<Child> {
         let group = i32::try_from(self.watchdog.id())?;
-        Ok(command.process_group(group).spawn()?)
+        Ok(spawn(command.process_group(group))?)
     }
 
     /// 起動したプログラムが終わっていれば、その結果。
@@ -86,6 +86,37 @@ impl ProcessGroup {
     pub fn kill(&self) {
         // 見張りはまだ回収していないので、この番号がほかのグループに使い回されることはない。
         kill_process_group(Pid::from_child(&self.watchdog), Signal::KILL).ok();
+    }
+}
+
+/// `command` を、シグナルをどれもふさがずに起動する。
+///
+/// 子プロセスは、起動したスレッドがふさいでいるシグナルを引き継ぐ。macOS の裏の処理（GCD）の
+/// スレッドはほとんどをふさいでいるので、そのまま起動すると、`dotnet` は自分の子の終わり
+/// （SIGCHLD）に気づかず止まり続け、SIGTERM で止められないプログラムもできる。
+pub fn spawn(command: &mut Command) -> io::Result<Child> {
+    let blocked = set_signal_mask(None)?;
+    let child = command.spawn();
+    set_signal_mask(Some(&blocked))?;
+    child
+}
+
+/// このスレッドのふさぐシグナルを `mask`（`None` なら、なし）に変え、前のものを返す。
+#[expect(
+    unsafe_code,
+    reason = "スレッドのふさぐシグナルを変える（標準ライブラリに方法がない）"
+)]
+fn set_signal_mask(mask: Option<&libc::sigset_t>) -> io::Result<libc::sigset_t> {
+    // SAFETY: `sigset_t` は整数だけの型で、全部が 0 でもよい。渡すポインタはどれも、呼ぶ間生きている。
+    unsafe {
+        let mut empty = std::mem::zeroed();
+        libc::sigemptyset(&raw mut empty);
+        let mut previous = std::mem::zeroed();
+        let mask = mask.unwrap_or(&empty);
+        match libc::pthread_sigmask(libc::SIG_SETMASK, mask, &raw mut previous) {
+            0 => Ok(previous),
+            error => Err(io::Error::from_raw_os_error(error)),
+        }
     }
 }
 
@@ -155,10 +186,7 @@ pub fn output_with_input<T>(
     if input.is_some() {
         command.stdin(Stdio::piped());
     }
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let mut child = spawn(command.stdout(Stdio::piped()).stderr(Stdio::piped()))?;
     let _held = started(&child);
     let stdin = child.stdin.take();
     // 出力がたまっている間は入力を読まないプログラムがあるので、書くのと読むのを並行させる。
@@ -177,12 +205,38 @@ pub fn output_with_input<T>(
 pub mod tests {
     use std::os::unix::process::ExitStatusExt as _;
     use std::path::Path;
-    use std::process::Command;
+    use std::process::{Command, Output};
     use std::time::{Duration, Instant};
 
     use rustix::process::{Pid, Signal, test_kill_process};
 
-    use super::ProcessGroup;
+    use super::{ProcessGroup, output_with_input, set_signal_mask};
+
+    /// macOS の裏の処理のスレッドのように、シグナルをふさいだスレッドから起動しても、引き継がない。
+    #[test]
+    fn programs_do_not_inherit_blocked_signals() {
+        #[expect(unsafe_code, reason = "ふさぐシグナルを選ぶ")]
+        // SAFETY: `sigset_t` は整数だけの型で、渡すポインタは呼ぶ間生きている。
+        let blocked = unsafe {
+            let mut blocked = std::mem::zeroed();
+            libc::sigemptyset(&raw mut blocked);
+            libc::sigaddset(&raw mut blocked, libc::SIGTERM);
+            blocked
+        };
+        set_signal_mask(Some(&blocked)).unwrap();
+        // ふさいだままなら、終わらずに書く。
+        let script = ["-c", "kill -TERM $$; echo alive"];
+        let ends_by_signal = |output: Output| {
+            assert_eq!(output.status.signal(), Some(libc::SIGTERM), "{output:?}");
+        };
+        ends_by_signal(ProcessGroup::output(Command::new("/bin/sh").args(script)).unwrap());
+        let mut command = Command::new("/bin/sh");
+        ends_by_signal(output_with_input(command.args(script), None, |_| ()).unwrap());
+        // このスレッドがふさいでいるものは、元のまま。
+        let left = Command::new("/bin/sh").args(script).output().unwrap();
+        assert_eq!(left.stdout, b"alive\n");
+        set_signal_mask(None).unwrap();
+    }
 
     /// `ready` が値を返すまで待つ。
     #[track_caller]

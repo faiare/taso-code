@@ -10,6 +10,7 @@ mod code_actions;
 mod code_assist;
 mod committing;
 mod completion;
+mod debugging;
 mod dependencies;
 mod docker;
 mod editing;

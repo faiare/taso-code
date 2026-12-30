@@ -24,7 +24,7 @@ fn make_executable(path: &Path) {
 }
 
 fn found(root: &Path) -> Vec<Candidate> {
-    detect(root, &ExcludedDirs::default())
+    detect(root, &ExcludedDirs::default()).commands
 }
 
 /// 見つけたものの、コマンドと作業ディレクトリ。
@@ -174,6 +174,7 @@ fn excluded_hidden_and_deep_directories_are_not_searched() {
     make_executable(&root.join("scripts/a.sh"));
     let excluded = ExcludedDirs::of([root.join("vendor"), root.join("scripts")]);
     let found: Vec<_> = detect(root, &excluded)
+        .commands
         .iter()
         .map(Candidate::label)
         .collect();
@@ -245,4 +246,183 @@ fn commands_starting_with_the_text_come_first() {
     assert_eq!(matching(&candidates, "dev npm"), [0, 2]);
     assert_eq!(matching(&candidates, "npm run dev --port"), [0; 0]);
     assert_eq!(matching(&candidates, ""), [0, 1, 2]);
+}
+
+/// 見つけたデバッグの構成の、言語・名前・作業ディレクトリ・欄の値。
+fn debug(root: &Path) -> Vec<(String, String, String, String)> {
+    detect(root, &ExcludedDirs::default())
+        .debug
+        .into_iter()
+        .map(|found| {
+            let values: Vec<_> = found
+                .target
+                .values
+                .iter()
+                .map(|(key, value)| format!("{key}={value}"))
+                .collect();
+            (
+                found.target.language,
+                found.name,
+                found.directory,
+                values.join("; "),
+            )
+        })
+        .collect()
+}
+
+fn owned(items: &[(&str, &str, &str, &str)]) -> Vec<(String, String, String, String)> {
+    items
+        .iter()
+        .map(|(a, b, c, d)| {
+            (
+                (*a).to_owned(),
+                (*b).to_owned(),
+                (*c).to_owned(),
+                (*d).to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn cargo_targets_and_scripts_can_be_debugged() {
+    let dir = project(&[
+        ("Cargo.toml", "[package]\nname = \"app\"\n"),
+        ("src/main.rs", ""),
+        ("src/bin/tool.rs", ""),
+        ("web/package.json", r#"{"scripts":{"dev":"vite"}}"#),
+    ]);
+    assert_eq!(
+        debug(dir.path()),
+        owned(&[
+            ("rust", "app", "", "cargo-args=--bin app"),
+            ("rust", "tool", "", "cargo-args=--bin tool"),
+            ("rust", "cargo test", "", "build=test"),
+            (
+                "node",
+                "dev (web)",
+                "web",
+                "command=npm run dev; mode=command"
+            ),
+            (
+                "chrome",
+                "Chrome localhost:5173 (web)",
+                "web",
+                "mode=launch; url=http://localhost:5173"
+            ),
+        ])
+    );
+}
+
+#[test]
+fn dart_programs_and_flutter_apps_can_be_debugged() {
+    let flutter = "dependencies:\n  flutter:\n    sdk: flutter\n";
+    let dir = project(&[
+        ("pubspec.yaml", "name: tools\n"),
+        ("bin/serve.dart", ""),
+        ("bin/build.dart", ""),
+        ("bin/README.md", ""),
+        ("lib/main.dart", ""),
+        ("apps/shop/pubspec.yaml", flutter),
+        ("apps/shop/lib/main.dart", ""),
+        ("packages/ui/pubspec.yaml", flutter),
+        ("packages/ui/lib/ui.dart", ""),
+        ("scripts/bin/loose.dart", ""),
+    ]);
+    assert_eq!(
+        debug(dir.path()),
+        owned(&[
+            ("dart", "build", "", "program=bin/build.dart"),
+            ("dart", "serve", "", "program=bin/serve.dart"),
+            (
+                "dart",
+                "flutter run (apps/shop)",
+                "apps/shop",
+                "mode=flutter"
+            ),
+        ])
+    );
+}
+
+#[test]
+fn go_commands_can_be_debugged() {
+    let main = "package main\n";
+    let dir = project(&[
+        ("go.mod", "module example.com/app\n"),
+        ("app.go", main),
+        ("cmd/tool/tool.go", main),
+        ("cmd/internal/lib.go", "package internal\n"),
+        ("lib/lib.go", "package lib\n"),
+        ("lib/gen.go", "//go:build ignore\n\npackage main\n"),
+        ("services/api/main.go", main),
+        ("services/api/main_test.go", main),
+    ]);
+    assert_eq!(
+        debug(dir.path()),
+        owned(&[
+            ("go", "go run", "", ""),
+            ("go", "tool", "", "package=./cmd/tool"),
+            ("go", "go run (services/api)", "services/api", ""),
+        ])
+    );
+}
+
+#[test]
+fn csharp_programs_can_be_debugged() {
+    let program = "<Project Sdk=\"Microsoft.NET.Sdk\"><OutputType>Exe</OutputType></Project>";
+    let dir = project(&[
+        ("tool.csproj", program),
+        (
+            "src/Api/Api.csproj",
+            "<Project Sdk=\"Microsoft.NET.Sdk.Web\" />",
+        ),
+        (
+            "src/Lib/Lib.csproj",
+            "<Project Sdk=\"Microsoft.NET.Sdk\" />",
+        ),
+    ]);
+    assert_eq!(
+        debug(dir.path()),
+        owned(&[
+            ("csharp", "tool", "", "project=tool.csproj"),
+            ("csharp", "Api (src/Api)", "src/Api", "project=Api.csproj"),
+        ])
+    );
+}
+
+#[test]
+fn compose_volumes_with_php_become_path_mappings() {
+    let compose = "\
+services:
+  app:
+    volumes:
+      - '.:/var/www/html'
+      - ./mysql:/docker-entrypoint-initdb.d
+      - ./packages/api/:/srv/api:ro
+      - ../outside:/outside
+  worker:
+    volumes: ['.:/var/www/html']
+";
+    let dir = project(&[
+        ("compose.yaml", compose),
+        ("composer.json", "{}"),
+        ("mysql/init.sql", ""),
+        ("packages/api/public/index.php", ""),
+    ]);
+    // 見つけたパスと、Compose のファイルから決めたパスを比べる。
+    let root = dir.path().canonicalize().unwrap();
+    assert_eq!(
+        debug(&root),
+        owned(&[(
+            "php",
+            "Xdebug",
+            "",
+            "mappings=/var/www/html=.\n/srv/api=packages/api; mode=listen"
+        )])
+    );
+    let other = project(&[("api/composer.json", "{}"), ("compose.yaml", compose)]);
+    assert_eq!(
+        debug(&other.path().canonicalize().unwrap()),
+        owned(&[("php", "Xdebug (api)", "api", "mode=listen")])
+    );
 }

@@ -16,6 +16,7 @@ pub enum ToolWindow {
     Git,
     Terminal,
     Run,
+    Debug,
     Problems,
     Usages,
     Search,
@@ -23,7 +24,7 @@ pub enum ToolWindow {
 
 impl ToolWindow {
     /// 起動時のアイコンの並びと置き場所。
-    pub const DEFAULT_PLACEMENT: [(Self, DockSide); 12] = [
+    pub const DEFAULT_PLACEMENT: [(Self, DockSide); 13] = [
         (Self::Project, DockSide::Left),
         (Self::Commit, DockSide::Left),
         (Self::PullRequests, DockSide::Left),
@@ -33,6 +34,7 @@ impl ToolWindow {
         (Self::Git, DockSide::Bottom),
         (Self::Terminal, DockSide::Bottom),
         (Self::Run, DockSide::Bottom),
+        (Self::Debug, DockSide::Bottom),
         (Self::Problems, DockSide::Bottom),
         (Self::Usages, DockSide::Bottom),
         (Self::Search, DockSide::Bottom),
@@ -49,6 +51,7 @@ impl ToolWindow {
             Self::Git => "Git",
             Self::Terminal => tr!("ターミナル", "Terminal", "터미널"),
             Self::Run => tr!("実行", "Run", "실행"),
+            Self::Debug => tr!("デバッグ", "Debug", "디버그"),
             Self::Problems => tr!("問題", "Problems", "문제"),
             Self::Usages => tr!("使用箇所", "Usages", "사용 위치"),
             Self::Search => tr!("検索", "Search", "검색"),
@@ -67,6 +70,7 @@ impl ToolWindow {
             Self::Git => IconName::GitGraph,
             Self::Terminal => IconName::SquareTerminal,
             Self::Run => IconName::Play,
+            Self::Debug => IconName::Bug,
             Self::Problems => IconName::CircleAlert,
             Self::Usages => IconName::TextSearch,
             Self::Search => IconName::Search,
@@ -85,6 +89,7 @@ impl ToolWindow {
             Self::Git => "git",
             Self::Terminal => "terminal",
             Self::Run => "run",
+            Self::Debug => "debug",
             Self::Problems => "problems",
             Self::Usages => "usages",
             Self::Search => "search",

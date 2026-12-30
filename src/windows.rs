@@ -33,7 +33,7 @@ use crate::editor_tabs::{
     CompleteStatement, DeleteLine, DuplicateLine, EditorTabs, ExpandSelection, FindUsages, GoBack,
     GoForward, GoToLine, JoinLines, MoveLineDown, MoveLineUp, OrganizeImports, ReformatCode,
     RenameSymbol, ShrinkSelection, StartNewLine, StartNewLineBefore, ToggleBlockComment,
-    ToggleCase, ToggleLineComment, TogglePreview, ToggleSplitPreview,
+    ToggleBreakpoint, ToggleCase, ToggleLineComment, TogglePreview, ToggleSplitPreview,
 };
 use crate::file_window::FileWindow;
 use crate::keymap::{self, Keymap};
@@ -105,6 +105,18 @@ actions!(
         /// 選んでいる実行の構成を止める。実行のツールウィンドウにフォーカスがあれば、その前面の
         /// タブを止める。
         StopRunning,
+        /// 選んでいる実行の構成をデバッグする。止まっていれば再開する。
+        StartDebugging,
+        /// 止まっているデバッグを再開する。
+        ResumeDebugging,
+        /// 動いているデバッグを、いまの所で止める。
+        PauseDebugging,
+        /// 次の行まで進める。
+        StepOver,
+        /// 呼び出す関数の中に入る。
+        StepInto,
+        /// いまの関数を抜けるまで進める。
+        StepOut,
         /// 実行の構成を編集するダイアログを開く。プロジェクトのウィンドウが受ける。
         EditRunConfigurations
     ]
@@ -408,7 +420,22 @@ fn menus() -> [Menu; 8] {
         )]),
         Menu::new(tr!("実行", "Run", "실행")).items([
             MenuItem::action(tr!("実行", "Run", "실행"), RunConfigured),
+            MenuItem::action(tr!("デバッグ", "Debug", "디버그"), StartDebugging),
             MenuItem::action(tr!("停止", "Stop", "중지"), StopRunning),
+            MenuItem::separator(),
+            MenuItem::action(tr!("再開", "Resume", "재개"), ResumeDebugging),
+            MenuItem::action(tr!("一時停止", "Pause", "일시 중지"), PauseDebugging),
+            MenuItem::action(tr!("ステップオーバー", "Step over", "스텝 오버"), StepOver),
+            MenuItem::action(tr!("ステップイン", "Step into", "스텝 인"), StepInto),
+            MenuItem::action(tr!("ステップアウト", "Step out", "스텝 아웃"), StepOut),
+            MenuItem::action(
+                tr!(
+                    "ブレークポイントを切り替え",
+                    "Toggle breakpoint",
+                    "브레이크포인트 전환"
+                ),
+                ToggleBreakpoint,
+            ),
             MenuItem::separator(),
             MenuItem::action(
                 tr!(
@@ -1105,6 +1132,7 @@ mod tests {
         cx.update(|cx| crate::file_tree::SplitDirsStore::init_with_file(None, cx));
         cx.update(|cx| {
             crate::run_configurations::RunConfigurationStore::init_with_file(None, cx);
+            crate::debugger::BreakpointStore::init_with_file(None, cx);
         });
         cx.update(|cx| super::init(Program::login_shell(), cx));
     }

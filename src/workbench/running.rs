@@ -15,7 +15,8 @@ use gpui_kit::{
 use super::Workbench;
 use super::tool_window::ToolWindow;
 use crate::localization::tr;
-use crate::run_configurations::detection::{self, Candidate};
+use crate::notifications::Notice;
+use crate::run_configurations::detection::{self, Candidate, Detected};
 use crate::run_configurations::{
     RunConfiguration, RunConfigurationId, RunConfigurationStore, RunConfigurations, dialog,
 };
@@ -59,7 +60,7 @@ impl Workbench {
             .unwrap_or_default()
     }
 
-    fn selected_configuration(&self, cx: &Context<Self>) -> Option<RunConfiguration> {
+    pub(super) fn selected_configuration(&self, cx: &Context<Self>) -> Option<RunConfiguration> {
         RunConfigurationStore::get(&self.root, cx)?
             .selected()
             .cloned()
@@ -71,6 +72,18 @@ impl Workbench {
             self.edit_run_configurations(&EditRunConfigurations, window, cx);
             return;
         };
+        if configuration.debug.is_some() {
+            self.show_notice(
+                Notice::warning(tr!(
+                    "この構成はデバッグ専用です。虫のボタンで始めてください。",
+                    "This configuration is for debugging only. Start it with the bug button.",
+                    "이 구성은 디버그 전용입니다. 벌레 버튼으로 시작하세요."
+                )),
+                window,
+                cx,
+            );
+            return;
+        }
         let shown = self
             .run
             .update(cx, |run, cx| run.run(configuration, window, cx));
@@ -85,11 +98,14 @@ impl Workbench {
         if let Some(configuration) = self.selected_configuration(cx) {
             self.run
                 .update(cx, |run, cx| run.stop(configuration.id, window, cx));
+            self.debugging
+                .debugger
+                .update(cx, |debugger, cx| debugger.stop(configuration.id, cx));
         }
     }
 
     /// プロジェクトの中から、構成にできるコマンドを探す。
-    fn detect_commands(&self, cx: &mut Context<Self>) -> Task<Vec<Candidate>> {
+    fn detect_commands(&self, cx: &mut Context<Self>) -> Task<Detected> {
         let excluded = self
             .exclusions
             .update(cx, |exclusions, cx| exclusions.settled(cx));
@@ -112,7 +128,7 @@ impl Workbench {
     }
 
     /// 構成を編集するダイアログを開く。
-    fn edit_run_configurations(
+    pub(super) fn edit_run_configurations(
         &mut self,
         _: &EditRunConfigurations,
         window: &mut Window,
@@ -179,7 +195,14 @@ impl Workbench {
             );
         };
         let running = self.run.read(cx).is_running(selected.id, cx);
+        let debugging = self.debugging.debugger.read(cx).is_live(selected.id, cx);
+        let is_command = selected.debug.is_none();
         let run_tooltip = match (self.trusted, running) {
+            _ if !is_command => tr!(
+                "この構成はデバッグ専用です",
+                "This configuration is for debugging only",
+                "이 구성은 디버그 전용입니다"
+            ),
             (false, _) => tr!(
                 "制限モードでは実行できません",
                 "Commands can't be run in restricted mode",
@@ -203,17 +226,19 @@ impl Workbench {
                     } else {
                         Icon::new(IconName::Play)
                     }
-                    .text_color(if self.trusted {
+                    .text_color(if self.trusted && is_command {
                         cx.theme().success
                     } else {
                         cx.theme().muted_foreground
                     }))
                     .tooltip_with_action(run_tooltip, &RunConfigured, Some(super::CONTEXT))
+                    .disabled(!is_command)
                     // 制限モードでも押せるようにし、押したら理由を知らせる。
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.run_configured(&RunConfigured, window, cx);
                     })),
             )
+            .child(self.render_debug_button(&selected, cx))
             .child(
                 Button::new("stop-selected")
                     .ghost()
@@ -224,7 +249,7 @@ impl Workbench {
                         &StopRunning,
                         Some(super::CONTEXT),
                     )
-                    .disabled(!running)
+                    .disabled(!running && !debugging)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.stop_running(&StopRunning, window, cx);
                     })),
@@ -256,7 +281,7 @@ impl Workbench {
                     let Ok(detected) = found.update(cx, |this, cx| this.detect_commands(cx)) else {
                         return;
                     };
-                    let mut candidates = detected.await;
+                    let mut candidates = detected.await.commands;
                     candidates.retain(|candidate| !shown.contains(candidate));
                     if candidates.is_empty() {
                         return;

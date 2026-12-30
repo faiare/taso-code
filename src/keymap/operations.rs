@@ -7,19 +7,22 @@
 use gpui_kit::Action;
 use gpui_kit::component::input::{GoToDefinition, ShowCompletions, ShowHover, ToggleCodeActions};
 
+use crate::debugger::panel as debug_panel;
 use crate::editor_tabs::{
     self, AcceptCompletion, CompleteStatement, DeleteLine, DuplicateLine, ExpandSelection,
     FindUsages, GoBack, GoForward, GoToLine, JoinLines, MoveLineDown, MoveLineUp, OrganizeImports,
     ReformatCode, RenameSymbol, Save, ShrinkSelection, StartNewLine, StartNewLineBefore,
-    ToggleBlockComment, ToggleCase, ToggleLineComment, TogglePreview, ToggleSplitPreview,
+    ToggleBlockComment, ToggleBreakpoint, ToggleCase, ToggleLineComment, TogglePreview,
+    ToggleSplitPreview,
 };
 use crate::localization::tr;
 use crate::settings::KeymapScheme;
 use crate::windows::{
     ClearAllIndexes, ClearProjectIndexes, CloseProject, CloseWindow, EditRunConfigurations,
-    FindInFiles, InstallCommandLineTool, OpenFiles, OpenProject, OpenSettings, Quit, RecentFiles,
-    ReplaceInFiles, RevokeTrust, RunConfigured, SearchEverywhere, SelectOpenFile,
-    ShowOpenSourceLicenses, StopRunning, ToggleGit, ToggleProject, ToggleTerminal,
+    FindInFiles, InstallCommandLineTool, OpenFiles, OpenProject, OpenSettings, PauseDebugging,
+    Quit, RecentFiles, ReplaceInFiles, ResumeDebugging, RevokeTrust, RunConfigured,
+    SearchEverywhere, SelectOpenFile, ShowOpenSourceLicenses, StartDebugging, StepInto, StepOut,
+    StepOver, StopRunning, ToggleGit, ToggleProject, ToggleTerminal,
 };
 use crate::workbench::git_actions::{
     CommitFile, CompareChanges, CopyBranchName, CreateBranch, FetchRemotes, OpenGitPopup,
@@ -188,6 +191,7 @@ pub fn operations() -> Vec<Operation> {
     let mut operations = editing();
     operations.extend(windows());
     operations.extend(git());
+    operations.extend(switch_tabs());
     operations.extend(tabs());
     operations.extend(file_tree_operations());
     operations
@@ -450,7 +454,7 @@ fn editing() -> Vec<Operation> {
 }
 
 /// エディタのあるウィンドウでは前面のタブを閉じる（タブがなければウィンドウを閉じる）。ツール
-/// ウィンドウにフォーカスがあればそれを閉じ、ターミナルと実行では前面のタブを閉じる。
+/// ウィンドウにフォーカスがあればそれを閉じ、ターミナル・実行・デバッグでは前面のタブを閉じる。
 fn close_tab() -> Operation {
     let window = os(&["cmd-w"], &["ctrl-w"]);
     // Ctrl だけの組み合わせはシェルが使う。
@@ -470,6 +474,12 @@ fn close_tab() -> Operation {
             ),
             on(
                 run_tabs::CONTEXT,
+                terminal_tabs::CloseTab,
+                terminal,
+                terminal,
+            ),
+            on(
+                debug_panel::CONTEXT,
                 terminal_tabs::CloseTab,
                 terminal,
                 terminal,
@@ -503,6 +513,57 @@ fn windows() -> Vec<Operation> {
                 on(WORKBENCH, StopRunning, macos(&["cmd-f2"]), &["shift-f5"]),
                 on(IN_TERMINAL, StopRunning, &[], macos(&["cmd-f2"])),
             ],
+        ),
+        command(
+            "debug",
+            tr!("デバッグ", "Debug", "디버그"),
+            // ⌃D は、シェルでは入力の終わり、vim では下へ半画面。
+            [on(
+                OUTSIDE_TERMINALS,
+                StartDebugging,
+                macos(&["ctrl-d"]),
+                &["f5"],
+            )
+            .vim(&[])],
+        ),
+        command(
+            "resumeDebugging",
+            tr!("デバッグを再開", "Resume debugging", "디버그 재개"),
+            [on(WORKBENCH, ResumeDebugging, &["f9"], &[])],
+        ),
+        command(
+            "pauseDebugging",
+            tr!("デバッグを一時停止", "Pause debugging", "디버그 일시 중지"),
+            [on(WORKBENCH, PauseDebugging, &[], &["f6"])],
+        ),
+        command(
+            "stepOver",
+            tr!("ステップオーバー", "Step over", "스텝 오버"),
+            [on(WORKBENCH, StepOver, &["f8"], &["f10"])],
+        ),
+        command(
+            "stepInto",
+            tr!("ステップイン", "Step into", "스텝 인"),
+            [on(WORKBENCH, StepInto, &["f7"], &["f11"])],
+        ),
+        command(
+            "stepOut",
+            tr!("ステップアウト", "Step out", "스텝 아웃"),
+            [on(WORKBENCH, StepOut, &["shift-f8"], &["shift-f11"])],
+        ),
+        command(
+            "toggleBreakpoint",
+            tr!(
+                "ブレークポイントを切り替え",
+                "Toggle breakpoint",
+                "브레이크포인트 전환"
+            ),
+            [on(
+                EDITOR_TABS,
+                ToggleBreakpoint,
+                os(&["cmd-f8"], &["ctrl-f8"]),
+                &["f9"],
+            )],
         ),
         command(
             "editRunConfigurations",
@@ -574,7 +635,8 @@ fn windows() -> Vec<Operation> {
                 github::CONTEXT,
                 github::Refresh,
                 os(&["cmd-r"], &["f5"]),
-                os(&["cmd-r"], &["f5"]),
+                // VS Code の F5 は、デバッグ。
+                os(&["cmd-r"], &["ctrl-r"]),
             )],
         ),
         command(
@@ -832,18 +894,11 @@ fn git() -> Vec<Operation> {
     ]
 }
 
-/// タブの切り替え・ターミナル・Git のログの操作。
-fn tabs() -> Vec<Operation> {
+/// タブを切り替える操作。どのタブの並びでも、同じキーを使う。
+fn switch_tabs() -> [Operation; 2] {
     let next = os(&["cmd-shift-]"], &["ctrl-pagedown"]);
     let previous = os(&["cmd-shift-["], &["ctrl-pageup"]);
-    // Ctrl+C・Ctrl+V・Ctrl+T はシェルが使う。
-    let copy = os(&["cmd-c"], &["ctrl-shift-c"]);
-    let paste = os(&["cmd-v"], &["ctrl-shift-v"]);
-    // VS Code の ⌃⇧` は、フォーカスがターミナルの中にあるときの操作なのでシェルに譲る。
-    let new = os(&["cmd-t"], &["ctrl-shift-t"]);
-    let commit = os(&["cmd-enter"], &["ctrl-enter"]);
-    let find = os(&["cmd-f"], &["ctrl-f"]);
-    vec![
+    [
         operation(
             "nextTab",
             tr!("次のタブ", "Next tab", "다음 탭"),
@@ -856,6 +911,7 @@ fn tabs() -> Vec<Operation> {
                 ),
                 on(terminal_tabs::CONTEXT, terminal_tabs::NextTab, next, next),
                 on(run_tabs::CONTEXT, terminal_tabs::NextTab, next, next),
+                on(debug_panel::CONTEXT, terminal_tabs::NextTab, next, next),
             ],
         ),
         operation(
@@ -880,8 +936,27 @@ fn tabs() -> Vec<Operation> {
                     previous,
                     previous,
                 ),
+                on(
+                    debug_panel::CONTEXT,
+                    terminal_tabs::PreviousTab,
+                    previous,
+                    previous,
+                ),
             ],
         ),
+    ]
+}
+
+/// ターミナル・Git のログの操作。
+fn tabs() -> Vec<Operation> {
+    // Ctrl+C・Ctrl+V・Ctrl+T はシェルが使う。
+    let copy = os(&["cmd-c"], &["ctrl-shift-c"]);
+    let paste = os(&["cmd-v"], &["ctrl-shift-v"]);
+    // VS Code の ⌃⇧` は、フォーカスがターミナルの中にあるときの操作なのでシェルに譲る。
+    let new = os(&["cmd-t"], &["ctrl-shift-t"]);
+    let commit = os(&["cmd-enter"], &["ctrl-enter"]);
+    let find = os(&["cmd-f"], &["ctrl-f"]);
+    vec![
         operation(
             "newTerminal",
             tr!(

@@ -209,6 +209,7 @@ mod tests {
                 Problems,
                 ToolWindow::Git,
                 ToolWindow::Run,
+                ToolWindow::Debug,
                 ToolWindow::Usages,
                 ToolWindow::Search
             ]

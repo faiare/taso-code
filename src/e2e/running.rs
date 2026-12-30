@@ -54,7 +54,7 @@ fn focus_output(cx: &mut TestAppContext, window: Win) {
 
 /// ラベルが `label` の要素が出るのを待ってクリックする。
 #[track_caller]
-fn click_label(cx: &mut TestAppContext, window: Win, label: &str) {
+pub(super) fn click_label(cx: &mut TestAppContext, window: Win, label: &str) {
     window.wait_for_label(cx, label);
     window.frame(cx, |window, cx| {
         let item = window.find_by_label(label).bounds().center();
