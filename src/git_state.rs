@@ -433,6 +433,18 @@ impl GitState {
         cx.background_spawn(async move { repository.blame(&path) })
     }
 
+    /// コミット `oid` のファイル `path` のテキストを、バックグラウンドで読む。読めなければ `None`。
+    pub fn text_at(
+        &self,
+        oid: String,
+        path: String,
+        limit: usize,
+        cx: &App,
+    ) -> Task<Option<String>> {
+        let repository = self.repository.clone();
+        cx.background_spawn(async move { repository.text_at(&oid, &path, limit) })
+    }
+
     /// 作業ツリーの一覧をバックグラウンドで読む。
     pub fn worktrees(&self, cx: &mut Context<Self>) -> Task<crate::git::Result<Vec<Worktree>>> {
         let repository = self.repository.clone();

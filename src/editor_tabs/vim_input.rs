@@ -137,6 +137,9 @@ impl EditorTabs {
             return false;
         };
         let state = file.state.clone();
+        if key == Key::Escape && self.close_change_popup(&state, cx) {
+            return true;
+        }
         self.see_selection(&state, cx);
         if self.map_vim_key(&state, key, window, cx) {
             return true;

@@ -3,8 +3,9 @@
 //! 行は改行まで含めて比べるので、改行の種類の違いや、末尾の改行の有無も変更になる。
 
 use std::ops::Range;
+use std::time::{Duration, Instant};
 
-use similar::{Algorithm, DiffOp, capture_diff_slices};
+use similar::{Algorithm, DiffOp, capture_diff_slices_deadline};
 
 /// 行に分けた本文。
 pub struct Lines<'a> {
@@ -51,7 +52,16 @@ pub struct Hunk {
 
 /// `old` を `new` にする変更の塊を、前から順に並べる。
 pub fn hunks(old: &Lines, new: &Lines) -> Vec<Hunk> {
-    capture_diff_slices(Algorithm::Myers, &old.contents, &new.contents)
+    hunks_until(old, new, None)
+}
+
+/// [`hunks`] と同じ。`limit` の時間を過ぎたら、残りは細かく比べず、大まかな塊にまとめる。
+pub fn hunks_within(old: &Lines, new: &Lines, limit: Duration) -> Vec<Hunk> {
+    hunks_until(old, new, Some(Instant::now() + limit))
+}
+
+fn hunks_until(old: &Lines, new: &Lines, deadline: Option<Instant>) -> Vec<Hunk> {
+    capture_diff_slices_deadline(Algorithm::Myers, &old.contents, &new.contents, deadline)
         .into_iter()
         .filter(|op| !matches!(op, DiffOp::Equal { .. }))
         .map(|op| Hunk {
@@ -63,7 +73,9 @@ pub fn hunks(old: &Lines, new: &Lines) -> Vec<Hunk> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Hunk, Lines, hunks};
+    use std::time::Duration;
+
+    use super::{Hunk, Lines, hunks, hunks_within};
 
     fn compare(old: &str, new: &str) -> Vec<Hunk> {
         hunks(&Lines::of(old), &Lines::of(new))
@@ -98,6 +110,25 @@ mod tests {
                 new: 1..2
             }]
         );
+    }
+
+    #[test]
+    fn running_out_of_time_still_covers_every_difference() {
+        let text = |period: usize| {
+            let lines = (0..500).map(|n| (n % period).to_string());
+            lines.collect::<Vec<_>>().join("\n")
+        };
+        let (old, new) = (text(7), text(5));
+        let (old, new) = (Lines::of(&old), Lines::of(&new));
+        let mut rebuilt = String::new();
+        let mut at = 0;
+        for hunk in hunks_within(&old, &new, Duration::ZERO) {
+            rebuilt += old.text(&(at..hunk.old.start));
+            rebuilt += new.text(&hunk.new);
+            at = hunk.old.end;
+        }
+        rebuilt += old.text(&(at..500));
+        assert_eq!(rebuilt, new.text(&(0..500)));
     }
 
     #[test]

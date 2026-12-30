@@ -27,6 +27,7 @@ mod github_trust;
 mod graphql_schemas;
 mod idle;
 mod indexes;
+mod line_changes;
 mod markdown;
 mod nesting;
 mod open_source_licenses;
