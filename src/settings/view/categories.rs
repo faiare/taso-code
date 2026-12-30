@@ -29,7 +29,9 @@ impl Category {
     /// `item` を置く分類。
     fn of(item: Item) -> Self {
         match item {
-            Item::Language | Item::PreviewTabs | Item::DependencyVersions => Self::General,
+            Item::Language | Item::PreviewTabs | Item::InlayHints | Item::DependencyVersions => {
+                Self::General
+            }
             Item::Theme
             | Item::LightColors
             | Item::DarkColors
@@ -74,6 +76,7 @@ pub fn title(item: Item) -> &'static str {
             "Open files in a preview tab",
             "임시 탭으로 열기"
         ),
+        Item::InlayHints => tr!("インレイヒント", "Inlay hints", "인레이 힌트"),
         Item::DependencyVersions => tr!(
             "依存パッケージの版",
             "Dependency versions",

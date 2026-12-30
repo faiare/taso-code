@@ -29,6 +29,7 @@ mod go_to_places;
 mod graphql_schemas;
 mod idle;
 mod indexes;
+mod inlay_hints;
 mod line_changes;
 mod markdown;
 mod nesting;

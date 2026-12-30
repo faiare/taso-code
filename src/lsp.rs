@@ -31,6 +31,7 @@ mod formatting;
 #[cfg(test)]
 mod html_class_tests;
 mod index_dirs;
+mod inlay_hints;
 mod laravel;
 mod moved_imports;
 #[cfg(test)]
@@ -55,6 +56,8 @@ mod refactoring_tests;
 mod references;
 #[cfg(test)]
 mod references_tests;
+#[cfg(test)]
+mod refresh_tests;
 pub mod ruby;
 pub mod servers;
 mod snippet;
@@ -89,7 +92,8 @@ use lsp_types::notification::{
     PublishDiagnostics, ShowMessage,
 };
 use lsp_types::request::{
-    DocumentDiagnosticRequest, RegisterCapability, Request, UnregisterCapability,
+    DocumentDiagnosticRequest, InlayHintRefreshRequest, RegisterCapability, Request,
+    UnregisterCapability,
 };
 use lsp_types::{
     ClientCapabilities, ClientInfo, CompletionClientCapabilities, CompletionItemCapability,
@@ -99,7 +103,8 @@ use lsp_types::{
     DidSaveTextDocumentParams, DocumentDiagnosticParams, DocumentDiagnosticReport,
     DocumentDiagnosticReportResult, DynamicRegistrationClientCapabilities, FileChangeType,
     FileEvent, GeneralClientCapabilities, GotoCapability, HoverClientCapabilities,
-    InitializeParams, InitializeResult, MarkupKind, MessageType, OneOf, PartialResultParams,
+    InitializeParams, InitializeResult, InlayHintClientCapabilities,
+    InlayHintWorkspaceClientCapabilities, MarkupKind, MessageType, OneOf, PartialResultParams,
     Position, PositionEncodingKind, ProgressParams, ProgressParamsValue, ProgressToken,
     PublishDiagnosticsClientCapabilities, PublishDiagnosticsParams, RenameClientCapabilities,
     ResourceOperationKind, ShowMessageParams, SignatureHelpClientCapabilities,
@@ -162,6 +167,8 @@ pub enum LanguageServersEvent {
     /// サーバーが見つからないので、ダウンロードしてよいかを利用者に尋ねる。
     /// よければ [`LanguageServers::download`] を呼ぶ。
     OfferDownload(DownloadOffer),
+    /// 本文に重ねて出すもの（インレイヒントなど）を、サーバーが尋ね直すよう求めた。
+    AnswersOutdated,
     /// メニューで選ばれたコードアクションを適用する。
     ApplyAction(Rc<OfferedAction>),
 }
@@ -1617,6 +1624,7 @@ impl LanguageServers {
                 }
                 SERVER_STATUS => self.track_loading(kind, &params, cx),
                 client::DIAGNOSTIC_REFRESH => self.pull_diagnostics(kind, cx),
+                InlayHintRefreshRequest::METHOD => cx.emit(LanguageServersEvent::AnswersOutdated),
                 ShowMessage::METHOD | client::SHOW_MESSAGE_REQUEST => {
                     show_message(kind, params, cx);
                 }
@@ -2128,6 +2136,36 @@ fn initialize_params(kind: ServerKind, root: &Path, initialization_options: Valu
     params
 }
 
+fn workspace_capabilities(kind: ServerKind) -> lsp_types::WorkspaceClientCapabilities {
+    lsp_types::WorkspaceClientCapabilities {
+        // 書かずに `workspace_folders` を渡すと、terraform-ls が利用者への警告を出す。
+        workspace_folders: (kind == ServerKind::Terraform).then_some(true),
+        configuration: Some(true),
+        apply_edit: Some(true),
+        execute_command: Some(DynamicRegistrationClientCapabilities::default()),
+        workspace_edit: Some(WorkspaceEditClientCapabilities {
+            document_changes: Some(true),
+            resource_operations: Some(vec![ResourceOperationKind::Rename]),
+            ..Default::default()
+        }),
+        file_operations: Some(WorkspaceFileOperationsClientCapabilities {
+            will_rename: Some(true),
+            ..Default::default()
+        }),
+        inlay_hint: Some(InlayHintWorkspaceClientCapabilities {
+            refresh_support: Some(true),
+        }),
+        // 引き受けると、rust-analyzer は自分で見張らない（`watched_files`）。
+        did_change_watched_files: kind.registers_watchers().then_some(
+            DidChangeWatchedFilesClientCapabilities {
+                dynamic_registration: Some(true),
+                relative_pattern_support: Some(true),
+            },
+        ),
+        ..Default::default()
+    }
+}
+
 #[allow(deprecated)]
 fn typed_initialize_params(
     kind: ServerKind,
@@ -2159,30 +2197,7 @@ fn typed_initialize_params(
                 ..Default::default()
             }),
             // 設定を尋ねられたら答える（vtsls は、これがないと設定を尋ねない）。
-            workspace: Some(lsp_types::WorkspaceClientCapabilities {
-                // 書かずに `workspace_folders` を渡すと、terraform-ls が利用者への警告を出す。
-                workspace_folders: (kind == ServerKind::Terraform).then_some(true),
-                configuration: Some(true),
-                apply_edit: Some(true),
-                execute_command: Some(DynamicRegistrationClientCapabilities::default()),
-                workspace_edit: Some(WorkspaceEditClientCapabilities {
-                    document_changes: Some(true),
-                    resource_operations: Some(vec![ResourceOperationKind::Rename]),
-                    ..Default::default()
-                }),
-                file_operations: Some(WorkspaceFileOperationsClientCapabilities {
-                    will_rename: Some(true),
-                    ..Default::default()
-                }),
-                // 引き受けると、rust-analyzer は自分で見張らない（`watched_files`）。
-                did_change_watched_files: kind.registers_watchers().then_some(
-                    DidChangeWatchedFilesClientCapabilities {
-                        dynamic_registration: Some(true),
-                        relative_pattern_support: Some(true),
-                    },
-                ),
-                ..Default::default()
-            }),
+            workspace: Some(workspace_capabilities(kind)),
             // PHP のサーバーの索引の終わりを知るため（`track_indexing`）。
             window: Some(WindowClientCapabilities {
                 work_done_progress: Some(true),
@@ -2224,6 +2239,7 @@ fn typed_initialize_params(
                     ..Default::default()
                 }),
                 document_highlight: Some(DynamicRegistrationClientCapabilities::default()),
+                inlay_hint: Some(InlayHintClientCapabilities::default()),
                 document_symbol: Some(document_symbols::client_capabilities()),
                 publish_diagnostics: Some(PublishDiagnosticsClientCapabilities {
                     // コードアクションを尋ねるときに、そのまま返す。
@@ -2275,7 +2291,7 @@ pub(crate) mod tests {
     const CONFIG_ENV: &str = "TASO_FAKE_LSP_CONFIG";
 
     /// 偽のサーバーがログに残すメソッド。
-    const RECORDED: [&str; 31] = [
+    const RECORDED: [&str; 32] = [
         "initialize",
         "textDocument/didOpen",
         "textDocument/didChange",
@@ -2290,6 +2306,7 @@ pub(crate) mod tests {
         "textDocument/typeDefinition",
         "textDocument/diagnostic",
         "textDocument/documentHighlight",
+        "textDocument/inlayHint",
         "textDocument/documentSymbol",
         "textDocument/references",
         "textDocument/prepareRename",

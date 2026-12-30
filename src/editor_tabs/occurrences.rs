@@ -82,20 +82,20 @@ impl EditorTabs {
         let Some(file) = self.file_of(state) else {
             return;
         };
-        if file.occurrences.cursor == cursor {
+        if file.answers.occurrences.cursor == cursor {
             return;
         }
         let Some(cursor) = cursor else {
-            file.occurrences.clear(cx);
+            file.answers.occurrences.clear(cx);
             return;
         };
-        if file.occurrences.covers(cursor, cx) {
+        if file.answers.occurrences.covers(cursor, cx) {
             // 同じシンボルの上を動いただけ。
-            file.occurrences.cursor = Some(cursor);
+            file.answers.occurrences.cursor = Some(cursor);
             return;
         }
-        file.occurrences.clear(cx);
-        file.occurrences.cursor = Some(cursor);
+        file.answers.occurrences.clear(cx);
+        file.answers.occurrences.cursor = Some(cursor);
         self.ask_occurrences(state, cx);
     }
 
@@ -107,7 +107,7 @@ impl EditorTabs {
     ) {
         self.follow_cursor(state, cx);
         let is_wanted = self.file_of(state).is_some_and(|file| {
-            let occurrences = &file.occurrences;
+            let occurrences = &file.answers.occurrences;
             occurrences.cursor.is_some()
                 && occurrences.asking.is_none()
                 && !occurrences.is_shown(cx)
@@ -135,7 +135,7 @@ impl EditorTabs {
                 .ok();
         });
         if let Some(file) = self.file_of(state) {
-            file.occurrences.asking = Some(asking);
+            file.answers.occurrences.asking = Some(asking);
         }
     }
 
@@ -149,7 +149,7 @@ impl EditorTabs {
         let Some(file) = self.file_of(state) else {
             return;
         };
-        file.occurrences.asking = None;
+        file.answers.occurrences.asking = None;
         let decorations = found
             .iter()
             .map(|occurrence| {
@@ -163,10 +163,10 @@ impl EditorTabs {
                     .with_color(color.opacity(opacity))
             })
             .collect::<Vec<_>>();
-        if let Some(marks) = &file.occurrences.marks {
+        if let Some(marks) = &file.answers.occurrences.marks {
             marks.set(decorations, cx);
         } else if !decorations.is_empty() {
-            file.occurrences.marks = Some(state.update(cx, |state, cx| {
+            file.answers.occurrences.marks = Some(state.update(cx, |state, cx| {
                 state.create_range_decorations_collection(decorations, cx)
             }));
         }
@@ -180,7 +180,7 @@ impl EditorTabs {
         cx: &App,
     ) -> Vec<std::ops::Range<usize>> {
         self.file_of(state)
-            .and_then(|file| file.occurrences.marks.as_ref())
+            .and_then(|file| file.answers.occurrences.marks.as_ref())
             .map_or_default(|marks| marks.get_ranges(cx))
     }
 }

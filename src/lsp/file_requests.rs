@@ -34,6 +34,8 @@ pub(super) struct FileFeatures {
     pub(super) type_definitions: bool,
     /// カーソルの位置と同じシンボル（`textDocument/documentHighlight`）。
     pub(super) occurrences: bool,
+    /// インレイヒント（`textDocument/inlayHint`）。
+    pub(super) inlay_hints: bool,
 }
 
 impl FileFeatures {
@@ -49,6 +51,10 @@ impl FileFeatures {
             ),
             occurrences: capabilities
                 .document_highlight_provider
+                .as_ref()
+                .is_some_and(|provider| !matches!(provider, OneOf::Left(false))),
+            inlay_hints: capabilities
+                .inlay_hint_provider
                 .as_ref()
                 .is_some_and(|provider| !matches!(provider, OneOf::Left(false))),
             type_definitions: !matches!(

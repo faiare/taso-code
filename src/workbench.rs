@@ -836,6 +836,8 @@ impl Workbench {
                     this.editor
                         .update(cx, |tabs, cx| tabs.jumped_within(editor, *from, cx));
                 }
+                // エディタが受ける。
+                LanguageServersEvent::AnswersOutdated => {}
                 LanguageServersEvent::ApplyAction(action) => {
                     this.apply_code_action(action.clone(), window, cx);
                 }

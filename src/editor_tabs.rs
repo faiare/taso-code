@@ -13,6 +13,7 @@ mod file_links;
 mod go_to_line;
 mod gutter;
 mod history;
+mod inlay_hints;
 mod latest;
 mod occurrences;
 mod panes;
@@ -93,7 +94,6 @@ use content::{Content, OpenError};
 use file_links::Links;
 pub use go_to_line::prompt_for_line;
 use history::{History, Place};
-use occurrences::Occurrences;
 pub use panes::SavedPanes;
 use panes::{PaneId, Panes, TabAt};
 pub use places::{GoToImplementation, GoToTypeDefinition};
@@ -102,6 +102,7 @@ use recent::RecentFiles;
 pub use recent::RecentFilesStore;
 use revision::Revision;
 pub use saved_tabs::{EditorView, Layout, SavedTab, SavedTabs};
+use servers::Answers;
 use splits::PaneFocus;
 use structure::OpenStructure;
 pub use structure::{ShowStructure, SymbolServers};
@@ -376,8 +377,8 @@ struct OpenFile {
     gutter: Option<Box<LineDecorationCollection>>,
     /// HEAD からの変更。Git で調べないファイルなら `None`。
     changes: Option<Box<Changes>>,
-    /// カーソルの位置と同じシンボルの強調。
-    occurrences: Box<Occurrences>,
+    /// 言語サーバーに尋ねて、本文に重ねたもの。
+    answers: Box<Answers>,
     _changes: Subscription,
     _edits: Subscription,
     _selections: Subscription,
@@ -992,7 +993,7 @@ impl EditorTabs {
             annotations: None,
             gutter,
             changes: None,
-            occurrences: Box::default(),
+            answers: Box::default(),
             _changes: changes,
             _edits: edits,
             _selections: selections,
