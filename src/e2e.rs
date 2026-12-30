@@ -32,6 +32,7 @@ mod indexes;
 mod line_changes;
 mod markdown;
 mod nesting;
+mod occurrences;
 mod open_source_licenses;
 mod partial_staging;
 mod preview_tabs;

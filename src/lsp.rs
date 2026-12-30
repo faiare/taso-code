@@ -37,6 +37,7 @@ mod moved_imports;
 mod multi_server_tests;
 #[cfg(test)]
 mod new_servers_tests;
+mod occurrences;
 mod php_files;
 mod position;
 mod problems;
@@ -131,6 +132,7 @@ pub use definitions::{Goto, Place};
 pub use download::{Package, Progress as DownloadProgress, Source as DownloadSource, Text};
 use file_requests::FileFeatures;
 pub use index_dirs::{IndexDir, Unremoved, find as find_indexes, remove as remove_indexes};
+pub use occurrences::Occurrence;
 pub use position::{Encoding, to_editor as to_editor_position};
 pub use problems::{DiagnosticsChanged, Problem};
 use problems::{EDITOR_ENCODING, Unopened};
@@ -2221,6 +2223,7 @@ fn typed_initialize_params(
                     link_support: Some(true),
                     ..Default::default()
                 }),
+                document_highlight: Some(DynamicRegistrationClientCapabilities::default()),
                 document_symbol: Some(document_symbols::client_capabilities()),
                 publish_diagnostics: Some(PublishDiagnosticsClientCapabilities {
                     // コードアクションを尋ねるときに、そのまま返す。
@@ -2272,7 +2275,7 @@ pub(crate) mod tests {
     const CONFIG_ENV: &str = "TASO_FAKE_LSP_CONFIG";
 
     /// 偽のサーバーがログに残すメソッド。
-    const RECORDED: [&str; 30] = [
+    const RECORDED: [&str; 31] = [
         "initialize",
         "textDocument/didOpen",
         "textDocument/didChange",
@@ -2286,6 +2289,7 @@ pub(crate) mod tests {
         "textDocument/implementation",
         "textDocument/typeDefinition",
         "textDocument/diagnostic",
+        "textDocument/documentHighlight",
         "textDocument/documentSymbol",
         "textDocument/references",
         "textDocument/prepareRename",

@@ -33,7 +33,7 @@ fn implementation_key() -> String {
     secondary("alt-b")
 }
 
-fn set_cursor(cx: &mut TestAppContext, window: Win, line: u32, column: u32) {
+pub(super) fn set_cursor(cx: &mut TestAppContext, window: Win, line: u32, column: u32) {
     window.frame(cx, |window, cx| {
         focused_editor(window, cx).update(cx, |state, cx| {
             state.set_cursor_position(Position::new(line, column), window, cx);
@@ -42,7 +42,7 @@ fn set_cursor(cx: &mut TestAppContext, window: Win, line: u32, column: u32) {
 }
 
 /// 偽の php-taso-lsp が `results` と答えるプロジェクトを開き、`Shape.php` を前面にする。
-fn opened(
+pub(super) fn opened(
     cx: &mut TestAppContext,
     project: &Dir,
     data: &Dir,

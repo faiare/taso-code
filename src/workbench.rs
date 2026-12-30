@@ -865,6 +865,9 @@ impl Workbench {
         });
         self.file_tree
             .update(cx, |tree, _| tree.set_updates_references(true));
+        self.editor.update(cx, |editor, cx| {
+            editor.set_language_servers(Some(servers.clone()), cx);
+        });
         self.language_servers = Some(LanguageIntegration {
             servers,
             _subscriptions: [events, notices],
@@ -1061,6 +1064,8 @@ impl Workbench {
                 problems.set_language_servers(None, cx);
             });
             self.usages.update(cx, Usages::clear);
+            self.editor
+                .update(cx, |editor, cx| editor.set_language_servers(None, cx));
         }
         cx.notify();
     }
@@ -3280,18 +3285,32 @@ pub(crate) mod tests {
         cx: &mut TestAppContext,
         handle: AnyWindowHandle,
     ) -> Entity<crate::lsp::LanguageServers> {
+        let workbench = workbench(cx, handle);
+        cx.read(|cx| {
+            let language = workbench.read(cx).language_servers.as_ref();
+            language.expect("信頼したプロジェクト").servers.clone()
+        })
+    }
+
+    /// `handle` のプロジェクトのウィンドウのエディタ。
+    pub(crate) fn editor_tabs(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+    ) -> Entity<crate::editor_tabs::EditorTabs> {
+        let workbench = workbench(cx, handle);
+        cx.read(|cx| workbench.read(cx).editor.clone())
+    }
+
+    fn workbench(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Entity<Workbench> {
         cx.update_window(handle, |root, _, cx| {
             let root = root
                 .downcast::<gpui_kit::base::Root>()
                 .expect("window root");
-            let workbench = root
-                .read(cx)
+            root.read(cx)
                 .view()
                 .clone()
                 .downcast::<Workbench>()
-                .expect("workbench");
-            let language = workbench.read(cx).language_servers.as_ref();
-            language.expect("信頼したプロジェクト").servers.clone()
+                .expect("workbench")
         })
         .expect("window is open")
     }

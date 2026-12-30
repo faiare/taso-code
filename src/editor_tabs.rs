@@ -14,12 +14,14 @@ mod go_to_line;
 mod gutter;
 mod history;
 mod latest;
+mod occurrences;
 mod panes;
 mod places;
 mod preview;
 mod recent;
 mod revision;
 mod saved_tabs;
+mod servers;
 mod splits;
 mod structure;
 mod tentative;
@@ -91,6 +93,7 @@ use content::{Content, OpenError};
 use file_links::Links;
 pub use go_to_line::prompt_for_line;
 use history::{History, Place};
+use occurrences::Occurrences;
 pub use panes::SavedPanes;
 use panes::{PaneId, Panes, TabAt};
 pub use places::{GoToImplementation, GoToTypeDefinition};
@@ -233,6 +236,8 @@ pub struct EditorTabs {
     change_popup: Option<changes::Popup>,
     /// テストの行の、実行のボタン。
     tests: Option<TestMarks>,
+    /// 本文に重ねるものを尋ねる言語サーバー。
+    servers: Option<servers::Source>,
     /// 開いている、ファイルの構造か、移動する先の候補の一覧。
     structure: Option<OpenStructure>,
 }
@@ -371,6 +376,8 @@ struct OpenFile {
     gutter: Option<Box<LineDecorationCollection>>,
     /// HEAD からの変更。Git で調べないファイルなら `None`。
     changes: Option<Box<Changes>>,
+    /// カーソルの位置と同じシンボルの強調。
+    occurrences: Box<Occurrences>,
     _changes: Subscription,
     _edits: Subscription,
     _selections: Subscription,
@@ -433,6 +440,7 @@ impl EditorTabs {
             git: None,
             change_popup: None,
             tests: None,
+            servers: None,
             structure: None,
         }
     }
@@ -941,6 +949,7 @@ impl EditorTabs {
             }
             this.move_breakpoints(&state, event, cx);
             this.changes_edited(&state, cx);
+            this.answers_outdated(&state, cx);
             this.move_tests(&state, event, cx);
         });
         let selections = cx.observe(&state, |this, state, cx| {
@@ -952,6 +961,7 @@ impl EditorTabs {
             }
             this.see_selection(&state, cx);
             this.close_left_change_popup(&state, cx);
+            this.answers_moved(&state, cx);
         });
         cx.emit(EditorTabsEvent::Opened {
             path: path.clone(),
@@ -982,6 +992,7 @@ impl EditorTabs {
             annotations: None,
             gutter,
             changes: None,
+            occurrences: Box::default(),
             _changes: changes,
             _edits: edits,
             _selections: selections,
@@ -1082,6 +1093,7 @@ impl EditorTabs {
     /// タブや分割が増減した後に、必ず呼ぶ。
     fn show_active(&mut self, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.watch_panes(window, cx);
+        self.consult_servers(cx);
         // CLI などから開くと、信頼の確認などのダイアログが出ていることがある。その裏のエディタに、
         // 打った文字を届けない。
         let focus = focus && !window.has_active_dialog(cx);

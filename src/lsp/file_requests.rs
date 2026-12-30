@@ -21,6 +21,10 @@ use crate::localization::tr;
 
 /// 開いているファイルについて、サーバーに尋ねられること。
 #[derive(Clone, Copy, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "サーバーが 1 つずつ宣言し、組み合わせに制約がない"
+)]
 pub(super) struct FileFeatures {
     /// シンボルの一覧（`textDocument/documentSymbol`）。
     pub(super) symbols: bool,
@@ -28,6 +32,8 @@ pub(super) struct FileFeatures {
     pub(super) implementations: bool,
     /// 型定義へ移動（`textDocument/typeDefinition`）。
     pub(super) type_definitions: bool,
+    /// カーソルの位置と同じシンボル（`textDocument/documentHighlight`）。
+    pub(super) occurrences: bool,
 }
 
 impl FileFeatures {
@@ -41,6 +47,10 @@ impl FileFeatures {
                 capabilities.implementation_provider,
                 None | Some(ImplementationProviderCapability::Simple(false))
             ),
+            occurrences: capabilities
+                .document_highlight_provider
+                .as_ref()
+                .is_some_and(|provider| !matches!(provider, OneOf::Left(false))),
             type_definitions: !matches!(
                 capabilities.type_definition_provider,
                 None | Some(TypeDefinitionProviderCapability::Simple(false))
