@@ -6,6 +6,7 @@
 
 #[cfg(test)]
 mod fake;
+mod go;
 mod lldb;
 mod node;
 mod php;
@@ -29,6 +30,7 @@ pub static LANGUAGES: &[&dyn Language] = &[
     &php::Php,
     &node::Node,
     &rust::Rust,
+    &go::Go,
     #[cfg(test)]
     &fake::Fake,
 ];

@@ -309,6 +309,29 @@ fn cargo_targets_and_scripts_can_be_debugged() {
 }
 
 #[test]
+fn go_commands_can_be_debugged() {
+    let main = "package main\n";
+    let dir = project(&[
+        ("go.mod", "module example.com/app\n"),
+        ("app.go", main),
+        ("cmd/tool/tool.go", main),
+        ("cmd/internal/lib.go", "package internal\n"),
+        ("lib/lib.go", "package lib\n"),
+        ("lib/gen.go", "//go:build ignore\n\npackage main\n"),
+        ("services/api/main.go", main),
+        ("services/api/main_test.go", main),
+    ]);
+    assert_eq!(
+        debug(dir.path()),
+        owned(&[
+            ("go", "go run", "", ""),
+            ("go", "tool", "", "package=./cmd/tool"),
+            ("go", "go run (services/api)", "services/api", ""),
+        ])
+    );
+}
+
+#[test]
 fn compose_volumes_with_php_become_path_mappings() {
     let compose = "\
 services:
