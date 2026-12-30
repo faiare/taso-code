@@ -121,16 +121,23 @@ impl EditorTabs {
         if !self.is_front(state) {
             return;
         }
-        let Some(servers) = self.servers.as_ref().map(|source| source.servers.clone()) else {
+        // 待つ間に持ち続けると、アプリを終えるときにサーバーを止められない。
+        let Some(servers) = self
+            .servers
+            .as_ref()
+            .map(|source| source.servers.downgrade())
+        else {
             return;
         };
         let editor = state.clone();
         let asking = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SETTLE_DELAY).await;
-            let found = servers
-                .update(cx, |_, cx| LanguageServers::occurrences(editor.clone(), cx))
-                .await
-                .unwrap_or_default();
+            let Ok(finding) =
+                servers.update(cx, |_, cx| LanguageServers::occurrences(editor.clone(), cx))
+            else {
+                return;
+            };
+            let found = finding.await.unwrap_or_default();
             this.update(cx, |this, cx| this.show_occurrences(&editor, &found, cx))
                 .ok();
         });

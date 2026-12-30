@@ -10,6 +10,7 @@ use super::go_to_places::{opened, set_cursor};
 use super::tools::focused_editor;
 use super::{Dir, Win, wait_for};
 use crate::lsp::tests::logged;
+use crate::windows::language_servers;
 use crate::workbench::tests::editor_tabs;
 
 const HIGHLIGHT: &str = "textDocument/documentHighlight";
@@ -136,4 +137,28 @@ fn servers_that_cannot_find_them_are_not_asked_and_odd_answers_mark_nothing(
     });
     settle(second);
     assert_eq!(ranges(second, window), [] as [Range<usize>; 0]);
+}
+
+/// 落ち着くのを待っている処理は、言語サーバーを持ち続けない。アプリを終えると、待っている処理は
+/// もう片付かないので、持っているとサーバーに終わるよう頼めない。
+#[gpui_kit::test]
+fn waiting_to_ask_does_not_keep_the_servers(cx: &mut TestAppContext) {
+    let (project, data) = (project(), Dir::empty());
+    let mut able = able();
+    able["semanticTokensProvider"] = json!({
+        "legend": {"tokenTypes": ["variable"], "tokenModifiers": []},
+        "full": true
+    });
+    let (window, _php) = opened(cx, &project, &data, &able, &json!({}));
+    settle(cx);
+    let servers = cx.update(|cx| language_servers(cx)[0].downgrade());
+
+    // 編集すると名前の色を、カーソルを動かすと同じシンボルを、尋ね直すのを待つ。
+    window.input(cx, "x");
+    set_cursor(cx, window, 2, 1);
+    cx.run_until_parked();
+    // 待っている処理を進めずに、手放したかを見る。
+    window.frame(cx, |window, _| window.remove_window());
+
+    assert!(servers.upgrade().is_none());
 }

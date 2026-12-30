@@ -24,6 +24,7 @@ paths:
 - いまのサーバーは、どれも索引をアプリのデータディレクトリに残さない。「このプロジェクトの索引を消して作り直す」（`lsp/rebuild.rs`）は、起動し直すだけでよい。プロジェクトの中に索引を残すサーバー（`ServerKind::project_index`。clangd の `.cache/clangd/index` と sourcekit-lsp の `.build/index-build`）のものは、止めてから起動し直すまでの間に消す。
   - まとめて止めるときは `pause`、起動し直すときは `resume` を、必ず対で呼ぶ。`pause` の返す Future が終わるまで、サーバーはファイルを使っているかもしれない。
   - 起動の途中（探す・初期化する）で待った後は、`generation` が変わっていないかを確かめてから続ける（`pause` で止めたサーバーの続きを、新しいサーバーに混ぜない）。
+  - 答えやタイマーを待つ処理は、`Entity<LanguageServers>` でなく `WeakEntity` を持つ。アプリを終えるとき、待っている処理は片付かないので、強く持っているとサーバーに終わるよう頼めない。
 - 「すべての索引を消す…」（`workbench/indexes.rs`）が消すのは、`lsp/index_dirs.rs` の `PLACES` に挙げた場所（外した Intelephense・Phpactor の索引と、アプリが作った定義）だけ。シンボリックリンクはたどらず、消す前にダイアログで場所と大きさを見せる。
   - プロジェクトの中のもの（`target` など）と、データディレクトリの外のもの（TypeScript が型定義を置く `~/Library/Caches/typescript` など、ほかのアプリと分け合うもの）は消さない。
 

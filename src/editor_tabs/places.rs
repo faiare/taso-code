@@ -3,7 +3,7 @@
 //! 尋ね方と移り方は、定義へ移動と同じ（`lsp/definitions.rs`）。候補が 2 つ以上あれば選ばせる。
 
 use gpui_kit::component::input::EditorState;
-use gpui_kit::{AppContext as _, Context, Entity, Window, actions};
+use gpui_kit::{AppContext as _, Context, Entity, WeakEntity, Window, actions};
 
 use super::{EditorTabs, SymbolServers};
 use crate::localization::tr;
@@ -74,6 +74,8 @@ impl EditorTabs {
         };
         let found = servers.update(cx, |servers, cx| servers.find_places(goto, &state, cx));
         let editor = state.clone();
+        // 待つ間に持ち続けると、アプリを終えるときにサーバーを止められない。
+        let servers = servers.downgrade();
         self.follow(
             &state,
             async move { Some(found.await) },
@@ -91,15 +93,17 @@ impl EditorTabs {
         goto: Goto,
         mut places: Vec<Place>,
         state: &Entity<EditorState>,
-        servers: Entity<LanguageServers>,
+        servers: WeakEntity<LanguageServers>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if places.len() < 2 {
             match places.pop() {
-                Some(place) => servers.update(cx, |servers, cx| {
-                    servers.open_place(place, state, cx);
-                }),
+                Some(place) => {
+                    servers
+                        .update(cx, |servers, cx| servers.open_place(place, state, cx))
+                        .ok();
+                }
                 None => cx.emit(not_found(goto)),
             }
             return;
@@ -137,7 +141,7 @@ impl EditorTabs {
         &mut self,
         candidates: Vec<Candidate>,
         editor: Entity<EditorState>,
-        servers: Entity<LanguageServers>,
+        servers: WeakEntity<LanguageServers>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -148,9 +152,11 @@ impl EditorTabs {
             if let PlacePickerEvent::Chosen(place) = event
                 && this.active_editor() == Some(&editor)
             {
-                servers.update(cx, |servers, cx| {
-                    servers.open_place(place.clone(), &editor, cx);
-                });
+                servers
+                    .update(cx, |servers, cx| {
+                        servers.open_place(place.clone(), &editor, cx);
+                    })
+                    .ok();
             }
         });
         self.show_overlay(view.into(), previous, events, cx);

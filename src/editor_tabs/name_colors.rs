@@ -46,7 +46,12 @@ impl EditorTabs {
         let Some(visible) = state.read(cx).visible_row_range() else {
             return;
         };
-        let Some(servers) = self.servers.as_ref().map(|source| source.servers.clone()) else {
+        // 待つ間に持ち続けると、アプリを終えるときにサーバーを止められない。
+        let Some(servers) = self
+            .servers
+            .as_ref()
+            .map(|source| source.servers.downgrade())
+        else {
             return;
         };
         if !self.is_front(state) {
@@ -76,11 +81,12 @@ impl EditorTabs {
         let asked = rows.clone();
         let asking = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SETTLE_DELAY).await;
-            let found = servers
-                .update(cx, |_, cx| {
-                    LanguageServers::name_tokens(editor.clone(), asked.clone(), cx)
-                })
-                .await;
+            let Ok(finding) = servers.update(cx, |_, cx| {
+                LanguageServers::name_tokens(editor.clone(), asked.clone(), cx)
+            }) else {
+                return;
+            };
+            let found = finding.await;
             this.update(cx, |this, cx| {
                 // 尋ねられなければ、前の色を残し、サーバーの準備が進んだら尋ね直す。
                 if let Ok(found) = found {
