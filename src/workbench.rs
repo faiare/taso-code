@@ -24,6 +24,7 @@ mod saved_panes;
 mod search;
 mod session;
 mod strip;
+mod testing;
 mod tool_window;
 
 use gpui_kit::assets::IconName;
@@ -53,6 +54,7 @@ use crate::editor_tabs::{
 };
 use crate::exclusions::Exclusions;
 use crate::external_files::{ExternalFiles, ExternalFilesEvent};
+use crate::file_ops::display_name;
 use crate::file_tree::{FileTree, FileTreeEvent};
 use crate::file_watcher::{FileChanges, FileWatcher};
 use crate::git::{Head, HistoryTarget, Repository, UnmergedBranch};
@@ -73,6 +75,7 @@ use crate::run_tabs::RunTabs;
 use crate::status_bar::StatusBar;
 use crate::terminal::Program;
 use crate::terminal_tabs::{TerminalTabs, TerminalTabsEvent};
+use crate::test_runs::runs::TestRuns;
 use crate::text_search::{self, TextSearch};
 use crate::trust::TrustStore;
 use crate::unsaved_dialog;
@@ -94,6 +97,7 @@ use search::OpenSearch;
 use session::CurrentSession;
 pub use session::SessionStore;
 use strip::ToolStrip;
+use testing::Testing;
 use tool_window::ToolWindow;
 
 actions!(
@@ -136,6 +140,7 @@ pub struct Workbench {
     run: Entity<RunTabs>,
     _run_events: [Subscription; 3],
     debugging: Debugging,
+    testing: Testing,
     status_bar: Entity<StatusBar>,
     notifications: Entity<Notifications>,
     problems: Entity<Problems>,
@@ -193,10 +198,7 @@ impl Workbench {
         // ウィンドウのアクション（閉じるなど）は、フォーカスがこのビューの中にあるときに届く。
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
-        let name = root.file_name().map_or_else(
-            || root.display().to_string(),
-            |name| name.to_string_lossy().into_owned(),
-        );
+        let name = display_name(&root);
         let trusted = TrustStore::is_trusted(&root, cx);
         let panes = Self::initial_panes(&root, trusted, window, cx);
         Self::restore_terminal(&panes.layout, window, cx);
@@ -217,6 +219,7 @@ impl Workbench {
         // ターミナルは、制限モードでも使える（利用者自身のシェルを動かすだけなので）。
         let terminal = cx.new(|cx| TerminalTabs::new(shell.clone(), root.clone(), cx));
         let terminal_events = cx.subscribe_in(&terminal, window, Self::terminal_event);
+        let tests = TestRuns::new(shell.clone(), root.clone(), trusted, exclusions.clone());
         let (run, run_events) = Self::new_run_tabs(shell, root.clone(), trusted, window, cx);
         let status_bar = cx.new(|cx| StatusBar::new(&editor, cx));
         let notifications = cx.new(|_| Notifications::default());
@@ -241,6 +244,7 @@ impl Workbench {
         windows::uncover_dialogs(&focus_handle, window, cx);
         Self {
             debugging: Self::new_debugging(&root, trusted, &editor, window, cx),
+            testing: Self::new_testing(tests, &editor, window, cx),
             focus_handle,
             root,
             name: name.into(),
@@ -798,6 +802,9 @@ impl Workbench {
         self.debugging
             .debugger
             .update(cx, |debugger, cx| debugger.set_trusted(true, cx));
+        self.testing
+            .runs
+            .update(cx, |runs, cx| runs.set_trusted(true, cx));
         cx.notify();
     }
 
@@ -1040,6 +1047,9 @@ impl Workbench {
         self.debugging
             .debugger
             .update(cx, |debugger, cx| debugger.set_trusted(false, cx));
+        self.testing
+            .runs
+            .update(cx, |runs, cx| runs.set_trusted(false, cx));
         // 落とすと、言語サーバーのプロセスを止める。
         if let Some(language) = self.language_servers.take() {
             language.servers.update(cx, LanguageServers::detach_editors);
@@ -1405,6 +1415,7 @@ impl Workbench {
             ToolWindow::Terminal => self.terminal.clone().into_any_element(),
             ToolWindow::Run => self.run.clone().into_any_element(),
             ToolWindow::Debug => self.debugging.panel.clone().into_any_element(),
+            ToolWindow::Tests => self.testing.panel.clone().into_any_element(),
             ToolWindow::Notifications => self.notifications.clone().into_any_element(),
             ToolWindow::Problems if !self.trusted => problems::message(
                 tr!(
@@ -1512,6 +1523,7 @@ impl Workbench {
                 .update(cx, |terminal, cx| terminal.focus_terminal(window, cx)),
             (ToolWindow::Run, _) => self.run.update(cx, |run, cx| run.focus_active(window, cx)),
             (ToolWindow::Debug, _) => self.debugging.panel.focus_handle(cx).focus(window, cx),
+            (ToolWindow::Tests, _) => self.testing.panel.focus_handle(cx).focus(window, cx),
             (ToolWindow::Search, _) if self.trusted => {
                 self.text_search.focus_handle(cx).focus(window, cx);
             }
@@ -1819,7 +1831,10 @@ impl Render for Workbench {
             );
 
         let element = Self::on_navigation(
-            Self::on_debug_actions(Self::on_run_actions(v_flex(), cx), cx),
+            Self::on_test_actions(
+                Self::on_debug_actions(Self::on_run_actions(v_flex(), cx), cx),
+                cx,
+            ),
             cx,
         );
         Self::on_git_actions(element, cx)
@@ -2036,6 +2051,7 @@ pub(crate) mod tests {
                     ToolWindow::Terminal,
                     ToolWindow::Run,
                     ToolWindow::Debug,
+                    ToolWindow::Tests,
                     ToolWindow::Usages,
                     ToolWindow::Search
                 ]

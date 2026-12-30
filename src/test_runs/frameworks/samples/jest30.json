@@ -1,0 +1,220 @@
+{
+ "testResults": [
+  {
+   "assertionResults": [
+    {
+     "ancestorTitles": [],
+     "duration": 1,
+     "failing": false,
+     "failureDetails": [],
+     "failureMessages": [],
+     "fullName": "adds",
+     "invocations": 1,
+     "location": {
+      "column": 1,
+      "line": 1
+     },
+     "numPassingAsserts": 1,
+     "retryMessages": [],
+     "retryReasons": [],
+     "status": "passed",
+     "title": "adds",
+     "startAt": 1798631767589
+    },
+    {
+     "ancestorTitles": [
+      "group (a)"
+     ],
+     "duration": 0,
+     "failing": false,
+     "failureDetails": [],
+     "failureMessages": [],
+     "fullName": "group (a) works inside",
+     "invocations": 1,
+     "location": {
+      "column": 3,
+      "line": 3
+     },
+     "numPassingAsserts": 1,
+     "retryMessages": [],
+     "retryReasons": [],
+     "status": "passed",
+     "title": "works inside",
+     "startAt": 1798631767593
+    },
+    {
+     "ancestorTitles": [
+      "group (a)"
+     ],
+     "duration": 1,
+     "failing": false,
+     "failureDetails": [
+      {
+       "matcherResult": {
+        "actual": {
+         "a": 1
+        },
+        "expected": {
+         "a": 2
+        },
+        "message": "expect(received).toEqual(expected) // deep equality\n\n- Expected  - 1\n+ Received  + 1\n\n  Object {\n-   \"a\": 2,\n+   \"a\": 1,\n  }",
+        "name": "toEqual",
+        "pass": false
+       }
+      }
+     ],
+     "failureMessages": [
+      "Error: expect(received).toEqual(expected) // deep equality\n\n- Expected  - 1\n+ Received  + 1\n\n  Object {\n-   \"a\": 2,\n+   \"a\": 1,\n  }\n    at Object.toEqual (/work/src/calc.test.js:5:22)\n    at Promise.finally.completed (/work/node_modules/jest-circus/build/jestAdapterInit.js:1834:28)\n    at new Promise (<anonymous>)\n    at callAsyncCircusFn (/work/node_modules/jest-circus/build/jestAdapterInit.js:1774:10)\n    at _callCircusTest (/work/node_modules/jest-circus/build/jestAdapterInit.js:1167:40)\n    at processTicksAndRejections (node:internal/process/task_queues:104:5)\n    at _runTestInContext (/work/node_modules/jest-circus/build/jestAdapterInit.js:1103:3)\n    at runTestWithContext (/work/node_modules/jest-circus/build/jestAdapterInit.js:996:5)\n    at _runTestsForDescribeBlockOnce (/work/node_modules/jest-circus/build/jestAdapterInit.js:1008:11)\n    at _runTestsForDescribeBlock (/work/node_modules/jest-circus/build/jestAdapterInit.js:824:5)\n    at _runTestsForDescribeBlockOnce (/work/node_modules/jest-circus/build/jestAdapterInit.js:1003:11)\n    at _runTestsForDescribeBlock (/work/node_modules/jest-circus/build/jestAdapterInit.js:824:5)\n    at run (/work/node_modules/jest-circus/build/jestAdapterInit.js:789:3)\n    at runAndTransformResultsToJestFormat (/work/node_modules/jest-circus/build/jestAdapterInit.js:2300:21)\n    at jestAdapter (/work/node_modules/jest-circus/build/runner.js:111:19)\n    at runTestInternal (/work/node_modules/jest-runner/build/index.js:247:16)\n    at runTest (/work/node_modules/jest-runner/build/index.js:315:7)"
+     ],
+     "fullName": "group (a) fails [x]",
+     "invocations": 1,
+     "location": {
+      "column": 3,
+      "line": 4
+     },
+     "numPassingAsserts": 0,
+     "retryMessages": [],
+     "retryReasons": [],
+     "status": "failed",
+     "title": "fails [x]",
+     "startAt": 1798631767594
+    },
+    {
+     "ancestorTitles": [
+      "group (a)"
+     ],
+     "duration": 0,
+     "failing": false,
+     "failureDetails": [
+      {
+       "matcherResult": {
+        "actual": 1,
+        "expected": 2,
+        "message": "expect(received).toBe(expected) // Object.is equality\n\nExpected: 2\nReceived: 1",
+        "name": "toBe",
+        "pass": false
+       }
+      }
+     ],
+     "failureMessages": [
+      "Error: expect(received).toBe(expected) // Object.is equality\n\nExpected: 2\nReceived: 1\n    at toBe (/work/src/calc.test.js:7:67)\n    at Object.<anonymous> (/work/node_modules/jest-each/build/index.js:80:140)\n    at Promise.finally.completed (/work/node_modules/jest-circus/build/jestAdapterInit.js:1834:28)\n    at new Promise (<anonymous>)\n    at callAsyncCircusFn (/work/node_modules/jest-circus/build/jestAdapterInit.js:1774:10)\n    at _callCircusTest (/work/node_modules/jest-circus/build/jestAdapterInit.js:1167:40)\n    at processTicksAndRejections (node:internal/process/task_queues:104:5)\n    at _runTestInContext (/work/node_modules/jest-circus/build/jestAdapterInit.js:1103:3)\n    at runTestWithContext (/work/node_modules/jest-circus/build/jestAdapterInit.js:996:5)\n    at _runTestsForDescribeBlockOnce (/work/node_modules/jest-circus/build/jestAdapterInit.js:1008:11)\n    at _runTestsForDescribeBlock (/work/node_modules/jest-circus/build/jestAdapterInit.js:824:5)\n    at _runTestsForDescribeBlockOnce (/work/node_modules/jest-circus/build/jestAdapterInit.js:1003:11)\n    at _runTestsForDescribeBlock (/work/node_modules/jest-circus/build/jestAdapterInit.js:824:5)\n    at run (/work/node_modules/jest-circus/build/jestAdapterInit.js:789:3)\n    at runAndTransformResultsToJestFormat (/work/node_modules/jest-circus/build/jestAdapterInit.js:2300:21)\n    at jestAdapter (/work/node_modules/jest-circus/build/runner.js:111:19)\n    at runTestInternal (/work/node_modules/jest-runner/build/index.js:247:16)\n    at runTest (/work/node_modules/jest-runner/build/index.js:315:7)"
+     ],
+     "fullName": "group (a) row 1 is 2",
+     "invocations": 1,
+     "location": {
+      "column": 28,
+      "line": 7
+     },
+     "numPassingAsserts": 0,
+     "retryMessages": [],
+     "retryReasons": [],
+     "status": "failed",
+     "title": "row 1 is 2",
+     "startAt": 1798631767596
+    },
+    {
+     "ancestorTitles": [
+      "group (a)"
+     ],
+     "duration": 0,
+     "failing": false,
+     "failureDetails": [],
+     "failureMessages": [],
+     "fullName": "group (a) row 3 is 3",
+     "invocations": 1,
+     "location": {
+      "column": 28,
+      "line": 7
+     },
+     "numPassingAsserts": 1,
+     "retryMessages": [],
+     "retryReasons": [],
+     "status": "passed",
+     "title": "row 3 is 3",
+     "startAt": 1798631767597
+    },
+    {
+     "ancestorTitles": [
+      "group (a)"
+     ],
+     "duration": null,
+     "failing": false,
+     "failureDetails": [],
+     "failureMessages": [],
+     "fullName": "group (a) later",
+     "invocations": 1,
+     "location": {
+      "column": 6,
+      "line": 8
+     },
+     "numPassingAsserts": 0,
+     "retryMessages": [],
+     "retryReasons": [],
+     "status": "pending",
+     "title": "later",
+     "startAt": 1798631767597
+    },
+    {
+     "ancestorTitles": [
+      "math"
+     ],
+     "duration": 0,
+     "failing": false,
+     "failureDetails": [
+      {}
+     ],
+     "failureMessages": [
+      "TypeError: boom\n    at helper (/work/src/calc.test.js:12:27)\n    at Object.helper (/work/src/calc.test.js:10:49)\n    at Promise.finally.completed (/work/node_modules/jest-circus/build/jestAdapterInit.js:1834:28)\n    at new Promise (<anonymous>)\n    at callAsyncCircusFn (/work/node_modules/jest-circus/build/jestAdapterInit.js:1774:10)\n    at _callCircusTest (/work/node_modules/jest-circus/build/jestAdapterInit.js:1167:40)\n    at processTicksAndRejections (node:internal/process/task_queues:104:5)\n    at _runTestInContext (/work/node_modules/jest-circus/build/jestAdapterInit.js:1103:3)\n    at runTestWithContext (/work/node_modules/jest-circus/build/jestAdapterInit.js:996:5)\n    at _runTestsForDescribeBlockOnce (/work/node_modules/jest-circus/build/jestAdapterInit.js:1008:11)\n    at _runTestsForDescribeBlock (/work/node_modules/jest-circus/build/jestAdapterInit.js:824:5)\n    at _runTestsForDescribeBlockOnce (/work/node_modules/jest-circus/build/jestAdapterInit.js:1003:11)\n    at _runTestsForDescribeBlock (/work/node_modules/jest-circus/build/jestAdapterInit.js:824:5)\n    at run (/work/node_modules/jest-circus/build/jestAdapterInit.js:789:3)\n    at runAndTransformResultsToJestFormat (/work/node_modules/jest-circus/build/jestAdapterInit.js:2300:21)\n    at jestAdapter (/work/node_modules/jest-circus/build/runner.js:111:19)\n    at runTestInternal (/work/node_modules/jest-runner/build/index.js:247:16)\n    at runTest (/work/node_modules/jest-runner/build/index.js:315:7)"
+     ],
+     "fullName": "math throws",
+     "invocations": 1,
+     "location": {
+      "column": 26,
+      "line": 10
+     },
+     "numPassingAsserts": 0,
+     "retryMessages": [],
+     "retryReasons": [],
+     "status": "failed",
+     "title": "throws",
+     "startAt": 1798631767597
+    },
+    {
+     "ancestorTitles": [],
+     "duration": null,
+     "failing": false,
+     "failureDetails": [],
+     "failureMessages": [],
+     "fullName": "write me",
+     "invocations": 1,
+     "location": {
+      "column": 6,
+      "line": 11
+     },
+     "numPassingAsserts": 0,
+     "retryMessages": [],
+     "retryReasons": [],
+     "status": "todo",
+     "title": "write me",
+     "startAt": 1798631767597
+    }
+   ],
+   "endTime": 1798631767604,
+   "message": "  ● group (a) › fails [x]\n\n    expect(received).toEqual(expected) // deep equality\n\n    - Expected  - 1\n    + Received  + 1\n\n      Object {\n    -   \"a\": 2,\n    +   \"a\": 1,\n      }\n\n      3 |   it(\"works inside\", () => { expect(true).toBe(true); });\n      4 |   it(\"fails [x]\", () => {\n    > 5 |     expect({ a: 1 }).toEqual({ a: 2 });\n        |                      ^\n      6 |   });\n      7 |   it.each([[1, 2], [3, 3]])(\"row %i is %i\", (a, b) => { expect(a).toBe(b); });\n      8 |   it.skip(\"later\", () => {});\n\n      at Object.toEqual (src/calc.test.js:5:22)\n\n  ● group (a) › row 1 is 2\n\n    expect(received).toBe(expected) // Object.is equality\n\n    Expected: 2\n    Received: 1\n\n       5 |     expect({ a: 1 }).toEqual({ a: 2 });\n       6 |   });\n    >  7 |   it.each([[1, 2], [3, 3]])(\"row %i is %i\", (a, b) => { expect(a).toBe(b); });\n         |                                                                   ^\n       8 |   it.skip(\"later\", () => {});\n       9 | });\n      10 | describe(\"math\", () => { test(\"throws\", () => { helper(); }); });\n\n      at toBe (src/calc.test.js:7:67)\n\n  ● math › throws\n\n    TypeError: boom\n\n      10 | describe(\"math\", () => { test(\"throws\", () => { helper(); }); });\n      11 | test.todo(\"write me\");\n    > 12 | function helper() { throw new TypeError(\"boom\"); }\n         |                           ^\n      13 |\n\n      at helper (src/calc.test.js:12:27)\n      at Object.helper (src/calc.test.js:10:49)\n",
+   "name": "/work/src/calc.test.js",
+   "startTime": 1798631767552,
+   "status": "failed",
+   "summary": ""
+  },
+  {
+   "assertionResults": [],
+   "coverage": {},
+   "endTime": 1798631767665,
+   "message": "  ● Test suite failed to run\n\n    Jest encountered an unexpected token\n\n    Jest failed to parse a file. This happens e.g. when your code or its dependencies use non-standard JavaScript syntax, or when Jest is not configured to support such syntax.\n\n    Out of the box Jest supports Babel, which will be used to transform your files into valid JS based on your Babel configuration.\n\n    By default \"node_modules\" folder is ignored by transformers.\n\n    Here's what you can do:\n     • If you are trying to use TypeScript, see https://jestjs.io/docs/getting-started#using-typescript\n     • To have some of your \"node_modules\" files transformed, you can specify a custom \"transformIgnorePatterns\" in your config.\n     • If you need a custom transformation, specify a \"transform\" option in your config.\n     • If you simply want to mock your non-JS modules (e.g. binary assets) you can stub them out with the \"moduleNameMapper\" config option.\n\n    You'll find more details and examples of these config options in the docs:\n    https://jestjs.io/docs/configuration\n    For information about custom transformations, see:\n    https://jestjs.io/docs/code-transformation\n\n    Details:\n\n    SyntaxError: /work/src/broken.test.js: Missing semicolon. (1:6)\n\n    > 1 | syntax error here (\n        |       ^\n      2 |\n\n      at constructor (node_modules/@babel/parser/src/parse-error.ts:96:45)\n          at parser.next (<anonymous>)\n          at normalizeFile.next (<anonymous>)\n          at run.next (<anonymous>)\n          at transform.next (<anonymous>)\n",
+   "name": "/work/src/broken.test.js",
+   "startTime": 1798631767665,
+   "status": "failed",
+   "summary": ""
+  }
+ ]
+}

@@ -124,6 +124,15 @@ impl EditorTabs {
         }
     }
 
+    /// `line` に、ブレークポイントの印が出ているか。
+    pub(super) fn has_breakpoint(&self, state: &Entity<EditorState>, line: u32, cx: &App) -> bool {
+        let (Some(path), Some((debugger, _))) = (self.breakable_path(state), &self.debugger) else {
+            return false;
+        };
+        let breakpoints = debugger.read(cx).breakpoints().read(cx);
+        breakpoints.of(&path).iter().any(|it| it.at.line == line)
+    }
+
     /// ブレークポイントを置けるファイルなら、そのパス。
     fn breakable_path(&self, state: &Entity<EditorState>) -> Option<PathBuf> {
         let mut files = self.tabs.iter().filter_map(OpenTab::file);

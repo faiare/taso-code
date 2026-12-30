@@ -13,7 +13,7 @@ function add(a, b) {
 }
 console.log(add(1, 2));
 ";
-const JS_DEBUG: Option<&str> = Some("js-debug/files");
+pub(super) const JS_DEBUG: Option<&str> = Some("js-debug/files");
 
 #[gpui_kit::test]
 #[ignore = "js-debug と Node.js を使う"]

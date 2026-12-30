@@ -82,10 +82,14 @@ impl EditorTabs {
         state: &Entity<EditorState>,
         cx: &mut App,
     ) -> Option<Box<LineDecorationCollection>> {
-        let layers: Vec<Layer> = [self.breakpoint_layer(path, language, readonly, state, cx)]
-            .into_iter()
-            .flatten()
-            .collect();
+        let layers: Vec<Layer> = [
+            self.breakpoint_layer(path, language, readonly, state, cx),
+            // テストの行にブレークポイントを置いたら、見えなくならないよう、そちらを出す。
+            self.test_layer(path, language, readonly, state, cx),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
         if layers.is_empty() {
             return None;
         }
@@ -118,7 +122,9 @@ impl EditorTabs {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(line) = marked_line(state.read(cx), event.position) {
+        if let Some(line) = marked_line(state.read(cx), event.position)
+            && !self.click_test(state, line, event, window, cx)
+        {
             self.click_breakpoint(state, line, event.button, window, cx);
         }
     }

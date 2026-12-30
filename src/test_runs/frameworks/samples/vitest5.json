@@ -1,0 +1,125 @@
+{
+ "testResults": [
+  {
+   "assertionResults": [],
+   "startTime": 1798631767104,
+   "endTime": 1798631767104,
+   "status": "failed",
+   "message": "Failed to parse source for import analysis because the content contains invalid JS syntax. If you are using JSX, make sure to name the file with the .jsx or .tsx extension.",
+   "name": "/work/src/broken.test.js"
+  },
+  {
+   "assertionResults": [
+    {
+     "ancestorTitles": [],
+     "fullName": "adds",
+     "status": "passed",
+     "title": "adds",
+     "duration": 0.6390420000000034,
+     "failureMessages": [],
+     "meta": {},
+     "tags": [],
+     "benchmarks": []
+    },
+    {
+     "ancestorTitles": [
+      "group (a)"
+     ],
+     "fullName": "group (a) works inside",
+     "status": "passed",
+     "title": "works inside",
+     "duration": 0.06829199999999958,
+     "failureMessages": [],
+     "meta": {},
+     "tags": [],
+     "benchmarks": []
+    },
+    {
+     "ancestorTitles": [
+      "group (a)"
+     ],
+     "fullName": "group (a) fails [x]",
+     "status": "failed",
+     "title": "fails [x]",
+     "duration": 2.8004159999999985,
+     "failureMessages": [
+      "AssertionError: expected { a: 1 } to deeply equal { a: 2 }\n    at /work/src/calc.test.js:6:22\n    at file:///work/node_modules/vitest/dist/chunks/run.CjdgFZiW.js:1632:35\n    at file:///work/node_modules/vitest/dist/chunks/run.CjdgFZiW.js:2801:26\n    at file:///work/node_modules/vitest/dist/chunks/run.CjdgFZiW.js:3338:20\n    at new Promise (<anonymous>)\n    at runWithCancel (file:///work/node_modules/vitest/dist/chunks/run.CjdgFZiW.js:3333:10)\n    at file:///work/node_modules/vitest/dist/chunks/run.CjdgFZiW.js:3318:20\n    at new Promise (<anonymous>)\n    at runWithTimeout (file:///work/node_modules/vitest/dist/chunks/run.CjdgFZiW.js:3276:10)\n    at file:///work/node_modules/vitest/dist/chunks/run.CjdgFZiW.js:3922:64"
+     ],
+     "meta": {},
+     "tags": [],
+     "benchmarks": []
+    },
+    {
+     "ancestorTitles": [
+      "group (a)"
+     ],
+     "fullName": "group (a) row 1 is 2",
+     "status": "failed",
+     "title": "row 1 is 2",
+     "duration": 0.2974579999999918,
+     "failureMessages": [
+      "AssertionError: expected 1 to be 2 // Object.is equality\n    at /work/src/calc.test.js:8:67\n    at file:///work/node_modules/vitest/dist/chunks/run.CjdgFZiW.js:2885:79\n    at file:///work/node_modules/vitest/dist/chunks/run.CjdgFZiW.js:1632:35\n    at file:///work/node_modules/vitest/dist/chunks/run.CjdgFZiW.js:2801:26\n    at file:///work/node_modules/vitest/dist/chunks/run.CjdgFZiW.js:3338:20\n    at new Promise (<anonymous>)\n    at runWithCancel (file:///work/node_modules/vitest/dist/chunks/run.CjdgFZiW.js:3333:10)\n    at file:///work/node_modules/vitest/dist/chunks/run.CjdgFZiW.js:3318:20\n    at new Promise (<anonymous>)\n    at runWithTimeout (file:///work/node_modules/vitest/dist/chunks/run.CjdgFZiW.js:3276:10)"
+     ],
+     "meta": {},
+     "tags": [],
+     "benchmarks": []
+    },
+    {
+     "ancestorTitles": [
+      "group (a)"
+     ],
+     "fullName": "group (a) row 3 is 3",
+     "status": "passed",
+     "title": "row 3 is 3",
+     "duration": 0.05299999999999727,
+     "failureMessages": [],
+     "meta": {},
+     "tags": [],
+     "benchmarks": []
+    },
+    {
+     "ancestorTitles": [
+      "group (a)"
+     ],
+     "fullName": "group (a) later",
+     "status": "skipped",
+     "title": "later",
+     "failureMessages": [],
+     "meta": {},
+     "tags": [],
+     "benchmarks": []
+    },
+    {
+     "ancestorTitles": [
+      "math"
+     ],
+     "fullName": "math throws",
+     "status": "failed",
+     "title": "throws",
+     "duration": 0.20470799999999656,
+     "failureMessages": [
+      "TypeError: boom\n    at helper (/work/src/calc.test.js:13:27)\n    at /work/src/calc.test.js:11:49\n    at file:///work/node_modules/vitest/dist/chunks/run.CjdgFZiW.js:1632:35\n    at file:///work/node_modules/vitest/dist/chunks/run.CjdgFZiW.js:2801:26\n    at file:///work/node_modules/vitest/dist/chunks/run.CjdgFZiW.js:3338:20\n    at new Promise (<anonymous>)\n    at runWithCancel (file:///work/node_modules/vitest/dist/chunks/run.CjdgFZiW.js:3333:10)\n    at file:///work/node_modules/vitest/dist/chunks/run.CjdgFZiW.js:3318:20\n    at new Promise (<anonymous>)\n    at runWithTimeout (file:///work/node_modules/vitest/dist/chunks/run.CjdgFZiW.js:3276:10)"
+     ],
+     "meta": {},
+     "tags": [],
+     "benchmarks": []
+    },
+    {
+     "ancestorTitles": [],
+     "fullName": "write me",
+     "status": "todo",
+     "title": "write me",
+     "failureMessages": [],
+     "meta": {},
+     "tags": [],
+     "benchmarks": []
+    }
+   ],
+   "startTime": 1798631767246,
+   "endTime": 1798631767250.2974,
+   "status": "failed",
+   "message": "",
+   "name": "/work/src/calc.test.js"
+  }
+ ]
+}

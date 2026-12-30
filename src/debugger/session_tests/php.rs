@@ -11,10 +11,10 @@ function add(int $a, int $b): int {
 }
 echo add(1, 2);
 ";
-const PHP_DEBUG: Option<&str> = Some("php-debug/files");
+pub(super) const PHP_DEBUG: Option<&str> = Some("php-debug/files");
 
 /// Xdebug を入れた PHP のコマンド。
-fn php_command() -> Vec<String> {
+pub(super) fn php_command() -> Vec<String> {
     let php = std::env::var("TASO_DEBUG_PHP")
         .unwrap_or_else(|_| "/opt/homebrew/opt/php@8.5/bin/php".into());
     let xdebug = tools().join("xdebug/php85/xdebug-3.5.3/modules/xdebug.so");

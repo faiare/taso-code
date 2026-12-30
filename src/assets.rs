@@ -56,6 +56,8 @@ gpui_kit::assets::icon_assets!(
         Pause,
         RedoDot,
         StepForward,
+        // テストのツールウィンドウ。
+        FlaskConical,
     ]
 );
 
@@ -64,8 +66,11 @@ pub const BREAKPOINT: &str = "icons/taso-breakpoint.svg";
 pub const BREAKPOINT_DISABLED: &str = "icons/taso-breakpoint-disabled.svg";
 pub const BREAKPOINT_CONDITIONAL: &str = "icons/taso-breakpoint-conditional.svg";
 
+/// 行の左の、テストを実行するボタン。小さくても見分けられるよう、塗りつぶす。
+pub const RUN_TEST: &str = "icons/taso-run-test.svg";
+
 /// アプリに自分で足すアイコン。
-const OWN_ICONS: [(&str, &[u8]); 3] = [
+const OWN_ICONS: [(&str, &[u8]); 4] = [
     (BREAKPOINT, include_bytes!("assets/breakpoint.svg")),
     (
         BREAKPOINT_DISABLED,
@@ -75,6 +80,7 @@ const OWN_ICONS: [(&str, &[u8]); 3] = [
         BREAKPOINT_CONDITIONAL,
         include_bytes!("assets/breakpoint-conditional.svg"),
     ),
+    (RUN_TEST, include_bytes!("assets/run-test.svg")),
 ];
 
 pub struct Assets;

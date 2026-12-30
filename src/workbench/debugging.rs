@@ -126,7 +126,7 @@ impl Workbench {
     }
 
     /// `path` の `line` 行 `column` 桁（1 から数える）を、エディタで見せる。
-    fn show_source(
+    pub(super) fn show_source(
         &mut self,
         path: PathBuf,
         line: u32,

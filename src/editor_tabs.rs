@@ -20,6 +20,7 @@ mod revision;
 mod saved_tabs;
 mod splits;
 mod tentative;
+mod test_marks;
 mod vim_actions;
 mod vim_bar;
 mod vim_input;
@@ -93,6 +94,8 @@ use revision::Revision;
 pub use saved_tabs::{EditorView, Layout, SavedTab, SavedTabs};
 use splits::PaneFocus;
 pub use tentative::Tenure;
+use test_marks::TestMarks;
+pub use test_marks::TestRequest;
 use vim_input::{VimFile, VimWindow};
 
 actions!(
@@ -215,6 +218,8 @@ pub struct EditorTabs {
     schemas: Option<(Entity<GraphqlSchemas>, Subscription)>,
     /// ブレークポイントと、デバッグで止まっている所。
     debugger: Option<(Entity<Debugger>, Subscription)>,
+    /// テストの行の、実行のボタン。
+    tests: Option<TestMarks>,
 }
 
 /// 初めて開くので、読んでいるファイル。
@@ -399,6 +404,7 @@ impl EditorTabs {
             versions: None,
             schemas: None,
             debugger: None,
+            tests: None,
         }
     }
 
@@ -875,6 +881,7 @@ impl EditorTabs {
                 file.note_completed_call(event, cx);
             }
             this.move_breakpoints(&state, event, cx);
+            this.move_tests(&state, event, cx);
         });
         let selections = cx.observe(&state, |this, state, cx| {
             if let Some(file) = this.file_of(&state)
@@ -2143,6 +2150,9 @@ impl Render for EditorTabs {
         .key_context(CONTEXT)
         .track_focus(&self.focus_handle)
         .capture_key_down(cx.listener(Self::skip_typed_parenthesis))
+        .on_action(cx.listener(Self::run_marked_test))
+        .on_action(cx.listener(Self::debug_marked_test))
+        .on_action(cx.listener(Self::break_on_marked_test))
         .on_action(cx.listener(Self::save))
         .on_action(cx.listener(Self::close_tab))
         .on_action(cx.listener(Self::toggle_preview))
