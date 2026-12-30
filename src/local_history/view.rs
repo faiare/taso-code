@@ -598,7 +598,8 @@ impl LocalHistoryView {
             .role(Role::List)
             .aria_label(self.title())
             .flex_none()
-            .w(px(240.))
+            .w_1_3()
+            .max_w(px(240.))
             .h_full()
             .border_r_1()
             .border_color(cx.theme().border)
@@ -621,7 +622,6 @@ impl LocalHistoryView {
         let side = |name: SharedString| {
             h_flex()
                 .flex_1()
-                .min_w_0()
                 .px_2()
                 .child(div().flex_1().min_w_0().truncate().child(name))
         };
@@ -678,7 +678,8 @@ impl LocalHistoryView {
             .border_b_1()
             .border_color(cx.theme().border)
             .text_sm()
-            .child(side(date(&shown.version).into()))
+            // 狭くてボタンが入らなければ、左の日時（一覧にも出ている）を縮める。
+            .child(side(date(&shown.version).into()).min_w_0().overflow_hidden())
             .child(side(current.into()).child(buttons))
     }
 

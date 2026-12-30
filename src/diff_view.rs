@@ -268,7 +268,8 @@ impl DiffView {
         }
     }
 
-    /// 左右の版の見出しと、変更の間を移るボタン。見出しは下の比較の左右の列に揃える。
+    /// 左右の版の見出しと、変更の間を移るボタン。見出しは下の比較の左右の列に揃える。狭くてボタンが
+    /// 入らないときだけ、右の見出しを左に広げる。
     fn render_header(&self, cx: &Context<Self>) -> impl IntoElement {
         let (old_name, new_name) = self.revision_names();
         let file = self.comparison.file();
@@ -276,18 +277,21 @@ impl DiffView {
         let side = |name: SharedString, path: &str| {
             h_flex()
                 .flex_1()
-                .min_w_0()
                 .gap_2()
                 .px_2()
                 .child(div().flex_none().child(name))
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_xs()
-                        .text_color(muted)
-                        .child(path.to_owned()),
+                    // 長いパスで見出しが広がらないよう、幅の計算から外して重ねる。
+                    div().relative().flex_1().self_stretch().child(
+                        h_flex().absolute().inset_0().child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(path.to_owned()),
+                        ),
+                    ),
                 )
         };
         let buttons = match &self.content {
@@ -319,10 +323,14 @@ impl DiffView {
             .border_b_1()
             .border_color(cx.theme().border)
             .text_sm()
-            .child(match old_name {
-                Some(name) => side(name, file.old_path().unwrap_or(file.path())),
-                None => side(tr!("なし", "None", "없음").into(), ""),
-            })
+            .child(
+                match old_name {
+                    Some(name) => side(name, file.old_path().unwrap_or(file.path())),
+                    None => side(tr!("なし", "None", "없음").into(), ""),
+                }
+                .min_w_0()
+                .overflow_hidden(),
+            )
             .child(side(new_name, file.path()).children(buttons))
     }
 
@@ -650,6 +658,35 @@ mod tests {
                 .map(|(_, text)| text.trim_end().to_owned())
                 .collect()
         })
+    }
+
+    #[gpui_kit::test]
+    async fn the_buttons_fit_in_a_narrow_split(cx: &mut TestAppContext) {
+        let dir = init();
+        let path = format!("{}.md", "long-name-".repeat(12));
+        write(dir.path(), &path, "first\n");
+        git(dir.path(), &["add", "."]);
+        write(dir.path(), &path, "second\n");
+        let (handle, _git, _view) = open(cx, dir.path(), &path).await;
+        let mut place = |width: f32| {
+            cx.simulate_window_resize(handle, size(px(width), px(600.)));
+            settle(cx, handle);
+            cx.update_window(handle, |_, window, _| {
+                let picked = window.find("toggle-picked-lines").bounds();
+                (picked.left(), window.find("next-change").bounds().right())
+            })
+            .unwrap()
+        };
+
+        for width in [360., 460., 900.] {
+            let (left, right) = place(width);
+            assert!(
+                left > px(0.) && right <= px(width),
+                "{width}: {left} {right}"
+            );
+        }
+        // 広ければ、右の見出しは右の列の中に収まる。
+        assert!(place(900.).0 > px(450.));
     }
 
     #[gpui_kit::test]
