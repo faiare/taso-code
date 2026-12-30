@@ -56,8 +56,8 @@ pub struct Field {
     /// 空のときに使う値の説明。
     pub placeholder: Text,
     pub input: Input,
-    /// ほかの欄がこの値のときだけ出す。
-    pub when: Option<(&'static str, &'static str)>,
+    /// ほかの欄が、このどれかの値のときだけ出す。
+    pub when: Option<(&'static str, &'static [&'static str])>,
 }
 
 pub enum Input {
@@ -349,12 +349,14 @@ mod tests {
             let fields = language.fields();
             let keys: BTreeSet<_> = fields.iter().map(|field| field.key).collect();
             assert_eq!(keys.len(), fields.len(), "{}", language.id());
-            for (key, value) in fields.iter().filter_map(|field| field.when) {
+            for (key, values) in fields.iter().filter_map(|field| field.when) {
                 let on = fields.iter().find(|field| field.key == key).unwrap();
                 let Input::Choice(choices) = on.input else {
                     panic!("{}: {key} は選ぶ欄ではありません", language.id());
                 };
-                assert!(choices.iter().any(|(choice, _)| *choice == value));
+                for value in values {
+                    assert!(choices.iter().any(|(choice, _)| choice == value));
+                }
             }
         }
     }

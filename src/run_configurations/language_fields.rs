@@ -39,9 +39,9 @@ fn chosen(field: &Field, values: &Values) -> Option<&'static str> {
 
 /// ほかの欄で選んでいるものから決まる、`field` を出すかどうか。
 pub fn is_shown(field: &Field, language: &dyn Language, values: &Values) -> bool {
-    field.when.is_none_or(|(key, value)| {
+    field.when.is_none_or(|(key, shown_for)| {
         let on = language.fields().iter().find(|on| on.key == key);
-        on.is_some_and(|on| chosen(on, values) == Some(value))
+        on.is_some_and(|on| chosen(on, values).is_some_and(|value| shown_for.contains(&value)))
     })
 }
 

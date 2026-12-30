@@ -47,7 +47,7 @@ const PROGRAM: Field = Field {
     hint: None,
     placeholder: || "artisan",
     input: Input::Line,
-    when: Some(("mode", "script")),
+    when: Some(("mode", &["script"])),
 };
 
 static FIELDS: &[Field] = &[
@@ -82,7 +82,7 @@ static FIELDS: &[Field] = &[
         }),
         placeholder: || "9003",
         input: Input::Line,
-        when: Some(("mode", "listen")),
+        when: Some(("mode", &["listen"])),
     },
     Field {
         key: "host",
@@ -96,7 +96,7 @@ static FIELDS: &[Field] = &[
         }),
         placeholder: || "127.0.0.1",
         input: Input::Line,
-        when: Some(("mode", "listen")),
+        when: Some(("mode", &["listen"])),
     },
     Field {
         key: "mappings",
@@ -110,7 +110,7 @@ static FIELDS: &[Field] = &[
         }),
         placeholder: || "/var/www/html=.",
         input: Input::Lines,
-        when: Some(("mode", "listen")),
+        when: Some(("mode", &["listen"])),
     },
     PROGRAM,
     Field {
@@ -119,7 +119,7 @@ static FIELDS: &[Field] = &[
         hint: None,
         placeholder: || "",
         input: Input::Line,
-        when: Some(("mode", "script")),
+        when: Some(("mode", &["script"])),
     },
     Field {
         key: "php",
@@ -127,7 +127,7 @@ static FIELDS: &[Field] = &[
         hint: None,
         placeholder: || "php",
         input: Input::Line,
-        when: Some(("mode", "script")),
+        when: Some(("mode", &["script"])),
     },
 ];
 
