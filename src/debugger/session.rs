@@ -56,6 +56,9 @@ pub struct Plan {
     pub adapter_id: String,
     pub request: StartRequest,
     pub arguments: Value,
+    /// アダプタが知らせた後に自分で再開する、停止の理由（`stopped` の `reason`）。止まったことに
+    /// しない。
+    pub passing_stops: &'static [&'static str],
 }
 
 /// ファイルごとのブレークポイント。
@@ -132,6 +135,7 @@ pub struct Session {
     next_connection: ConnectionId,
     last_stop: u64,
     breakpoints: FileBreakpoints,
+    passing_stops: &'static [&'static str],
 }
 
 impl EventEmitter<SessionEvent> for Session {}
@@ -143,6 +147,7 @@ impl Session {
             adapter_id,
             request,
             arguments,
+            passing_stops,
         } = plan;
         cx.spawn(async move |this, cx| {
             let (sender, incoming) = unbounded();
@@ -171,6 +176,7 @@ impl Session {
             next_connection: 0,
             last_stop: 0,
             breakpoints,
+            passing_stops,
         }
     }
 
@@ -626,6 +632,10 @@ impl Session {
     }
 
     fn stopped(&mut self, id: ConnectionId, body: &Value, cx: &mut Context<Self>) {
+        let reason = body["reason"].as_str().unwrap_or_default();
+        if self.passing_stops.contains(&reason) {
+            return;
+        }
         let Some(connection) = self.connections.get_mut(&id) else {
             return;
         };

@@ -102,6 +102,7 @@ impl Language for Rust {
                 "env": setup.environment(),
                 "initCommands": formatters.as_slice(),
             }),
+            passing_stops: &[],
         })
     }
 }

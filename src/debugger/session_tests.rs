@@ -7,6 +7,8 @@
 
 mod c;
 mod chrome;
+mod dart;
+mod fake;
 mod go;
 mod node;
 mod php;

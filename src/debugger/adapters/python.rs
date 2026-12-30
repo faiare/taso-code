@@ -257,6 +257,7 @@ fn launch(setup: &Setup) -> Result<Plan> {
         adapter_id: "debugpy".into(),
         request: StartRequest::Launch,
         arguments,
+        passing_stops: &[],
     })
 }
 
@@ -278,6 +279,7 @@ fn attach(setup: &Setup) -> Result<Plan> {
             "connect": { "host": "127.0.0.1", "port": port },
             "pathMappings": mappings,
         }),
+        passing_stops: &[],
     })
 }
 

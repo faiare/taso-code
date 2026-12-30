@@ -9,6 +9,7 @@ seq = 0
 source = sys.argv[1]
 lines = open(source, encoding="utf-8").read().splitlines()
 breakpoints = {}
+stops_at_entry = False
 variables = {}
 line = 0
 
@@ -105,7 +106,12 @@ while True:
     except KeyError as error:
         send({**reply, "success": False, "message": error.args[0]})
     if command == "launch":
+        stops_at_entry = arguments.get("stopAtEntry", False)
         event("initialized")
+    elif command == "configurationDone" and stops_at_entry:
+        event("thread", {"reason": "started", "threadId": 1})
+        event("stopped", {"reason": "entry", "threadId": 1})
+        event("output", {"output": "entered\n"})
     elif command in ("configurationDone", "continue"):
         advance(False)
     elif command in ("next", "stepIn", "stepOut"):

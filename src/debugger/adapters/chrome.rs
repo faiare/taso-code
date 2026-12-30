@@ -207,6 +207,7 @@ impl Language for Chrome {
             adapter_id: "pwa-chrome".into(),
             request,
             arguments,
+            passing_stops: &[],
         })
     }
 }
