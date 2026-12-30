@@ -7,6 +7,7 @@
 mod chrome;
 #[cfg(test)]
 mod fake;
+mod go;
 mod lldb;
 mod node;
 mod php;
@@ -33,6 +34,7 @@ pub static LANGUAGES: &[&dyn Language] = &[
     &chrome::Chrome,
     &python::Python,
     &rust::Rust,
+    &go::Go,
     #[cfg(test)]
     &fake::Fake,
 ];
