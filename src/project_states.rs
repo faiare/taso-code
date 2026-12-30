@@ -3,7 +3,7 @@
 //! ウィンドウの状態（`window_state`）・ペインの状態（`workbench::saved_panes`）・開いていたファイル
 //! （`workbench::session`）・除外するディレクトリ（`exclusions`）・ツリーで分けて出すディレクトリ
 //! （`file_tree`）・選んだファイルの種類（`file_types`）・最近のファイル（`editor_tabs::recent`）・
-//! 実行の構成（`run_configurations`）が使う。
+//! 実行の構成（`run_configurations`）・ブックマーク（`bookmarks`）が使う。
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;

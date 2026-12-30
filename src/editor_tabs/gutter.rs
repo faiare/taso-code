@@ -86,6 +86,7 @@ impl EditorTabs {
             self.breakpoint_layer(path, language, readonly, state, cx),
             // テストの行にブレークポイントを置いたら、見えなくならないよう、そちらを出す。
             self.test_layer(path, language, readonly, state, cx),
+            self.bookmark_layer(path, state, cx),
         ]
         .into_iter()
         .flatten()

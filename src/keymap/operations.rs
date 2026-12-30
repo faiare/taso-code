@@ -13,8 +13,8 @@ use crate::editor_tabs::{
     FindUsages, FocusNextSplit, FocusPreviousSplit, GoBack, GoForward, GoToLine, JoinLines,
     MoveLineDown, MoveLineUp, MoveTabToNextSplit, NextChange, OrganizeImports, PreviousChange,
     ReformatCode, RenameSymbol, RevertChange, Save, ShowStructure, ShrinkSelection, SplitDown,
-    SplitRight, StartNewLine, StartNewLineBefore, ToggleBlockComment, ToggleBreakpoint, ToggleCase,
-    ToggleLineComment, TogglePreview, ToggleSplitPreview,
+    SplitRight, StartNewLine, StartNewLineBefore, ToggleBlockComment, ToggleBookmark,
+    ToggleBreakpoint, ToggleCase, ToggleLineComment, TogglePreview, ToggleSplitPreview,
 };
 use crate::localization::tr;
 use crate::settings::KeymapScheme;
@@ -26,6 +26,7 @@ use crate::windows::{
     SearchEverywhere, SelectOpenFile, ShowOpenSourceLicenses, StartDebugging, StepInto, StepOut,
     StepOver, StopRunning, StopTests, ToggleGit, ToggleProject, ToggleTerminal,
 };
+use crate::workbench::bookmarks::ShowBookmarks;
 use crate::workbench::git_actions::{
     CommitFile, CompareChanges, CopyBranchName, CreateBranch, FetchRemotes, OpenGitPopup,
     PullBranch, PushBranch, RollBackChanges, ShowBranches, ShowFileHistory, ShowWorktrees,
@@ -33,6 +34,7 @@ use crate::workbench::git_actions::{
 };
 use crate::workbench::ongoing::{AbortOperation, ContinueOperation, ResolveConflicts};
 use crate::workbench::rebase::RebaseInteractively;
+use crate::workbench::todos::ShowTodos;
 use crate::{
     commit_panel, external_files, file_tree, file_window, git_log, github, rebase_dialog, run_tabs,
     settings, terminal, terminal_tabs,
@@ -728,6 +730,32 @@ fn windows() -> Vec<Operation> {
                 macos(&["cmd-shift-r"]),
                 os(&["cmd-shift-h"], &["ctrl-shift-h"]),
             )],
+        ),
+        // JetBrains の macOS 以外のキー（F11）は、VS Code では「ステップイン」。
+        command(
+            "toggleBookmark",
+            tr!("ブックマークを切り替え", "Toggle bookmark", "북마크 전환"),
+            [on(
+                EDITOR_TABS,
+                ToggleBookmark,
+                os(&["f3"], &["f11"]),
+                macos(&["f3"]),
+            )],
+        ),
+        command(
+            "showBookmarks",
+            tr!("ブックマークの一覧", "Bookmarks list", "북마크 목록"),
+            [on(
+                WORKBENCH,
+                ShowBookmarks,
+                os(&["cmd-f3"], &["shift-f11"]),
+                macos(&["cmd-f3"]),
+            )],
+        ),
+        command(
+            "showTodos",
+            tr!("TODO の一覧", "TODO list", "TODO 목록"),
+            [on(WORKBENCH, ShowTodos, &[], &[])],
         ),
         command(
             "toggleGit",

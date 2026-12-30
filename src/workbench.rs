@@ -7,6 +7,7 @@
 //! 左ストリップの上半分が左ペイン、下半分が下パネル、右ストリップが右ペインに対応する。
 //! ウィンドウの下端にはステータスバーを出す。
 
+pub mod bookmarks;
 mod code_actions;
 mod debugging;
 mod dock_sizes;
@@ -27,6 +28,7 @@ mod search;
 mod session;
 mod strip;
 mod testing;
+pub mod todos;
 mod tool_window;
 
 use gpui_kit::assets::IconName;
@@ -79,6 +81,7 @@ use crate::terminal::Program;
 use crate::terminal_tabs::{TerminalTabs, TerminalTabsEvent};
 use crate::test_runs::runs::TestRuns;
 use crate::text_search::{self, TextSearch};
+use crate::todos as todo_list;
 use crate::trust::TrustStore;
 use crate::unsaved_dialog;
 use crate::usages::{self, OpenUsage, Usages};
@@ -87,6 +90,7 @@ use crate::windows::{
     self, CloseProject, CloseWindow, RevokeTrust, SearchEverywhere, SelectOpenFile, ToggleGit,
     ToggleProject, ToggleTerminal,
 };
+use bookmarks::BookmarkList;
 use debugging::Debugging;
 use dock_sizes::DockSizes;
 use double_shift::DoubleShift;
@@ -100,6 +104,7 @@ use session::CurrentSession;
 pub use session::SessionStore;
 use strip::ToolStrip;
 use testing::Testing;
+use todos::TodoList;
 use tool_window::ToolWindow;
 
 actions!(
@@ -150,6 +155,8 @@ pub struct Workbench {
     external_files: Entity<ExternalFiles>,
     graphql_schemas: Entity<GraphqlSchemas>,
     text_search: Entity<TextSearch>,
+    todos: TodoList,
+    bookmarks: BookmarkList,
     dependencies: Entity<DependencyVersions>,
     git: GitIntegration,
     /// 信頼したプロジェクトでだけ持つ。
@@ -200,7 +207,6 @@ impl Workbench {
         // ウィンドウのアクション（閉じるなど）は、フォーカスがこのビューの中にあるときに届く。
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
-        let name = display_name(&root);
         let trusted = TrustStore::is_trusted(&root, cx);
         let panes = Self::initial_panes(&root, trusted, window, cx);
         Self::restore_terminal(&panes.layout, window, cx);
@@ -247,9 +253,11 @@ impl Workbench {
         Self {
             debugging: Self::new_debugging(&root, trusted, &editor, window, cx),
             testing: Self::new_testing(tests, &editor, window, cx),
+            todos: Self::new_todo_list(&root, &editor, &exclusions, window, cx),
+            bookmarks: Self::new_bookmark_list(&root, &editor, window, cx),
             focus_handle,
+            name: display_name(&root).into(),
             root,
-            name: name.into(),
             trusted,
             layout: panes.layout.clone(),
             strips: ToolStrip::both(&panes.layout, cx),
@@ -673,6 +681,9 @@ impl Workbench {
                     }))
                     .into_any_element(),
             );
+        }
+        if tool == ToolWindow::Todo && self.trusted {
+            return Some(Self::render_todo_actions(cx).into_any_element());
         }
         if tool != ToolWindow::Project {
             return None;
@@ -1451,6 +1462,16 @@ impl Workbench {
                 cx,
             ),
             ToolWindow::Search => unless_changed(&self.text_search),
+            ToolWindow::Todo if !self.trusted => todo_list::message(
+                tr!(
+                    "制限モードでは Git を使えないので、TODO を調べられません",
+                    "TODOs are unavailable because Git can't be used in restricted mode",
+                    "제한 모드에서는 Git을 사용할 수 없으므로 TODO를 찾을 수 없습니다"
+                ),
+                cx,
+            ),
+            ToolWindow::Todo => unless_changed(&self.todos.list),
+            ToolWindow::Bookmarks => unless_changed(&self.bookmarks.panel),
         }
     }
 
@@ -1795,6 +1816,7 @@ fn unless_changed<V: Render>(view: &Entity<V>) -> AnyElement {
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.prepare_commit_panel(window, cx);
+        self.prepare_todos(window, cx);
         self.prepare_github(window, cx);
         // ストリップに挟まれた領域。ペインの大きさはこの領域の端からポインタまでの距離で決まる。
         let dock_area = v_flex()
@@ -1847,6 +1869,8 @@ impl Render for Workbench {
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::close_focused))
+            .on_action(cx.listener(Self::show_todos))
+            .on_action(cx.listener(Self::show_bookmarks))
             .on_action(cx.listener(|this, _: &CloseProject, window, cx| {
                 this.close_window(window, cx);
             }))
@@ -1954,6 +1978,7 @@ pub(crate) mod tests {
         cx.update(|cx| crate::file_tree::SplitDirsStore::init_with_file(None, cx));
         cx.update(|cx| RunConfigurationStore::init_with_file(None, cx));
         cx.update(|cx| crate::debugger::BreakpointStore::init_with_file(None, cx));
+        cx.update(|cx| crate::bookmarks::BookmarkStore::init_with_file(None, cx));
         if trusted {
             cx.update(|cx| TrustStore::trust(root.clone(), cx));
         }
@@ -2062,7 +2087,8 @@ pub(crate) mod tests {
                     ToolWindow::Debug,
                     ToolWindow::Tests,
                     ToolWindow::Usages,
-                    ToolWindow::Search
+                    ToolWindow::Search,
+                    ToolWindow::Todo
                 ]
             );
         });
@@ -2666,6 +2692,7 @@ pub(crate) mod tests {
         cx.update(|cx| crate::file_tree::SplitDirsStore::init_with_file(None, cx));
         cx.update(|cx| RunConfigurationStore::init_with_file(None, cx));
         cx.update(|cx| crate::debugger::BreakpointStore::init_with_file(None, cx));
+        cx.update(|cx| crate::bookmarks::BookmarkStore::init_with_file(None, cx));
         cx.update(|cx| crate::windows::init(Program::login_shell(), cx));
         // 信頼の確認ダイアログが開いていると、キーはダイアログが受ける。
         cx.update(|cx| TrustStore::trust(root.clone(), cx));

@@ -212,7 +212,8 @@ mod tests {
                 ToolWindow::Debug,
                 ToolWindow::Tests,
                 ToolWindow::Usages,
-                ToolWindow::Search
+                ToolWindow::Search,
+                ToolWindow::Todo
             ]
         );
         // 後から足したツールウィンドウは、前に保存した配置にも出る。
@@ -223,7 +224,8 @@ mod tests {
                 ToolWindow::Commit,
                 ToolWindow::PullRequests,
                 ToolWindow::Issues,
-                ToolWindow::ExternalFiles
+                ToolWindow::ExternalFiles,
+                ToolWindow::Bookmarks
             ]
         );
         assert_eq!(tools(&layout, DockSide::Right), [Notifications]);
