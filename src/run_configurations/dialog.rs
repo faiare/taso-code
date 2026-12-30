@@ -182,6 +182,27 @@ impl Drafts {
         }
     }
 
+    /// 選んでいる構成の種類を変える。同じディレクトリに案 `found` があれば、その欄の値から始める。
+    fn set_kind(&mut self, language: Option<&str>, found: Option<&DebugCandidate>) {
+        let name = found.map(|found| self.unused_name(&found.name));
+        let Some(draft) = self.current_mut() else {
+            return;
+        };
+        draft.debug = match (language, found) {
+            (_, Some(found)) => Some(found.target.clone()),
+            (Some(language), None) => Some(DebugTarget {
+                language: language.to_owned(),
+                ..Default::default()
+            }),
+            (None, None) => None,
+        };
+        if let Some(name) = name
+            && draft.name.trim().is_empty()
+        {
+            draft.name = name;
+        }
+    }
+
     /// 選んでいる構成のコマンドと作業ディレクトリを `candidate` のものにする。名前は、なければ入れる。
     fn complete(&mut self, candidate: &Candidate) {
         let name = self.unused_name(&candidate.name);
@@ -843,25 +864,15 @@ impl Form {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(draft) = self.drafts.current_mut() {
+        if let Some(draft) = self.drafts.current() {
             let current = draft.debug.as_ref().map(|target| &*target.language);
             if current != language {
-                // 同じディレクトリに案があれば、その欄の値から始める。
-                draft.debug = language.map(|language| {
-                    self.debug_candidates
-                        .iter()
-                        .find(|candidate| {
-                            candidate.target.language == language
-                                && candidate.directory == draft.directory.trim()
-                        })
-                        .map_or_else(
-                            || DebugTarget {
-                                language: language.to_owned(),
-                                ..Default::default()
-                            },
-                            |candidate| candidate.target.clone(),
-                        )
+                let directory = draft.directory.trim();
+                let found = self.debug_candidates.iter().find(|candidate| {
+                    Some(&*candidate.target.language) == language
+                        && candidate.directory == directory
                 });
+                self.drafts.set_kind(language, found);
             }
         }
         self.change(|_| {}, window, cx);
@@ -1093,7 +1104,7 @@ pub fn open(
 #[cfg(test)]
 mod tests {
     use super::super::tests::configurations;
-    use super::{Candidate, Drafts};
+    use super::{Candidate, DebugCandidate, DebugTarget, Drafts};
     use crate::run_configurations::detection::Source;
 
     fn names(drafts: &Drafts) -> Vec<&str> {
@@ -1160,6 +1171,30 @@ mod tests {
             (&*draft.name, &*draft.command, &*draft.directory),
             ("a", "npm run dev", "")
         );
+    }
+
+    #[test]
+    fn choosing_a_kind_starts_from_what_was_found() {
+        let found = DebugCandidate {
+            name: "dev".into(),
+            directory: String::new(),
+            target: DebugTarget {
+                language: "node".into(),
+                values: [("mode".into(), "command".into())].into(),
+            },
+        };
+        let mut drafts = Drafts::new(&configurations(&[("dev", "make")]));
+        drafts.set_kind(Some("node"), Some(&found));
+        assert_eq!(names(&drafts), ["dev"]);
+        drafts.add();
+        drafts.set_kind(Some("node"), Some(&found));
+        assert_eq!(names(&drafts), ["dev", "dev 2"]);
+        assert_eq!(drafts.current().unwrap().debug, Some(found.target));
+        drafts.set_kind(Some("php"), None);
+        let target = drafts.current().unwrap().debug.clone().unwrap();
+        assert_eq!((&*target.language, target.values.len()), ("php", 0));
+        drafts.set_kind(None, None);
+        assert_eq!(drafts.current().unwrap().debug, None);
     }
 
     #[test]
