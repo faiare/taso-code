@@ -54,6 +54,7 @@ mod path_location;
 mod problems;
 mod project_states;
 mod quick_search;
+mod rebase_dialog;
 mod recent_projects;
 mod rewrite;
 mod run_configurations;

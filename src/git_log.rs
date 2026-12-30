@@ -32,8 +32,8 @@ use gpui_kit::{
     AnyElement, App, AppContext as _, ClickEvent, Context, ElementId, Entity, EventEmitter,
     FocusHandle, Focusable, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
     Pixels, Render, Role, ScrollStrategy, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Task, TestSupportExt as _, UniformListScrollHandle, Window, actions,
-    div, prelude::FluentBuilder as _, px, uniform_list,
+    Styled as _, Subscription, Task, TestSupportExt as _, UniformListScrollHandle, WeakEntity,
+    Window, actions, div, prelude::FluentBuilder as _, px, uniform_list,
 };
 
 use crate::git::{
@@ -76,6 +76,8 @@ pub enum GitLogEvent {
     Compare(Comparison),
     /// リポジトリの最上位からのパスのファイルを、エディタで開く。
     Open(String),
+    /// コミットから HEAD までを、対話的にリベースする。
+    Rebase(String),
     /// 左右のペインの幅を変えた。
     PanesResized(LogPaneSizes),
 }
@@ -267,6 +269,11 @@ impl GitLog {
             (None, Some(loaded)) => loaded.snapshot().commits(),
             (None, None) => &[],
         }
+    }
+
+    /// 選んでいるコミット。
+    pub fn selected(&self) -> Option<&str> {
+        self.selected.as_deref()
     }
 
     /// 右の、変わったファイルの一覧。
@@ -937,8 +944,10 @@ impl GitLog {
             .context_menu(move |menu, window, cx| {
                 let this = this.clone();
                 let author = author.clone();
+                let is_busy = menu_state.read(cx).running().is_some();
                 git_menus::commit_menu(menu, &menu_state, &menu_oid, window, cx)
                     .separator()
+                    .item(rebase_item(this.clone(), menu_oid.clone()).disabled(is_busy))
                     .item(
                         PopupMenuItem::new(only_by_label(&author)).on_click(move |_, _, cx| {
                             this.update(cx, |this, cx| {
@@ -1207,6 +1216,20 @@ fn filter_menu(
             })
         },
     )
+}
+
+/// コミット `oid` から HEAD までの、対話的なリベースを始める項目。
+fn rebase_item(log: WeakEntity<GitLog>, oid: String) -> PopupMenuItem {
+    PopupMenuItem::new(tr!(
+        "ここから対話的にリベース…",
+        "Interactive rebase from here…",
+        "여기서부터 대화형 리베이스…"
+    ))
+    .icon(IconName::ListTree)
+    .on_click(move |_, _, cx| {
+        log.update(cx, |_, cx| cx.emit(GitLogEvent::Rebase(oid.clone())))
+            .ok();
+    })
 }
 
 fn only_by_label(author: &str) -> String {
@@ -1541,7 +1564,7 @@ mod tests {
             let events = events.clone();
             cx.subscribe(log, move |_, event: &GitLogEvent, _| match event {
                 GitLogEvent::Compare(comparison) => events.borrow_mut().push(comparison.clone()),
-                GitLogEvent::Open(_) | GitLogEvent::PanesResized(_) => {}
+                GitLogEvent::Open(_) | GitLogEvent::Rebase(_) | GitLogEvent::PanesResized(_) => {}
             })
             .detach();
         });

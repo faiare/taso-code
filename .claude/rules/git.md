@@ -11,6 +11,8 @@ paths:
   - "src/workbench/git_actions.rs"
   - "src/workbench/git_popup.rs"
   - "src/workbench/ongoing.rs"
+  - "src/workbench/rebase.rs"
+  - "src/rebase_dialog.rs"
   - "src/editor_tabs/annotations.rs"
   - "src/commit_panel.rs"
   - "src/commit_panel/**"
@@ -41,6 +43,12 @@ paths:
 - リベースでは、「自分の側」がリベース先になる。画面には「自分・相手」とだけ書かず、ブランチの名前などで示す。
 - 競合の印が残ったファイルのステージは、`Repository::perform` が断る。解決の書き込みは、見せた中身のままで、エディタに未保存の変更もないときだけ行う。
 - 競合で止まったリベースの途中では、コミットも直前のコミットの修正もさせない（元の作者が失われるか、リベース先のコミットを直してしまう）。
+
+## 対話的なリベース
+
+- 計画と手順は `git/rebase_plan.rs`（純粋な関数）、範囲の読み取りと実行は `git/interactive_rebase.rs`、画面は `src/rebase_dialog.rs`。範囲にマージコミットがあるか、コミットしていない変更（追跡していないファイルは除く）があれば断る。
+- 手順の `exec` はシェルが読むので、番号とハッシュのほかは入れない。メッセージはファイルに書いて `git commit --file` で読ませる。ファイルは `rebase-merge` の中に写し、`git` に片付けさせる（アプリを起動し直しても、端末から続けても効く）。
+- 競合を「違いなし」に解決すると、`git` はそのコミットを飛ばす。後に続く手順が 1 つ前のコミットを書き換えないよう、`label` と `exec` で確かめる。まとめるのに `fixup` を使わないのは、違いがなくなると、続けることもできずに止まるため。
 
 ## メニューとダイアログ
 

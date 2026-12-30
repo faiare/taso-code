@@ -55,6 +55,7 @@ impl Workbench {
     pub(super) fn on_git_actions(element: Div, cx: &Context<Self>) -> Div {
         Self::on_ongoing_actions(Self::on_commit_actions(element, cx), cx)
             .on_action(cx.listener(Self::open_git_popup))
+            .on_action(cx.listener(Self::rebase_interactively))
             .on_action(cx.listener(Self::show_branches))
             .on_action(cx.listener(Self::show_worktrees))
             .on_action(cx.listener(|this, _: &PullBranch, window, cx| {

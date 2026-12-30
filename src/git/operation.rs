@@ -3,6 +3,7 @@
 use super::PartialStage;
 use super::conflict::Side;
 use super::ongoing::OngoingKind;
+use super::rebase_plan::RebasePlan;
 use crate::localization::{tr, tr_format};
 
 /// `reset` で、作業ツリーとインデックスをどこまで戻すか。
@@ -58,6 +59,8 @@ pub enum Operation {
     Rebase {
         onto: String,
     },
+    /// 今のブランチのコミットを、計画のとおりに書き換える。
+    InteractiveRebase(RebasePlan),
     /// ローカルブランチをプッシュする。`set_upstream` なら上流にも設定する。
     Push {
         branch: String,
@@ -138,6 +141,7 @@ impl Operation {
             self,
             Self::Merge { .. }
                 | Self::Rebase { .. }
+                | Self::InteractiveRebase(_)
                 | Self::Pull
                 | Self::CherryPick { .. }
                 | Self::Revert { .. }
@@ -180,6 +184,8 @@ impl Operation {
             }
             Self::Merge { rev } => vec!["merge", "--no-edit", rev],
             Self::Rebase { onto } => vec!["rebase", onto],
+            // 手順の渡し方も要るので、`Repository::rebase_interactively` が決める。
+            Self::InteractiveRebase(_) => vec!["rebase", "--interactive"],
             Self::Push {
                 branch,
                 remote,
@@ -317,6 +323,12 @@ impl Operation {
                     "{onto}(으)로 리베이스 중…"
                 )
             }
+            Self::InteractiveRebase(_) => tr!(
+                "コミットを書き換えています…",
+                "Rewriting commits…",
+                "커밋을 다시 쓰는 중…"
+            )
+            .to_owned(),
             Self::Push { branch, .. } => tr_format!(
                 "{branch} をプッシュしています…",
                 "Pushing {branch}…",
@@ -483,6 +495,12 @@ impl Operation {
                     "{onto}(으)로 리베이스했습니다"
                 )
             }
+            Self::InteractiveRebase(_) => tr!(
+                "コミットを書き換えました",
+                "Rewrote the commits",
+                "커밋을 다시 썼습니다"
+            )
+            .to_owned(),
             Self::Push { branch, remote, .. } => tr_format!(
                 "{branch} を {remote} にプッシュしました",
                 "Pushed {branch} to {remote}",
@@ -628,6 +646,12 @@ impl Operation {
                     "{onto}(으)로 리베이스할 수 없습니다"
                 )
             }
+            Self::InteractiveRebase(_) => tr!(
+                "コミットを書き換えられませんでした",
+                "Couldn't rewrite the commits",
+                "커밋을 다시 쓸 수 없습니다"
+            )
+            .to_owned(),
             Self::Push { branch, .. } => tr_format!(
                 "{branch} をプッシュできませんでした",
                 "Couldn't push {branch}",
