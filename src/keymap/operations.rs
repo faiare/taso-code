@@ -13,8 +13,8 @@ use crate::editor_tabs::{
     FindUsages, FocusNextSplit, FocusPreviousSplit, GoBack, GoForward, GoToLine, JoinLines,
     MoveLineDown, MoveLineUp, MoveTabToNextSplit, NextChange, OrganizeImports, PreviousChange,
     ReformatCode, RenameSymbol, RevertChange, Save, ShrinkSelection, SplitDown, SplitRight,
-    StartNewLine, StartNewLineBefore, ToggleBlockComment, ToggleBreakpoint, ToggleCase,
-    ToggleLineComment, TogglePreview, ToggleSplitPreview,
+    StartNewLine, StartNewLineBefore, ToggleBlockComment, ToggleBookmark, ToggleBreakpoint,
+    ToggleCase, ToggleLineComment, TogglePreview, ToggleSplitPreview,
 };
 use crate::localization::tr;
 use crate::settings::KeymapScheme;
@@ -26,6 +26,7 @@ use crate::windows::{
     SearchEverywhere, SelectOpenFile, ShowOpenSourceLicenses, StartDebugging, StepInto, StepOut,
     StepOver, StopRunning, StopTests, ToggleGit, ToggleProject, ToggleTerminal,
 };
+use crate::workbench::bookmarks::ShowBookmarks;
 use crate::workbench::git_actions::{
     CommitFile, CompareChanges, CopyBranchName, CreateBranch, FetchRemotes, OpenGitPopup,
     PullBranch, PushBranch, RollBackChanges, ShowBranches, ShowFileHistory, ShowWorktrees,
@@ -717,6 +718,27 @@ fn windows() -> Vec<Operation> {
                 ReplaceInFiles,
                 macos(&["cmd-shift-r"]),
                 os(&["cmd-shift-h"], &["ctrl-shift-h"]),
+            )],
+        ),
+        // JetBrains の macOS 以外のキー（F11）は、VS Code では「ステップイン」。
+        command(
+            "toggleBookmark",
+            tr!("ブックマークを切り替え", "Toggle bookmark", "북마크 전환"),
+            [on(
+                EDITOR_TABS,
+                ToggleBookmark,
+                os(&["f3"], &["f11"]),
+                macos(&["f3"]),
+            )],
+        ),
+        command(
+            "showBookmarks",
+            tr!("ブックマークの一覧", "Bookmarks list", "북마크 목록"),
+            [on(
+                WORKBENCH,
+                ShowBookmarks,
+                os(&["cmd-f3"], &["shift-f11"]),
+                macos(&["cmd-f3"]),
             )],
         ),
         command(

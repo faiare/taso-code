@@ -47,6 +47,8 @@ gpui_kit::assets::icon_assets!(
         FolderInput,
         // 使用箇所のツールウィンドウ。
         TextSearch,
+        // ブックマークのツールウィンドウ。
+        Bookmark,
         // TODO のツールウィンドウ。
         ListTodo,
         // 通知のツールウィンドウ。
@@ -71,8 +73,11 @@ pub const BREAKPOINT_CONDITIONAL: &str = "icons/taso-breakpoint-conditional.svg"
 /// 行の左の、テストを実行するボタン。小さくても見分けられるよう、塗りつぶす。
 pub const RUN_TEST: &str = "icons/taso-run-test.svg";
 
+/// ブックマークの印。小さくても見分けられるよう、塗りつぶす。
+pub const BOOKMARK: &str = "icons/taso-bookmark.svg";
+
 /// アプリに自分で足すアイコン。
-const OWN_ICONS: [(&str, &[u8]); 4] = [
+const OWN_ICONS: [(&str, &[u8]); 5] = [
     (BREAKPOINT, include_bytes!("assets/breakpoint.svg")),
     (
         BREAKPOINT_DISABLED,
@@ -83,6 +88,7 @@ const OWN_ICONS: [(&str, &[u8]); 4] = [
         include_bytes!("assets/breakpoint-conditional.svg"),
     ),
     (RUN_TEST, include_bytes!("assets/run-test.svg")),
+    (BOOKMARK, include_bytes!("assets/bookmark.svg")),
 ];
 
 pub struct Assets;

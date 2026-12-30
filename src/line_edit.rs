@@ -1,6 +1,8 @@
 //! 本文の編集に、行に付けた印（ブレークポイントなど）を付いていかせる計算。
 
-use gpui_kit::component::input::InputEditsEvent;
+use std::ops::RangeInclusive;
+
+use gpui_kit::component::input::{InputEditsEvent, Rope};
 
 /// 1 か所の編集。行は 0 から、桁はバイトで数える。
 #[derive(Clone, Copy, Debug)]
@@ -11,25 +13,35 @@ pub struct LineEdit {
 }
 
 impl LineEdit {
+    /// 部品の知らせる編集と、それぞれの直後の本文。
+    pub fn each(event: &InputEditsEvent) -> impl Iterator<Item = (Self, &Rope)> {
+        event.edits().iter().map(|(edit, text)| {
+            let point = |row, column| (u32::try_from(row).unwrap_or(u32::MAX), column);
+            let edit = Self {
+                start: point(edit.start_position.row, edit.start_position.column),
+                old_end: point(edit.old_end_position.row, edit.old_end_position.column),
+                new_end: point(edit.new_end_position.row, edit.new_end_position.column),
+            };
+            (edit, text)
+        })
+    }
+
     /// 部品の知らせる編集のうち、行がずれうるもの。
     pub fn of(event: &InputEditsEvent) -> Vec<Self> {
-        event
-            .edits()
-            .iter()
-            .map(|(edit, _)| {
-                let point = |row, column| (u32::try_from(row).unwrap_or(u32::MAX), column);
-                Self {
-                    start: point(edit.start_position.row, edit.start_position.column),
-                    old_end: point(edit.old_end_position.row, edit.old_end_position.column),
-                    new_end: point(edit.new_end_position.row, edit.new_end_position.column),
-                }
-            })
+        Self::each(event)
+            .map(|(edit, _)| edit)
             .filter(Self::changes_lines)
             .collect()
     }
 
+    /// 編集した後の本文で、書き換わった行（0 から数える）。
+    pub fn changed_rows(&self) -> RangeInclusive<usize> {
+        let row = |row| usize::try_from(row).unwrap_or(usize::MAX);
+        row(self.start.0)..=row(self.new_end.0)
+    }
+
     /// 行の数か、行の頭からの編集で、行がずれうるか。1 行の中で打つだけなら `false`。
-    fn changes_lines(&self) -> bool {
+    pub fn changes_lines(&self) -> bool {
         self.start.0 != self.old_end.0 || self.start.0 != self.new_end.0
     }
 

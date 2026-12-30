@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use gpui_kit::App;
 
+use crate::bookmarks::BookmarkStore;
 use crate::commit_panel::CommitPanelStore;
 use crate::debugger::BreakpointStore;
 use crate::editor_tabs::RecentFilesStore;
@@ -51,6 +52,7 @@ pub fn init(data_dir: Option<PathBuf>, shell: Program, cx: &mut App) {
     RecentFilesStore::init(cx);
     RunConfigurationStore::init(cx);
     BreakpointStore::init(cx);
+    BookmarkStore::init(cx);
     CommitPanelStore::init(cx);
     GithubStore::init(cx);
     open_source_licenses::init(std::env::current_exe().ok().as_deref(), cx);

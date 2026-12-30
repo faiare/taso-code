@@ -4,6 +4,7 @@ mod app_data;
 mod appearance;
 mod assets;
 mod assist;
+mod bookmarks;
 mod child_process;
 mod command_line_tool;
 mod commit_panel;

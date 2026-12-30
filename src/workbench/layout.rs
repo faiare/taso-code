@@ -224,7 +224,8 @@ mod tests {
                 ToolWindow::Commit,
                 ToolWindow::PullRequests,
                 ToolWindow::Issues,
-                ToolWindow::ExternalFiles
+                ToolWindow::ExternalFiles,
+                ToolWindow::Bookmarks
             ]
         );
         assert_eq!(tools(&layout, DockSide::Right), [Notifications]);

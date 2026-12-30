@@ -34,7 +34,8 @@ use crate::editor_tabs::{
     FocusNextSplit, GoBack, GoForward, GoToLine, JoinLines, MoveLineDown, MoveLineUp,
     MoveTabToNextSplit, NextChange, OrganizeImports, PreviousChange, ReformatCode, RenameSymbol,
     ShrinkSelection, SplitDown, SplitRight, StartNewLine, StartNewLineBefore, ToggleBlockComment,
-    ToggleBreakpoint, ToggleCase, ToggleLineComment, TogglePreview, ToggleSplitPreview,
+    ToggleBookmark, ToggleBreakpoint, ToggleCase, ToggleLineComment, TogglePreview,
+    ToggleSplitPreview,
 };
 use crate::file_window::FileWindow;
 use crate::keymap::{self, Keymap};
@@ -49,6 +50,7 @@ use crate::unsaved_dialog;
 use crate::welcome::{self, Welcome, first_run};
 use crate::window_state::{SavedFileWindow, SavedWindow, WindowStateStore};
 use crate::workbench::Workbench;
+use crate::workbench::bookmarks::ShowBookmarks;
 use crate::workbench::todos::ShowTodos;
 pub use open_paths::{launch, open_paths};
 use placement::{OpenWindow, WindowSizes};
@@ -342,6 +344,15 @@ fn menus() -> [Menu; 8] {
                 FindUsages,
             ),
             MenuItem::action(tr!("行へ移動…", "Go to line…", "줄로 이동…"), GoToLine),
+            MenuItem::separator(),
+            MenuItem::action(
+                tr!("ブックマークを切り替え", "Toggle bookmark", "북마크 전환"),
+                ToggleBookmark,
+            ),
+            MenuItem::action(
+                tr!("ブックマークの一覧", "Bookmarks list", "북마크 목록"),
+                ShowBookmarks,
+            ),
             MenuItem::separator(),
             MenuItem::action(tr!("次の変更", "Next change", "다음 변경 사항"), NextChange),
             MenuItem::action(
@@ -1221,6 +1232,7 @@ mod tests {
         cx.update(|cx| {
             crate::run_configurations::RunConfigurationStore::init_with_file(None, cx);
             crate::debugger::BreakpointStore::init_with_file(None, cx);
+            crate::bookmarks::BookmarkStore::init_with_file(None, cx);
         });
         cx.update(|cx| super::init(Program::login_shell(), cx));
     }

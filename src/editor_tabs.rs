@@ -3,6 +3,7 @@
 //! 画像（`ImageView`）と、ファイルの新旧の比較（`DiffView`）も、同じ並びのタブに出す。
 
 mod annotations;
+mod bookmarks;
 mod breakpoints;
 mod changes;
 mod code_assist;
@@ -76,6 +77,7 @@ use crate::{
     unsaved_dialog,
 };
 use annotations::Annotations;
+pub use bookmarks::ToggleBookmark;
 use changes::Changes;
 pub use changes::{NextChange, PreviousChange, RevertChange};
 use code_assist::ListFiles;
@@ -228,6 +230,8 @@ pub struct EditorTabs {
     change_popup: Option<changes::Popup>,
     /// テストの行の、実行のボタン。
     tests: Option<TestMarks>,
+    /// 行の左に出すブックマーク。プロジェクトのないウィンドウでは `None`。
+    bookmarks: Option<bookmarks::Source>,
 }
 
 /// 初めて開くので、読んでいるファイル。
@@ -426,6 +430,7 @@ impl EditorTabs {
             git: None,
             change_popup: None,
             tests: None,
+            bookmarks: None,
         }
     }
 
@@ -932,6 +937,7 @@ impl EditorTabs {
                 file.note_completed_call(event, cx);
             }
             this.move_breakpoints(&state, event, cx);
+            this.move_bookmarks(&state, event, cx);
             this.changes_edited(&state, cx);
             this.move_tests(&state, event, cx);
         });
@@ -1585,6 +1591,7 @@ impl EditorTabs {
         let root = self.root.clone();
         file_types::renamed(root.as_deref(), from, to, cx);
         self.breakpoints_renamed(from, to, cx);
+        self.bookmarks_renamed(from, to, cx);
         let mut moved = Vec::new();
         for tab in self.tabs.iter_mut() {
             let Some(path) = tab.path().and_then(renamed) else {
@@ -1650,6 +1657,7 @@ impl EditorTabs {
         self.recent.forget(gone);
         file_types::forget(self.root.as_deref(), gone, cx);
         self.forget_breakpoints(path, cx);
+        self.forget_bookmarks(path, cx);
         self.remember_recent(cx);
         cx.notify();
     }
@@ -1771,6 +1779,7 @@ impl EditorTabs {
         }
         let wrap = !file.wrapped && document::needs_wrap(text);
         file.wrapped |= wrap;
+        self.set_bookmarks_reloading(state, true, cx);
         state.update(cx, |state, cx| {
             let cursor = state.cursor_position();
             let scroll = state.scroll_offset();
@@ -1789,6 +1798,7 @@ impl EditorTabs {
         let this = cx.entity().downgrade();
         cx.defer(move |cx| {
             this.update(cx, |this, cx| {
+                this.set_bookmarks_reloading(&state, false, cx);
                 if let Some(file) = this.file_of(&state) {
                     file.revision.saved(file.revision.start_save());
                     file.auto_save_paused = false;
@@ -2168,6 +2178,10 @@ fn with_project_items(menu: NativeMenu) -> NativeMenu {
         tr!("名前を変更…", "Rename…", "이름 바꾸기…"),
         Box::new(RenameSymbol),
     )
+    .menu(
+        tr!("ブックマークを切り替え", "Toggle bookmark", "북마크 전환"),
+        Box::new(ToggleBookmark),
+    )
     .separator()
 }
 
@@ -2230,6 +2244,7 @@ impl Render for EditorTabs {
         .on_action(cx.listener(Self::run_marked_test))
         .on_action(cx.listener(Self::debug_marked_test))
         .on_action(cx.listener(Self::break_on_marked_test))
+        .on_action(cx.listener(Self::toggle_bookmark))
         .on_action(cx.listener(Self::save))
         .on_action(cx.listener(Self::close_tab))
         .on_action(cx.listener(Self::toggle_preview))
