@@ -1523,13 +1523,17 @@ impl EditorTabs {
                     .bordered(false)
                     .readonly(file.readonly)
                     .context_menu({
-                        let state = file.state.clone();
+                        // 部品はこれをエディタ自身に持たせるので、強く参照すると閉じても解放されない。
+                        let state = file.state.downgrade();
                         let in_project = self.root.is_some();
                         move |menu, _, cx| {
                             let menu = if in_project {
                                 with_project_items(menu)
                             } else {
                                 menu
+                            };
+                            let Some(state) = state.upgrade() else {
+                                return menu;
                             };
                             default_context_menu(menu, state.read(cx).context_menu_capabilities())
                         }
@@ -4291,6 +4295,26 @@ pub(crate) mod tests {
 
         assert_eq!(cursor_line(cx, &editor), 220);
         assert_centered(cx, &editor);
+    }
+
+    #[gpui_kit::test]
+    async fn closed_editors_are_released(cx: &mut TestAppContext) {
+        let (_dir, paths) = files(&["a.txt", "b.txt"]);
+        let (handle, tabs) = setup(cx).await;
+        open_file(cx, handle, &tabs, &paths[0]);
+        let closed = active_editor(cx, &tabs).downgrade();
+        click(cx, handle, close_button(&paths[0]));
+        // 部品は、最後にフォーカスのあったエディタを、次のエディタに移るまで持つ。
+        open_file(cx, handle, &tabs, &paths[1]);
+        let editor = active_editor(cx, &tabs);
+        cx.update_window(handle, |_, window, cx| {
+            editor.update(cx, |editor, cx| editor.focus(window, cx));
+        })
+        .unwrap();
+        render(cx, handle);
+        cx.run_until_parked();
+
+        assert!(closed.upgrade().is_none());
     }
 
     #[gpui_kit::test]

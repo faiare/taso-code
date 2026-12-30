@@ -58,6 +58,10 @@ const BUDGETS: &[Budget] = &[
 /// 同じ操作を繰り返したときに増えてよい RSS（MB）。
 const LEAK_MB: f64 = 3.;
 
+/// 大きいファイルの開閉を繰り返したときに増えてよい RSS（MB）。漏れなくても数 MB は揺れ、漏れれば
+/// 100 MB ほど増える。
+const LARGE_LEAK_MB: f64 = 30.;
+
 /// アイドルを測る 1 区間の長さ。
 const IDLE: Duration = Duration::from_secs(1);
 
@@ -110,6 +114,16 @@ impl Report {
         if rss_mb > budget.rss_mb {
             self.exceeded
                 .push((step, format!("RSS {rss_mb:.1} > {} MB", budget.rss_mb)));
+        }
+    }
+
+    /// 同じ操作を繰り返す前と後の RSS を比べ、`limit` MB より増えていれば、リークとみなす。
+    fn record_growth(&mut self, step: &'static str, before: Usage, after: Usage, limit: f64) {
+        let grown = megabytes(after.resident_bytes) - megabytes(before.resident_bytes);
+        println!("{step:<18} RSS {grown:+.1} / {limit} MB (growth)");
+        if grown > limit {
+            self.exceeded
+                .push((step, format!("RSS grew by {grown:.1} > {limit} MB")));
         }
     }
 }
@@ -176,27 +190,22 @@ fn measure_project(fixture: &Fixture, report: &mut Report) {
     // カーソルの点滅の分だけ描き直す。
     report.measure_idle("editor-idle", &app);
 
-    let open_and_close = |app: &mut App| {
-        for _ in 0..10 {
-            app.run(&click("small.ini"));
-            app.wait_for("label:small.ini role:tab");
+    let open_and_close = |app: &mut App, name: &str, count: usize| {
+        for _ in 0..count {
+            app.run(&click(name));
+            app.wait_for(&format!("label:{name} role:tab"));
             app.run("click 700 250");
             app.run("key secondary-w");
         }
     };
     // 1 巡目は、フォントや構文などの使い回すものが載る分を含むので、増え方は 2 巡目で見る。
-    open_and_close(&mut app);
+    open_and_close(&mut app, "small.ini", 10);
     app.settle();
     let warm = app.usage();
-    report.measure("open-close-tabs", &mut app, open_and_close);
-    let grown = megabytes(app.usage().resident_bytes) - megabytes(warm.resident_bytes);
-    println!("{:<18} +{grown:.1} / {LEAK_MB} MB", "  (growth)");
-    if grown > LEAK_MB {
-        report.exceeded.push((
-            "open-close-tabs",
-            format!("RSS grew by {grown:.1} > {LEAK_MB} MB"),
-        ));
-    }
+    report.measure("open-close-tabs", &mut app, |app| {
+        open_and_close(app, "small.ini", 10);
+    });
+    report.record_growth("open-close-tabs", warm, app.usage(), LEAK_MB);
 
     // driver のウィンドウはアクティブにならず、GPUI はフォーカスを失ったことを知らせないので、
     // エディタが残っていると点滅し続ける。最後のアイドルに混ざらないよう、保存して閉じる。
@@ -212,6 +221,16 @@ fn measure_project(fixture: &Fixture, report: &mut Report) {
         app::wait_until("the shell finishes", || done.exists());
     });
     report.measure_idle("final-idle", &app);
+
+    // 閉じたエディタが残れば、大きいファイルでは 1 回で 20 MB ほど増える。ほかの段階の RSS に
+    // 混ざらないよう、最後に行う。
+    open_and_close(&mut app, "large.ini", 2);
+    app.settle();
+    let warm = app.usage();
+    open_and_close(&mut app, "large.ini", 5);
+    app.settle();
+    report.record_growth("open-close-large", warm, app.usage(), LARGE_LEAK_MB);
+
     if !app.is_visible() {
         println!("注意: ウィンドウが隠れているので、CPU は見えているときと違う値になります");
     }
