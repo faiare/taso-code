@@ -7,6 +7,7 @@ use gpui_kit::TestAppContext;
 
 use super::{Case, conforms, plan, project, search_path, tools};
 use crate::debugger::adapters::{self, Setup};
+use crate::test_wait::wait_until;
 
 const GO: &str = "package main
 func add(a, b int) int {
@@ -21,7 +22,8 @@ const DELVE: Option<&str> = Some("delve/files");
 
 fn module(name: &str, text: &str) -> (tempfile::TempDir, PathBuf) {
     let (temp, source) = project(name, text);
-    fs::write(temp.path().join("go.mod"), "module example.com/sample\n").unwrap();
+    let manifest = "module example.com/sample\n\ngo 1.22\n";
+    fs::write(temp.path().join("go.mod"), manifest).unwrap();
     (temp, source)
 }
 
@@ -62,19 +64,28 @@ func TestAdd(t *testing.T) { add(t, 1, 2) }
 func TestOther(t *testing.T) { add(t, 5, 5) }
 ";
     let (_temp, source) = module("sample_test.go", text);
-    let values = [("build", "test"), ("args", "-test.run=TestAdd")];
+    let values = [("mode", "test"), ("args", "-test.run=TestAdd")];
     conforms(cx, case(source, &values));
 }
 
-/// コンテナの中のように、ビルドした所のパスが違うプロジェクトにつなぐ。
+/// コンテナの中のように、ビルドした所のパスが違うプログラムにつなぐ。止めている間に終えても、
+/// 最後まで動く。
 #[gpui_kit::test]
 #[ignore = "Delve と Go を使う"]
-fn attaching_with_mapped_paths(cx: &mut TestAppContext) {
+fn attached_with_mapped_paths(cx: &mut TestAppContext) {
     let (_temp, source) = module("main.go", GO);
-    let (_remote, remote) = module("main.go", GO);
+    let looping = GO
+        .replace("package main", "package main; import (\"os\"; \"time\")")
+        .replace(
+            "println(add(1, 2))",
+            "for range 20 { add(1, 2); time.Sleep(50 * time.Millisecond) }
+	os.WriteFile(\"done\", nil, 0o600)",
+        );
+    let (_remote, remote) = module("main.go", &looping);
     let remote = remote.parent().unwrap();
     let mut delve = Command::new(tools().join("delve/files/dlv"))
-        .args(["debug", "--headless", "--listen=127.0.0.1:0"])
+        .args(["debug", "--headless", "--accept-multiclient"])
+        .arg("--listen=127.0.0.1:0")
         .current_dir(remote)
         .env("PATH", std::env::join_paths(search_path()).unwrap())
         .stdout(Stdio::piped())
@@ -84,16 +95,15 @@ fn attaching_with_mapped_paths(cx: &mut TestAppContext) {
     BufReader::new(delve.stdout.as_mut().unwrap())
         .read_line(&mut line)
         .unwrap();
-    let port = line.trim().rsplit(':').next().unwrap().to_owned();
+    let port = line.trim().rsplit_once("127.0.0.1:").unwrap().1;
     let mapping = format!("{}=.", remote.display());
-    let values = [
-        ("mode", "attach"),
-        ("port", &*port),
-        ("mappings", &*mapping),
-    ];
+    let values = [("mode", "attach"), ("port", port), ("mappings", &*mapping)];
     conforms(cx, case(source, &values));
-    // 1 回きりの Delve は、切断すると終わる。
-    assert!(delve.wait().unwrap().success());
+    wait_until(cx, |_| remote.join("done").exists());
+    // つないだだけなので、Delve は動き続けている。
+    assert!(delve.try_wait().unwrap().is_none());
+    delve.kill().unwrap();
+    delve.wait().unwrap();
 }
 
 /// 始められない理由。
@@ -125,7 +135,7 @@ fn explains_why_it_cannot_start() {
         (&[("package", "none")], "none"),
         (&[("package", "./...")], "1 つに絞れません"),
         (
-            &[("package", "lib"), ("build", "test")],
+            &[("package", "lib"), ("mode", "test")],
             "テストがありません",
         ),
         (&[("mode", "attach"), ("port", "x")], "ポート"),

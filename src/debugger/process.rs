@@ -49,7 +49,6 @@ pub struct AdapterCommand {
 pub enum AdapterSource {
     Start(AdapterCommand),
     /// もう動いていて、このマシンのポートで待ち受けているもの。終えても止めない。
-    #[cfg_attr(not(test), expect(dead_code, reason = "使う言語を足すときに外す"))]
     Running {
         port: u16,
     },

@@ -6,12 +6,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use anyhow::{Context as _, Result, bail};
-use serde_json::{Value, json};
+use anyhow::{Result, bail};
+use serde_json::json;
 
 use super::{Field, Input, Language, Setup, Suggestion, Text, argument};
 use crate::child_process::ProcessGroup;
-use crate::debugger::process::Transport;
+use crate::debugger::process::{AdapterSource, Transport};
 use crate::debugger::session::{Plan, StartRequest};
 use crate::localization::{tr, tr_format};
 use crate::lsp::download::{Artifact, Digest, Fetch, Format, Source};
@@ -57,13 +57,12 @@ const HEAD_BYTES: u64 = 64 * 1024;
 static FIELDS: &[Field] = &[
     Field {
         key: "mode",
-        label: || tr!("始め方", "Start", "시작 방법"),
+        label: || tr!("動かすもの", "Run", "실행 대상"),
         hint: None,
         placeholder: || "",
         input: Input::Choice(&[
-            ("launch", || {
-                tr!("ビルドして動かす", "Build and run", "빌드하고 실행")
-            }),
+            ("program", || tr!("プログラム", "Program", "프로그램")),
+            ("test", || tr!("テスト", "Tests", "테스트")),
             ("attach", || {
                 tr!(
                     "動いている Delve につなぐ",
@@ -73,17 +72,6 @@ static FIELDS: &[Field] = &[
             }),
         ]),
         when: None,
-    },
-    Field {
-        key: "build",
-        label: || tr!("動かすもの", "Run", "실행 대상"),
-        hint: None,
-        placeholder: || "",
-        input: Input::Choice(&[
-            ("run", || tr!("プログラム", "Program", "프로그램")),
-            ("test", || tr!("テスト", "Tests", "테스트")),
-        ]),
-        when: Some(("mode", "launch")),
     },
     Field {
         key: "package",
@@ -97,7 +85,7 @@ static FIELDS: &[Field] = &[
         }),
         placeholder: || "./cmd/app",
         input: Input::Line,
-        when: Some(("mode", "launch")),
+        when: Some(("mode", &["program", "test"])),
     },
     Field {
         key: "build-flags",
@@ -105,7 +93,7 @@ static FIELDS: &[Field] = &[
         hint: None,
         placeholder: || "-tags=dev",
         input: Input::Line,
-        when: Some(("mode", "launch")),
+        when: Some(("mode", &["program", "test"])),
     },
     Field {
         key: "args",
@@ -119,21 +107,21 @@ static FIELDS: &[Field] = &[
         }),
         placeholder: || "",
         input: Input::Line,
-        when: Some(("mode", "launch")),
+        when: Some(("mode", &["program", "test"])),
     },
     Field {
         key: "port",
         label: || tr!("ポート", "Port", "포트"),
         hint: Some(|| {
             tr!(
-                "dlv debug --headless --listen=:2345 などで動かした Delve のポート。",
-                "The port of a Delve started with, for example, dlv debug --headless --listen=:2345.",
-                "dlv debug --headless --listen=:2345 등으로 실행한 Delve의 포트."
+                "dlv debug --headless --accept-multiclient --listen=127.0.0.1:2345 などで動かした Delve のポート。",
+                "The port of a Delve started with, for example, dlv debug --headless --accept-multiclient --listen=127.0.0.1:2345.",
+                "dlv debug --headless --accept-multiclient --listen=127.0.0.1:2345 등으로 실행한 Delve의 포트."
             )
         }),
         placeholder: || "2345",
         input: Input::Line,
-        when: Some(("mode", "attach")),
+        when: Some(("mode", &["attach"])),
     },
     Field {
         key: "mappings",
@@ -147,7 +135,7 @@ static FIELDS: &[Field] = &[
         }),
         placeholder: || "/app=.",
         input: Input::Lines,
-        when: Some(("mode", "attach")),
+        when: Some(("mode", &["attach"])),
     },
 ];
 
@@ -168,34 +156,11 @@ impl Language for Go {
         FIELDS
     }
 
-    fn artifact(&self) -> Option<&'static Artifact> {
-        static AARCH64_MACOS: Artifact = delve!(
-            "darwin_arm64",
-            21,
-            "3c9ce93f1d0d265251a20da0e6ecb9f5a36c62e0866d2957ed835f1e08565c6f"
-        );
-        static X86_64_MACOS: Artifact = delve!(
-            "darwin_amd64",
-            24,
-            "a3add32045c66384ae174107d6e07127bb2f1a314ed91f1543c183f1339235ec"
-        );
-        static AARCH64_LINUX: Artifact = delve!(
-            "linux_arm64",
-            21,
-            "8d122bb7b517088bd8557b85effd92d54cb151cf42067fd5b6dcfa998470d18a"
-        );
-        static X86_64_LINUX: Artifact = delve!(
-            "linux_amd64",
-            24,
-            "e73b870f10846ac04b96539f81a51f3ff7e55afd24b0488ee9ffc3d82d5dc420"
-        );
-        match (std::env::consts::OS, std::env::consts::ARCH) {
-            ("macos", "aarch64") => Some(&AARCH64_MACOS),
-            ("macos", "x86_64") => Some(&X86_64_MACOS),
-            ("linux", "aarch64") => Some(&AARCH64_LINUX),
-            ("linux", "x86_64") => Some(&X86_64_LINUX),
-            _ => None,
+    fn artifact(&self, setup: &Setup) -> Option<&'static Artifact> {
+        if is_attach(setup) || own_delve(setup).is_some() {
+            return None;
         }
+        delve()
     }
 
     /// `main` のパッケージ。モジュールの直下と `cmd` の中のものは、`go run` と同じように、
@@ -222,14 +187,14 @@ impl Language for Go {
     }
 
     fn prepare(&self, setup: &Setup) -> Result<Plan> {
-        if setup.choice("mode", "launch") == "attach" {
+        if is_attach(setup) {
             return attach(setup);
         }
-        let is_test = setup.choice("build", "run") == "test";
+        let is_test = setup.choice("mode", "program") == "test";
         let package = package(setup);
         let flags = setup.words("build-flags")?;
         check(setup, is_test, &package, &flags)?;
-        let dlv = match find_executable(DLV, &setup.search_path) {
+        let dlv = match own_delve(setup) {
             Some(dlv) => dlv,
             None => setup.installed(DLV)?,
         };
@@ -262,20 +227,60 @@ impl Language for Go {
     }
 }
 
-/// 動いている Delve は、待ち受けている所でそのまま DAP を話すので、`nc` で中継する。
+/// この OS・CPU 向けの Delve。
+fn delve() -> Option<&'static Artifact> {
+    static AARCH64_MACOS: Artifact = delve!(
+        "darwin_arm64",
+        21,
+        "3c9ce93f1d0d265251a20da0e6ecb9f5a36c62e0866d2957ed835f1e08565c6f"
+    );
+    static X86_64_MACOS: Artifact = delve!(
+        "darwin_amd64",
+        24,
+        "a3add32045c66384ae174107d6e07127bb2f1a314ed91f1543c183f1339235ec"
+    );
+    static AARCH64_LINUX: Artifact = delve!(
+        "linux_arm64",
+        21,
+        "8d122bb7b517088bd8557b85effd92d54cb151cf42067fd5b6dcfa998470d18a"
+    );
+    static X86_64_LINUX: Artifact = delve!(
+        "linux_amd64",
+        24,
+        "e73b870f10846ac04b96539f81a51f3ff7e55afd24b0488ee9ffc3d82d5dc420"
+    );
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => Some(&AARCH64_MACOS),
+        ("macos", "x86_64") => Some(&X86_64_MACOS),
+        ("linux", "aarch64") => Some(&AARCH64_LINUX),
+        ("linux", "x86_64") => Some(&X86_64_LINUX),
+        _ => None,
+    }
+}
+
+fn is_attach(setup: &Setup) -> bool {
+    setup.choice("mode", "program") == "attach"
+}
+
+/// 利用者の入れた Delve。
+fn own_delve(setup: &Setup) -> Option<PathBuf> {
+    find_executable(DLV, &setup.search_path)
+}
+
+/// 動いている Delve は、待ち受けている所でそのまま DAP を話す。
 fn attach(setup: &Setup) -> Result<Plan> {
     let port = setup.port(DELVE_PORT)?;
+    let mappings = setup.mappings()?.into_iter();
+    let paths: Vec<_> = mappings
+        .map(|(built, local)| json!({ "from": local, "to": built }))
+        .collect();
     Ok(Plan {
-        adapter: setup.adapter(
-            setup.program("nc")?,
-            vec!["-v".into(), "127.0.0.1".into(), port.to_string()],
-            Transport::Stdio,
-        ),
+        adapter: AdapterSource::Running { port },
         adapter_id: "go".into(),
         request: StartRequest::Attach,
         arguments: json!({
             "mode": "remote",
-            "substitutePath": mappings(setup)?,
+            "substitutePath": paths,
             "hideSystemGoroutines": true,
         }),
     })
@@ -372,34 +377,6 @@ fn binary() -> PathBuf {
     ))
 }
 
-/// 手元のパスと、ビルドした所のパス。
-fn mappings(setup: &Setup) -> Result<Vec<Value>> {
-    let lines = setup.value("mappings").unwrap_or_default().lines();
-    lines
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(|line| {
-            let (built, local) = line
-                .split_once('=')
-                .map(|(built, local)| (built.trim(), local.trim()))
-                .filter(|(built, local)| !built.is_empty() && !local.is_empty())
-                .with_context(|| {
-                    tr_format!(
-                        "パスの対応を読めません: {line}",
-                        "Couldn't read the path mapping: {line}",
-                        "경로 매핑을 읽을 수 없습니다: {line}"
-                    )
-                })?;
-            let local = if local == "." {
-                setup.directory.clone()
-            } else {
-                setup.directory.join(local)
-            };
-            Ok(json!({ "from": argument(&local)?, "to": built }))
-        })
-        .collect()
-}
-
 /// `directory` が、モジュールの直下の `cmd` の中か。
 fn is_command_of_module(directory: &Path) -> bool {
     directory
@@ -464,10 +441,10 @@ fn package_name(source: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
 
-    use super::{mappings, package, package_name};
-    use crate::debugger::adapters::Setup;
+    use super::{Go, package, package_name};
+    use crate::debugger::adapters::{Language as _, Setup};
 
     fn setup(directory: &std::path::Path, key: &str, value: &str) -> Setup {
         Setup {
@@ -511,14 +488,16 @@ mod tests {
     }
 
     #[test]
-    fn mappings_are_relative_to_the_working_directory() {
-        let read = |text: &str| mappings(&setup("/p".as_ref(), "mappings", text));
-        assert_eq!(
-            json!(read("/app = .\n\n/lib=vendor/lib").unwrap()),
-            json!([{"from": "/p", "to": "/app"}, {"from": "/p/vendor/lib", "to": "/lib"}])
-        );
-        for broken in ["/app", "=.", "/app="] {
-            assert!(read(broken).is_err(), "{broken}");
-        }
+    fn delve_is_downloaded_only_when_it_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let artifact = |setup: &Setup| Go.artifact(setup).map(|artifact| artifact.slug);
+        let mut launching = setup(dir.path(), "mode", "test");
+        launching.search_path = vec![dir.path().to_path_buf()];
+        assert_eq!(artifact(&launching), Some("delve"));
+        assert_eq!(artifact(&setup(dir.path(), "mode", "attach")), None);
+        let dlv = dir.path().join("dlv");
+        std::fs::write(&dlv, "").unwrap();
+        std::fs::set_permissions(&dlv, PermissionsExt::from_mode(0o755)).unwrap();
+        assert_eq!(artifact(&launching), None);
     }
 }
