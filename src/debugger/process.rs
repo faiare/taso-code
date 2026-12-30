@@ -44,11 +44,23 @@ pub struct AdapterCommand {
     pub transport: Transport,
 }
 
+/// 話す相手のアダプタ。
+#[derive(Clone, Debug)]
+pub enum AdapterSource {
+    Start(AdapterCommand),
+    /// もう動いていて、このマシンのポートで待ち受けているもの。終えても止めない。
+    #[cfg_attr(not(test), expect(dead_code, reason = "使う言語を足すときに外す"))]
+    Running {
+        port: u16,
+    },
+}
+
 type Tail = Arc<Mutex<String>>;
 
-/// 動いているアダプタ。落とすと、起動したものごとすぐに止める。
+/// 話しているアダプタ。落とすと、起動したものごとすぐに止める。
 pub struct Adapter {
-    group: ProcessGroup,
+    /// 起動したもの。動いていたアダプタにつないだなら `None`。
+    group: Option<ProcessGroup>,
     address: Option<SocketAddr>,
     output: Tail,
 }
@@ -72,8 +84,34 @@ impl Endpoint {
 }
 
 impl Adapter {
-    /// 起動して、最初の接続を張る。
-    pub fn start(
+    /// 要れば起動して、最初の接続を張る。
+    pub fn open(
+        source: &AdapterSource,
+        incoming: UnboundedSender<Incoming>,
+    ) -> Result<(Self, Client)> {
+        match source {
+            AdapterSource::Start(command) => Self::start(command, incoming),
+            AdapterSource::Running { port } => Self::connect(*port, incoming),
+        }
+    }
+
+    fn connect(port: u16, incoming: UnboundedSender<Incoming>) -> Result<(Self, Client)> {
+        let adapter = Self {
+            group: None,
+            address: Some(SocketAddr::from(([127, 0, 0, 1], port))),
+            output: Tail::default(),
+        };
+        let client = adapter.endpoint().connect(incoming).map_err(|error| {
+            anyhow!(tr_format!(
+                "ポート {port} につなげません。デバッガーが待ち受けているか確かめてください: {error}",
+                "Couldn't connect to port {port}. Check that a debugger is listening there: {error}",
+                "포트 {port}에 연결할 수 없습니다. 디버거가 대기 중인지 확인하세요: {error}"
+            ))
+        })?;
+        Ok((adapter, client))
+    }
+
+    fn start(
         command: &AdapterCommand,
         incoming: UnboundedSender<Incoming>,
     ) -> Result<(Self, Client)> {
@@ -105,7 +143,7 @@ impl Adapter {
                 follow(stderr, output.clone(), None)?;
                 let client = Client::new(stdout, stdin, incoming)?;
                 let adapter = Self {
-                    group,
+                    group: Some(group),
                     address: None,
                     output,
                 };
@@ -125,7 +163,7 @@ impl Adapter {
                     ))
                 })?;
                 let adapter = Self {
-                    group,
+                    group: Some(group),
                     address: Some(address),
                     output,
                 };
@@ -148,9 +186,11 @@ impl Adapter {
     /// 切断した後に、自分で終わるのを少し待ってから止める。
     pub fn stop(mut self) {
         // 待ち受けるものは、切断しても次の接続を待ち続ける。
-        if self.address.is_none() {
+        if self.address.is_none()
+            && let Some(group) = &mut self.group
+        {
             let deadline = Instant::now() + STOP_GRACE;
-            while Instant::now() < deadline && matches!(self.group.try_wait(), Ok(None)) {
+            while Instant::now() < deadline && matches!(group.try_wait(), Ok(None)) {
                 thread::sleep(POLL);
             }
         }
@@ -220,7 +260,9 @@ mod tests {
     use futures::executor::block_on;
     use serde_json::json;
 
-    use super::{Adapter, AdapterCommand, READY_TIMEOUT, Transport, listening_address};
+    use super::{
+        Adapter, AdapterCommand, AdapterSource, READY_TIMEOUT, Transport, listening_address,
+    };
 
     fn shell(script: &str, transport: Transport) -> AdapterCommand {
         AdapterCommand {
@@ -259,6 +301,18 @@ mod tests {
         assert_eq!(answer, json!({"a": 1}));
         drop(client);
         adapter.stop();
+    }
+
+    #[test]
+    fn a_port_nobody_listens_on_is_named() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let (sender, _incoming) = unbounded();
+        let error = Adapter::open(&AdapterSource::Running { port }, sender)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains(&port.to_string()), "{error}");
     }
 
     #[test]

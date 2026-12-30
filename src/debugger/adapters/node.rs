@@ -44,7 +44,7 @@ const PROGRAM: Field = Field {
     hint: None,
     placeholder: || "src/main.ts",
     input: Input::Line,
-    when: Some(("mode", "file")),
+    when: Some(("mode", &["file"])),
 };
 
 static FIELDS: &[Field] = &[
@@ -79,7 +79,7 @@ static FIELDS: &[Field] = &[
         }),
         placeholder: || "npm run dev",
         input: Input::Line,
-        when: Some(("mode", "command")),
+        when: Some(("mode", &["command"])),
     },
     Field {
         key: "args",
@@ -87,7 +87,7 @@ static FIELDS: &[Field] = &[
         hint: None,
         placeholder: || "",
         input: Input::Line,
-        when: Some(("mode", "file")),
+        when: Some(("mode", &["file"])),
     },
     Field {
         key: "port",
@@ -101,7 +101,7 @@ static FIELDS: &[Field] = &[
         }),
         placeholder: || "9229",
         input: Input::Line,
-        when: Some(("mode", "attach")),
+        when: Some(("mode", &["attach"])),
     },
 ];
 
@@ -122,7 +122,7 @@ impl Language for Node {
         FIELDS
     }
 
-    fn artifact(&self) -> Option<&'static Artifact> {
+    fn artifact(&self, _: &Setup) -> Option<&'static Artifact> {
         Some(&JS_DEBUG)
     }
 
