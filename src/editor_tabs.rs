@@ -20,6 +20,7 @@ mod recent;
 mod revision;
 mod saved_tabs;
 mod splits;
+mod structure;
 mod tentative;
 mod vim_actions;
 mod vim_bar;
@@ -96,6 +97,8 @@ pub use recent::RecentFilesStore;
 use revision::Revision;
 pub use saved_tabs::{EditorView, Layout, SavedTab, SavedTabs};
 use splits::PaneFocus;
+use structure::OpenStructure;
+pub use structure::{ShowStructure, SymbolServers};
 pub use tentative::Tenure;
 use vim_input::{VimFile, VimWindow};
 
@@ -223,6 +226,8 @@ pub struct EditorTabs {
     git: Option<changes::Source>,
     /// 変更前の行を見せている小窓。
     change_popup: Option<changes::Popup>,
+    /// 開いている、ファイルの構造の一覧。
+    structure: Option<OpenStructure>,
 }
 
 /// 初めて開くので、読んでいるファイル。
@@ -420,6 +425,7 @@ impl EditorTabs {
             debugger: None,
             git: None,
             change_popup: None,
+            structure: None,
         }
     }
 

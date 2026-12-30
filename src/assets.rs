@@ -45,6 +45,10 @@ gpui_kit::assets::icon_assets!(
         LocateFixed,
         // 外部ファイルのツールウィンドウ。
         FolderInput,
+        // ファイルの構造。
+        Box,
+        SquareFunction,
+        Variable,
         // 使用箇所のツールウィンドウ。
         TextSearch,
         // 通知のツールウィンドウ。

@@ -127,6 +127,7 @@ fn the_closest_overload_is_chosen() {
         range: start..start + 3,
         kind: DeclarationKind::Function,
         scope: 0..500,
+        end: start + 3,
         takes_arguments: false,
     };
     let (first, second) = (at(10), at(200));

@@ -33,8 +33,9 @@ use crate::editor_tabs::{
     CompleteStatement, DeleteLine, DuplicateLine, EditorTabs, ExpandSelection, FindUsages,
     FocusNextSplit, GoBack, GoForward, GoToLine, JoinLines, MoveLineDown, MoveLineUp,
     MoveTabToNextSplit, NextChange, OrganizeImports, PreviousChange, ReformatCode, RenameSymbol,
-    ShrinkSelection, SplitDown, SplitRight, StartNewLine, StartNewLineBefore, ToggleBlockComment,
-    ToggleBreakpoint, ToggleCase, ToggleLineComment, TogglePreview, ToggleSplitPreview,
+    ShowStructure, ShrinkSelection, SplitDown, SplitRight, StartNewLine, StartNewLineBefore,
+    ToggleBlockComment, ToggleBreakpoint, ToggleCase, ToggleLineComment, TogglePreview,
+    ToggleSplitPreview,
 };
 use crate::file_window::FileWindow;
 use crate::keymap::{self, Keymap};
@@ -329,6 +330,10 @@ fn menus() -> [Menu; 8] {
                 FindUsages,
             ),
             MenuItem::action(tr!("行へ移動…", "Go to line…", "줄로 이동…"), GoToLine),
+            MenuItem::action(
+                tr!("ファイルの構造", "File structure", "파일 구조"),
+                ShowStructure,
+            ),
             MenuItem::separator(),
             MenuItem::action(tr!("次の変更", "Next change", "다음 변경 사항"), NextChange),
             MenuItem::action(

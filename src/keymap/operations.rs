@@ -12,8 +12,8 @@ use crate::editor_tabs::{
     self, AcceptCompletion, CompleteStatement, DeleteLine, DuplicateLine, ExpandSelection,
     FindUsages, FocusNextSplit, FocusPreviousSplit, GoBack, GoForward, GoToLine, JoinLines,
     MoveLineDown, MoveLineUp, MoveTabToNextSplit, NextChange, OrganizeImports, PreviousChange,
-    ReformatCode, RenameSymbol, RevertChange, Save, ShrinkSelection, SplitDown, SplitRight,
-    StartNewLine, StartNewLineBefore, ToggleBlockComment, ToggleBreakpoint, ToggleCase,
+    ReformatCode, RenameSymbol, RevertChange, Save, ShowStructure, ShrinkSelection, SplitDown,
+    SplitRight, StartNewLine, StartNewLineBefore, ToggleBlockComment, ToggleBreakpoint, ToggleCase,
     ToggleLineComment, TogglePreview, ToggleSplitPreview,
 };
 use crate::localization::tr;
@@ -307,6 +307,16 @@ fn editing() -> Vec<Operation> {
             GoToLine,
             os(&["cmd-l"], &["ctrl-g"]),
             &["ctrl-g"],
+        ),
+        command(
+            "fileStructure",
+            tr!("ファイルの構造", "File structure", "파일 구조"),
+            [on(
+                EDITOR_TABS,
+                ShowStructure,
+                os(&["cmd-f12"], &["ctrl-f12"]),
+                os(&["cmd-shift-o"], &["ctrl-shift-o"]),
+            )],
         ),
         // VS Code は、移るだけの F5 と、変更前も見せる F3 を分けている。
         edit(

@@ -1,7 +1,7 @@
 //! どこでも検索と、最近のファイル。画面の上に重ねて出し、選んだものを `Workbench` に知らせる。
 
 mod commands;
-mod matcher;
+pub mod matcher;
 pub mod project_files;
 
 use std::path::{Path, PathBuf};
@@ -9,13 +9,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::component::command::{Command, CommandGroup, CommandItem, CommandState};
-use gpui_kit::component::input::{Escape, Position};
+use gpui_kit::component::input::Position;
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::{ActiveTheme as _, Icon, IndexPath, h_flex};
 use gpui_kit::{
-    Action, AppContext as _, Context, Entity, EventEmitter, FocusHandle, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Task, Window, div,
-    prelude::FluentBuilder as _, px, rems,
+    Action, AppContext as _, Context, Entity, EventEmitter, FocusHandle, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, Task, Window, div,
+    prelude::FluentBuilder as _,
 };
 
 use crate::editor_tabs::parse_position;
@@ -25,6 +25,7 @@ use crate::file_tree::file_icon::file_icon;
 use crate::git::Repository;
 use crate::localization::{self, tr};
 use crate::lsp::{LanguageServers, SymbolLocation};
+use crate::search_frame;
 
 /// 出すファイルの数の上限。
 const MAX_FILES: usize = 50;
@@ -373,8 +374,6 @@ impl Render for QuickSearch {
         let mut command = Command::new(&self.state)
             .filterable(false)
             .placeholder(placeholder)
-            .bordered(false)
-            .max_h(rems(24.))
             .empty(move |_, _, cx| {
                 div()
                     .py_6()
@@ -396,38 +395,15 @@ impl Render for QuickSearch {
         for group in groups {
             command = command.group(group);
         }
-        // 下の画面に、クリックもスクロールも届かないようにする。
-        div()
-            .id("quick-search-backdrop")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .child(
-                div()
-                    .id("quick-search")
-                    .absolute()
-                    .top(px(80.))
-                    .left_0()
-                    .right_0()
-                    .mx_auto()
-                    .w(px(640.))
-                    .max_w_full()
-                    .bg(cx.theme().popover)
-                    .text_color(cx.theme().popover_foreground)
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .rounded(cx.theme().radius_lg)
-                    .shadow_lg()
-                    .overflow_hidden()
-                    // 部品は、打った文字があると 1 度目の Esc で消すだけにする。
-                    .capture_action(cx.listener(|_, _: &Escape, _, cx| {
-                        cx.stop_propagation();
-                        cx.emit(QuickSearchEvent::Dismiss);
-                    }))
-                    .on_mouse_down_out(cx.listener(|_, _, _, cx| {
-                        cx.emit(QuickSearchEvent::Dismiss);
-                    }))
-                    .child(command),
-            )
+        let this = cx.entity().downgrade();
+        search_frame::overlay(
+            "quick-search",
+            command,
+            move |_, cx| {
+                this.update(cx, |_, cx| cx.emit(QuickSearchEvent::Dismiss))
+                    .ok();
+            },
+            cx,
+        )
     }
 }

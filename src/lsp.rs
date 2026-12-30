@@ -17,10 +17,14 @@ pub mod completion_items;
 mod dart;
 mod definitions;
 pub mod developer_tools;
+mod document_symbols;
+#[cfg(test)]
+mod document_symbols_tests;
 pub mod download;
 mod embedded_classes;
 mod embedded_graphql;
 mod external_schemas;
+mod file_requests;
 mod formatting;
 #[cfg(test)]
 mod html_class_tests;
@@ -122,6 +126,7 @@ use code_actions::{ActionSource, ActionSupport, Offers};
 use combined::CombinedProvider;
 use definitions::DefinitionSource;
 pub use download::{Package, Progress as DownloadProgress, Source as DownloadSource, Text};
+use file_requests::FileFeatures;
 pub use index_dirs::{IndexDir, Unremoved, find as find_indexes, remove as remove_indexes};
 pub use position::{Encoding, to_editor as to_editor_position};
 pub use problems::{DiagnosticsChanged, Problem};
@@ -274,6 +279,8 @@ struct Running {
     finds_symbols: bool,
     /// 使用箇所を探せる（`textDocument/references`）。
     finds_references: bool,
+    /// 開いているファイルについて尋ねられること。
+    file_features: FileFeatures,
     actions: ActionSupport,
     /// ファイルの変更の渡し先（`report_files`）。`ServerKind::registers_watchers` のものだけ。
     watching: Option<async_mpsc::UnboundedSender<Watching>>,
@@ -1955,6 +1962,7 @@ fn running(
             .references_provider
             .as_ref()
             .is_some_and(|provider| !matches!(provider, OneOf::Left(false))),
+        file_features: FileFeatures::declared(capabilities),
         actions: ActionSupport::declared(capabilities),
         watching: None,
         _messages: receive,
@@ -2184,6 +2192,7 @@ fn typed_initialize_params(
                     link_support: Some(true),
                     ..Default::default()
                 }),
+                document_symbol: Some(document_symbols::client_capabilities()),
                 publish_diagnostics: Some(PublishDiagnosticsClientCapabilities {
                     // コードアクションを尋ねるときに、そのまま返す。
                     data_support: Some(true),
@@ -2234,7 +2243,7 @@ pub(crate) mod tests {
     const CONFIG_ENV: &str = "TASO_FAKE_LSP_CONFIG";
 
     /// 偽のサーバーがログに残すメソッド。
-    const RECORDED: [&str; 27] = [
+    const RECORDED: [&str; 28] = [
         "initialize",
         "textDocument/didOpen",
         "textDocument/didChange",
@@ -2246,6 +2255,7 @@ pub(crate) mod tests {
         "textDocument/hover",
         "textDocument/definition",
         "textDocument/diagnostic",
+        "textDocument/documentSymbol",
         "textDocument/references",
         "textDocument/prepareRename",
         "textDocument/rename",

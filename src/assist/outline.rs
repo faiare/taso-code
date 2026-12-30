@@ -47,6 +47,8 @@ pub struct Declaration {
     /// 修飾せずに、この名前で指せる範囲。メンバーは型の本体、ローカル変数は宣言の後からブロックの終わりまで。
     /// コンストラクターなど、修飾しないと指せないものは空。
     pub scope: Range<usize>,
+    /// 引数と本体の終わり。どちらもなければ、名前の終わり。
+    pub end: usize,
     /// 関数なら、引数があるか。
     pub takes_arguments: bool,
 }
