@@ -9,6 +9,7 @@ mod fake;
 mod lldb;
 mod node;
 mod php;
+mod python;
 mod rust;
 
 use std::collections::BTreeMap;
@@ -28,6 +29,7 @@ use crate::run_configurations::detection::{Candidate, Place};
 pub static LANGUAGES: &[&dyn Language] = &[
     &php::Php,
     &node::Node,
+    &python::Python,
     &rust::Rust,
     #[cfg(test)]
     &fake::Fake,

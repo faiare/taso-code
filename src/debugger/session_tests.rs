@@ -7,6 +7,7 @@
 
 mod node;
 mod php;
+mod python;
 mod rust;
 
 use std::cell::RefCell;
