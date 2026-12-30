@@ -110,7 +110,7 @@ impl EditorTabs {
         }
     }
 
-    /// 印の列を押した。
+    /// 印の列か、変更の帯の列を押した。
     pub(super) fn click_gutter(
         &mut self,
         state: &Entity<EditorState>,
@@ -118,6 +118,9 @@ impl EditorTabs {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.click_change(state, event, window, cx) {
+            return;
+        }
         if let Some(line) = marked_line(state.read(cx), event.position) {
             self.click_breakpoint(state, line, event.button, window, cx);
         }

@@ -8,6 +8,7 @@
 
 mod blame;
 mod comparison;
+mod content;
 mod github;
 pub mod graph;
 mod grep;

@@ -4,6 +4,7 @@
 
 mod annotations;
 mod breakpoints;
+mod changes;
 mod code_assist;
 mod commands;
 mod completed_call;
@@ -73,6 +74,8 @@ use crate::{
     unsaved_dialog,
 };
 use annotations::Annotations;
+use changes::Changes;
+pub use changes::{NextChange, PreviousChange, RevertChange};
 use code_assist::ListFiles;
 pub use commands::{
     AcceptCompletion, CompleteStatement, DeleteLine, DuplicateLine, ExpandSelection, FindUsages,
@@ -215,6 +218,10 @@ pub struct EditorTabs {
     schemas: Option<(Entity<GraphqlSchemas>, Subscription)>,
     /// ブレークポイントと、デバッグで止まっている所。
     debugger: Option<(Entity<Debugger>, Subscription)>,
+    /// HEAD からの変更を調べるリポジトリ。
+    git: Option<changes::Source>,
+    /// 変更前の行を見せている小窓。
+    change_popup: Option<changes::Popup>,
 }
 
 /// 初めて開くので、読んでいるファイル。
@@ -340,6 +347,8 @@ struct OpenFile {
     annotations: Option<Box<Annotations>>,
     /// 行の左の印。出すものがないファイルなら `None`。
     gutter: Option<Box<LineDecorationCollection>>,
+    /// HEAD からの変更。Git で調べないファイルなら `None`。
+    changes: Option<Box<Changes>>,
     _changes: Subscription,
     _edits: Subscription,
     _selections: Subscription,
@@ -399,6 +408,8 @@ impl EditorTabs {
             versions: None,
             schemas: None,
             debugger: None,
+            git: None,
+            change_popup: None,
         }
     }
 
@@ -875,6 +886,7 @@ impl EditorTabs {
                 file.note_completed_call(event, cx);
             }
             this.move_breakpoints(&state, event, cx);
+            this.changes_edited(&state, cx);
         });
         let selections = cx.observe(&state, |this, state, cx| {
             if let Some(file) = this.file_of(&state)
@@ -884,6 +896,7 @@ impl EditorTabs {
                     .selections_changed(&state.read(cx).selections());
             }
             this.see_selection(&state, cx);
+            this.close_left_change_popup(&state, cx);
         });
         cx.emit(EditorTabsEvent::Opened {
             path: path.clone(),
@@ -913,6 +926,7 @@ impl EditorTabs {
             links: None,
             annotations: None,
             gutter,
+            changes: None,
             _changes: changes,
             _edits: edits,
             _selections: selections,
@@ -1037,6 +1051,7 @@ impl EditorTabs {
         }
         self.note_recent(cx);
         self.load_fronts(window, cx);
+        self.refresh_changes(cx);
         cx.notify();
     }
 
@@ -1391,6 +1406,7 @@ impl EditorTabs {
             .when(blame.is_some(), |this| this.pl(annotations::WIDTH))
             .capture_action(cx.listener(Self::follow_link))
             .capture_action(cx.listener(Self::break_line))
+            .capture_action(cx.listener(Self::escape_change_popup))
             .capture_any_mouse_down({
                 let state = file.state.clone();
                 let this = cx.entity().downgrade();
@@ -1428,6 +1444,7 @@ impl EditorTabs {
             .children(blame.map(|blame| annotations::column(&file.state, blame)))
             .children(self.render_vim_matches(file, cx))
             .children(file.render_vim_cursor(cx))
+            .children(self.render_change_popup(file, cx))
             .into_any_element()
     }
 
@@ -1551,6 +1568,7 @@ impl EditorTabs {
             self.refresh_links(&editor, cx);
             self.refresh_gutter(&editor, cx);
         }
+        self.refresh_changes(cx);
         cx.notify();
     }
 
@@ -2137,7 +2155,10 @@ impl Focusable for EditorTabs {
 impl Render for EditorTabs {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content = Self::on_vim_clipboard(
-            Self::on_edit_actions(v_flex().id("editor-tabs").test_support(), cx),
+            Self::on_change_actions(
+                Self::on_edit_actions(v_flex().id("editor-tabs").test_support(), cx),
+                cx,
+            ),
             cx,
         )
         .key_context(CONTEXT)

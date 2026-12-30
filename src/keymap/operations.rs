@@ -11,10 +11,10 @@ use crate::debugger::panel as debug_panel;
 use crate::editor_tabs::{
     self, AcceptCompletion, CompleteStatement, DeleteLine, DuplicateLine, ExpandSelection,
     FindUsages, FocusNextSplit, FocusPreviousSplit, GoBack, GoForward, GoToLine, JoinLines,
-    MoveLineDown, MoveLineUp, MoveTabToNextSplit, OrganizeImports, ReformatCode, RenameSymbol,
-    Save, ShrinkSelection, SplitDown, SplitRight, StartNewLine, StartNewLineBefore,
-    ToggleBlockComment, ToggleBreakpoint, ToggleCase, ToggleLineComment, TogglePreview,
-    ToggleSplitPreview,
+    MoveLineDown, MoveLineUp, MoveTabToNextSplit, NextChange, OrganizeImports, PreviousChange,
+    ReformatCode, RenameSymbol, RevertChange, Save, ShrinkSelection, SplitDown, SplitRight,
+    StartNewLine, StartNewLineBefore, ToggleBlockComment, ToggleBreakpoint, ToggleCase,
+    ToggleLineComment, TogglePreview, ToggleSplitPreview,
 };
 use crate::localization::tr;
 use crate::settings::KeymapScheme;
@@ -306,6 +306,33 @@ fn editing() -> Vec<Operation> {
             GoToLine,
             os(&["cmd-l"], &["ctrl-g"]),
             &["ctrl-g"],
+        ),
+        // VS Code は、移るだけの F5 と、変更前も見せる F3 を分けている。
+        edit(
+            "nextChange",
+            tr!("次の変更", "Next change", "다음 변경 사항"),
+            NextChange,
+            &["ctrl-alt-shift-down"],
+            &["alt-f3", "alt-f5"],
+        ),
+        edit(
+            "previousChange",
+            tr!("前の変更", "Previous change", "이전 변경 사항"),
+            PreviousChange,
+            &["ctrl-alt-shift-up"],
+            &["alt-shift-f3", "alt-shift-f5"],
+        ),
+        // JetBrains の ⌥⌘Z は、ファイルのロールバックに使っている。
+        edit(
+            "revertChange",
+            tr!(
+                "カーソルの行の変更を元に戻す",
+                "Revert change at cursor",
+                "커서 위치의 변경 사항 되돌리기"
+            ),
+            RevertChange,
+            &[],
+            os(&["cmd-k cmd-r"], &["ctrl-k ctrl-r"]),
         ),
         command(
             "goBack",

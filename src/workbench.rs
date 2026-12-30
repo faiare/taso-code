@@ -1025,6 +1025,7 @@ impl Workbench {
             editor.close_diffs(window, cx);
             editor.close_github(window, cx);
             editor.keep_annotations(None, cx);
+            editor.set_git(None, cx);
         });
         self.git_popup = None;
         self.file_tree
@@ -1126,6 +1127,8 @@ impl Workbench {
                     GitIntegration::Repository { state, .. } => Some(state.clone()),
                     _ => None,
                 };
+                this.editor
+                    .update(cx, |editor, cx| editor.set_git(state.clone(), cx));
                 this.file_tree
                     .update(cx, |tree, cx| tree.set_git(state, cx));
                 // ログや変更の一覧を読み終えるのは待たない。
