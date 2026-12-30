@@ -12,6 +12,7 @@ mod go;
 mod node;
 mod php;
 mod python;
+mod ruby;
 mod rust;
 mod swift;
 

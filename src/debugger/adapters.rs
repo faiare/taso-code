@@ -14,6 +14,7 @@ mod lldb;
 mod node;
 mod php;
 mod python;
+mod ruby;
 mod rust;
 mod swift;
 
@@ -36,6 +37,7 @@ pub static LANGUAGES: &[&dyn Language] = &[
     &node::Node,
     &chrome::Chrome,
     &python::Python,
+    &ruby::Ruby,
     &rust::Rust,
     &go::Go,
     &c::C,
