@@ -7,6 +7,7 @@
 use gpui_kit::Action;
 use gpui_kit::component::input::{GoToDefinition, ShowCompletions, ShowHover, ToggleCodeActions};
 
+use crate::call_hierarchy::ShowCallHierarchy;
 use crate::debugger::panel as debug_panel;
 use crate::editor_tabs::{
     self, AcceptCompletion, CompleteStatement, DeleteLine, DuplicateLine, ExpandSelection,
@@ -319,6 +320,13 @@ fn editing() -> Vec<Operation> {
             FindUsages,
             &["alt-f7"],
             &["shift-f12"],
+        ),
+        edit(
+            "callHierarchy",
+            tr!("呼び出し階層", "Call hierarchy", "호출 계층 구조"),
+            ShowCallHierarchy,
+            &["ctrl-alt-h"],
+            &["shift-alt-h"],
         ),
         edit(
             "goToLine",

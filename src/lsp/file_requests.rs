@@ -9,8 +9,8 @@ use gpui_kit::component::input::{EditorState, Rope};
 use gpui_kit::{AsyncApp, Entity, WeakEntity};
 use lsp_types::request::Request;
 use lsp_types::{
-    ImplementationProviderCapability, OneOf, ServerCapabilities, TextDocumentIdentifier,
-    TypeDefinitionProviderCapability,
+    CallHierarchyServerCapability, ImplementationProviderCapability, OneOf, ServerCapabilities,
+    TextDocumentIdentifier, TypeDefinitionProviderCapability,
 };
 
 use super::client::ContentModified;
@@ -36,6 +36,8 @@ pub(super) struct FileFeatures {
     pub(super) occurrences: bool,
     /// インレイヒント（`textDocument/inlayHint`）。
     pub(super) inlay_hints: bool,
+    /// 呼び出し階層（`textDocument/prepareCallHierarchy`）。
+    pub(super) call_hierarchy: bool,
     /// 名前の種類（`textDocument/semanticTokens`）。答えられなければ `None`。
     pub(super) semantic_tokens: Option<semantic_tokens::Declared>,
 }
@@ -62,6 +64,10 @@ impl FileFeatures {
             semantic_tokens: semantic_tokens::Declared::from_server(
                 capabilities.semantic_tokens_provider.as_ref(),
             ),
+            call_hierarchy: !matches!(
+                capabilities.call_hierarchy_provider,
+                None | Some(CallHierarchyServerCapability::Simple(false))
+            ),
             type_definitions: !matches!(
                 capabilities.type_definition_provider,
                 None | Some(TypeDefinitionProviderCapability::Simple(false))
@@ -75,6 +81,7 @@ pub(super) struct Answer<T> {
     /// 尋ねたときの本文。答えの位置は、これの上で数える。
     pub(super) text: Rope,
     pub(super) encoding: Encoding,
+    pub(super) kind: ServerKind,
     /// 答えたサーバーの宣言。
     pub(super) features: FileFeatures,
     pub(super) result: T,
@@ -162,6 +169,7 @@ async fn ask_server<R: Request>(
                 return Ok(Some(Answer {
                     text,
                     encoding,
+                    kind,
                     features: connection.file_features,
                     result: answer?,
                 }));

@@ -212,6 +212,7 @@ mod tests {
                 ToolWindow::Debug,
                 ToolWindow::Tests,
                 ToolWindow::Usages,
+                ToolWindow::Calls,
                 ToolWindow::Search
             ]
         );

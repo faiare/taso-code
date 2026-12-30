@@ -7,6 +7,7 @@
 //! 左ストリップの上半分が左ペイン、下半分が下パネル、右ストリップが右ペインに対応する。
 //! ウィンドウの下端にはステータスバーを出す。
 
+mod calls;
 mod code_actions;
 mod debugging;
 mod dock_sizes;
@@ -47,6 +48,7 @@ use gpui_kit::{
 
 use std::path::{Path, PathBuf};
 
+use crate::call_hierarchy::CallHierarchy;
 use crate::commit_panel::{self, CommitPanel};
 use crate::dependencies::DependencyVersions;
 use crate::download_dialog;
@@ -146,6 +148,7 @@ pub struct Workbench {
     notifications: Entity<Notifications>,
     problems: Entity<Problems>,
     usages: Entity<Usages>,
+    calls: calls::Calls,
     external_files: Entity<ExternalFiles>,
     graphql_schemas: Entity<GraphqlSchemas>,
     text_search: Entity<TextSearch>,
@@ -247,6 +250,7 @@ impl Workbench {
             debugging: Self::new_debugging(&root, trusted, &editor, window, cx),
             testing: Self::new_testing(tests, &editor, window, cx),
             focus_handle,
+            calls: Self::new_calls(root.clone(), window, cx),
             root,
             name: name.into(),
             trusted,
@@ -1066,6 +1070,7 @@ impl Workbench {
                 problems.set_language_servers(None, cx);
             });
             self.usages.update(cx, Usages::clear);
+            self.calls.panel.update(cx, CallHierarchy::clear);
             self.editor
                 .update(cx, |editor, cx| editor.set_language_servers(None, cx));
         }
@@ -1446,6 +1451,8 @@ impl Workbench {
                 cx,
             ),
             ToolWindow::Usages => unless_changed(&self.usages),
+            ToolWindow::Calls if !self.trusted => calls::restricted(cx),
+            ToolWindow::Calls => unless_changed(&self.calls.panel),
             ToolWindow::ExternalFiles => unless_changed(&self.external_files),
             ToolWindow::Search if !self.trusted => text_search::message(
                 tr!(
@@ -1892,6 +1899,7 @@ impl Render for Workbench {
             .on_action(cx.listener(Self::go_to_implementation))
             .on_action(cx.listener(Self::go_to_type_definition))
             .on_action(cx.listener(Self::find_usages))
+            .on_action(cx.listener(Self::show_calls))
             .on_action(cx.listener(Self::reformat_code))
             .on_action(cx.listener(Self::organize_imports))
             .child(self.render_title_bar(cx))
@@ -2069,6 +2077,7 @@ pub(crate) mod tests {
                     ToolWindow::Debug,
                     ToolWindow::Tests,
                     ToolWindow::Usages,
+                    ToolWindow::Calls,
                     ToolWindow::Search
                 ]
             );

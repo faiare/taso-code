@@ -3,6 +3,7 @@
 //! プロジェクトを信頼したときだけ使う。サーバーは言語ごとに、その言語のファイルを
 //! 初めて開いたときに起動し、プロジェクトのウィンドウを閉じると止める。
 
+mod call_hierarchy;
 pub mod calls;
 mod cargo_checks;
 mod clangd;
@@ -129,6 +130,7 @@ use crate::notifications::Notice;
 use crate::settings::Settings;
 use crate::shutdown;
 use crate::{document, file_types};
+pub use call_hierarchy::{Call, CallDirection, Callable};
 use cargo_checks::CargoChecks;
 use client::{LanguageServer, ServerMessage, StopOnDrop};
 pub use code_actions::OfferedAction;
@@ -2249,6 +2251,7 @@ fn typed_initialize_params(
                 document_highlight: Some(DynamicRegistrationClientCapabilities::default()),
                 inlay_hint: Some(InlayHintClientCapabilities::default()),
                 semantic_tokens: Some(semantic_tokens::client_capabilities()),
+                call_hierarchy: Some(DynamicRegistrationClientCapabilities::default()),
                 document_symbol: Some(document_symbols::client_capabilities()),
                 publish_diagnostics: Some(PublishDiagnosticsClientCapabilities {
                     // コードアクションを尋ねるときに、そのまま返す。
@@ -2300,7 +2303,7 @@ pub(crate) mod tests {
     const CONFIG_ENV: &str = "TASO_FAKE_LSP_CONFIG";
 
     /// 偽のサーバーがログに残すメソッド。
-    const RECORDED: [&str; 34] = [
+    const RECORDED: [&str; 37] = [
         "initialize",
         "textDocument/didOpen",
         "textDocument/didChange",
@@ -2316,6 +2319,9 @@ pub(crate) mod tests {
         "textDocument/diagnostic",
         "textDocument/documentHighlight",
         "textDocument/inlayHint",
+        "textDocument/prepareCallHierarchy",
+        "callHierarchy/incomingCalls",
+        "callHierarchy/outgoingCalls",
         "textDocument/semanticTokens/full",
         "textDocument/semanticTokens/range",
         "textDocument/documentSymbol",

@@ -142,6 +142,7 @@ mod tests {
         let answer = |encoding, result| Answer {
             text: Rope::from("😀 let a = 1;\nb\n"),
             encoding,
+            kind: super::super::ServerKind::Php,
             features: FileFeatures::declared(&lsp_types::ServerCapabilities::default()),
             result,
         };

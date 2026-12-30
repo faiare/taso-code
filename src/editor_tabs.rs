@@ -57,6 +57,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
 };
 
+use crate::call_hierarchy::ShowCallHierarchy;
 use crate::conflict_view::ConflictView;
 use crate::debugger::Debugger;
 use crate::dependencies::{self, DependencyVersions};
@@ -2193,6 +2194,10 @@ fn with_project_items(menu: NativeMenu) -> NativeMenu {
     .menu(
         tr!("使用箇所を検索", "Find usages", "사용 위치 찾기"),
         Box::new(FindUsages),
+    )
+    .menu(
+        tr!("呼び出し階層", "Call hierarchy", "호출 계층 구조"),
+        Box::new(ShowCallHierarchy),
     )
     .menu(
         tr!("名前を変更…", "Rename…", "이름 바꾸기…"),

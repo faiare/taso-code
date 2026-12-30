@@ -28,6 +28,7 @@ use gpui_kit::component::input::{GoToDefinition, ShowCompletions, ShowHover, Tog
 
 use crate::app_data::home_dir;
 use crate::appearance;
+use crate::call_hierarchy::ShowCallHierarchy;
 use crate::command_line_tool;
 use crate::editor_tabs::{
     CompleteStatement, DeleteLine, DuplicateLine, EditorTabs, ExpandSelection, FindUsages,
@@ -348,6 +349,10 @@ fn menus() -> [Menu; 8] {
             MenuItem::action(
                 tr!("使用箇所を検索", "Find usages", "사용 위치 찾기"),
                 FindUsages,
+            ),
+            MenuItem::action(
+                tr!("呼び出し階層", "Call hierarchy", "호출 계층 구조"),
+                ShowCallHierarchy,
             ),
             MenuItem::action(tr!("行へ移動…", "Go to line…", "줄로 이동…"), GoToLine),
             MenuItem::action(
