@@ -3,11 +3,12 @@
 use anyhow::{Context as _, Result};
 use serde_json::{Value, json};
 
-use super::{Field, Input, Language, Setup, Text, argument};
+use super::{Field, Input, Language, Setup, Suggestion, Text, argument};
 use crate::debugger::process::Transport;
 use crate::debugger::session::{Plan, StartRequest};
 use crate::localization::tr;
 use crate::lsp::download::{Artifact, Digest, Fetch, Format, Source};
+use crate::run_configurations::detection::{Candidate, Place};
 
 pub struct Node;
 
@@ -123,6 +124,17 @@ impl Language for Node {
 
     fn artifact(&self) -> Option<&'static Artifact> {
         Some(&JS_DEBUG)
+    }
+
+    fn suggest(&self, _: &Place, commands: &[Candidate]) -> Vec<Suggestion> {
+        commands
+            .iter()
+            .filter(|command| command.is_in("package.json"))
+            .map(|command| {
+                let values = [("mode", "command"), ("command", &command.command)];
+                Suggestion::new(&*command.name, &values)
+            })
+            .collect()
     }
 
     fn prepare(&self, setup: &Setup) -> Result<Plan> {

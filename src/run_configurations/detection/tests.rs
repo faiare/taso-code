@@ -24,7 +24,7 @@ fn make_executable(path: &Path) {
 }
 
 fn found(root: &Path) -> Vec<Candidate> {
-    detect(root, &ExcludedDirs::default())
+    detect(root, &ExcludedDirs::default()).commands
 }
 
 /// 見つけたものの、コマンドと作業ディレクトリ。
@@ -174,6 +174,7 @@ fn excluded_hidden_and_deep_directories_are_not_searched() {
     make_executable(&root.join("scripts/a.sh"));
     let excluded = ExcludedDirs::of([root.join("vendor"), root.join("scripts")]);
     let found: Vec<_> = detect(root, &excluded)
+        .commands
         .iter()
         .map(Candidate::label)
         .collect();
@@ -245,4 +246,101 @@ fn commands_starting_with_the_text_come_first() {
     assert_eq!(matching(&candidates, "dev npm"), [0, 2]);
     assert_eq!(matching(&candidates, "npm run dev --port"), [0; 0]);
     assert_eq!(matching(&candidates, ""), [0, 1, 2]);
+}
+
+/// 見つけたデバッグの構成の、言語・名前・作業ディレクトリ・欄の値。
+fn debug(root: &Path) -> Vec<(String, String, String, String)> {
+    detect(root, &ExcludedDirs::default())
+        .debug
+        .into_iter()
+        .map(|found| {
+            let values: Vec<_> = found
+                .target
+                .values
+                .iter()
+                .map(|(key, value)| format!("{key}={value}"))
+                .collect();
+            (
+                found.target.language,
+                found.name,
+                found.directory,
+                values.join("; "),
+            )
+        })
+        .collect()
+}
+
+fn owned(items: &[(&str, &str, &str, &str)]) -> Vec<(String, String, String, String)> {
+    items
+        .iter()
+        .map(|(a, b, c, d)| {
+            (
+                (*a).to_owned(),
+                (*b).to_owned(),
+                (*c).to_owned(),
+                (*d).to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn cargo_targets_and_scripts_can_be_debugged() {
+    let dir = project(&[
+        ("Cargo.toml", "[package]\nname = \"app\"\n"),
+        ("src/main.rs", ""),
+        ("src/bin/tool.rs", ""),
+        ("web/package.json", r#"{"scripts":{"dev":"vite"}}"#),
+    ]);
+    assert_eq!(
+        debug(dir.path()),
+        owned(&[
+            ("rust", "app", "", "cargo-args=--bin app"),
+            ("rust", "tool", "", "cargo-args=--bin tool"),
+            ("rust", "cargo test", "", "build=test"),
+            (
+                "node",
+                "dev (web)",
+                "web",
+                "command=npm run dev; mode=command"
+            ),
+        ])
+    );
+}
+
+#[test]
+fn compose_volumes_with_php_become_path_mappings() {
+    let compose = "\
+services:
+  app:
+    volumes:
+      - '.:/var/www/html'
+      - ./mysql:/docker-entrypoint-initdb.d
+      - ./packages/api/:/srv/api:ro
+      - ../outside:/outside
+  worker:
+    volumes: ['.:/var/www/html']
+";
+    let dir = project(&[
+        ("compose.yaml", compose),
+        ("composer.json", "{}"),
+        ("mysql/init.sql", ""),
+        ("packages/api/public/index.php", ""),
+    ]);
+    // 見つけたパスと、Compose のファイルから決めたパスを比べる。
+    let root = dir.path().canonicalize().unwrap();
+    assert_eq!(
+        debug(&root),
+        owned(&[(
+            "php",
+            "Xdebug",
+            "",
+            "mappings=/var/www/html=.\n/srv/api=packages/api; mode=listen"
+        )])
+    );
+    let other = project(&[("api/composer.json", "{}"), ("compose.yaml", compose)]);
+    assert_eq!(
+        debug(&other.path().canonicalize().unwrap()),
+        owned(&[("php", "Xdebug (api)", "api", "mode=listen")])
+    );
 }

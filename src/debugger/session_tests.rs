@@ -1,7 +1,13 @@
 //! 本物のアダプタを通す、どの言語にも同じことを確かめるテスト。
 //!
+//! 言語ごとのテストは、`session_tests/<言語>.rs` に置く。
+//!
 //! 道具は `TASO_DEBUG_TOOLS`（なければ `~/.cache/taso-debug-tools`）から探す。
 //! `cargo test debugger::session_tests -- --ignored` で実行する。
+
+mod node;
+mod php;
+mod rust;
 
 use std::cell::RefCell;
 use std::fs;
@@ -195,148 +201,4 @@ fn plan(language: &str, source: &Path, installed: Option<&str>, values: &[(&str,
         assert!(dir.join(artifact.marker).is_file(), "{}", artifact.marker);
     }
     language.prepare(&setup).unwrap()
-}
-
-#[gpui_kit::test]
-#[ignore = "Cargo と Xcode の lldb-dap を使う"]
-fn rust(cx: &mut TestAppContext) {
-    let (temp, source) = project(
-        "main.rs",
-        r#"#[inline(never)]
-fn add(a: i32, b: i32) -> i32 {
-    let sum = a + b;
-    std::hint::black_box(sum)
-}
-fn main() {
-    println!("{}", add(1, 2));
-}
-"#,
-    );
-    let manifest = r#"[package]
-name = "sample"
-version = "0.1.0"
-edition = "2024"
-[[bin]]
-name = "sample"
-path = "main.rs"
-[workspace]
-"#;
-    fs::write(temp.path().join("Cargo.toml"), manifest).unwrap();
-    let case = Case {
-        plan: plan("rust", &source, None, &[]),
-        source,
-        argument: ("a", "1"),
-        sum: ("sum", "3"),
-        after_start: None,
-    };
-    conforms(cx, case);
-}
-
-const JAVASCRIPT: &str = "
-function add(a, b) {
-  const sum = a + b;
-  return sum;
-}
-console.log(add(1, 2));
-";
-const JS_DEBUG: Option<&str> = Some("js-debug/files");
-
-#[gpui_kit::test]
-#[ignore = "js-debug と Node.js を使う"]
-fn node_file(cx: &mut TestAppContext) {
-    let typed = JAVASCRIPT.replace("(a, b)", "(a: number, b: number)");
-    let (_temp, source) = project("main.ts", &typed);
-    let case = Case {
-        plan: plan("node", &source, JS_DEBUG, &[("program", "main.ts")]),
-        source,
-        argument: ("a", "1"),
-        sum: ("sum", "3"),
-        after_start: None,
-    };
-    conforms(cx, case);
-}
-
-#[gpui_kit::test]
-#[ignore = "js-debug と Node.js を使う"]
-fn node_command(cx: &mut TestAppContext) {
-    let (temp, source) = project("main.js", JAVASCRIPT);
-    let manifest = r#"{"scripts": {"dev": "node ./main.js"}}"#;
-    fs::write(temp.path().join("package.json"), manifest).unwrap();
-    let values = [("mode", "command"), ("command", "npm run dev")];
-    let case = Case {
-        plan: plan("node", &source, JS_DEBUG, &values),
-        source,
-        argument: ("a", "1"),
-        sum: ("sum", "3"),
-        after_start: None,
-    };
-    conforms(cx, case);
-}
-
-const PHP: &str = r"<?php
-function add(int $a, int $b): int {
-    $sum = $a + $b;
-    return $sum;
-}
-echo add(1, 2);
-";
-const PHP_DEBUG: Option<&str> = Some("php-debug/files");
-
-/// Xdebug を入れた PHP のコマンド。
-fn php_command() -> Vec<String> {
-    let php = std::env::var("TASO_DEBUG_PHP")
-        .unwrap_or_else(|_| "/opt/homebrew/opt/php@8.5/bin/php".into());
-    let xdebug = tools().join("xdebug/php85/xdebug-3.5.3/modules/xdebug.so");
-    let extension = format!("-dzend_extension={}", xdebug.display());
-    vec![php, "-n".into(), extension]
-}
-
-#[gpui_kit::test]
-#[ignore = "php-debug・Xdebug・PHP・Node.js を使う"]
-fn php_script(cx: &mut TestAppContext) {
-    let (_temp, source) = project("main.php", PHP);
-    let command = php_command().join(" ");
-    let values = [
-        ("mode", "script"),
-        ("program", "main.php"),
-        ("php", &command),
-    ];
-    let case = Case {
-        plan: plan("php", &source, PHP_DEBUG, &values),
-        source,
-        argument: ("$a", "1"),
-        sum: ("$sum", "3"),
-        after_start: None,
-    };
-    conforms(cx, case);
-}
-
-/// コンテナの中のように、PHP から見たパスが違うプロジェクトにつなぐ。
-#[gpui_kit::test]
-#[ignore = "php-debug・Xdebug・PHP・Node.js を使う"]
-fn php_listening_with_mapped_paths(cx: &mut TestAppContext) {
-    let (_temp, source) = project("main.php", PHP);
-    let (_remote, remote) = project("main.php", PHP);
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
-        .unwrap()
-        .port()
-        .to_string();
-    let mapping = format!("{}=.", remote.parent().unwrap().display());
-    let values = [("port", &*port), ("mappings", &*mapping)];
-    let words = php_command();
-    let mut command = Command::new(&words[0]);
-    command
-        .args(&words[1..])
-        .args(["-dxdebug.mode=debug", "-dxdebug.start_with_request=yes"])
-        .arg(format!("-dxdebug.client_port={port}"))
-        .arg(&remote);
-    let case = Case {
-        plan: plan("php", &source, PHP_DEBUG, &values),
-        source,
-        argument: ("$a", "1"),
-        sum: ("$sum", "3"),
-        after_start: Some(command),
-    };
-    conforms(cx, case);
 }

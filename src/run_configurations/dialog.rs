@@ -24,7 +24,7 @@ use gpui_kit::{
     TestSupportExt as _, WeakEntity, Window, deferred, div, prelude::FluentBuilder as _, px,
 };
 
-use super::detection::{Candidate, matching};
+use super::detection::{Candidate, DebugCandidate, Detected, matching};
 use super::language_fields::{self, LanguageField};
 use super::{
     DebugTarget, RunConfiguration, RunConfigurationId, RunConfigurations, format_environment,
@@ -169,6 +169,19 @@ impl Drafts {
         self.complete(candidate);
     }
 
+    /// 見つけたデバッグの構成 `candidate` を足す。まだ何も書いていなければ、選んでいるものに入れる。
+    fn add_debug_candidate(&mut self, candidate: &DebugCandidate) {
+        if !self.current().is_some_and(Draft::is_blank) {
+            self.add();
+        }
+        let name = self.unused_name(&candidate.name);
+        if let Some(draft) = self.current_mut() {
+            draft.name = name;
+            candidate.directory.clone_into(&mut draft.directory);
+            draft.debug = Some(candidate.target.clone());
+        }
+    }
+
     /// 選んでいる構成のコマンドと作業ディレクトリを `candidate` のものにする。名前は、なければ入れる。
     fn complete(&mut self, candidate: &Candidate) {
         let name = self.unused_name(&candidate.name);
@@ -250,6 +263,8 @@ struct Form {
     drafts: Drafts,
     /// プロジェクトから見つけたコマンド。探している間は `None`。
     candidates: Option<Rc<[Candidate]>>,
+    /// 一緒に見つけた、デバッグの構成の案。
+    debug_candidates: Rc<[DebugCandidate]>,
     completions: Option<Completions>,
     name: Entity<InputState>,
     command: Entity<InputState>,
@@ -266,7 +281,7 @@ struct Form {
 impl Form {
     fn new(
         drafts: Drafts,
-        detected: Task<Vec<Candidate>>,
+        detected: Task<Detected>,
         save: Save,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -335,9 +350,10 @@ impl Form {
             }),
         ];
         let detecting = cx.spawn(async move |this, cx| {
-            let candidates = detected.await;
+            let detected = detected.await;
             this.update(cx, |this, cx| {
-                this.candidates = Some(candidates.into());
+                this.candidates = Some(detected.commands.into());
+                this.debug_candidates = detected.debug.into();
                 cx.notify();
             })
             .ok();
@@ -345,6 +361,7 @@ impl Form {
         let mut this = Self {
             drafts,
             candidates: None,
+            debug_candidates: Rc::default(),
             completions: None,
             name,
             command,
@@ -829,9 +846,21 @@ impl Form {
         if let Some(draft) = self.drafts.current_mut() {
             let current = draft.debug.as_ref().map(|target| &*target.language);
             if current != language {
-                draft.debug = language.map(|language| DebugTarget {
-                    language: language.to_owned(),
-                    ..Default::default()
+                // 同じディレクトリに案があれば、その欄の値から始める。
+                draft.debug = language.map(|language| {
+                    self.debug_candidates
+                        .iter()
+                        .find(|candidate| {
+                            candidate.target.language == language
+                                && candidate.directory == draft.directory.trim()
+                        })
+                        .map_or_else(
+                            || DebugTarget {
+                                language: language.to_owned(),
+                                ..Default::default()
+                            },
+                            |candidate| candidate.target.clone(),
+                        )
                 });
             }
         }
@@ -999,6 +1028,25 @@ fn add_menu(
             Box::new(move |drafts| drafts.add_candidate(&candidate)),
         ));
     }
+    let mut language = None;
+    for candidate in entity.read(cx).debug_candidates.iter() {
+        let id = &*candidate.target.language;
+        if language != Some(id) {
+            language = Some(id);
+            let name = adapters::language(id).map_or(id, |language| language.name()());
+            menu = menu.separator().label(tr_format!(
+                "デバッグ（{name}）",
+                "Debug ({name})",
+                "디버그({name})"
+            ));
+        }
+        let label = candidate.name.clone();
+        let candidate = candidate.clone();
+        menu = menu.item(add(
+            label,
+            Box::new(move |drafts| drafts.add_debug_candidate(&candidate)),
+        ));
+    }
     menu
 }
 
@@ -1006,7 +1054,7 @@ fn add_menu(
 /// `detected` で見つけたコマンドを候補に出す。保存すると、編集した結果を `save` に渡す。
 pub fn open(
     configurations: &RunConfigurations,
-    detected: Task<Vec<Candidate>>,
+    detected: Task<Detected>,
     save: impl Fn(RunConfigurations, &mut Window, &mut App) + 'static,
     window: &mut Window,
     cx: &mut App,

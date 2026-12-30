@@ -2,11 +2,15 @@
 //!
 //! 言語は、行を順に「実行」するだけのテスト用のもの（`debugger/adapters/fake.rs`）。
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
 use gpui_kit::{MouseButton, Pixels, TestAppContext, point, px};
 
 use super::running::click_label;
 use super::shortcuts::wait_notice;
+use super::tools::focused_editor;
 use super::{
     Dir, Win, keep_restricted, open_file, open_trusted, start, wait_for, wait_for_project_window,
 };
@@ -107,6 +111,19 @@ fn stepping_shows_the_line_the_variables_and_the_output(cx: &mut TestAppContext)
 
     window.click(cx, "resume-debugging");
     window.wait_label(cx, "debug-status", "終了");
+
+    // タブを閉じるキーは、デバッグ・ツールウィンドウの順に閉じる。
+    let close = os("cmd-w", "ctrl-shift-w");
+    window.click(cx, "debug-status");
+    window.press(cx, close);
+    wait_for(cx, "デバッグのタブが閉じるの", |cx| {
+        !window.has(cx, "debug-status")
+    });
+    assert!(window.tool_open(cx, "debug"));
+    window.press(cx, os("cmd-w", "ctrl-w"));
+    wait_for(cx, "ツールウィンドウが閉じるの", |cx| {
+        !window.tool_open(cx, "debug")
+    });
 }
 
 #[gpui_kit::test]
@@ -176,4 +193,44 @@ fn the_kind_and_its_fields_are_saved(cx: &mut TestAppContext) {
         RunConfigurationStore::get(&root, cx).and_then(|saved| saved.selected().cloned())
     });
     assert_eq!(saved.unwrap().debug.unwrap().language, "fake");
+}
+
+#[gpui_kit::test]
+fn hovering_a_variable_shows_its_value_only_while_paused(cx: &mut TestAppContext) {
+    let (project, _data) = project(cx, SOURCE);
+    let window = open_trusted(cx, &project.path);
+    open_file(cx, window, &project, "main.rs");
+    let editor = window.frame(cx, focused_editor);
+    // 2 行目の `b` に重ねる。
+    let hover = |cx: &mut TestAppContext| {
+        let answer = window.frame(cx, |window, cx| {
+            let state = editor.read(cx);
+            let provider = state.lsp().hover_provider.clone().unwrap();
+            let text = state.text().clone();
+            provider.hover(&text, 6, window, cx)
+        });
+        let shown = Rc::new(RefCell::new(None));
+        let result = shown.clone();
+        cx.foreground_executor()
+            .spawn(async move { *result.borrow_mut() = Some(answer.await) })
+            .detach();
+        wait_for(cx, "ホバーの答え", |_| shown.borrow().is_some());
+        shown.take().unwrap().ok().flatten()
+    };
+    assert!(hover(cx).is_none());
+    click_mark(cx, window, 3, MouseButton::Left);
+    window.click(cx, "debug-selected");
+    window.wait_label(cx, "debug-status", "停止中");
+    window.wait_for_label(cx, "b = 2");
+    let shown = format!("{:?}", hover(cx).unwrap());
+    assert!(shown.contains("b = 2"), "{shown}");
+}
+
+/// OS で違うキー。
+fn os(mac: &'static str, other: &'static str) -> &'static str {
+    if cfg!(target_os = "macos") {
+        mac
+    } else {
+        other
+    }
 }

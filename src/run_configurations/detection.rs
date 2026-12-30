@@ -13,6 +13,8 @@ use std::path::Path;
 use gpui_kit::SharedString;
 use serde_json::Value;
 
+use super::DebugTarget;
+use crate::debugger::adapters::LANGUAGES;
 use crate::exclusions::ExcludedDirs;
 use crate::localization::tr;
 use parse::{TomlTable, make_targets, shell_word, toml_tables};
@@ -40,6 +42,22 @@ pub struct Candidate {
     pub source: Source,
 }
 
+/// デバッグの構成の案。
+#[derive(Clone, Debug, PartialEq)]
+pub struct DebugCandidate {
+    /// 構成の名前の案。
+    pub name: String,
+    pub directory: String,
+    pub target: DebugTarget,
+}
+
+/// プロジェクトから見つけたもの。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Detected {
+    pub commands: Vec<Candidate>,
+    pub debug: Vec<DebugCandidate>,
+}
+
 /// コマンドを見つけた所。
 #[derive(Clone, Debug, PartialEq)]
 pub enum Source {
@@ -59,6 +77,11 @@ impl Source {
 }
 
 impl Candidate {
+    /// `file` という名前のファイルから見つけたか。
+    pub fn is_in(&self, file: &str) -> bool {
+        matches!(&self.source, Source::Path(path) if path.rsplit('/').next() == Some(file))
+    }
+
     /// コマンドと、ルートでなければ作業ディレクトリ。
     pub fn label(&self) -> String {
         with_directory(&self.command, &self.directory)
@@ -92,8 +115,9 @@ pub fn matching(candidates: &[Candidate], text: &str) -> Vec<usize> {
 
 /// `root` の中のコマンド。浅いディレクトリのものから並べる。`excluded` と、`.` で始まるディレクトリ
 /// （`.git` など）の中は見ない。ディスクを読むので、バックグラウンドで呼ぶ。
-pub fn detect(root: &Path, excluded: &ExcludedDirs) -> Vec<Candidate> {
+pub fn detect(root: &Path, excluded: &ExcludedDirs) -> Detected {
     let mut found = Vec::new();
+    let mut debug = Vec::new();
     let mut pending = VecDeque::from([Pending {
         directory: String::new(),
         depth: 0,
@@ -116,7 +140,9 @@ pub fn detect(root: &Path, excluded: &ExcludedDirs) -> Vec<Candidate> {
             path: &path,
             directory: &directory,
         };
+        let before = found.len();
         let manager = place.detect(manager, excluded, &mut found);
+        place.suggest(&found[before..], &mut debug);
         if depth == MAX_DEPTH {
             continue;
         }
@@ -136,7 +162,11 @@ pub fn detect(root: &Path, excluded: &ExcludedDirs) -> Vec<Candidate> {
         }
     }
     found.truncate(MAX_CANDIDATES);
-    found
+    debug.truncate(MAX_CANDIDATES);
+    Detected {
+        commands: found,
+        debug,
+    }
 }
 
 /// これから調べるディレクトリ。
@@ -195,16 +225,21 @@ fn read_json(path: &Path) -> Option<Value> {
 }
 
 /// 調べている 1 つのディレクトリ。
-struct Place<'a> {
-    path: &'a Path,
+pub struct Place<'a> {
+    pub path: &'a Path,
     /// プロジェクトのルートからのパス。
     directory: &'a str,
     entries: BTreeMap<String, FileType>,
 }
 
 impl Place<'_> {
-    fn has(&self, name: &str) -> bool {
+    pub fn has(&self, name: &str) -> bool {
         self.entries.contains_key(name)
+    }
+
+    /// `name` に、ルートでなければここのパスを添えた、構成の名前。
+    pub fn named(&self, name: &str) -> String {
+        with_directory(name, self.directory)
     }
 
     fn relative(&self, name: &str) -> String {
@@ -217,6 +252,25 @@ impl Place<'_> {
 
     fn path_source(&self, name: &str) -> Source {
         Source::Path(self.relative(name))
+    }
+
+    /// ここでデバッグできるものを `found` に足す。`commands` は、ここで見つけたコマンド。
+    fn suggest(&self, commands: &[Candidate], found: &mut Vec<DebugCandidate>) {
+        for language in LANGUAGES {
+            let suggestions = language.suggest(self, commands).into_iter();
+            found.extend(
+                suggestions
+                    .take(MAX_PER_SOURCE)
+                    .map(|suggestion| DebugCandidate {
+                        name: suggestion.name,
+                        directory: self.directory.to_owned(),
+                        target: DebugTarget {
+                            language: language.id().to_owned(),
+                            values: suggestion.values,
+                        },
+                    }),
+            );
+        }
     }
 
     /// 見つけたものを `found` に足し、ここで使っているパッケージマネージャーを返す。
@@ -309,7 +363,7 @@ impl Place<'_> {
             }
             let words: Option<Vec<_>> = words.into_iter().map(shell_word).collect();
             Some(Candidate {
-                name: with_directory(name, self.directory),
+                name: self.named(name),
                 command: words?.join(" "),
                 directory: self.directory.to_owned(),
                 source: source.clone(),

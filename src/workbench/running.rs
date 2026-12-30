@@ -16,7 +16,7 @@ use super::Workbench;
 use super::tool_window::ToolWindow;
 use crate::localization::tr;
 use crate::notifications::Notice;
-use crate::run_configurations::detection::{self, Candidate};
+use crate::run_configurations::detection::{self, Candidate, Detected};
 use crate::run_configurations::{
     RunConfiguration, RunConfigurationId, RunConfigurationStore, RunConfigurations, dialog,
 };
@@ -105,7 +105,7 @@ impl Workbench {
     }
 
     /// プロジェクトの中から、構成にできるコマンドを探す。
-    fn detect_commands(&self, cx: &mut Context<Self>) -> Task<Vec<Candidate>> {
+    fn detect_commands(&self, cx: &mut Context<Self>) -> Task<Detected> {
         let excluded = self
             .exclusions
             .update(cx, |exclusions, cx| exclusions.settled(cx));
@@ -281,7 +281,7 @@ impl Workbench {
                     let Ok(detected) = found.update(cx, |this, cx| this.detect_commands(cx)) else {
                         return;
                     };
-                    let mut candidates = detected.await;
+                    let mut candidates = detected.await.commands;
                     candidates.retain(|candidate| !shown.contains(candidate));
                     if candidates.is_empty() {
                         return;

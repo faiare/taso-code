@@ -22,6 +22,7 @@ use super::session::Plan;
 use crate::localization::{tr, tr_format};
 use crate::lsp::download::{Artifact, Text};
 use crate::lsp::servers::find_executable;
+use crate::run_configurations::detection::{Candidate, Place};
 
 /// デバッグできる言語。画面に並べる順。
 pub static LANGUAGES: &[&dyn Language] = &[
@@ -83,8 +84,36 @@ pub trait Language: Sync {
         None
     }
 
+    /// `place` のディレクトリから見つけた、構成の案。ファイルを読むだけで決める。
+    ///
+    /// `commands` は、同じディレクトリで見つけた、コマンドの構成の案。
+    fn suggest(&self, _place: &Place, _commands: &[Candidate]) -> Vec<Suggestion> {
+        Vec::new()
+    }
+
     /// 始め方を決める。要ればビルドもするので、バックグラウンドで呼ぶ。
     fn prepare(&self, setup: &Setup) -> Result<Plan>;
+}
+
+/// プロジェクトから見つけた、構成の案。作業ディレクトリは、見つけたディレクトリになる。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Suggestion {
+    /// ルートのものでなければ、ディレクトリも入れた名前（[`Place::named`]）。
+    pub name: String,
+    pub values: Values,
+}
+
+impl Suggestion {
+    fn new(name: impl Into<String>, values: &[(&str, &str)]) -> Self {
+        Self {
+            name: name.into(),
+            values: values
+                .iter()
+                .filter(|(_, value)| !value.is_empty())
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect(),
+        }
+    }
 }
 
 /// 始めるときに、言語の定義に渡すもの。

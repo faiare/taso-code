@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use tree_sitter::{Language, ParseOptions, Parser, Tree};
 
+use self::compose::Mount;
 use crate::app_data::home_dir;
 use crate::document::LIGHT_BYTES;
 use crate::path_location::PathLocation;
@@ -152,6 +153,17 @@ impl DockerFile {
     }
 }
 
+/// `directory` の Compose のファイルで、コンテナに見せているもの。ディスクを読む。
+pub fn mounts(directory: &Path) -> Vec<Mount> {
+    let home = home_dir();
+    compose_files(directory)
+        .into_iter()
+        .take(MAX_COMPOSE_FILES)
+        .filter_map(|path| read_small(&path))
+        .flat_map(|source| compose::read(&source, directory, home.as_deref()).mounts)
+        .collect()
+}
+
 /// `directory` の直下の Compose のファイル。名前の順。
 fn compose_files(directory: &Path) -> Vec<PathBuf> {
     let mut files: Vec<_> = fs::read_dir(directory)
@@ -173,7 +185,7 @@ fn read_small(path: &Path) -> Option<String> {
 }
 
 /// `.` と `..` を、書かれたとおりに畳んだパス。
-fn normalize(path: &Path) -> PathBuf {
+pub fn normalize(path: &Path) -> PathBuf {
     let mut normal = PathBuf::new();
     for component in path.components() {
         match component {

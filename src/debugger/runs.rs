@@ -145,7 +145,7 @@ impl Run {
     }
 
     /// 選んでいるフレーム。
-    fn current_frame(&self) -> Option<&Frame> {
+    pub fn current_frame(&self) -> Option<&Frame> {
         self.frames.get(self.frame)
     }
 

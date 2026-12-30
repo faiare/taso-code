@@ -1,16 +1,19 @@
 //! PHP（Xdebug を入れた PHP に、`vscode-php-debug` でつなぐ）。
 
+use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Context as _, Result, bail};
 use serde_json::{Map, Value, json};
 
-use super::{Field, Input, Language, Setup, Text, argument};
+use super::{Field, Input, Language, Setup, Suggestion, Text, argument};
 use crate::child_process::ProcessGroup;
 use crate::debugger::process::Transport;
 use crate::debugger::session::{Plan, StartRequest};
+use crate::docker_paths;
 use crate::localization::{tr, tr_format};
 use crate::lsp::download::{Artifact, Digest, Fetch, Format, Source};
+use crate::run_configurations::detection::{Candidate, Place};
 
 pub struct Php;
 
@@ -148,6 +151,15 @@ impl Language for Php {
         Some(&PHP_DEBUG)
     }
 
+    fn suggest(&self, place: &Place, _: &[Candidate]) -> Vec<Suggestion> {
+        let mappings = suggested_mappings(place.path);
+        if mappings.is_empty() && !place.has("composer.json") {
+            return Vec::new();
+        }
+        let values = [("mode", "listen"), ("mappings", &mappings)];
+        vec![Suggestion::new(place.named("Xdebug"), &values)]
+    }
+
     fn prepare(&self, setup: &Setup) -> Result<Plan> {
         let arguments = if setup.choice("mode", "listen") == "script" {
             script(setup)?
@@ -210,6 +222,33 @@ fn script(setup: &Setup) -> Result<Value> {
         "runtimeExecutable": php,
         "runtimeArgs": options,
     }))
+}
+
+/// `directory` の Compose のファイルで、PHP のコードをコンテナに見せている所の、パスの対応。
+fn suggested_mappings(directory: &Path) -> String {
+    let mut lines = Vec::new();
+    for mount in docker_paths::mounts(directory) {
+        let local = docker_paths::normalize(&mount.local);
+        let Ok(relative) = local.strip_prefix(directory) else {
+            continue;
+        };
+        let Some(relative) = relative.to_str().filter(|_| has_php(&local)) else {
+            continue;
+        };
+        let relative = if relative.is_empty() { "." } else { relative };
+        let container = mount.container.trim_end_matches('/');
+        let line = format!("{container}={relative}");
+        if !container.is_empty() && !lines.contains(&line) {
+            lines.push(line);
+        }
+    }
+    lines.join("\n")
+}
+
+fn has_php(directory: &Path) -> bool {
+    ["composer.json", "index.php", "public/index.php"]
+        .iter()
+        .any(|file| directory.join(file).is_file())
 }
 
 /// PHP から見たパスと、手元のパス。

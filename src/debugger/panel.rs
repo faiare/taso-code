@@ -34,7 +34,7 @@ use crate::file_ops::display_name;
 use crate::grouped_rows::{self, ROW_HEIGHT};
 use crate::localization::{self, tr, tr_format};
 use crate::lsp::download::Progress;
-use crate::run_configurations::RunConfigurationId;
+use crate::terminal_tabs::{CloseTab, NextTab, PreviousTab};
 use crate::windows::{PauseDebugging, ResumeDebugging, StepInto, StepOut, StepOver};
 
 pub const CONTEXT: &str = "DebugPanel";
@@ -110,6 +110,53 @@ impl DebugPanel {
         cx.notify();
     }
 
+    /// 前面のデバッグを終えて閉じる。ブレークポイントのタブなら、ウィンドウに任せて、このツール
+    /// ウィンドウを閉じる。
+    fn close_shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let run = self.debugger.read(cx).active();
+        let Some(run) = run.filter(|_| !self.shows_breakpoints) else {
+            cx.propagate();
+            return;
+        };
+        let id = run.configuration.id;
+        self.debugger
+            .update(cx, |debugger, cx| debugger.close(id, cx));
+        // 式の欄は、タブと一緒に消える。
+        self.focus_handle.focus(window, cx);
+    }
+
+    fn cycle(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.debugger.read(cx).runs().iter().count();
+        let shown = self.shown_tab(cx);
+        let next = if step < 0 {
+            shown.checked_sub(1).unwrap_or(count)
+        } else {
+            (shown + 1) % (count + 1)
+        };
+        self.show_tab(next, cx);
+        self.focus_handle.focus(window, cx);
+    }
+
+    /// 前面のタブ。ブレークポイントのタブは、デバッグの後に並ぶ。
+    fn shown_tab(&self, cx: &App) -> usize {
+        let runs = self.debugger.read(cx).runs();
+        match runs.active() {
+            Some(ix) if !self.shows_breakpoints => ix,
+            _ => runs.iter().count(),
+        }
+    }
+
+    fn show_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let run = self.debugger.read(cx).runs().iter().nth(ix);
+        let id = run.map(|run| run.configuration.id);
+        self.shows_breakpoints = id.is_none();
+        if let Some(id) = id {
+            self.debugger
+                .update(cx, |debugger, cx| debugger.activate(id, cx));
+        }
+        cx.notify();
+    }
+
     fn evaluate(
         &mut self,
         input: &Entity<InputState>,
@@ -128,27 +175,15 @@ impl DebugPanel {
     fn render_tabs(&self, cx: &Context<Self>) -> impl IntoElement {
         let debugger = self.debugger.read(cx);
         let runs = debugger.runs();
-        let ids: Vec<RunConfigurationId> = runs.iter().map(|run| run.configuration.id).collect();
-        let count = ids.len();
-        let selected = match runs.active() {
-            Some(ix) if !self.shows_breakpoints => ix,
-            _ => count,
-        };
+        let count = runs.iter().count();
         let tabs: Vec<Tab> = runs
             .iter()
             .enumerate()
             .map(|(ix, run)| Self::render_tab(ix, run, cx))
             .collect();
         TabBar::new("debug-tab-bar")
-            .selected_index(selected)
-            .on_click(cx.listener(move |this, ix: &usize, _, cx| {
-                this.shows_breakpoints = *ix == count;
-                if let Some(id) = ids.get(*ix).copied() {
-                    this.debugger
-                        .update(cx, |debugger, cx| debugger.activate(id, cx));
-                }
-                cx.notify();
-            }))
+            .selected_index(self.shown_tab(cx))
+            .on_click(cx.listener(|this, ix: &usize, _, cx| this.show_tab(*ix, cx)))
             .on_reorder({
                 let debugger = self.debugger.clone();
                 move |from, to, _, cx| {
@@ -962,6 +997,13 @@ impl Render for DebugPanel {
             .id("debug-panel")
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
+                this.close_shown(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NextTab, window, cx| this.cycle(1, window, cx)))
+            .on_action(cx.listener(|this, _: &PreviousTab, window, cx| {
+                this.cycle(-1, window, cx);
+            }))
             .size_full()
             .child(self.render_tabs(cx))
             .child(div().flex_1().min_h_0().child(body))

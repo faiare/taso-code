@@ -105,6 +105,7 @@ use lsp_types::{
 
 use serde_json::{Value, json};
 
+use crate::debugger::{Debugger, ValueHover};
 use crate::dependencies::{DependencyVersions, VersionCompletions, WarningsChanged};
 use crate::editor_scroll::center_cursor;
 use crate::file_watcher::FileChanges;
@@ -210,6 +211,7 @@ pub struct LanguageServers {
     offers: Offers,
     /// 依存の版。その警告と補完を、サーバーのものと一緒に出す。
     dependencies: Option<(Entity<DependencyVersions>, Subscription)>,
+    debugger: Option<WeakEntity<Debugger>>,
     /// 利用者の取り込んだ、GraphQL のスキーマ。
     external_schemas: Vec<PathBuf>,
     xcode: XcodeSetup,
@@ -458,6 +460,7 @@ impl LanguageServers {
             waiting: Vec::new(),
             offers: Offers::default(),
             dependencies: None,
+            debugger: None,
             external_schemas: Vec::new(),
             xcode: XcodeSetup::default(),
             pauses: 0,
@@ -476,6 +479,11 @@ impl LanguageServers {
             }
         }
         dirs
+    }
+
+    /// 止まっている間の変数の値を、`debugger` から出す。ファイルを見せる前に呼ぶ。
+    pub fn set_debugger(&mut self, debugger: WeakEntity<Debugger>) {
+        self.debugger = Some(debugger);
     }
 
     /// 依存を書くファイルの警告と補完を、`dependencies` から出す。ファイルを見せる前に呼ぶ。
@@ -1417,6 +1425,12 @@ impl LanguageServers {
         dependencies.update(cx, |_, cx| DependencyVersions::completions(path, cx))
     }
 
+    /// 止まっている間の、`path` のファイルの変数の値。
+    fn values_in(&self, path: &Path) -> Option<ValueHover> {
+        let debugger = self.debugger.clone()?;
+        Some(ValueHover::new(debugger, path.to_path_buf()))
+    }
+
     /// `ix` のファイルのエディタの補完などの受け口を、いま見せているサーバーにつなぎ直す。
     fn connect_editor(&self, ix: usize, cx: &mut Context<Self>) {
         let document = &self.documents[ix];
@@ -1431,12 +1445,16 @@ impl LanguageServers {
                 .is_some_and(Server::is_preparing)
         });
         let versions = self.versions_in(ix, cx);
+        let values = self.values_in(&document.path);
         if providers.is_empty() && !preparing {
-            let completions = versions
-                .map(|versions| Rc::new(CombinedProvider::new(Vec::new(), Some(versions))) as _);
+            let completions = versions.map(|versions| {
+                Rc::new(CombinedProvider::new(Vec::new(), Some(versions), None)) as _
+            });
             document.editor.update(cx, |editor, cx| {
                 clear_language_features(editor);
-                editor.lsp_mut().completion_provider = completions;
+                let lsp = editor.lsp_mut();
+                lsp.completion_provider = completions;
+                lsp.hover_provider = values.map(|values| Rc::new(values) as _);
                 cx.notify();
             });
             if !document.warnings.is_empty() {
@@ -1445,8 +1463,9 @@ impl LanguageServers {
             return;
         }
         let answers = !providers.is_empty();
+        let has_values = values.is_some();
         let completes = answers || versions.is_some();
-        let provider = Rc::new(CombinedProvider::new(providers, versions));
+        let provider = Rc::new(CombinedProvider::new(providers, versions, values));
         let actions = ActionSource {
             servers: cx.weak_entity(),
         };
@@ -1510,7 +1529,7 @@ impl LanguageServers {
             // 補完とホバーの受け口は、答えるサーバーがあれば付ける。定義は準備ができるまで待ち、
             // コードアクションは準備していることを知らせるので、先に付ける。
             lsp.completion_provider = completes.then(|| provider.clone() as _);
-            lsp.hover_provider = answers.then_some(provider as _);
+            lsp.hover_provider = (answers || has_values).then_some(provider as _);
             lsp.definition_provider = Some(Rc::new(definitions));
             lsp.code_action_providers = vec![Rc::new(actions)];
             lsp.show_document = Some(open_location);

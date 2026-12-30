@@ -7,6 +7,7 @@
 use gpui_kit::Action;
 use gpui_kit::component::input::{GoToDefinition, ShowCompletions, ShowHover, ToggleCodeActions};
 
+use crate::debugger::panel as debug_panel;
 use crate::editor_tabs::{
     self, AcceptCompletion, CompleteStatement, DeleteLine, DuplicateLine, ExpandSelection,
     FindUsages, GoBack, GoForward, GoToLine, JoinLines, MoveLineDown, MoveLineUp, OrganizeImports,
@@ -190,6 +191,7 @@ pub fn operations() -> Vec<Operation> {
     let mut operations = editing();
     operations.extend(windows());
     operations.extend(git());
+    operations.extend(switch_tabs());
     operations.extend(tabs());
     operations.extend(file_tree_operations());
     operations
@@ -452,7 +454,7 @@ fn editing() -> Vec<Operation> {
 }
 
 /// エディタのあるウィンドウでは前面のタブを閉じる（タブがなければウィンドウを閉じる）。ツール
-/// ウィンドウにフォーカスがあればそれを閉じ、ターミナルと実行では前面のタブを閉じる。
+/// ウィンドウにフォーカスがあればそれを閉じ、ターミナル・実行・デバッグでは前面のタブを閉じる。
 fn close_tab() -> Operation {
     let window = os(&["cmd-w"], &["ctrl-w"]);
     // Ctrl だけの組み合わせはシェルが使う。
@@ -472,6 +474,12 @@ fn close_tab() -> Operation {
             ),
             on(
                 run_tabs::CONTEXT,
+                terminal_tabs::CloseTab,
+                terminal,
+                terminal,
+            ),
+            on(
+                debug_panel::CONTEXT,
                 terminal_tabs::CloseTab,
                 terminal,
                 terminal,
@@ -885,18 +893,11 @@ fn git() -> Vec<Operation> {
     ]
 }
 
-/// タブの切り替え・ターミナル・Git のログの操作。
-fn tabs() -> Vec<Operation> {
+/// タブを切り替える操作。どのタブの並びでも、同じキーを使う。
+fn switch_tabs() -> [Operation; 2] {
     let next = os(&["cmd-shift-]"], &["ctrl-pagedown"]);
     let previous = os(&["cmd-shift-["], &["ctrl-pageup"]);
-    // Ctrl+C・Ctrl+V・Ctrl+T はシェルが使う。
-    let copy = os(&["cmd-c"], &["ctrl-shift-c"]);
-    let paste = os(&["cmd-v"], &["ctrl-shift-v"]);
-    // VS Code の ⌃⇧` は、フォーカスがターミナルの中にあるときの操作なのでシェルに譲る。
-    let new = os(&["cmd-t"], &["ctrl-shift-t"]);
-    let commit = os(&["cmd-enter"], &["ctrl-enter"]);
-    let find = os(&["cmd-f"], &["ctrl-f"]);
-    vec![
+    [
         operation(
             "nextTab",
             tr!("次のタブ", "Next tab", "다음 탭"),
@@ -909,6 +910,7 @@ fn tabs() -> Vec<Operation> {
                 ),
                 on(terminal_tabs::CONTEXT, terminal_tabs::NextTab, next, next),
                 on(run_tabs::CONTEXT, terminal_tabs::NextTab, next, next),
+                on(debug_panel::CONTEXT, terminal_tabs::NextTab, next, next),
             ],
         ),
         operation(
@@ -933,8 +935,27 @@ fn tabs() -> Vec<Operation> {
                     previous,
                     previous,
                 ),
+                on(
+                    debug_panel::CONTEXT,
+                    terminal_tabs::PreviousTab,
+                    previous,
+                    previous,
+                ),
             ],
         ),
+    ]
+}
+
+/// ターミナル・Git のログの操作。
+fn tabs() -> Vec<Operation> {
+    // Ctrl+C・Ctrl+V・Ctrl+T はシェルが使う。
+    let copy = os(&["cmd-c"], &["ctrl-shift-c"]);
+    let paste = os(&["cmd-v"], &["ctrl-shift-v"]);
+    // VS Code の ⌃⇧` は、フォーカスがターミナルの中にあるときの操作なのでシェルに譲る。
+    let new = os(&["cmd-t"], &["ctrl-shift-t"]);
+    let commit = os(&["cmd-enter"], &["ctrl-enter"]);
+    let find = os(&["cmd-f"], &["ctrl-f"]);
+    vec![
         operation(
             "newTerminal",
             tr!(

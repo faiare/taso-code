@@ -6,11 +6,12 @@ use std::process::Command;
 use anyhow::{Context as _, Result, bail};
 use serde_json::{Value, json};
 
-use super::{Field, Input, Language, Setup, Text, argument, lldb};
+use super::{Field, Input, Language, Setup, Suggestion, Text, argument, lldb};
 use crate::child_process::ProcessGroup;
 use crate::debugger::process::Transport;
 use crate::debugger::session::{Plan, StartRequest};
 use crate::localization::{tr, tr_format};
+use crate::run_configurations::detection::{Candidate, Place};
 
 pub struct Rust;
 
@@ -65,6 +66,21 @@ impl Language for Rust {
 
     fn fields(&self) -> &'static [Field] {
         FIELDS
+    }
+
+    fn suggest(&self, _: &Place, commands: &[Candidate]) -> Vec<Suggestion> {
+        commands
+            .iter()
+            .filter_map(|command| {
+                let (build, args) = if let Some(args) = command.command.strip_prefix("cargo run") {
+                    ("", args)
+                } else {
+                    ("test", command.command.strip_prefix("cargo test")?)
+                };
+                let values = [("build", build), ("cargo-args", args.trim())];
+                Some(Suggestion::new(&*command.name, &values))
+            })
+            .collect()
     }
 
     fn prepare(&self, setup: &Setup) -> Result<Plan> {

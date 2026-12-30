@@ -843,6 +843,7 @@ impl Workbench {
         let schemas = self.external_files.read(cx).schemas();
         servers.update(cx, |servers, cx| {
             servers.set_dependencies(self.dependencies.clone(), cx);
+            servers.set_debugger(self.debugging.debugger.downgrade());
             servers.set_external_schemas(schemas, cx);
             for (path, editor) in open {
                 servers.open_document(path, editor, cx);

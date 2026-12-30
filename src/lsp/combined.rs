@@ -18,6 +18,7 @@ use lsp_types::{CompletionContext, CompletionItem, CompletionResponse, Hover, Sh
 use super::completion_items::arrange;
 use super::position::Encoding;
 use super::providers::DocumentProvider;
+use crate::debugger::ValueHover;
 use crate::dependencies::VersionCompletions;
 use crate::localization::tr;
 
@@ -25,13 +26,20 @@ pub struct CombinedProvider {
     providers: Vec<Rc<DocumentProvider>>,
     /// 依存を書くファイルの、版の補完。
     versions: Option<VersionCompletions>,
+    /// デバッグで止まっている間の、変数の値。
+    values: Option<ValueHover>,
 }
 
 impl CombinedProvider {
-    pub fn new(providers: Vec<Rc<DocumentProvider>>, versions: Option<VersionCompletions>) -> Self {
+    pub fn new(
+        providers: Vec<Rc<DocumentProvider>>,
+        versions: Option<VersionCompletions>,
+        values: Option<ValueHover>,
+    ) -> Self {
         Self {
             providers,
             versions,
+            values,
         }
     }
 
@@ -190,7 +198,18 @@ impl HoverProvider for CombinedProvider {
             .iter()
             .map(|provider| provider.hover(text, offset, window, cx))
             .collect();
-        cx.background_spawn(first_found(requests, Option::is_some))
+        let value = self
+            .values
+            .as_ref()
+            .map(|values| values.hover(text, offset, window, cx));
+        cx.background_spawn(async move {
+            if let Some(value) = value
+                && let Ok(Some(value)) = value.await
+            {
+                return Ok(Some(value));
+            }
+            first_found(requests, Option::is_some).await
+        })
     }
 }
 

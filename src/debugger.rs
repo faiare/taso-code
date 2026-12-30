@@ -12,8 +12,10 @@ mod runs;
 mod session;
 #[cfg(test)]
 mod session_tests;
+mod value_hover;
 mod variables;
 
 pub use breakpoints::{Breakpoint, BreakpointStore, LineEdit};
 pub use runs::{Debugger, DebuggerEvent, Position};
 pub use session::Step;
+pub use value_hover::ValueHover;

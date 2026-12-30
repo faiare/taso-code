@@ -14,7 +14,7 @@ use gpui_kit::{App, Context, Entity, MouseButton, MouseDownEvent, Pixels, Point,
 use super::{EditorTabs, OpenFile, OpenTab};
 use crate::assets;
 use crate::debugger::adapters::is_debuggable;
-use crate::debugger::{Breakpoint, Debugger, LineEdit, Position, breakpoint_dialog};
+use crate::debugger::{Breakpoint, Debugger, LineEdit, Position, ValueHover, breakpoint_dialog};
 
 /// 1 つのファイルの印。描くたびに、デバッグの状態から作る。
 struct Marks {
@@ -110,7 +110,11 @@ impl EditorTabs {
             path: path.to_path_buf(),
             debugger: debugger.clone(),
         });
+        let values = ValueHover::new(debugger.downgrade(), path.to_path_buf());
         let marks = state.update(cx, |state, cx| {
+            // 言語サーバーにつなぐと、その答えと合わせたものに替わる。
+            let hover = &mut state.lsp_mut().hover_provider;
+            hover.get_or_insert_with(|| Rc::new(values));
             state.create_line_decorations_collection(marks, cx)
         });
         Some(Box::new(marks))
