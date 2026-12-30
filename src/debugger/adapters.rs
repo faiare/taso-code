@@ -7,6 +7,7 @@
 mod c;
 mod chrome;
 mod csharp;
+mod dart;
 #[cfg(test)]
 mod fake;
 mod go;
@@ -43,6 +44,7 @@ pub static LANGUAGES: &[&dyn Language] = &[
     &c::C,
     &swift::Swift,
     &csharp::CSharp,
+    &dart::Dart,
     #[cfg(test)]
     &fake::Fake,
 ];

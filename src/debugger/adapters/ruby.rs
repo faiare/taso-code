@@ -307,6 +307,7 @@ fn launch(setup: &Setup) -> Result<Plan> {
                  명령을 실행한다면 Ruby로 실행되는 것을 지정하세요."
             ),
         }),
+        passing_stops: &[],
     })
 }
 
@@ -328,6 +329,7 @@ fn attach(setup: &Setup) -> Result<Plan> {
         adapter_id: "rdbg".into(),
         request: StartRequest::Attach,
         arguments: paths,
+        passing_stops: &[],
     })
 }
 

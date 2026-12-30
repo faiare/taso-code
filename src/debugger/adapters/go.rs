@@ -223,6 +223,7 @@ impl Language for Go {
             adapter_id: "go".into(),
             request: StartRequest::Launch,
             arguments,
+            passing_stops: &[],
         })
     }
 }
@@ -283,6 +284,7 @@ fn attach(setup: &Setup) -> Result<Plan> {
             "substitutePath": paths,
             "hideSystemGoroutines": true,
         }),
+        passing_stops: &[],
     })
 }
 

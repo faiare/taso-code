@@ -44,6 +44,7 @@ impl Language for Fake {
             adapter_id: "fake".into(),
             request: StartRequest::Launch,
             arguments: json!({}),
+            passing_stops: &[],
         })
     }
 }

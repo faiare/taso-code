@@ -315,6 +315,36 @@ fn cargo_targets_and_scripts_can_be_debugged() {
 }
 
 #[test]
+fn dart_programs_and_flutter_apps_can_be_debugged() {
+    let flutter = "dependencies:\n  flutter:\n    sdk: flutter\n";
+    let dir = project(&[
+        ("pubspec.yaml", "name: tools\n"),
+        ("bin/serve.dart", ""),
+        ("bin/build.dart", ""),
+        ("bin/README.md", ""),
+        ("lib/main.dart", ""),
+        ("apps/shop/pubspec.yaml", flutter),
+        ("apps/shop/lib/main.dart", ""),
+        ("packages/ui/pubspec.yaml", flutter),
+        ("packages/ui/lib/ui.dart", ""),
+        ("scripts/bin/loose.dart", ""),
+    ]);
+    assert_eq!(
+        debug(dir.path()),
+        owned(&[
+            ("dart", "build", "", "program=bin/build.dart"),
+            ("dart", "serve", "", "program=bin/serve.dart"),
+            (
+                "dart",
+                "flutter run (apps/shop)",
+                "apps/shop",
+                "mode=flutter"
+            ),
+        ])
+    );
+}
+
+#[test]
 fn go_commands_can_be_debugged() {
     let main = "package main\n";
     let dir = project(&[

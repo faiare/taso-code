@@ -187,6 +187,7 @@ impl Language for Node {
             adapter_id: "pwa-node".into(),
             request,
             arguments,
+            passing_stops: &[],
         })
     }
 }

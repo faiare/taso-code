@@ -36,6 +36,7 @@ pub fn launch(setup: &Setup, adapter: PathBuf, program: &Path) -> Result<Plan> {
             "cwd": setup.directory,
             "env": setup.environment(),
         }),
+        passing_stops: &[],
     })
 }
 

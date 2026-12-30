@@ -177,6 +177,7 @@ impl Language for CSharp {
             adapter_id: "coreclr".into(),
             request,
             arguments,
+            passing_stops: &[],
         })
     }
 }

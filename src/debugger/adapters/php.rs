@@ -180,6 +180,7 @@ impl Language for Php {
             adapter_id: "php".into(),
             request: StartRequest::Launch,
             arguments,
+            passing_stops: &[],
         })
     }
 }
