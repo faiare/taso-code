@@ -4,7 +4,7 @@
 //! そのまま使う。
 
 use gpui_kit::component::ThemeConfig;
-use gpui_kit::{Hsla, rgb};
+use gpui_kit::{Hsla, black, rgb, white};
 use serde_json::{Map, Value, json};
 
 use super::contrast::{EDGE, TEXT, black_or_white, blend, mix, readable};
@@ -46,9 +46,16 @@ pub fn default_config(dark: bool, base: &ThemeConfig) -> serde_json::Result<Them
     let palette = palette(ColorScheme::Default, dark);
     let style = |value| serde_json::from_value(json!({"color": hex(color(value))}));
     let mut config = base.clone();
-    let syntax = &mut config.highlight.get_or_insert_default().syntax;
-    syntax.property = style(palette.property)?;
-    syntax.variable = style(palette.variable)?;
+    let highlight = config.highlight.get_or_insert_default();
+    highlight.syntax.property = style(palette.property)?;
+    highlight.syntax.variable = style(palette.variable)?;
+    // 部品の既定は不透明で、行に付けた色を隠す。地に重ねて同じ色になる、透ける色にする。
+    let active_line = if dark {
+        white().opacity(0.053)
+    } else {
+        black().opacity(0.04)
+    };
+    highlight.editor_active_line = serde_json::from_value(hex(active_line))?;
     Ok(config)
 }
 
@@ -275,6 +282,7 @@ struct Surfaces {
     accent: Hsla,
     /// 指している行の、透ける背景。
     hover: Hsla,
+    /// カーソルの行の、透ける背景。行に付けた色（デバッグで止まっている行など）を隠さない。
     active_line: Hsla,
     /// 画面の文字の後ろに来る色。先頭は地の色。
     behind_text: Vec<Hsla>,
@@ -308,7 +316,7 @@ impl Surfaces {
         let foreground = source
             .chosen(ColorRole::Foreground)
             .unwrap_or_else(|| readable(color(palette.foreground), &behind_text, TEXT));
-        let active_line = mix(background, foreground, 0.05);
+        let active_line = foreground.opacity(0.05);
         // 差分の部品は、増えた行と減った行に、この濃さで色を重ねる。
         let tint = |hue: u32| {
             let hue = readable(color(hue), &behind_text, TEXT);
@@ -316,7 +324,7 @@ impl Surfaces {
         };
         let behind_code = vec![
             background,
-            active_line,
+            blend(background, active_line),
             tint(palette.green),
             tint(palette.red),
         ];

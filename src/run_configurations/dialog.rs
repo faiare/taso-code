@@ -18,17 +18,19 @@ use gpui_kit::component::{
     h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, ElementId, Entity, InteractiveElement as _,
-    IntoElement, MouseButton, ParentElement as _, Render, Role, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _,
-    WeakEntity, Window, deferred, div, prelude::FluentBuilder as _, px,
+    AnyElement, App, AppContext as _, Context, Div, ElementId, Entity, Hsla,
+    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, Role,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    TestSupportExt as _, WeakEntity, Window, deferred, div, prelude::FluentBuilder as _, px,
 };
 
 use super::detection::{Candidate, matching};
+use super::language_fields::{self, LanguageField};
 use super::{
-    RunConfiguration, RunConfigurationId, RunConfigurations, format_environment, parse_environment,
-    unused_name,
+    DebugTarget, RunConfiguration, RunConfigurationId, RunConfigurations, format_environment,
+    parse_environment, unused_name,
 };
+use crate::debugger::adapters::{self, Field, Language};
 use crate::localization::{self, tr, tr_format};
 
 /// コマンドの欄の下に出す候補の数の上限。
@@ -44,6 +46,7 @@ struct Draft {
     command: String,
     directory: String,
     environment: String,
+    debug: Option<DebugTarget>,
 }
 
 impl Draft {
@@ -54,6 +57,7 @@ impl Draft {
             command: configuration.command.clone(),
             directory: configuration.directory.clone(),
             environment: format_environment(&configuration.environment),
+            debug: configuration.debug.clone(),
         }
     }
 
@@ -67,6 +71,7 @@ impl Draft {
         ]
         .iter()
         .all(|field| field.trim().is_empty())
+            && self.debug.is_none()
     }
 
     fn finish(&self) -> Result<RunConfiguration, String> {
@@ -75,7 +80,7 @@ impl Draft {
             return Err(tr!("名前を入れてください", "Enter a name", "이름을 입력하세요").into());
         }
         let command = self.command.trim();
-        if command.is_empty() {
+        if command.is_empty() && self.debug.is_none() {
             return Err(tr!(
                 "コマンドを入れてください",
                 "Enter a command",
@@ -89,6 +94,7 @@ impl Draft {
             command: command.to_owned(),
             directory: self.directory.trim().to_owned(),
             environment: parse_environment(&self.environment)?,
+            debug: self.debug.clone(),
         })
     }
 }
@@ -137,6 +143,7 @@ impl Drafts {
             command: String::new(),
             directory: String::new(),
             environment: String::new(),
+            debug: None,
         });
     }
 
@@ -166,6 +173,7 @@ impl Drafts {
     fn complete(&mut self, candidate: &Candidate) {
         let name = self.unused_name(&candidate.name);
         if let Some(draft) = self.current_mut() {
+            draft.debug = None;
             candidate.command.clone_into(&mut draft.command);
             candidate.directory.clone_into(&mut draft.directory);
             if draft.name.trim().is_empty() {
@@ -247,6 +255,8 @@ struct Form {
     command: Entity<InputState>,
     directory: Entity<InputState>,
     environment: Entity<TextareaState>,
+    /// 選んでいる構成の、言語ごとの欄。
+    language_fields: Vec<LanguageField>,
     error: Option<SharedString>,
     save: Save,
     _changes: [Subscription; 5],
@@ -340,6 +350,7 @@ impl Form {
             command,
             directory,
             environment,
+            language_fields: Vec::new(),
             error: None,
             save,
             _changes: changes,
@@ -437,6 +448,7 @@ impl Form {
                 input.set_value(draft.environment, window, cx);
             });
         }
+        self.show_language_fields(window, cx);
         cx.notify();
     }
 
@@ -695,35 +707,35 @@ impl Form {
                 ))
                 .into_any_element();
         }
-        let field = |label: &'static str, input: AnyElement, hint: Option<&'static str>| {
-            v_flex()
-                .gap_1()
-                .text_sm()
-                .child(label)
-                .child(input)
-                .when_some(hint, |this, hint| {
-                    this.child(div().text_xs().text_color(muted).child(hint))
-                })
-        };
+        let field = |label, input, hint| labeled(label, input, hint, muted);
+        let is_command = self
+            .drafts
+            .current()
+            .is_some_and(|draft| draft.debug.is_none());
         let name = tr!("名前", "Name", "이름");
         let directory = tr!("作業ディレクトリ", "Working directory", "작업 디렉터리");
         let environment = tr!("環境変数", "Environment variables", "환경 변수");
         content
             .gap_3()
+            // 名前から Tab でコマンドに進めるよう、名前より上に置く。
+            .child(field(kind_label(), self.render_kind(cx), None))
             .child(field(
                 name,
                 Input::new(&self.name).aria_label(name).into_any_element(),
                 None,
             ))
-            .child(field(
-                command_label(),
-                self.render_command(cx),
-                Some(tr!(
-                    "引数も続けて書きます。ターミナルと同じシェルで動かします。",
-                    "Include any arguments. Runs in the same shell as the terminal.",
-                    "인수도 이어서 입력합니다. 터미널과 같은 셸에서 실행합니다."
-                )),
-            ))
+            .children(self.render_language_fields(cx))
+            .children(is_command.then(|| {
+                field(
+                    command_label(),
+                    self.render_command(cx),
+                    Some(tr!(
+                        "引数も続けて書きます。ターミナルと同じシェルで動かします。",
+                        "Include any arguments. Runs in the same shell as the terminal.",
+                        "인수도 이어서 입력합니다. 터미널과 같은 셸에서 실행합니다."
+                    )),
+                )
+            }))
             .child(field(
                 directory,
                 Input::new(&self.directory)
@@ -749,6 +761,151 @@ impl Form {
             ))
             .into_any_element()
     }
+}
+
+/// 言語ごとの欄（[`language_fields`]）を直すところ。
+impl Form {
+    fn language(&self) -> Option<&'static dyn Language> {
+        adapters::language(&self.drafts.current()?.debug.as_ref()?.language)
+    }
+
+    /// 選んでいる構成の、いま出す欄を作り直す。
+    fn show_language_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.language_fields = match (self.language(), self.drafts.current()) {
+            (
+                Some(language),
+                Some(Draft {
+                    debug: Some(target),
+                    ..
+                }),
+            ) => language
+                .fields()
+                .iter()
+                .filter(|field| language_fields::is_shown(field, language, &target.values))
+                .map(|field| {
+                    let value = target.values.get(field.key).cloned().unwrap_or_default();
+                    LanguageField::new(field, value, Self::set_language_value, window, cx)
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+    }
+
+    /// 欄 `key` の値を覚える。空なら、覚えない。
+    fn set_language_value(&mut self, key: &'static str, value: String, cx: &mut Context<Self>) {
+        if let Some(target) = self
+            .drafts
+            .current_mut()
+            .and_then(|draft| draft.debug.as_mut())
+        {
+            if value.is_empty() {
+                target.values.remove(key);
+            } else {
+                target.values.insert(key.to_owned(), value);
+            }
+            cx.notify();
+        }
+    }
+
+    /// 選ぶ欄で `value` を選んだ。出す欄が変わりうる。
+    fn choose(
+        &mut self,
+        field: &'static Field,
+        value: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_language_value(field.key, value.to_owned(), cx);
+        self.show_language_fields(window, cx);
+    }
+
+    /// 構成の種類を `language` にする。`None` はコマンド。
+    fn set_kind(
+        &mut self,
+        language: Option<&'static str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(draft) = self.drafts.current_mut() {
+            let current = draft.debug.as_ref().map(|target| &*target.language);
+            if current != language {
+                draft.debug = language.map(|language| DebugTarget {
+                    language: language.to_owned(),
+                    ..Default::default()
+                });
+            }
+        }
+        self.change(|_| {}, window, cx);
+    }
+
+    fn render_kind(&self, cx: &Context<Self>) -> AnyElement {
+        let current = self.drafts.current().and_then(|draft| draft.debug.as_ref());
+        let name: SharedString = match (current, self.language()) {
+            (None, _) => command_label().into(),
+            (Some(_), Some(language)) => language.name()().into(),
+            // 新しい版のアプリで作った、知らない言語。
+            (Some(target), None) => target.language.clone().into(),
+        };
+        let selected = current.map(|target| target.language.clone());
+        let form = cx.entity().downgrade();
+        Button::new("run-configuration-kind")
+            .outline()
+            // コマンドの欄と同じ名前で読み上げないよう、何の値かを付ける。
+            .accessibility_label(format!("{}: {name}", kind_label()))
+            .label(name)
+            .dropdown_caret(true)
+            .dropdown_menu(move |menu, _, _| {
+                let kinds = std::iter::once((None, command_label())).chain(
+                    adapters::LANGUAGES
+                        .iter()
+                        .map(|language| (Some(language.id()), language.name()())),
+                );
+                kinds.fold(menu, |menu, (id, name)| {
+                    let form = form.clone();
+                    menu.item(
+                        PopupMenuItem::new(name)
+                            .checked(selected.as_deref() == id)
+                            .on_click(move |_, window, cx| {
+                                form.update(cx, |form, cx| form.set_kind(id, window, cx))
+                                    .ok();
+                            }),
+                    )
+                })
+            })
+            .into_any_element()
+    }
+
+    fn render_language_fields(&self, cx: &Context<Self>) -> Vec<AnyElement> {
+        let Some(target) = self.drafts.current().and_then(|draft| draft.debug.as_ref()) else {
+            return Vec::new();
+        };
+        let muted = cx.theme().muted_foreground;
+        self.language_fields
+            .iter()
+            .map(|item| {
+                let field = item.field;
+                let input = item.render(&target.values, Self::choose, cx);
+                let hint = field.hint.map(|hint| hint());
+                labeled((field.label)(), input, hint, muted).into_any_element()
+            })
+            .collect()
+    }
+}
+
+/// 名前と説明を付けた欄。
+fn labeled(label: &'static str, input: AnyElement, hint: Option<&'static str>, muted: Hsla) -> Div {
+    v_flex()
+        .gap_1()
+        .text_sm()
+        .child(label)
+        .child(input)
+        .when_some(hint, |this, hint| {
+            this.child(div().text_xs().text_color(muted).child(hint))
+        })
+}
+
+fn kind_label() -> &'static str {
+    tr!("種類", "Type", "유형")
 }
 
 impl Render for Form {

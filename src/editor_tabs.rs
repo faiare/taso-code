@@ -3,6 +3,7 @@
 //! 画像（`ImageView`）と、ファイルの新旧の比較（`DiffView`）も、同じ並びのタブに出す。
 
 mod annotations;
+mod breakpoints;
 mod code_assist;
 mod commands;
 mod completed_call;
@@ -30,8 +31,8 @@ use std::time::Duration;
 use futures::lock::Mutex;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
-    Editor, EditorState, GoToDefinition, InputEditsEvent, InputEvent, InputHitArea, Position, Rope,
-    RopeExt as _, TabSize, default_context_menu,
+    Editor, EditorState, GoToDefinition, InputEditsEvent, InputEvent, InputHitArea,
+    LineDecorationCollection, Position, Rope, RopeExt as _, TabSize, default_context_menu,
 };
 use gpui_kit::component::native_menu::NativeMenu;
 use gpui_kit::component::tab::{Tab, TabBar};
@@ -45,6 +46,7 @@ use gpui_kit::{
     Window, actions, div, prelude::FluentBuilder as _,
 };
 
+use crate::debugger::Debugger;
 use crate::dependencies::{self, DependencyVersions};
 use crate::diff_view::DiffView;
 use crate::document::{LoadError, SaveOverError, fingerprint};
@@ -108,7 +110,9 @@ actions!(
         /// 戻る前の場所に進む。プロジェクトのウィンドウが受ける。
         GoForward,
         /// カーソルの位置の名前を、使っている所もまとめて変える。プロジェクトのウィンドウが受ける。
-        RenameSymbol
+        RenameSymbol,
+        /// カーソルの行のブレークポイントを、置くか取り除く。
+        ToggleBreakpoint
     ]
 );
 
@@ -190,6 +194,8 @@ pub struct EditorTabs {
     versions: Option<(Entity<DependencyVersions>, Subscription)>,
     /// 設定に書かれたリモートのスキーマ。取得の案内を、エディタの上に出す。
     schemas: Option<(Entity<GraphqlSchemas>, Subscription)>,
+    /// ブレークポイントと、デバッグで止まっている所。
+    debugger: Option<(Entity<Debugger>, Subscription)>,
 }
 
 /// 初めて開くので、読んでいるファイル。
@@ -310,7 +316,9 @@ struct OpenFile {
     /// 言語サーバーを使わずに付けた、補完と定義の受け口。
     links: Option<Box<Links>>,
     /// 行の左に出す、最後に変えたコミット。
-    annotations: Option<Annotations>,
+    annotations: Option<Box<Annotations>>,
+    /// ブレークポイントの印。置けないファイルなら `None`。
+    breakpoint_marks: Option<Box<LineDecorationCollection>>,
     _changes: Subscription,
     _edits: Subscription,
     _selections: Subscription,
@@ -367,6 +375,7 @@ impl EditorTabs {
             _vim: Self::watch_vim(cx),
             versions: None,
             schemas: None,
+            debugger: None,
         }
     }
 
@@ -838,6 +847,7 @@ impl EditorTabs {
                 file.vim_text_edited(event, cx);
                 file.note_completed_call(event, cx);
             }
+            this.move_breakpoints(&state, event, cx);
         });
         let selections = cx.observe(&state, |this, state, cx| {
             if let Some(file) = this.file_of(&state)
@@ -853,6 +863,7 @@ impl EditorTabs {
             editor: state.clone(),
         });
         Self::connect_links(state.clone(), cx);
+        let breakpoint_marks = self.marks_for(&path, language, readonly, &state, cx);
         OpenFile {
             name: display_name(&path).into(),
             path,
@@ -874,6 +885,7 @@ impl EditorTabs {
             vim: Box::default(),
             links: None,
             annotations: None,
+            breakpoint_marks,
             _changes: changes,
             _edits: edits,
             _selections: selections,
@@ -1313,6 +1325,7 @@ impl EditorTabs {
             editor: editor.clone(),
         });
         self.refresh_links(&editor, cx);
+        self.refresh_marks(&editor, cx);
         cx.notify();
     }
 
@@ -1329,7 +1342,7 @@ impl EditorTabs {
     }
 
     fn render_editor(&self, file: &OpenFile, cx: &Context<Self>) -> AnyElement {
-        let blame = match &file.annotations {
+        let blame = match file.annotations.as_deref() {
             Some(Annotations::Shown { blame, .. }) => Some(blame.clone()),
             Some(Annotations::Reading { .. }) | None => None,
         };
@@ -1341,7 +1354,13 @@ impl EditorTabs {
             .capture_action(cx.listener(Self::break_line))
             .capture_any_mouse_down({
                 let state = file.state.clone();
-                move |event, window, cx| go_to_clicked_definition(&state, event, window, cx)
+                let this = cx.entity().downgrade();
+                move |event, window, cx| {
+                    // 定義への移動はこのビューを更新するので、更新の外で行う。
+                    go_to_clicked_definition(&state, event, window, cx);
+                    this.update(cx, |this, cx| this.click_marks(&state, event, window, cx))
+                        .ok();
+                }
             })
             .child(
                 Editor::new(&file.state)
@@ -1446,6 +1465,7 @@ impl EditorTabs {
         self.remember_recent(cx);
         let root = self.root.clone();
         file_types::renamed(root.as_deref(), from, to, cx);
+        self.breakpoints_renamed(from, to, cx);
         let mut moved = Vec::new();
         for tab in self.tabs.iter_mut() {
             let Some(path) = tab.path().and_then(renamed) else {
@@ -1485,6 +1505,7 @@ impl EditorTabs {
         }
         for editor in moved {
             self.refresh_links(&editor, cx);
+            self.refresh_marks(&editor, cx);
         }
         cx.notify();
     }
@@ -1508,6 +1529,7 @@ impl EditorTabs {
         self.history.forget(gone);
         self.recent.forget(gone);
         file_types::forget(self.root.as_deref(), gone, cx);
+        self.forget_breakpoints(path, cx);
         self.remember_recent(cx);
         cx.notify();
     }
@@ -1984,20 +2006,25 @@ impl Focusable for EditorTabs {
 
 impl Render for EditorTabs {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content =
-            Self::on_vim_clipboard(Self::on_edit_actions(v_flex().id("editor-tabs"), cx), cx)
-                .key_context(CONTEXT)
-                .track_focus(&self.focus_handle)
-                .capture_key_down(cx.listener(Self::skip_typed_parenthesis))
-                .on_action(cx.listener(Self::save))
-                .on_action(cx.listener(Self::close_tab))
-                .on_action(cx.listener(Self::toggle_preview))
-                .on_action(cx.listener(Self::toggle_split))
-                .on_action(cx.listener(|this, _: &NextTab, window, cx| this.cycle(1, window, cx)))
-                .on_action(cx.listener(|this, _: &PreviousTab, window, cx| {
-                    this.cycle(-1, window, cx);
-                }))
-                .size_full();
+        let content = Self::on_vim_clipboard(
+            Self::on_edit_actions(v_flex().id("editor-tabs").test_support(), cx),
+            cx,
+        )
+        .key_context(CONTEXT)
+        .track_focus(&self.focus_handle)
+        .capture_key_down(cx.listener(Self::skip_typed_parenthesis))
+        .on_action(cx.listener(Self::save))
+        .on_action(cx.listener(Self::close_tab))
+        .on_action(cx.listener(Self::toggle_preview))
+        .on_action(cx.listener(Self::toggle_split))
+        .on_action(cx.listener(|this, _: &ToggleBreakpoint, _, cx| {
+            this.toggle_breakpoint(cx);
+        }))
+        .on_action(cx.listener(|this, _: &NextTab, window, cx| this.cycle(1, window, cx)))
+        .on_action(cx.listener(|this, _: &PreviousTab, window, cx| {
+            this.cycle(-1, window, cx);
+        }))
+        .size_full();
         let Some(active) = self.tabs.active_item() else {
             return content
                 .items_center()

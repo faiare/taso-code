@@ -4,12 +4,14 @@
 
 pub mod detection;
 pub mod dialog;
+mod language_fields;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::debugger::adapters::Values;
 use crate::localization::tr_format;
 use crate::project_states::{ProjectState, ProjectStateStore};
 use detection::Candidate;
@@ -32,6 +34,18 @@ pub struct RunConfiguration {
     /// 環境変数の名前と値。
     #[serde(default)]
     pub environment: Vec<(String, String)>,
+    /// デバッグできる言語の構成なら、その内容。`command` は使わない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub debug: Option<DebugTarget>,
+}
+
+/// 言語の定義（[`crate::debugger::adapters::Language`]）に渡す内容。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DebugTarget {
+    /// 言語の定義の `id`。
+    pub language: String,
+    #[serde(default)]
+    pub values: Values,
 }
 
 impl RunConfiguration {
@@ -55,6 +69,7 @@ impl fmt::Debug for RunConfiguration {
             .field("command", &self.command)
             .field("directory", &self.directory)
             .field("environment", &names)
+            .field("debug", &self.debug)
             .finish()
     }
 }
@@ -99,6 +114,7 @@ impl RunConfigurations {
             command: candidate.command.clone(),
             directory: candidate.directory.clone(),
             environment: Vec::new(),
+            debug: None,
         });
         self.selected = Some(id);
     }
@@ -197,6 +213,7 @@ pub mod tests {
                 command: (*command).to_owned(),
                 directory: String::new(),
                 environment: Vec::new(),
+                debug: None,
             })
             .collect();
         RunConfigurations {
@@ -214,6 +231,15 @@ pub mod tests {
         assert!(!line.contains(['\t', '\n']), "{line}");
         assert_eq!(RunConfigurations::parse(&[&line]), Some(saved));
         assert_eq!(RunConfigurations::parse(&["{"]), None);
+    }
+
+    #[test]
+    fn configurations_saved_before_debugging_are_commands() {
+        let saved = r#"{"items":[{"id":1,"name":"a","command":"make"}],"selected":1,"next_id":2}"#;
+        let read = RunConfigurations::parse(&[saved]).unwrap();
+        assert_eq!(read.selected().unwrap().debug, None);
+        // コマンドの構成は、前と同じ形で書く。
+        assert!(!read.serialize().contains("debug"));
     }
 
     #[test]

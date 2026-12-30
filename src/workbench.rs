@@ -8,6 +8,7 @@
 //! ウィンドウの下端にはステータスバーを出す。
 
 mod code_actions;
+mod debugging;
 mod dock_sizes;
 mod double_shift;
 mod find_in_files;
@@ -81,6 +82,7 @@ use crate::windows::{
     self, CloseProject, CloseWindow, RevokeTrust, SearchEverywhere, SelectOpenFile, ToggleGit,
     ToggleProject, ToggleTerminal,
 };
+use debugging::Debugging;
 use dock_sizes::DockSizes;
 use double_shift::DoubleShift;
 use git_popup::GitPopup;
@@ -133,6 +135,7 @@ pub struct Workbench {
     terminal: Entity<TerminalTabs>,
     run: Entity<RunTabs>,
     _run_events: [Subscription; 3],
+    debugging: Debugging,
     status_bar: Entity<StatusBar>,
     notifications: Entity<Notifications>,
     problems: Entity<Problems>,
@@ -237,6 +240,7 @@ impl Workbench {
         let lost_focus = lost_focus::return_to_editor(&editor, &focus_handle, window, cx);
         windows::uncover_dialogs(&focus_handle, window, cx);
         Self {
+            debugging: Self::new_debugging(&root, trusted, &editor, window, cx),
             focus_handle,
             root,
             name: name.into(),
@@ -477,6 +481,13 @@ impl Workbench {
             (event, &self.git)
         {
             state.update(cx, GitState::refresh);
+        }
+        if let EditorTabsEvent::Saved(editor) = event
+            && let Some(path) = self.editor.read(cx).path_of(editor).map(Path::to_path_buf)
+        {
+            self.debugging
+                .debugger
+                .update(cx, |debugger, cx| debugger.file_saved(&path, cx));
         }
         self.graphql_schemas.update(cx, |schemas, cx| match event {
             EditorTabsEvent::Opened { path, editor } => {
@@ -784,6 +795,9 @@ impl Workbench {
             .update(cx, |search, cx| search.set_trusted(true, cx));
         self.run
             .update(cx, |run, cx| run.set_trusted(true, window, cx));
+        self.debugging
+            .debugger
+            .update(cx, |debugger, cx| debugger.set_trusted(true, cx));
         cx.notify();
     }
 
@@ -1022,6 +1036,9 @@ impl Workbench {
             .update(cx, |search, cx| search.set_trusted(false, cx));
         self.run
             .update(cx, |run, cx| run.set_trusted(false, window, cx));
+        self.debugging
+            .debugger
+            .update(cx, |debugger, cx| debugger.set_trusted(false, cx));
         // 落とすと、言語サーバーのプロセスを止める。
         if let Some(language) = self.language_servers.take() {
             language.servers.update(cx, LanguageServers::detach_editors);
@@ -1386,6 +1403,7 @@ impl Workbench {
             },
             ToolWindow::Terminal => self.terminal.clone().into_any_element(),
             ToolWindow::Run => self.run.clone().into_any_element(),
+            ToolWindow::Debug => self.debugging.panel.clone().into_any_element(),
             ToolWindow::Notifications => self.notifications.clone().into_any_element(),
             ToolWindow::Problems if !self.trusted => problems::message(
                 tr!(
@@ -1492,6 +1510,7 @@ impl Workbench {
                 .terminal
                 .update(cx, |terminal, cx| terminal.focus_terminal(window, cx)),
             (ToolWindow::Run, _) => self.run.update(cx, |run, cx| run.focus_active(window, cx)),
+            (ToolWindow::Debug, _) => self.debugging.panel.focus_handle(cx).focus(window, cx),
             (ToolWindow::Search, _) if self.trusted => {
                 self.text_search.focus_handle(cx).focus(window, cx);
             }
@@ -1798,7 +1817,10 @@ impl Render for Workbench {
                     .child(ToolStrip::element(&self.strips[1])),
             );
 
-        let element = Self::on_navigation(Self::on_run_actions(v_flex(), cx), cx);
+        let element = Self::on_navigation(
+            Self::on_debug_actions(Self::on_run_actions(v_flex(), cx), cx),
+            cx,
+        );
         Self::on_git_actions(element, cx)
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
@@ -1906,6 +1928,7 @@ pub(crate) mod tests {
         cx.update(|cx| crate::github::GithubStore::init_with_file(None, cx));
         cx.update(|cx| crate::file_tree::SplitDirsStore::init_with_file(None, cx));
         cx.update(|cx| RunConfigurationStore::init_with_file(None, cx));
+        cx.update(|cx| crate::debugger::BreakpointStore::init_with_file(None, cx));
         if trusted {
             cx.update(|cx| TrustStore::trust(root.clone(), cx));
         }
@@ -2011,6 +2034,7 @@ pub(crate) mod tests {
                     ToolWindow::Git,
                     ToolWindow::Terminal,
                     ToolWindow::Run,
+                    ToolWindow::Debug,
                     ToolWindow::Usages,
                     ToolWindow::Search
                 ]
@@ -2615,6 +2639,7 @@ pub(crate) mod tests {
         cx.update(|cx| crate::github::GithubStore::init_with_file(None, cx));
         cx.update(|cx| crate::file_tree::SplitDirsStore::init_with_file(None, cx));
         cx.update(|cx| RunConfigurationStore::init_with_file(None, cx));
+        cx.update(|cx| crate::debugger::BreakpointStore::init_with_file(None, cx));
         cx.update(|cx| crate::windows::init(Program::login_shell(), cx));
         // 信頼の確認ダイアログが開いていると、キーはダイアログが受ける。
         cx.update(|cx| TrustStore::trust(root.clone(), cx));

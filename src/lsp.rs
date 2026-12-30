@@ -16,8 +16,8 @@ mod combined;
 pub mod completion_items;
 mod dart;
 mod definitions;
-mod developer_tools;
-mod download;
+pub mod developer_tools;
+pub mod download;
 mod embedded_classes;
 mod embedded_graphql;
 mod external_schemas;
@@ -53,7 +53,6 @@ pub mod servers;
 mod snippet;
 mod swift;
 mod symbols;
-mod transport;
 pub mod uri;
 mod vue;
 #[cfg(test)]
@@ -2200,9 +2199,10 @@ pub(crate) mod tests {
     use lsp_types::Position;
     use serde_json::{Value, json};
 
-    use super::{LanguageServers, ServerKind, transport};
+    use super::{LanguageServers, ServerKind};
     use crate::document::LIGHT_BYTES;
     use crate::editor_tabs::EditorTabs;
+    use crate::message_transport;
 
     /// アプリ全体を通すテストで使う言語サーバー。ほかの言語のファイルでは、ダウンロードを尋ねず、
     /// 利用者の `PATH` のサーバーも起動しない。
@@ -2333,7 +2333,7 @@ pub(crate) mod tests {
         let mut stdin = BufReader::new(std::io::stdin().lock());
         let mut stdout = std::io::stdout().lock();
         let mut received = std::collections::HashMap::<String, usize>::new();
-        while let Ok(Some(body)) = transport::read_message(&mut stdin) {
+        while let Ok(Some(body)) = message_transport::read_message(&mut stdin) {
             let Ok(message) = serde_json::from_slice::<Value>(&body) else {
                 continue;
             };
@@ -2370,7 +2370,8 @@ pub(crate) mod tests {
                         "diagnostics": config["publish"]
                     }
                 });
-                transport::write_message(&mut stdout, notification.to_string().as_bytes()).unwrap();
+                message_transport::write_message(&mut stdout, notification.to_string().as_bytes())
+                    .unwrap();
             }
             let mut in_turn = None;
             if let Some(method) = method {
@@ -2389,8 +2390,11 @@ pub(crate) mod tests {
                         notification["params"]["uri"] =
                             message["params"]["textDocument"]["uri"].clone();
                     }
-                    transport::write_message(&mut stdout, notification.to_string().as_bytes())
-                        .unwrap();
+                    message_transport::write_message(
+                        &mut stdout,
+                        notification.to_string().as_bytes(),
+                    )
+                    .unwrap();
                 }
                 *count += 1;
             }
@@ -2413,7 +2417,8 @@ pub(crate) mod tests {
                     Some(error) => json!({"jsonrpc": "2.0", "id": id, "error": error}),
                     None => json!({"jsonrpc": "2.0", "id": id, "result": result}),
                 };
-                transport::write_message(&mut stdout, reply.to_string().as_bytes()).unwrap();
+                message_transport::write_message(&mut stdout, reply.to_string().as_bytes())
+                    .unwrap();
             }
         }
     }

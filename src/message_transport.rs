@@ -1,4 +1,4 @@
-//! LSP のメッセージの枠（`Content-Length` のヘッダーと JSON の本文）の読み書き。
+//! LSP と DAP のメッセージの枠（`Content-Length` のヘッダーと JSON の本文）の読み書き。
 
 use std::io::{self, BufRead, Write};
 
