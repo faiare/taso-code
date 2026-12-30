@@ -21,11 +21,12 @@ pub enum ToolWindow {
     Problems,
     Usages,
     Search,
+    Todo,
 }
 
 impl ToolWindow {
     /// 起動時のアイコンの並びと置き場所。
-    pub const DEFAULT_PLACEMENT: [(Self, DockSide); 14] = [
+    pub const DEFAULT_PLACEMENT: [(Self, DockSide); 15] = [
         (Self::Project, DockSide::Left),
         (Self::Commit, DockSide::Left),
         (Self::PullRequests, DockSide::Left),
@@ -40,6 +41,7 @@ impl ToolWindow {
         (Self::Problems, DockSide::Bottom),
         (Self::Usages, DockSide::Bottom),
         (Self::Search, DockSide::Bottom),
+        (Self::Todo, DockSide::Bottom),
     ];
 
     pub fn title(self) -> SharedString {
@@ -58,6 +60,7 @@ impl ToolWindow {
             Self::Problems => tr!("問題", "Problems", "문제"),
             Self::Usages => tr!("使用箇所", "Usages", "사용 위치"),
             Self::Search => tr!("検索", "Search", "검색"),
+            Self::Todo => "TODO",
         }
         .into()
     }
@@ -78,6 +81,7 @@ impl ToolWindow {
             Self::Problems => IconName::CircleAlert,
             Self::Usages => IconName::TextSearch,
             Self::Search => IconName::Search,
+            Self::Todo => IconName::ListTodo,
         }
     }
 
@@ -98,6 +102,7 @@ impl ToolWindow {
             Self::Problems => "problems",
             Self::Usages => "usages",
             Self::Search => "search",
+            Self::Todo => "todo",
         }
     }
 

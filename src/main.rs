@@ -40,6 +40,7 @@ mod image_file;
 mod image_view;
 mod keymap;
 mod languages;
+mod line_anchor;
 mod line_edit;
 mod line_hunks;
 mod localization;
@@ -71,6 +72,7 @@ mod test_runs;
 #[cfg(test)]
 mod test_wait;
 mod text_search;
+mod todos;
 mod trust;
 mod unopenable;
 mod unsaved_dialog;

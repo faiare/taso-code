@@ -32,6 +32,7 @@ use crate::workbench::git_actions::{
     ToggleBlame, ToggleLinesStaged,
 };
 use crate::workbench::ongoing::{AbortOperation, ContinueOperation, ResolveConflicts};
+use crate::workbench::todos::ShowTodos;
 use crate::{
     commit_panel, external_files, file_tree, file_window, git_log, github, run_tabs, settings,
     terminal, terminal_tabs,
@@ -717,6 +718,11 @@ fn windows() -> Vec<Operation> {
                 macos(&["cmd-shift-r"]),
                 os(&["cmd-shift-h"], &["ctrl-shift-h"]),
             )],
+        ),
+        command(
+            "showTodos",
+            tr!("TODO の一覧", "TODO list", "TODO 목록"),
+            [on(WORKBENCH, ShowTodos, &[], &[])],
         ),
         command(
             "toggleGit",

@@ -47,6 +47,8 @@ gpui_kit::assets::icon_assets!(
         FolderInput,
         // 使用箇所のツールウィンドウ。
         TextSearch,
+        // TODO のツールウィンドウ。
+        ListTodo,
         // 通知のツールウィンドウ。
         Trash,
         // デバッグ。

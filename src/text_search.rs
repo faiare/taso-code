@@ -137,7 +137,7 @@ enum Outcome {
 }
 
 /// 検索できなかった理由。
-enum Failure {
+pub enum Failure {
     /// 絞り込みの書き方が正しくない。
     Filter(String),
     Search(GrepError),
@@ -182,9 +182,18 @@ struct Scope {
 }
 
 /// 進んでいる検索。落とすと、`git` も止める。
-struct Running {
+pub struct Running {
     cancel: GrepCancel,
     _task: Task<()>,
+}
+
+impl Running {
+    pub fn new(cancel: GrepCancel, task: Task<()>) -> Self {
+        Self {
+            cancel,
+            _task: task,
+        }
+    }
 }
 
 impl Drop for Running {
@@ -528,7 +537,7 @@ impl TextSearch {
                     let excluded = this
                         .exclusions
                         .update(cx, |exclusions, cx| exclusions.settled(cx));
-                    Some((paths, this.save_open_files(window, cx), excluded))
+                    Some((paths, save_open_files(&this.editor, window, cx), excluded))
                 }) else {
                     return;
                 };
@@ -554,28 +563,7 @@ impl TextSearch {
                 .ok();
             }
         });
-        self.running = Some(Running {
-            cancel,
-            _task: task,
-        });
-    }
-
-    /// 開いているファイルの、待っている自動保存を済ませる。検索をやめても、始めた保存は終わらせる。
-    fn save_open_files(
-        &self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> oneshot::Receiver<()> {
-        let saves = self
-            .editor
-            .update(cx, |editor, cx| editor.flush(window, cx));
-        let (sender, receiver) = oneshot::channel();
-        cx.background_spawn(async move {
-            saves.await;
-            sender.send(()).ok();
-        })
-        .detach();
-        receiver
+        self.running = Some(Running::new(cancel, task));
     }
 
     fn finish(&mut self, outcome: Outcome, to_top: bool, cx: &mut Context<Self>) {
@@ -1068,6 +1056,22 @@ fn styled_preview(preview: Preview, mark: HighlightStyle, cx: &App) -> StyledTex
     .collect();
     styles.sort_by_key(|(range, _)| range.start);
     StyledText::new(preview.text).with_highlights(styles)
+}
+
+/// 開いているファイルの、待っている自動保存を済ませる。検索をやめても、始めた保存は終わらせる。
+pub fn save_open_files(
+    editor: &Entity<EditorTabs>,
+    window: &mut Window,
+    cx: &mut App,
+) -> oneshot::Receiver<()> {
+    let saves = editor.update(cx, |editor, cx| editor.flush(window, cx));
+    let (sender, receiver) = oneshot::channel();
+    cx.background_spawn(async move {
+        saves.await;
+        sender.send(()).ok();
+    })
+    .detach();
+    receiver
 }
 
 /// 一覧の代わりに出す文。

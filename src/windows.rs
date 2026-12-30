@@ -49,6 +49,7 @@ use crate::unsaved_dialog;
 use crate::welcome::{self, Welcome, first_run};
 use crate::window_state::{SavedFileWindow, SavedWindow, WindowStateStore};
 use crate::workbench::Workbench;
+use crate::workbench::todos::ShowTodos;
 pub use open_paths::{launch, open_paths};
 use placement::{OpenWindow, WindowSizes};
 use registry::{AfterClose, WindowRegistry};
@@ -524,6 +525,7 @@ fn view_menu() -> Menu {
             ),
             SelectOpenFile,
         ),
+        MenuItem::action(tr!("TODO の一覧", "TODO list", "TODO 목록"), ShowTodos),
         MenuItem::action(
             tr!(
                 "エディタとプレビューの切り替え",

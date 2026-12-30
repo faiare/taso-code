@@ -1,7 +1,8 @@
-//! ファイルごとにまとめた一覧（問題・使用箇所・検索）の、共通の見た目。
+//! ファイルごとにまとめた一覧（問題・使用箇所・検索・TODO など）の、共通の見た目。
 
 use std::path::Path;
 
+use gpui_kit::component::list::ListItem;
 use gpui_kit::component::{ActiveTheme as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, ElementId, InteractiveElement as _, IntoElement, ParentElement as _, Role,
@@ -51,6 +52,56 @@ pub fn file_row(id: ElementId, root: &Path, path: &Path, count: usize, cx: &App)
         )
         .child(div().flex_none().text_xs().text_color(muted).child(counted))
         .into_any_element()
+}
+
+/// ファイルの中の 1 行。`shown` は文 `text` の見せ方で、`action` は右端に置くボタン。
+pub fn line_row(
+    id: ElementId,
+    number: u32,
+    text: &str,
+    shown: impl IntoElement,
+    action: Option<AnyElement>,
+    cx: &App,
+) -> ListItem {
+    let theme = cx.theme();
+    ListItem::new(id)
+        .h(px(ROW_HEIGHT))
+        .w_full()
+        .py_0()
+        .pl_2()
+        .pr_2()
+        .rounded_none()
+        .text_sm()
+        .role(Role::ListItem)
+        .accessibility_label(tr_format!(
+            "{number} 行、{text}",
+            "Line {number}, {text}",
+            "{number}줄, {text}"
+        ))
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_3()
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .w(px(56.))
+                        .justify_end()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(number.to_string()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(theme.mono_font_family.clone())
+                        .child(shown),
+                )
+                .children(action),
+        )
 }
 
 /// 改行などを含む名前も、1 行に出す。

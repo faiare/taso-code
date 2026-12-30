@@ -43,6 +43,7 @@ mod settings;
 mod shortcuts;
 mod splits;
 mod testing;
+mod todos;
 mod tools;
 mod unsaved;
 mod vim;
