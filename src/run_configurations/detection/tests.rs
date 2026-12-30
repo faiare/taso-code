@@ -304,6 +304,12 @@ fn cargo_targets_and_scripts_can_be_debugged() {
                 "web",
                 "command=npm run dev; mode=command"
             ),
+            (
+                "chrome",
+                "Chrome localhost:5173 (web)",
+                "web",
+                "mode=launch; url=http://localhost:5173"
+            ),
         ])
     );
 }
