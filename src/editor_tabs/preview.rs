@@ -9,13 +9,13 @@ use gpui_kit::component::input::EditorState;
 use gpui_kit::component::resizable::{HandleEdge, resize_handle};
 use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _, h_flex};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Axis, Context, DragMoveEvent, Empty, Entity, FocusHandle,
-    Focusable as _, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render,
-    Styled as _, Window, div, px, relative,
+    AnyElement, App, AppContext as _, Axis, Context, DragMoveEvent, Empty, Entity, EntityId,
+    FocusHandle, Focusable as _, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
+    Render, Styled as _, Window, div, px, relative,
 };
 
 use super::{
-    Arrival, CONTEXT, EditorTabs, Layout, OpenFile, OpenTab, Tenure, TogglePreview,
+    Arrival, CONTEXT, EditorTabs, Layout, OpenFile, OpenTab, TabAt, Tenure, TogglePreview,
     ToggleSplitPreview,
 };
 use crate::localization::tr;
@@ -165,10 +165,10 @@ impl EditorTabs {
             .map_or(Layout::Preview, OpenFile::layout)
     }
 
-    /// `ix` のファイルの見せ方を変える。続けて `show_active` を呼ぶこと。プレビューできなければ `false`。
+    /// `at` のファイルの見せ方を変える。続けて `show_active` を呼ぶこと。プレビューできなければ `false`。
     pub(super) fn set_layout_at(
         &mut self,
-        ix: usize,
+        at: TabAt,
         layout: Layout,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -176,7 +176,7 @@ impl EditorTabs {
         let root = self.root.clone();
         let Some(file) = self
             .tabs
-            .get_mut(ix)
+            .get_mut(at)
             .and_then(OpenTab::file_mut)
             .filter(|file| is_supported(&file.path))
         else {
@@ -210,7 +210,7 @@ impl EditorTabs {
         let changed = self
             .tabs
             .active()
-            .is_some_and(|ix| self.set_layout_at(ix, layout, window, cx));
+            .is_some_and(|at| self.set_layout_at(at, layout, window, cx));
         if changed {
             self.show_active(true, window, cx);
         }
@@ -256,11 +256,11 @@ impl EditorTabs {
         }
     }
 
-    /// 並べた境界を、ポインタの位置に動かす。
+    /// `state` のプレビューとの境界を、ポインタの位置に動かす。
     fn resize_split(
         &mut self,
+        state: &Entity<EditorState>,
         event: &DragMoveEvent<ResizeSplit>,
-        _: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let width = event.bounds.size.width;
@@ -271,9 +271,8 @@ impl EditorTabs {
         let ratio = (event.event.position.x - event.bounds.left()) / width;
         let ratio = ratio.clamp(min, 1. - min);
         let split = self
-            .tabs
-            .active()
-            .and_then(|ix| self.tabs.get_mut(ix)?.file_mut()?.preview.as_mut())
+            .file_of(state)
+            .and_then(|file| file.preview.as_mut())
             .and_then(|shown| shown.split.as_mut());
         if let Some(split) = split {
             *split = ratio;
@@ -293,7 +292,15 @@ impl EditorTabs {
         h_flex()
             .size_full()
             .items_stretch()
-            .on_drag_move(cx.listener(Self::resize_split))
+            .on_drag_move(cx.listener({
+                let state = file.state.clone();
+                move |this, event: &DragMoveEvent<ResizeSplit>, _, cx| {
+                    // エディタを分割していると、ほかの分割のドラッグも届く。
+                    if event.drag(cx).0 == state.entity_id() {
+                        this.resize_split(&state, event, cx);
+                    }
+                }
+            }))
             .child(
                 div()
                     .relative()
@@ -306,7 +313,7 @@ impl EditorTabs {
                     .child(
                         resize_handle("resize-split", Axis::Horizontal)
                             .inside(HandleEdge::Trailing)
-                            .on_drag(ResizeSplit, |drag, _, _, cx| cx.new(|_| drag.clone())),
+                            .on_drag(ResizeSplit(file.state.entity_id()), |drag, _, _, cx| cx.new(|_| drag.clone())),
                     ),
             )
             .child(
@@ -394,7 +401,7 @@ impl EditorTabs {
 
 /// 並べた境界のドラッグ。ドラッグ中に描くものはない。
 #[derive(Clone)]
-struct ResizeSplit;
+struct ResizeSplit(EntityId);
 
 impl Render for ResizeSplit {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {

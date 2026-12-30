@@ -30,10 +30,11 @@ use crate::app_data::home_dir;
 use crate::appearance;
 use crate::command_line_tool;
 use crate::editor_tabs::{
-    CompleteStatement, DeleteLine, DuplicateLine, EditorTabs, ExpandSelection, FindUsages, GoBack,
-    GoForward, GoToLine, JoinLines, MoveLineDown, MoveLineUp, OrganizeImports, ReformatCode,
-    RenameSymbol, ShrinkSelection, StartNewLine, StartNewLineBefore, ToggleBlockComment,
-    ToggleBreakpoint, ToggleCase, ToggleLineComment, TogglePreview, ToggleSplitPreview,
+    CompleteStatement, DeleteLine, DuplicateLine, EditorTabs, ExpandSelection, FindUsages,
+    FocusNextSplit, GoBack, GoForward, GoToLine, JoinLines, MoveLineDown, MoveLineUp,
+    MoveTabToNextSplit, OrganizeImports, ReformatCode, RenameSymbol, ShrinkSelection, SplitDown,
+    SplitRight, StartNewLine, StartNewLineBefore, ToggleBlockComment, ToggleBreakpoint, ToggleCase,
+    ToggleLineComment, TogglePreview, ToggleSplitPreview,
 };
 use crate::file_window::FileWindow;
 use crate::keymap::{self, Keymap};
@@ -482,6 +483,35 @@ fn view_menu() -> Menu {
                 "편집기와 미리보기를 나란히 표시"
             ),
             ToggleSplitPreview,
+        ),
+        MenuItem::separator(),
+        MenuItem::action(
+            tr!(
+                "エディタを右に分割",
+                "Split editor right",
+                "편집기를 오른쪽으로 분할"
+            ),
+            SplitRight,
+        ),
+        MenuItem::action(
+            tr!(
+                "エディタを下に分割",
+                "Split editor down",
+                "편집기를 아래로 분할"
+            ),
+            SplitDown,
+        ),
+        MenuItem::action(
+            tr!("次の分割へ移動", "Go to next split", "다음 분할로 이동"),
+            FocusNextSplit,
+        ),
+        MenuItem::action(
+            tr!(
+                "タブを次の分割へ移す",
+                "Move tab to next split",
+                "탭을 다음 분할로 옮기기"
+            ),
+            MoveTabToNextSplit,
         ),
         MenuItem::separator(),
         MenuItem::action(tr!("プロジェクト", "Project", "프로젝트"), ToggleProject),

@@ -38,6 +38,7 @@ mod searching;
 mod sessions;
 mod settings;
 mod shortcuts;
+mod splits;
 mod tools;
 mod unsaved;
 mod vim;
