@@ -425,7 +425,7 @@ fn usages_in(references: &[Reference], text: Option<&Rope>) -> Vec<Usage> {
 }
 
 /// `position` の行を、字下げを除いて、長すぎれば使用箇所のあたりだけにしたもの。
-fn excerpt(text: &Rope, position: Position) -> String {
+pub fn excerpt(text: &Rope, position: Position) -> String {
     let line = text.slice_line(position.line as usize);
     let column = position.character as usize;
     let indent = line.chars().take_while(|ch| ch.is_whitespace()).count();

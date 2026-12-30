@@ -28,12 +28,15 @@ use gpui_kit::component::input::{GoToDefinition, ShowCompletions, ShowHover, Tog
 
 use crate::app_data::home_dir;
 use crate::appearance;
+use crate::call_hierarchy::ShowCallHierarchy;
 use crate::command_line_tool;
 use crate::editor_tabs::{
-    CompleteStatement, DeleteLine, DuplicateLine, EditorTabs, ExpandSelection, FindUsages, GoBack,
-    GoForward, GoToLine, JoinLines, MoveLineDown, MoveLineUp, OrganizeImports, ReformatCode,
-    RenameSymbol, ShrinkSelection, StartNewLine, StartNewLineBefore, ToggleBlockComment,
-    ToggleBreakpoint, ToggleCase, ToggleLineComment, TogglePreview, ToggleSplitPreview,
+    CompleteStatement, DeleteLine, DuplicateLine, EditorTabs, ExpandSelection, FindUsages,
+    FocusNextSplit, GoBack, GoForward, GoToImplementation, GoToLine, GoToTypeDefinition, JoinLines,
+    MoveLineDown, MoveLineUp, MoveTabToNextSplit, NextChange, OrganizeImports, PreviousChange,
+    ReformatCode, RenameSymbol, ShowStructure, ShrinkSelection, SplitDown, SplitRight,
+    StartNewLine, StartNewLineBefore, ToggleBlockComment, ToggleBookmark, ToggleBreakpoint,
+    ToggleCase, ToggleLineComment, TogglePreview, ToggleSplitPreview,
 };
 use crate::file_window::FileWindow;
 use crate::keymap::{self, Keymap};
@@ -48,6 +51,9 @@ use crate::unsaved_dialog;
 use crate::welcome::{self, Welcome, first_run};
 use crate::window_state::{SavedFileWindow, SavedWindow, WindowStateStore};
 use crate::workbench::Workbench;
+use crate::workbench::bookmarks::ShowBookmarks;
+use crate::workbench::local_history::{ShowDeletedFiles, ShowLocalHistory};
+use crate::workbench::todos::ShowTodos;
 pub use open_paths::{launch, open_paths};
 use placement::{OpenWindow, WindowSizes};
 use registry::{AfterClose, WindowRegistry};
@@ -117,6 +123,18 @@ actions!(
         StepInto,
         /// いまの関数を抜けるまで進める。
         StepOut,
+        /// カーソルを囲むテストを実行する。なければ、ファイルのすべて。プロジェクトのウィンドウが受ける。
+        RunTestAtCursor,
+        /// カーソルを囲むテストをデバッグする。なければ、ファイルのすべて。
+        DebugTestAtCursor,
+        /// 前面のファイルのテストを実行する。
+        RunFileTests,
+        /// プロジェクトのすべてのテストを実行する。
+        RunAllTests,
+        /// 前の実行で失敗したテストだけを実行する。
+        RerunFailedTests,
+        /// テストの実行を止める。
+        StopTests,
         /// 実行の構成を編集するダイアログを開く。プロジェクトのウィンドウが受ける。
         EditRunConfigurations
     ]
@@ -324,10 +342,41 @@ fn menus() -> [Menu; 8] {
                 GoToDefinition,
             ),
             MenuItem::action(
+                tr!("実装へ移動", "Go to implementation", "구현으로 이동"),
+                GoToImplementation,
+            ),
+            MenuItem::action(
+                tr!("型定義へ移動", "Go to type definition", "타입 정의로 이동"),
+                GoToTypeDefinition,
+            ),
+            MenuItem::action(
                 tr!("使用箇所を検索", "Find usages", "사용 위치 찾기"),
                 FindUsages,
             ),
+            MenuItem::action(
+                tr!("呼び出し階層", "Call hierarchy", "호출 계층 구조"),
+                ShowCallHierarchy,
+            ),
             MenuItem::action(tr!("行へ移動…", "Go to line…", "줄로 이동…"), GoToLine),
+            MenuItem::action(
+                tr!("ファイルの構造", "File structure", "파일 구조"),
+                ShowStructure,
+            ),
+            MenuItem::separator(),
+            MenuItem::action(
+                tr!("ブックマークを切り替え", "Toggle bookmark", "북마크 전환"),
+                ToggleBookmark,
+            ),
+            MenuItem::action(
+                tr!("ブックマークの一覧", "Bookmarks list", "북마크 목록"),
+                ShowBookmarks,
+            ),
+            MenuItem::separator(),
+            MenuItem::action(tr!("次の変更", "Next change", "다음 변경 사항"), NextChange),
+            MenuItem::action(
+                tr!("前の変更", "Previous change", "이전 변경 사항"),
+                PreviousChange,
+            ),
         ]),
         Menu::new(tr!("コード", "Code", "코드")).items([
             MenuItem::action(
@@ -439,6 +488,44 @@ fn menus() -> [Menu; 8] {
             MenuItem::separator(),
             MenuItem::action(
                 tr!(
+                    "カーソルの位置のテストを実行",
+                    "Run test at cursor",
+                    "커서 위치의 테스트 실행"
+                ),
+                RunTestAtCursor,
+            ),
+            MenuItem::action(
+                tr!(
+                    "カーソルの位置のテストをデバッグ",
+                    "Debug test at cursor",
+                    "커서 위치의 테스트 디버그"
+                ),
+                DebugTestAtCursor,
+            ),
+            MenuItem::action(
+                tr!(
+                    "ファイルのテストを実行",
+                    "Run tests in file",
+                    "파일의 테스트 실행"
+                ),
+                RunFileTests,
+            ),
+            MenuItem::action(
+                tr!("すべてのテストを実行", "Run all tests", "모든 테스트 실행"),
+                RunAllTests,
+            ),
+            MenuItem::action(
+                tr!(
+                    "失敗したテストだけを実行",
+                    "Rerun failed tests",
+                    "실패한 테스트만 다시 실행"
+                ),
+                RerunFailedTests,
+            ),
+            MenuItem::action(tr!("テストを停止", "Stop tests", "테스트 중지"), StopTests),
+            MenuItem::separator(),
+            MenuItem::action(
+                tr!(
                     "実行の構成を編集…",
                     "Edit run configurations…",
                     "실행 구성 편집…"
@@ -467,6 +554,15 @@ fn view_menu() -> Menu {
             ),
             SelectOpenFile,
         ),
+        MenuItem::action(tr!("TODO の一覧", "TODO list", "TODO 목록"), ShowTodos),
+        MenuItem::action(
+            tr!("ローカル履歴", "Local history", "로컬 기록"),
+            ShowLocalHistory,
+        ),
+        MenuItem::action(
+            tr!("削除したファイル", "Deleted files", "삭제된 파일"),
+            ShowDeletedFiles,
+        ),
         MenuItem::action(
             tr!(
                 "エディタとプレビューの切り替え",
@@ -482,6 +578,35 @@ fn view_menu() -> Menu {
                 "편집기와 미리보기를 나란히 표시"
             ),
             ToggleSplitPreview,
+        ),
+        MenuItem::separator(),
+        MenuItem::action(
+            tr!(
+                "エディタを右に分割",
+                "Split editor right",
+                "편집기를 오른쪽으로 분할"
+            ),
+            SplitRight,
+        ),
+        MenuItem::action(
+            tr!(
+                "エディタを下に分割",
+                "Split editor down",
+                "편집기를 아래로 분할"
+            ),
+            SplitDown,
+        ),
+        MenuItem::action(
+            tr!("次の分割へ移動", "Go to next split", "다음 분할로 이동"),
+            FocusNextSplit,
+        ),
+        MenuItem::action(
+            tr!(
+                "タブを次の分割へ移す",
+                "Move tab to next split",
+                "탭을 다음 분할로 옮기기"
+            ),
+            MoveTabToNextSplit,
         ),
         MenuItem::separator(),
         MenuItem::action(tr!("プロジェクト", "Project", "프로젝트"), ToggleProject),
@@ -1129,10 +1254,12 @@ mod tests {
         cx.update(|cx| crate::exclusions::ExclusionStore::init_with_file(None, cx));
         cx.update(|cx| crate::commit_panel::CommitPanelStore::init_with_file(None, cx));
         cx.update(|cx| crate::github::GithubStore::init_with_file(None, cx));
+        cx.update(|cx| crate::test_runs::places::TestPlaceStore::init_with_file(None, cx));
         cx.update(|cx| crate::file_tree::SplitDirsStore::init_with_file(None, cx));
         cx.update(|cx| {
             crate::run_configurations::RunConfigurationStore::init_with_file(None, cx);
             crate::debugger::BreakpointStore::init_with_file(None, cx);
+            crate::bookmarks::BookmarkStore::init_with_file(None, cx);
         });
         cx.update(|cx| super::init(Program::login_shell(), cx));
     }

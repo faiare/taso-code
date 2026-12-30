@@ -9,12 +9,14 @@ use std::sync::Arc;
 use gpui_kit::{App, AppContext as _, Context, EventEmitter, Task};
 
 use crate::file_watcher::FileChanges;
+use crate::git::conflict::Conflict;
 use crate::git::graph::{self, GraphRow};
 use crate::git::{
     Blame, BranchDifference, CommitDetails, Comparison, GitError, HistoryTarget, LogScope,
-    Operation, PathHistory, Ref, Reload, Repository, Snapshot, Stash, StashFiles, TreeStatus,
-    UnmergedBranch, WorkingChanges, Worktree,
+    Operation, PathHistory, RebaseRange, Ref, Reload, Repository, Snapshot, Stash, StashFiles,
+    TreeStatus, UnmergedBranch, WorkingChanges, Worktree,
 };
+use crate::local_history::LocalHistory;
 use crate::localization::tr;
 use crate::notifications::Notice;
 use crate::shutdown;
@@ -98,6 +100,8 @@ pub struct GitState {
     running: Option<String>,
     /// すべてを読み直した回数。
     full_reloads: u64,
+    /// 操作で失われうる変更を残す所。
+    local_history: Option<LocalHistory>,
 }
 
 impl EventEmitter<Notice> for GitState {}
@@ -118,6 +122,10 @@ enum Failure {
     Git(GitError),
     /// スタッシュを戻したら競合した。スタッシュは残っている。
     StashConflict,
+    /// マージなどが、競合して途中で止まった。
+    Conflict,
+    /// 対話的なリベースが、競合のほかの理由（フックなど）で途中で止まった。
+    Stopped(GitError),
     Unmerged(UnmergedBranch),
 }
 
@@ -133,9 +141,15 @@ impl GitState {
             reload_pending: None,
             running: None,
             full_reloads: 0,
+            local_history: None,
         };
         state.refresh(cx);
         state
+    }
+
+    /// 作業ツリーを変える操作の直前に、コミットしていない変更を `history` に残す。
+    pub fn keep_history(&mut self, history: LocalHistory) {
+        self.local_history = Some(history);
     }
 
     pub fn repository(&self) -> &Repository {
@@ -270,6 +284,7 @@ impl GitState {
         self.running = Some(operation.progress_label());
         let repository = self.repository.clone();
         let shutdown = shutdown::of(cx);
+        let history = self.local_history.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn({
@@ -279,15 +294,26 @@ impl GitState {
                             operation,
                             Operation::StashApply { .. } | Operation::StashPop { .. }
                         );
+                        let may_conflict = operation.may_conflict();
                         let has_conflicts = || {
                             repository
                                 .changes()
                                 .is_ok_and(|changes| changes.has_conflicts())
                         };
-                        let conflicted_before = restores_stash && has_conflicts();
+                        let conflicted_before = may_conflict && has_conflicts();
+                        let starts_rebase = matches!(operation, Operation::InteractiveRebase(_))
+                            && repository.ongoing().is_none();
+                        keep_changes(history.as_ref(), &repository, &operation, &shutdown);
                         repository.perform(&operation, &shutdown).map_err(|error| {
-                            if restores_stash && !conflicted_before && has_conflicts() {
-                                return Failure::StashConflict;
+                            if may_conflict && !conflicted_before && has_conflicts() {
+                                return if restores_stash {
+                                    Failure::StashConflict
+                                } else {
+                                    Failure::Conflict
+                                };
+                            }
+                            if starts_rebase && repository.ongoing().is_some() {
+                                return Failure::Stopped(error);
                             }
                             let unmerged = match &operation {
                                 Operation::DeleteBranch { name, force: false } => {
@@ -296,15 +322,18 @@ impl GitState {
                                 _ => None,
                             };
                             unmerged.map_or(Failure::Git(error), Failure::Unmerged)
-                        })
+                        })?;
+                        // コミットを直すために止まるなどで、続けても終わっていないことがある。
+                        Ok(matches!(operation, Operation::Continue(_))
+                            && repository.ongoing().is_some())
                     }
                 })
                 .await;
             this.update(cx, |this, cx| {
                 this.running = None;
                 match result {
-                    Ok(_) => {
-                        if let Some(label) = operation.success_label() {
+                    Ok(is_unfinished) => {
+                        if let Some(label) = operation.success_label().filter(|_| !is_unfinished) {
                             cx.emit(Notice::success(label));
                         }
                         cx.emit(Completed(operation));
@@ -327,6 +356,19 @@ impl GitState {
                             "스태시를 복원하는 중 충돌이 발생했습니다"
                         )),
                     ),
+                    Err(Failure::Conflict) => cx.emit(
+                        Notice::warning(tr!(
+                            "競合しているファイルを解決してから、続けてください。中止して、始める前に戻すこともできます。",
+                            "Resolve the conflicting files, then continue. You can also abort to return to the state before it.",
+                            "충돌하는 파일을 해결한 뒤 계속하세요. 중단하고 시작 전 상태로 되돌릴 수도 있습니다."
+                        ))
+                        .title(tr!(
+                            "競合したので、途中で止まりました",
+                            "Stopped because of conflicts",
+                            "충돌이 발생하여 도중에 멈췄습니다"
+                        )),
+                    ),
+                    Err(Failure::Stopped(error)) => cx.emit(stopped_notice(&error)),
                     Err(Failure::Git(error)) => {
                         let message = last_lines(&error.to_string(), FAILURE_LINES);
                         cx.emit(Notice::error(message).title(operation.failure_label()));
@@ -387,6 +429,18 @@ impl GitState {
         cx.background_spawn(async move { repository.branch_difference(&base, &head) })
     }
 
+    /// 競合しているファイル `path` をバックグラウンドで読む。
+    pub fn conflict(&self, path: String, cx: &App) -> Task<crate::git::Result<Option<Conflict>>> {
+        let repository = self.repository.clone();
+        cx.background_spawn(async move { repository.conflict(&path) })
+    }
+
+    /// コミット `oid` から HEAD までを、書き換えるためにバックグラウンドで読む。
+    pub fn rebase_range(&self, oid: String, cx: &App) -> Task<crate::git::Result<RebaseRange>> {
+        let repository = self.repository.clone();
+        cx.background_spawn(async move { repository.rebase_range(&oid) })
+    }
+
     /// スタッシュの一覧をバックグラウンドで読む。
     pub fn stashes(&self, cx: &mut Context<Self>) -> Task<crate::git::Result<Vec<Stash>>> {
         let repository = self.repository.clone();
@@ -433,6 +487,18 @@ impl GitState {
         cx.background_spawn(async move { repository.blame(&path) })
     }
 
+    /// コミット `oid` のファイル `path` のテキストを、バックグラウンドで読む。読めなければ `None`。
+    pub fn text_at(
+        &self,
+        oid: String,
+        path: String,
+        limit: usize,
+        cx: &App,
+    ) -> Task<Option<String>> {
+        let repository = self.repository.clone();
+        cx.background_spawn(async move { repository.text_at(&oid, &path, limit) })
+    }
+
     /// 作業ツリーの一覧をバックグラウンドで読む。
     pub fn worktrees(&self, cx: &mut Context<Self>) -> Task<crate::git::Result<Vec<Worktree>>> {
         let repository = self.repository.clone();
@@ -448,6 +514,28 @@ impl GitState {
         let repository = self.repository.clone();
         cx.background_spawn(async move { repository.patch(&comparison) })
     }
+}
+
+/// `operation` で失われうるコミットしていない変更を、`history` に残す。
+fn keep_changes(
+    history: Option<&LocalHistory>,
+    repository: &Repository,
+    operation: &Operation,
+    shutdown: &shutdown::Shutdown,
+) {
+    if let Some(history) = history {
+        let _writing = shutdown.hold();
+        history.before_git(repository, operation);
+    }
+}
+
+/// 対話的なリベースが、競合のほかの理由で途中で止まった知らせ。
+fn stopped_notice(error: &GitError) -> Notice {
+    Notice::warning(last_lines(&error.to_string(), FAILURE_LINES)).title(tr!(
+        "リベースが途中で止まりました。原因を直して続けるか、中止してください",
+        "The rebase stopped partway. Fix the cause and continue, or abort",
+        "리베이스가 도중에 멈췄습니다. 원인을 해결하고 계속하거나 중단하세요"
+    ))
 }
 
 /// `text` の最後の `limit` 行。フックの失敗の理由は、長い出力の終わりに出る。

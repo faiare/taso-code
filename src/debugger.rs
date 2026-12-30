@@ -15,7 +15,7 @@ mod session_tests;
 mod value_hover;
 mod variables;
 
-pub use breakpoints::{Breakpoint, BreakpointStore, LineEdit};
+pub use breakpoints::{Breakpoint, BreakpointStore};
 pub use runs::{Debugger, DebuggerEvent, Position};
 pub use session::Step;
 pub use value_hover::ValueHover;

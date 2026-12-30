@@ -18,6 +18,8 @@ use super::git_actions::{
     CommitFile, CompareChanges, CopyBranchName, OpenGitPopup, PushBranch, RollBackChanges,
     ShowBranches, ShowFileHistory, ShowWorktrees, ToggleBlame,
 };
+use super::ongoing::{AbortOperation, ContinueOperation, ResolveConflicts};
+use super::rebase::RebaseInteractively;
 use super::{OpenCommitPanel, ShowStashes, StashChanges, Workbench};
 use crate::app_data::home_dir;
 use crate::git::Snapshot;
@@ -131,7 +133,7 @@ impl Workbench {
 
     /// 並べる操作。いまできないものは薄くするが、選べる（操作が、できない理由を知らせる）。
     #[expect(clippy::too_many_lines, reason = "項目を並べた表")]
-    fn git_popup_items(&self, window: &Window, cx: &Context<Self>) -> [Vec<Item>; 3] {
+    fn git_popup_items(&self, window: &Window, cx: &Context<Self>) -> [Vec<Item>; 4] {
         let Some(state) = self.git_state() else {
             return Default::default();
         };
@@ -241,6 +243,52 @@ impl Workbench {
                 ),
             ],
             vec![
+                Item::new(
+                    None,
+                    "gitResolveConflicts",
+                    IconName::GitMerge,
+                    tr!("競合を解決…", "Resolve conflicts…", "충돌 해결…"),
+                    ResolveConflicts,
+                    self.has_conflicts(cx),
+                ),
+                Item::new(
+                    None,
+                    "gitContinue",
+                    IconName::StepForward,
+                    tr!(
+                        "マージやリベースなどを続ける",
+                        "Continue merge, rebase, etc.",
+                        "병합·리베이스 등 계속"
+                    ),
+                    ContinueOperation,
+                    is_idle && self.can_continue(cx),
+                ),
+                Item::new(
+                    None,
+                    "gitAbort",
+                    IconName::CircleX,
+                    tr!(
+                        "マージやリベースなどを中止…",
+                        "Abort merge, rebase, etc.…",
+                        "병합·리베이스 등 중단…"
+                    ),
+                    AbortOperation,
+                    is_idle && self.can_abort(cx),
+                ),
+            ],
+            vec![
+                Item::new(
+                    None,
+                    "gitInteractiveRebase",
+                    IconName::ListTree,
+                    tr!(
+                        "選んだコミットから対話的にリベース…",
+                        "Interactive rebase from selected commit…",
+                        "선택한 커밋부터 대화형 리베이스…"
+                    ),
+                    RebaseInteractively,
+                    is_idle && self.selected_commit(cx).is_some() && !self.can_abort(cx),
+                ),
                 Item::new(
                     None,
                     "gitWorktrees",

@@ -40,8 +40,8 @@ fn project(cx: &mut TestAppContext, source: &str) -> (Dir, Dir) {
     (project, data)
 }
 
-/// `main.rs` の `line` 行（1 から数える）の、印の列を押す。
-fn click_mark(cx: &mut TestAppContext, window: Win, line: u16, button: MouseButton) {
+/// 前面のファイルの `line` 行（1 から数える）の、印の列を押す。
+pub(super) fn click_mark(cx: &mut TestAppContext, window: Win, line: u16, button: MouseButton) {
     window.frame(cx, |window, cx| {
         let editor = window.find("editor-tabs").bounds();
         let at = editor.origin + point(px(12.), top_of_text() + px(20.) * f32::from(line - 1));

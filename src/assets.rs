@@ -45,8 +45,18 @@ gpui_kit::assets::icon_assets!(
         LocateFixed,
         // 外部ファイルのツールウィンドウ。
         FolderInput,
+        // ファイルの構造。
+        Box,
+        SquareFunction,
+        Variable,
         // 使用箇所のツールウィンドウ。
         TextSearch,
+        // 呼び出し階層のツールウィンドウ。
+        Workflow,
+        // ブックマークのツールウィンドウ。
+        Bookmark,
+        // TODO のツールウィンドウ。
+        ListTodo,
         // 通知のツールウィンドウ。
         Trash,
         // デバッグ。
@@ -56,6 +66,8 @@ gpui_kit::assets::icon_assets!(
         Pause,
         RedoDot,
         StepForward,
+        // テストのツールウィンドウ。
+        FlaskConical,
     ]
 );
 
@@ -64,8 +76,14 @@ pub const BREAKPOINT: &str = "icons/taso-breakpoint.svg";
 pub const BREAKPOINT_DISABLED: &str = "icons/taso-breakpoint-disabled.svg";
 pub const BREAKPOINT_CONDITIONAL: &str = "icons/taso-breakpoint-conditional.svg";
 
+/// 行の左の、テストを実行するボタン。小さくても見分けられるよう、塗りつぶす。
+pub const RUN_TEST: &str = "icons/taso-run-test.svg";
+
+/// ブックマークの印。小さくても見分けられるよう、塗りつぶす。
+pub const BOOKMARK: &str = "icons/taso-bookmark.svg";
+
 /// アプリに自分で足すアイコン。
-const OWN_ICONS: [(&str, &[u8]); 3] = [
+const OWN_ICONS: [(&str, &[u8]); 5] = [
     (BREAKPOINT, include_bytes!("assets/breakpoint.svg")),
     (
         BREAKPOINT_DISABLED,
@@ -75,6 +93,8 @@ const OWN_ICONS: [(&str, &[u8]); 3] = [
         BREAKPOINT_CONDITIONAL,
         include_bytes!("assets/breakpoint-conditional.svg"),
     ),
+    (RUN_TEST, include_bytes!("assets/run-test.svg")),
+    (BOOKMARK, include_bytes!("assets/bookmark.svg")),
 ];
 
 pub struct Assets;

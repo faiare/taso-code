@@ -1,5 +1,9 @@
 //! リポジトリを変える操作。
 
+use super::PartialStage;
+use super::conflict::Side;
+use super::ongoing::OngoingKind;
+use super::rebase_plan::RebasePlan;
 use crate::localization::{tr, tr_format};
 
 /// `reset` で、作業ツリーとインデックスをどこまで戻すか。
@@ -55,6 +59,8 @@ pub enum Operation {
     Rebase {
         onto: String,
     },
+    /// 今のブランチのコミットを、計画のとおりに書き換える。
+    InteractiveRebase(RebasePlan),
     /// ローカルブランチをプッシュする。`set_upstream` なら上流にも設定する。
     Push {
         branch: String,
@@ -87,6 +93,8 @@ pub enum Operation {
     Unstage {
         paths: Vec<String>,
     },
+    /// 比較で選んだ行だけをステージする、またはステージを取り消す。
+    StageLines(PartialStage),
     /// 作業ツリーの変更を捨てて、インデックスの中身に戻す。
     Discard {
         paths: Vec<String>,
@@ -113,9 +121,36 @@ pub enum Operation {
     StashDrop {
         oid: String,
     },
+    /// 競合を解決し終えた、途中の操作を続ける。
+    Continue(OngoingKind),
+    /// 途中の操作をやめて、始める前の状態に戻す。
+    Abort(OngoingKind),
+    /// 競合しているファイルを、`side` の版（なければ削除）で解決する。`fingerprint` は、選んだときに
+    /// 見せていた作業ツリーのファイルのもの。
+    TakeSide {
+        path: String,
+        side: Side,
+        fingerprint: Option<u64>,
+    },
 }
 
 impl Operation {
+    /// 途中で競合して止まることがあるか。
+    pub fn may_conflict(&self) -> bool {
+        matches!(
+            self,
+            Self::Merge { .. }
+                | Self::Rebase { .. }
+                | Self::InteractiveRebase(_)
+                | Self::Pull
+                | Self::CherryPick { .. }
+                | Self::Revert { .. }
+                | Self::StashApply { .. }
+                | Self::StashPop { .. }
+                | Self::Continue(_)
+        )
+    }
+
     /// `git` に渡す引数。名前やリビジョンは `--` の後か、オプションと取り違えない位置に置く。
     pub fn args(&self) -> Vec<String> {
         let args: Vec<&str> = match self {
@@ -149,6 +184,8 @@ impl Operation {
             }
             Self::Merge { rev } => vec!["merge", "--no-edit", rev],
             Self::Rebase { onto } => vec!["rebase", onto],
+            // 手順の渡し方も要るので、`Repository::rebase_interactively` が決める。
+            Self::InteractiveRebase(_) => vec!["rebase", "--interactive"],
             Self::Push {
                 branch,
                 remote,
@@ -178,6 +215,21 @@ impl Operation {
             ],
             Self::Stage { paths } => with_paths(&["add"], paths),
             Self::Unstage { paths } => with_paths(&["reset", "--quiet"], paths),
+            // パッチは `Repository::perform` が作り、標準入力に渡す。空白についての利用者の設定に、
+            // 中身を変えさせない。
+            Self::StageLines(part) => {
+                let mut args = vec![
+                    "apply",
+                    "--cached",
+                    "--whitespace=nowarn",
+                    "--no-ignore-whitespace",
+                ];
+                if part.is_unstaging() {
+                    args.push("--reverse");
+                }
+                args.push("-");
+                args
+            }
             Self::Discard { paths } => with_paths(&["restore", "--worktree"], paths),
             // 打った文をそのまま使う（`#` で始まる行も、利用者の設定で消させない）。
             Self::Commit { amend, .. } => {
@@ -190,23 +242,17 @@ impl Operation {
             Self::StashPush {
                 message,
                 include_untracked,
-            } => {
-                let mut args = vec!["stash".to_owned(), "push".into()];
-                if *include_untracked {
-                    args.push("--include-untracked".into());
-                }
-                // `stash` は、メッセージを引数でしか受け取らない。
-                if !message.is_empty() {
-                    args.push(format!("--message={message}"));
-                }
-                return args;
-            }
+            } => return stash_push_args(message, *include_untracked),
             // 取り出しは適用から始め、できたときだけ `Repository::perform` が消す。
             Self::StashApply { oid } | Self::StashPop { oid } => {
                 vec!["stash", "apply", "--quiet", oid]
             }
             // 消す番号は、`Repository::perform` が直前に調べて足す。
             Self::StashDrop { .. } => vec!["stash", "drop", "--quiet"],
+            Self::Continue(kind) => kind.continue_args().to_vec(),
+            Self::Abort(kind) => kind.abort_args().to_vec(),
+            // 版があるかで変わるので、`Repository::take_side` が決める。
+            Self::TakeSide { path, .. } => vec!["--literal-pathspecs", "add", "--", path],
         };
         args.into_iter().map(str::to_owned).collect()
     }
@@ -277,6 +323,12 @@ impl Operation {
                     "{onto}(으)로 리베이스 중…"
                 )
             }
+            Self::InteractiveRebase(_) => tr!(
+                "コミットを書き換えています…",
+                "Rewriting commits…",
+                "커밋을 다시 쓰는 중…"
+            )
+            .to_owned(),
             Self::Push { branch, .. } => tr_format!(
                 "{branch} をプッシュしています…",
                 "Pushing {branch}…",
@@ -329,6 +381,22 @@ impl Operation {
                     "{files} 스테이지 해제 중…"
                 )
             }
+            Self::StageLines(part) => {
+                let path = part.path();
+                if part.is_unstaging() {
+                    tr_format!(
+                        "{path} の一部をアンステージしています…",
+                        "Unstaging part of {path}…",
+                        "{path} 일부 스테이지 해제 중…"
+                    )
+                } else {
+                    tr_format!(
+                        "{path} の一部をステージしています…",
+                        "Staging part of {path}…",
+                        "{path} 일부 스테이지 중…"
+                    )
+                }
+            }
             Self::Commit { .. } => tr!("コミットしています…", "Committing…", "커밋 중…").to_owned(),
             Self::StashPush { .. } => {
                 tr!("スタッシュしています…", "Stashing changes…", "스태시 중…").to_owned()
@@ -351,6 +419,13 @@ impl Operation {
                 "스태시 삭제 중…"
             )
             .to_owned(),
+            Self::Continue(kind) => kind.continue_progress(),
+            Self::Abort(kind) => kind.abort_progress(),
+            Self::TakeSide { path, .. } => tr_format!(
+                "{path} の競合を解決しています…",
+                "Resolving {path}…",
+                "{path} 충돌 해결 중…"
+            ),
             Self::Discard { paths } => {
                 let files = summarize(paths);
                 tr_format!(
@@ -420,6 +495,12 @@ impl Operation {
                     "{onto}(으)로 리베이스했습니다"
                 )
             }
+            Self::InteractiveRebase(_) => tr!(
+                "コミットを書き換えました",
+                "Rewrote the commits",
+                "커밋을 다시 썼습니다"
+            )
+            .to_owned(),
             Self::Push { branch, remote, .. } => tr_format!(
                 "{branch} を {remote} にプッシュしました",
                 "Pushed {branch} to {remote}",
@@ -489,6 +570,8 @@ impl Operation {
                 "스태시를 삭제했습니다"
             )
             .to_owned(),
+            Self::Continue(kind) => kind.continue_success(),
+            Self::Abort(kind) => kind.abort_success(),
             Self::Discard { paths } => {
                 let files = summarize(paths);
                 tr_format!(
@@ -497,7 +580,10 @@ impl Operation {
                     "{files}의 변경 사항을 버렸습니다"
                 )
             }
-            Self::Stage { .. } | Self::Unstage { .. } => return None,
+            Self::Stage { .. }
+            | Self::Unstage { .. }
+            | Self::StageLines(_)
+            | Self::TakeSide { .. } => return None,
         };
         Some(label)
     }
@@ -560,6 +646,12 @@ impl Operation {
                     "{onto}(으)로 리베이스할 수 없습니다"
                 )
             }
+            Self::InteractiveRebase(_) => tr!(
+                "コミットを書き換えられませんでした",
+                "Couldn't rewrite the commits",
+                "커밋을 다시 쓸 수 없습니다"
+            )
+            .to_owned(),
             Self::Push { branch, .. } => tr_format!(
                 "{branch} をプッシュできませんでした",
                 "Couldn't push {branch}",
@@ -619,6 +711,22 @@ impl Operation {
                     "{files}을(를) 스테이지 해제할 수 없습니다"
                 )
             }
+            Self::StageLines(part) => {
+                let path = part.path();
+                if part.is_unstaging() {
+                    tr_format!(
+                        "{path} の一部をアンステージできませんでした",
+                        "Couldn't unstage part of {path}",
+                        "{path}의 일부를 스테이지 해제할 수 없습니다"
+                    )
+                } else {
+                    tr_format!(
+                        "{path} の一部をステージできませんでした",
+                        "Couldn't stage part of {path}",
+                        "{path}의 일부를 스테이지할 수 없습니다"
+                    )
+                }
+            }
             Self::Commit { .. } => tr!(
                 "コミットできませんでした",
                 "Couldn't commit",
@@ -649,6 +757,13 @@ impl Operation {
                 "스태시를 삭제할 수 없습니다"
             )
             .to_owned(),
+            Self::Continue(kind) => kind.continue_failure(),
+            Self::Abort(kind) => kind.abort_failure(),
+            Self::TakeSide { path, .. } => tr_format!(
+                "{path} の競合を解決できませんでした",
+                "Couldn't resolve {path}",
+                "{path}의 충돌을 해결할 수 없습니다"
+            ),
             Self::Discard { paths } => {
                 let files = summarize(paths);
                 tr_format!(
@@ -659,6 +774,19 @@ impl Operation {
             }
         }
     }
+}
+
+/// 変更をスタッシュに移す引数。
+fn stash_push_args(message: &str, include_untracked: bool) -> Vec<String> {
+    let mut args = vec!["stash".to_owned(), "push".into()];
+    if include_untracked {
+        args.push("--include-untracked".into());
+    }
+    // `stash` は、メッセージを引数でしか受け取らない。
+    if !message.is_empty() {
+        args.push(format!("--message={message}"));
+    }
+    args
 }
 
 /// パスを受ける `command` の引数。パスに含まれる `*` などを、パターンとして読ませない。

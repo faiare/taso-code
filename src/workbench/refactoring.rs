@@ -16,7 +16,6 @@ use gpui_kit::{
 use super::Workbench;
 use crate::editor_tabs::RenameSymbol;
 use crate::file_ops::{Done, FileOperation, display_name};
-use crate::file_tree::FileTree;
 use crate::keymap;
 use crate::localization::{plural, tr, tr_format};
 use crate::lsp::{LanguageServers, Move, ProjectEdit, Symbol};
@@ -209,7 +208,7 @@ impl Workbench {
             drop(waiting);
             let (done, error) = match operations {
                 Ok(operations) => {
-                    let run = tree.update(cx, |_, cx| FileTree::run_step(operations, cx));
+                    let run = tree.update(cx, |tree, cx| tree.run_step(operations, cx));
                     (run.await, None)
                 }
                 Err(error) => (Done::new(), Some(error)),
@@ -286,9 +285,7 @@ impl Workbench {
                     Err(error) => warnings.push(first_line(&error)),
                 }
             }
-            let done = tree
-                .update(cx, |_, cx| FileTree::run_step(planned, cx))
-                .await;
+            let done = tree.update(cx, |tree, cx| tree.run_step(planned, cx)).await;
             drop(waiting);
             tree.update(cx, |tree, _| tree.end_step(label, &done));
             this.update_in(cx, |this, window, cx| {

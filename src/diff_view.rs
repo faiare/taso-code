@@ -1,9 +1,10 @@
 //! 1 つのファイルの新旧を左右に並べて比べるビュー。エディタのタブに出す。
 //!
-//! 比べるのは Git の 2 つの版で、読むだけで編集はできない。コミットしていない変更の比較は、
-//! Git の状態が読み直されるたびに追従する。
+//! 比べるのは Git の 2 つの版で、本文は編集できない。コミットしていない変更の比較は、Git の状態が
+//! 読み直されるたびに追従し、塊や行ごとにステージできる（`staging`）。
 
-use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+mod staging;
+
 use std::path::Path;
 use std::sync::Arc;
 
@@ -16,10 +17,13 @@ use gpui_kit::{
     Subscription, Task, WeakEntity, Window, div,
 };
 
-use crate::git::{ChangeKind, Comparison, Revisions, short_rev};
+use crate::git::{
+    ChangeKind, Comparison, Revisions, patch_fingerprint, short_rev, stageable_blocks,
+};
 use crate::git_state::{GitState, Loaded};
 use crate::languages;
 use crate::localization::{tr, tr_format};
+use staging::Blocks;
 
 pub struct DiffView {
     comparison: Comparison,
@@ -30,9 +34,13 @@ pub struct DiffView {
     content: Content,
     /// 出しているパッチのハッシュ。読み直して同じなら、スクロールの位置などを保つために作り直さない。
     patch_hash: Option<u64>,
+    /// 出しているパッチの、ステージできる塊。
+    blocks: Blocks,
     load: Option<Task<()>>,
     focus_handle: FocusHandle,
     _git_changes: Subscription,
+    /// 行の選択に合わせて、ボタンを描き直す。
+    selection_changes: Option<Subscription>,
 }
 
 enum Content {
@@ -99,6 +107,8 @@ impl DiffView {
                 this.synced = loaded;
                 this.sync(window, cx);
             }
+            // 操作の実行中は、ステージのボタンを押せなくする。
+            cx.notify();
         });
         let mut this = Self {
             comparison,
@@ -106,9 +116,11 @@ impl DiffView {
             synced: git.read(cx).loaded().clone(),
             content: Content::Loading,
             patch_hash: None,
+            blocks: None,
             load: None,
             focus_handle: cx.focus_handle(),
             _git_changes: git_changes,
+            selection_changes: None,
         };
         this.load(window, cx);
         this
@@ -153,6 +165,7 @@ impl DiffView {
         } else {
             self.load = None;
             self.patch_hash = None;
+            self.blocks = None;
             self.set_content(Content::Nothing(Nothing::Vanished), window, cx);
         }
     }
@@ -170,10 +183,9 @@ impl DiffView {
             let result = match patch.await {
                 Ok(patch) => {
                     cx.background_spawn(async move {
-                        let mut hasher = DefaultHasher::new();
-                        patch.hash(&mut hasher);
-                        parse(&patch, comparison.file().path(), language)
-                            .map(|parsed| (hasher.finish(), parsed))
+                        let parsed = parse(&patch, comparison.file().path(), language)?;
+                        let blocks = stageable_blocks(&comparison, &patch);
+                        Ok((patch_fingerprint(&patch), parsed, blocks))
                     })
                     .await
                 }
@@ -182,13 +194,15 @@ impl DiffView {
             this.update_in(cx, |this, window, cx| {
                 this.load = None;
                 match result {
-                    Ok((hash, _)) if this.patch_hash == Some(hash) => {}
-                    Ok((hash, parsed)) => {
+                    Ok((hash, ..)) if this.patch_hash == Some(hash) => {}
+                    Ok((hash, parsed, blocks)) => {
                         this.patch_hash = Some(hash);
+                        this.blocks = blocks.map(Into::into);
                         this.show(parsed, window, cx);
                     }
                     Err(error) => {
                         this.patch_hash = None;
+                        this.blocks = None;
                         this.set_content(Content::Failed(error.into()), window, cx);
                     }
                 }
@@ -200,11 +214,20 @@ impl DiffView {
     fn show(&mut self, parsed: Parsed, window: &mut Window, cx: &mut Context<Self>) {
         match (parsed, &self.content) {
             (Parsed::File(file), Content::Diff(diff)) => {
-                diff.update(cx, |diff, cx| diff.set_files([file], cx));
+                // 部品は先頭に戻すので、見ていたあたりの変更を出し直す。
+                let line = self.visible_line(diff.read(cx));
+                let reveal = line.and_then(|line| self.block_to_reveal(line));
+                diff.update(cx, |diff, cx| {
+                    diff.set_files([file], cx);
+                    if let Some(position) = reveal {
+                        diff.scroll_to_line(position, cx);
+                    }
+                });
                 cx.notify();
             }
             (Parsed::File(file), _) => {
                 let diff = cx.new(|cx| DiffState::new([file], cx).with_mode(DiffMode::Split));
+                self.selection_changes = Some(Self::follow_selection(&diff, cx));
                 self.set_content(Content::Diff(diff), window, cx);
             }
             (Parsed::Nothing(nothing), _) => {
@@ -245,7 +268,8 @@ impl DiffView {
         }
     }
 
-    /// 左右の版の見出しと、変更の間を移るボタン。見出しは下の比較の左右の列に揃える。
+    /// 左右の版の見出しと、変更の間を移るボタン。見出しは下の比較の左右の列に揃える。狭くてボタンが
+    /// 入らないときだけ、右の見出しを左に広げる。
     fn render_header(&self, cx: &Context<Self>) -> impl IntoElement {
         let (old_name, new_name) = self.revision_names();
         let file = self.comparison.file();
@@ -253,24 +277,28 @@ impl DiffView {
         let side = |name: SharedString, path: &str| {
             h_flex()
                 .flex_1()
-                .min_w_0()
                 .gap_2()
                 .px_2()
                 .child(div().flex_none().child(name))
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_xs()
-                        .text_color(muted)
-                        .child(path.to_owned()),
+                    // 長いパスで見出しが広がらないよう、幅の計算から外して重ねる。
+                    div().relative().flex_1().self_stretch().child(
+                        h_flex().absolute().inset_0().child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(path.to_owned()),
+                        ),
+                    ),
                 )
         };
         let buttons = match &self.content {
             Content::Diff(diff) => Some(
                 h_flex()
                     .flex_none()
+                    .children(self.picked_lines_button(cx))
                     .child(change_button(
                         "previous-change",
                         IconName::ArrowUp,
@@ -295,21 +323,22 @@ impl DiffView {
             .border_b_1()
             .border_color(cx.theme().border)
             .text_sm()
-            .child(match old_name {
-                Some(name) => side(name, file.old_path().unwrap_or(file.path())),
-                None => side(tr!("なし", "None", "없음").into(), ""),
-            })
+            .child(
+                match old_name {
+                    Some(name) => side(name, file.old_path().unwrap_or(file.path())),
+                    None => side(tr!("なし", "None", "없음").into(), ""),
+                }
+                .min_w_0()
+                .overflow_hidden(),
+            )
             .child(side(new_name, file.path()).children(buttons))
     }
 
     fn render_content(&self, cx: &Context<Self>) -> AnyElement {
         let (text, color) = match &self.content {
             Content::Diff(diff) => {
-                return Diff::new(diff)
-                    // 名前は見出しとタブに出している。
-                    .header_visible(false)
-                    .hunk_separator(DiffHunkSeparator::Simple)
-                    .size_full()
+                return self
+                    .with_block_buttons(side_by_side(diff), cx)
                     .into_any_element();
             }
             Content::Loading => (
@@ -331,7 +360,17 @@ impl DiffView {
     }
 }
 
-fn change_button(
+/// 新旧を並べた比較の見た目。
+pub fn side_by_side(diff: &Entity<DiffState>) -> Diff {
+    Diff::new(diff)
+        // 名前は見出しとタブに出している。
+        .header_visible(false)
+        .hunk_separator(DiffHunkSeparator::Simple)
+        .size_full()
+}
+
+/// 変更の間を移るボタン。
+pub fn change_button(
     id: &'static str,
     icon: IconName,
     tooltip: &'static str,
@@ -395,7 +434,7 @@ impl Render for DiffView {
 mod tests {
     use std::path::Path;
 
-    use gpui_kit::component::diff::{DiffSide, DiffState};
+    use gpui_kit::component::diff::{DiffLineRange, DiffSide, DiffState};
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
         AnyWindowHandle, AppContext as _, Bounds, Entity, TestAppContext, WindowBounds,
@@ -407,6 +446,7 @@ mod tests {
     use crate::git::{Comparison, Operation, Repository, Revisions};
     use crate::git_state::GitState;
     use crate::localization::{self, Language};
+    use crate::notifications::record_notices;
     use crate::settings::Settings;
 
     /// コミットしていない変更のうち、`path` の比較。
@@ -621,6 +661,35 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    async fn the_buttons_fit_in_a_narrow_split(cx: &mut TestAppContext) {
+        let dir = init();
+        let path = format!("{}.md", "long-name-".repeat(12));
+        write(dir.path(), &path, "first\n");
+        git(dir.path(), &["add", "."]);
+        write(dir.path(), &path, "second\n");
+        let (handle, _git, _view) = open(cx, dir.path(), &path).await;
+        let mut place = |width: f32| {
+            cx.simulate_window_resize(handle, size(px(width), px(600.)));
+            settle(cx, handle);
+            cx.update_window(handle, |_, window, _| {
+                let picked = window.find("toggle-picked-lines").bounds();
+                (picked.left(), window.find("next-change").bounds().right())
+            })
+            .unwrap()
+        };
+
+        for width in [360., 460., 900.] {
+            let (left, right) = place(width);
+            assert!(
+                left > px(0.) && right <= px(width),
+                "{width}: {left} {right}"
+            );
+        }
+        // 広ければ、右の見出しは右の列の中に収まる。
+        assert!(place(900.).0 > px(450.));
+    }
+
+    #[gpui_kit::test]
     async fn refresh_updates_the_diff_in_place(cx: &mut TestAppContext) {
         let dir = init();
         write(dir.path(), "README.md", "first\n");
@@ -672,6 +741,92 @@ mod tests {
         write(dir.path(), "README.md", "first\n");
         refresh(cx, handle, &git);
         assert_eq!(new_lines(cx, &view), ["first"]);
+    }
+
+    /// 出しているパッチの塊の、新しい版の行。
+    fn block_lines(cx: &TestAppContext, view: &Entity<DiffView>) -> Option<Vec<(usize, usize)>> {
+        cx.read(|cx| {
+            let blocks = view.read(cx).blocks.as_ref()?;
+            Some(
+                blocks
+                    .iter()
+                    .map(|block| (block.new.start, block.new.end))
+                    .collect(),
+            )
+        })
+    }
+
+    #[gpui_kit::test]
+    async fn an_outdated_diff_stages_nothing_and_is_read_again(cx: &mut TestAppContext) {
+        let dir = init();
+        write(dir.path(), "README.md", "first\n");
+        let (handle, git_state, view) = open(cx, dir.path(), "README.md").await;
+        let notices = record_notices(&git_state, cx);
+        assert_eq!(block_lines(cx, &view), Some(vec![(1, 2)]));
+        write(dir.path(), "README.md", "new\nsecond\n");
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("toggle-block:new:1", cx);
+        })
+        .unwrap();
+        settle(cx, handle);
+
+        assert_eq!(notices.borrow().len(), 1, "{notices:?}");
+        assert!(notices.borrow()[0].contains("もう一度選んでください"));
+        assert_eq!(git(dir.path(), &["show", ":README.md"]), "Initial commit\n");
+        assert_eq!(new_lines(cx, &view), ["new", "second"]);
+
+        cx.update_window(handle, |_, window, cx| {
+            window.click("toggle-block:new:1", cx);
+        })
+        .unwrap();
+        settle(cx, handle);
+        assert_eq!(git(dir.path(), &["show", ":README.md"]), "new\nsecond\n");
+        assert_eq!(message_of(cx, &view), "このファイルの変更はなくなりました");
+    }
+
+    #[gpui_kit::test]
+    async fn picking_lines_needs_a_changed_line(cx: &mut TestAppContext) {
+        let dir = init();
+        write(dir.path(), "README.md", "Initial commit\nnew\n");
+        let (_handle, _git, view) = open(cx, dir.path(), "README.md").await;
+        let diff = diff_of(cx, &view);
+        let toggle = |cx: &mut TestAppContext, line| {
+            diff.update(cx, |diff, cx| {
+                let range = DiffLineRange::new("README.md", DiffSide::Modified, line, line);
+                diff.set_selected_lines(Some(range), cx);
+            });
+            let result = view.update(cx, DiffView::toggle_picked_lines);
+            cx.run_until_parked();
+            result
+        };
+
+        assert_eq!(toggle(cx, 1), Err("選んだ行に変更がありません。"));
+        assert_eq!(toggle(cx, 2), Ok(()));
+        assert_eq!(
+            git(dir.path(), &["show", ":README.md"]),
+            "Initial commit\nnew\n"
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn conflicted_files_offer_no_lines_to_stage(cx: &mut TestAppContext) {
+        let dir = init();
+        git(dir.path(), &["switch", "-q", "-c", "other"]);
+        commit(dir.path(), "README.md", "theirs");
+        git(dir.path(), &["switch", "-q", "main"]);
+        commit(dir.path(), "README.md", "ours");
+        let repo = Repository::discover(dir.path()).unwrap();
+        let merge = Operation::Merge {
+            rev: "other".into(),
+        };
+        assert!(repo.run_operation(&merge).is_err());
+
+        let (_handle, _git, view) = open(cx, dir.path(), "README.md").await;
+
+        assert_eq!(block_lines(cx, &view), None);
+        assert!(view.update(cx, DiffView::toggle_picked_lines).is_err());
     }
 
     fn git_checkout(dir: &Path) {

@@ -32,10 +32,11 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::client::{ContentModified, LanguageServer};
+use super::file_requests::FileFeatures;
 use super::moved_imports::{self, FileEdits};
 use super::position::{self, Encoding};
 use super::workspace_edit::{Move, ProjectEdit, text_edits};
-use super::{LanguageServers, Server, ServerKind, laravel, servers, uri, vue};
+use super::{LanguageServers, Running, Server, ServerKind, laravel, servers, uri, vue};
 use crate::document;
 use crate::file_ops::display_name;
 use crate::languages;
@@ -103,6 +104,7 @@ pub(super) struct Connection {
     pub(super) encoding: Encoding,
     will_rename: bool,
     pub(super) finds_references: bool,
+    pub(super) file_features: FileFeatures,
 }
 
 enum Readiness {
@@ -481,10 +483,21 @@ impl LanguageServers {
         file: &Path,
         cx: &mut AsyncApp,
     ) -> Result<Connection> {
+        Self::connect_when(this, kind, file, Running::is_ready, cx).await
+    }
+
+    /// [`Self::connect`] と同じ。ただし、起動したサーバーを、`is_ready` になれば使う。
+    pub(super) async fn connect_when(
+        this: &WeakEntity<Self>,
+        kind: ServerKind,
+        file: &Path,
+        is_ready: fn(&Running) -> bool,
+        cx: &mut AsyncApp,
+    ) -> Result<Connection> {
         let mut timeout = cx.background_executor().timer(TIMEOUT).fuse();
         let name = kind.name();
         loop {
-            match this.update(cx, |this, cx| this.readiness(kind, file, cx))? {
+            match this.update(cx, |this, cx| this.readiness(kind, file, is_ready, cx))? {
                 Readiness::Ready(connection) => {
                     // 知らせている途中の変更を、尋ねるより先に届ける。
                     if let Some(told) = this.update(cx, |this, _| this.changes_told(kind))? {
@@ -511,7 +524,13 @@ impl LanguageServers {
         }
     }
 
-    fn readiness(&mut self, kind: ServerKind, file: &Path, cx: &mut Context<Self>) -> Readiness {
+    fn readiness(
+        &mut self,
+        kind: ServerKind,
+        file: &Path,
+        is_ready: fn(&Running) -> bool,
+        cx: &mut Context<Self>,
+    ) -> Readiness {
         match self.servers.get(&kind) {
             None => {
                 let mut kinds = self.kinds_for(file, cx);
@@ -521,12 +540,13 @@ impl LanguageServers {
                 }
                 self.start(kinds, file.to_path_buf(), cx);
             }
-            Some(Server::Running(running)) if running.is_ready() => {
+            Some(Server::Running(running)) if is_ready(running) => {
                 return Readiness::Ready(Connection {
                     server: running.server.clone(),
                     encoding: running.encoding,
                     will_rename: running.will_rename,
                     finds_references: running.finds_references,
+                    file_features: running.file_features.clone(),
                 });
             }
             Some(Server::Running(_) | Server::Starting | Server::Downloading) => {}

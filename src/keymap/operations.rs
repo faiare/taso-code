@@ -7,31 +7,41 @@
 use gpui_kit::Action;
 use gpui_kit::component::input::{GoToDefinition, ShowCompletions, ShowHover, ToggleCodeActions};
 
+use crate::call_hierarchy::ShowCallHierarchy;
 use crate::debugger::panel as debug_panel;
 use crate::editor_tabs::{
     self, AcceptCompletion, CompleteStatement, DeleteLine, DuplicateLine, ExpandSelection,
-    FindUsages, GoBack, GoForward, GoToLine, JoinLines, MoveLineDown, MoveLineUp, OrganizeImports,
-    ReformatCode, RenameSymbol, Save, ShrinkSelection, StartNewLine, StartNewLineBefore,
-    ToggleBlockComment, ToggleBreakpoint, ToggleCase, ToggleLineComment, TogglePreview,
-    ToggleSplitPreview,
+    FindUsages, FocusNextSplit, FocusPreviousSplit, GoBack, GoForward, GoToImplementation,
+    GoToLine, GoToTypeDefinition, JoinLines, MoveLineDown, MoveLineUp, MoveTabToNextSplit,
+    NextChange, OrganizeImports, PreviousChange, ReformatCode, RenameSymbol, RevertChange, Save,
+    ShowStructure, ShrinkSelection, SplitDown, SplitRight, StartNewLine, StartNewLineBefore,
+    ToggleBlockComment, ToggleBookmark, ToggleBreakpoint, ToggleCase, ToggleLineComment,
+    TogglePreview, ToggleSplitPreview,
 };
+use crate::local_history;
 use crate::localization::tr;
 use crate::settings::KeymapScheme;
 use crate::windows::{
-    ClearAllIndexes, ClearProjectIndexes, CloseProject, CloseWindow, EditRunConfigurations,
-    FindInFiles, InstallCommandLineTool, OpenFiles, OpenProject, OpenSettings, PauseDebugging,
-    Quit, RecentFiles, ReplaceInFiles, ResumeDebugging, RevokeTrust, RunConfigured,
+    ClearAllIndexes, ClearProjectIndexes, CloseProject, CloseWindow, DebugTestAtCursor,
+    EditRunConfigurations, FindInFiles, InstallCommandLineTool, OpenFiles, OpenProject,
+    OpenSettings, PauseDebugging, Quit, RecentFiles, ReplaceInFiles, RerunFailedTests,
+    ResumeDebugging, RevokeTrust, RunAllTests, RunConfigured, RunFileTests, RunTestAtCursor,
     SearchEverywhere, SelectOpenFile, ShowOpenSourceLicenses, StartDebugging, StepInto, StepOut,
-    StepOver, StopRunning, ToggleGit, ToggleProject, ToggleTerminal,
+    StepOver, StopRunning, StopTests, ToggleGit, ToggleProject, ToggleTerminal,
 };
+use crate::workbench::bookmarks::ShowBookmarks;
 use crate::workbench::git_actions::{
     CommitFile, CompareChanges, CopyBranchName, CreateBranch, FetchRemotes, OpenGitPopup,
     PullBranch, PushBranch, RollBackChanges, ShowBranches, ShowFileHistory, ShowWorktrees,
-    ToggleBlame,
+    ToggleBlame, ToggleLinesStaged,
 };
+use crate::workbench::local_history::{ShowDeletedFiles, ShowLocalHistory};
+use crate::workbench::ongoing::{AbortOperation, ContinueOperation, ResolveConflicts};
+use crate::workbench::rebase::RebaseInteractively;
+use crate::workbench::todos::ShowTodos;
 use crate::{
-    commit_panel, external_files, file_tree, file_window, git_log, github, run_tabs, settings,
-    terminal, terminal_tabs,
+    commit_panel, external_files, file_tree, file_window, git_log, github, rebase_dialog, run_tabs,
+    settings, terminal, terminal_tabs,
 };
 use crate::{welcome, workbench};
 
@@ -42,6 +52,8 @@ pub const ROOT: &str = "Root";
 /// 届くが、受ける側が、エディタにフォーカスがあるときだけ行う。
 const EDITOR: &str = "EditorTabs > Input";
 const EDITOR_TABS: &str = editor_tabs::CONTEXT;
+/// ファイルの比較のタブ。
+const DIFF: &str = "EditorTabs > Diff";
 const WORKBENCH: &str = workbench::CONTEXT;
 const FILE_WINDOW: &str = file_window::CONTEXT;
 const TREE: &str = file_tree::CONTEXT;
@@ -192,6 +204,7 @@ pub fn operations() -> Vec<Operation> {
     operations.extend(windows());
     operations.extend(git());
     operations.extend(switch_tabs());
+    operations.extend(splits());
     operations.extend(tabs());
     operations.extend(file_tree_operations());
     operations
@@ -292,6 +305,21 @@ fn editing() -> Vec<Operation> {
             &["f12"],
         ),
         edit(
+            "goToImplementation",
+            tr!("実装へ移動", "Go to implementation", "구현으로 이동"),
+            GoToImplementation,
+            os(&["cmd-alt-b"], &["ctrl-alt-b"]),
+            os(&["cmd-f12"], &["ctrl-f12"]),
+        ),
+        // VS Code の公式にはキーがない。
+        edit(
+            "goToTypeDefinition",
+            tr!("型定義へ移動", "Go to type definition", "타입 정의로 이동"),
+            GoToTypeDefinition,
+            &["ctrl-shift-b"],
+            &["ctrl-shift-b"],
+        ),
+        edit(
             "findUsages",
             tr!("使用箇所を検索", "Find usages", "사용 위치 찾기"),
             FindUsages,
@@ -299,11 +327,55 @@ fn editing() -> Vec<Operation> {
             &["shift-f12"],
         ),
         edit(
+            "callHierarchy",
+            tr!("呼び出し階層", "Call hierarchy", "호출 계층 구조"),
+            ShowCallHierarchy,
+            &["ctrl-alt-h"],
+            &["shift-alt-h"],
+        ),
+        edit(
             "goToLine",
             tr!("行へ移動…", "Go to line…", "줄로 이동…"),
             GoToLine,
             os(&["cmd-l"], &["ctrl-g"]),
             &["ctrl-g"],
+        ),
+        command(
+            "fileStructure",
+            tr!("ファイルの構造", "File structure", "파일 구조"),
+            [on(
+                EDITOR_TABS,
+                ShowStructure,
+                os(&["cmd-f12"], &["ctrl-f12"]),
+                os(&["cmd-shift-o"], &["ctrl-shift-o"]),
+            )],
+        ),
+        // VS Code は、移るだけの F5 と、変更前も見せる F3 を分けている。
+        edit(
+            "nextChange",
+            tr!("次の変更", "Next change", "다음 변경 사항"),
+            NextChange,
+            &["ctrl-alt-shift-down"],
+            &["alt-f3", "alt-f5"],
+        ),
+        edit(
+            "previousChange",
+            tr!("前の変更", "Previous change", "이전 변경 사항"),
+            PreviousChange,
+            &["ctrl-alt-shift-up"],
+            &["alt-shift-f3", "alt-shift-f5"],
+        ),
+        // JetBrains の ⌥⌘Z は、ファイルのロールバックに使っている。
+        edit(
+            "revertChange",
+            tr!(
+                "カーソルの行の変更を元に戻す",
+                "Revert change at cursor",
+                "커서 위치의 변경 사항 되돌리기"
+            ),
+            RevertChange,
+            &[],
+            os(&["cmd-k cmd-r"], &["ctrl-k ctrl-r"]),
         ),
         command(
             "goBack",
@@ -565,6 +637,83 @@ fn windows() -> Vec<Operation> {
                 &["f9"],
             )],
         ),
+        // JetBrains のキーは、Windows・Linux では「構成を実行」と同じ並びの F10。
+        command(
+            "runTestAtCursor",
+            tr!(
+                "カーソルの位置のテストを実行",
+                "Run test at cursor",
+                "커서 위치의 테스트 실행"
+            ),
+            [on(
+                WORKBENCH,
+                RunTestAtCursor,
+                os(&["ctrl-shift-r"], &["ctrl-shift-f10"]),
+                os(&["cmd-; c"], &["ctrl-; c"]),
+            )],
+        ),
+        command(
+            "debugTestAtCursor",
+            tr!(
+                "カーソルの位置のテストをデバッグ",
+                "Debug test at cursor",
+                "커서 위치의 테스트 디버그"
+            ),
+            [on(
+                WORKBENCH,
+                DebugTestAtCursor,
+                macos(&["ctrl-shift-d"]),
+                os(&["cmd-; cmd-c"], &["ctrl-; ctrl-c"]),
+            )],
+        ),
+        command(
+            "runFileTests",
+            tr!(
+                "ファイルのテストを実行",
+                "Run tests in file",
+                "파일의 테스트 실행"
+            ),
+            [on(
+                WORKBENCH,
+                RunFileTests,
+                &[],
+                os(&["cmd-; f"], &["ctrl-; f"]),
+            )],
+        ),
+        command(
+            "runAllTests",
+            tr!("すべてのテストを実行", "Run all tests", "모든 테스트 실행"),
+            [on(
+                WORKBENCH,
+                RunAllTests,
+                &[],
+                os(&["cmd-; a"], &["ctrl-; a"]),
+            )],
+        ),
+        command(
+            "rerunFailedTests",
+            tr!(
+                "失敗したテストだけを実行",
+                "Rerun failed tests",
+                "실패한 테스트만 다시 실행"
+            ),
+            [on(
+                WORKBENCH,
+                RerunFailedTests,
+                &[],
+                os(&["cmd-; e"], &["ctrl-; e"]),
+            )],
+        ),
+        command(
+            "stopTests",
+            tr!("テストを停止", "Stop tests", "테스트 중지"),
+            [on(
+                WORKBENCH,
+                StopTests,
+                &[],
+                os(&["cmd-; cmd-x"], &["ctrl-; ctrl-x"]),
+            )],
+        ),
         command(
             "editRunConfigurations",
             tr!(
@@ -607,6 +756,42 @@ fn windows() -> Vec<Operation> {
                 macos(&["cmd-shift-r"]),
                 os(&["cmd-shift-h"], &["ctrl-shift-h"]),
             )],
+        ),
+        // JetBrains の macOS 以外のキー（F11）は、VS Code では「ステップイン」。
+        command(
+            "toggleBookmark",
+            tr!("ブックマークを切り替え", "Toggle bookmark", "북마크 전환"),
+            [on(
+                EDITOR_TABS,
+                ToggleBookmark,
+                os(&["f3"], &["f11"]),
+                macos(&["f3"]),
+            )],
+        ),
+        command(
+            "showBookmarks",
+            tr!("ブックマークの一覧", "Bookmarks list", "북마크 목록"),
+            [on(
+                WORKBENCH,
+                ShowBookmarks,
+                os(&["cmd-f3"], &["shift-f11"]),
+                macos(&["cmd-f3"]),
+            )],
+        ),
+        command(
+            "showTodos",
+            tr!("TODO の一覧", "TODO list", "TODO 목록"),
+            [on(WORKBENCH, ShowTodos, &[], &[])],
+        ),
+        command(
+            "showLocalHistory",
+            tr!("ローカル履歴", "Local history", "로컬 기록"),
+            [on(WORKBENCH, ShowLocalHistory, &[], &[])],
+        ),
+        command(
+            "showDeletedFiles",
+            tr!("削除したファイル", "Deleted files", "삭제된 파일"),
+            [on(WORKBENCH, ShowDeletedFiles, &[], &[])],
         ),
         command(
             "toggleGit",
@@ -756,7 +941,7 @@ fn windows() -> Vec<Operation> {
     ]
 }
 
-/// Git の操作。VS Code には、どれも公式の既定のキーがない。
+/// Git の操作。VS Code には、選択した行のステージのほかは、公式の既定のキーがない。
 #[expect(clippy::too_many_lines, reason = "操作を並べた表")]
 fn git() -> Vec<Operation> {
     // Linux の Ctrl+V は貼り付けなので、JetBrains の Windows・Linux と同じキーにする。
@@ -845,6 +1030,21 @@ fn git() -> Vec<Operation> {
                 on(WORKBENCH, CompareChanges, &[], &[]),
             ],
         ),
+        // JetBrains の「Git に追加」と、VS Code の「選択した範囲をステージする」のキー。
+        command(
+            "gitToggleLines",
+            tr!(
+                "Git: 選択した行のステージの切り替え",
+                "Git: Toggle staging of selected lines",
+                "Git: 선택한 줄의 스테이지 전환"
+            ),
+            [on(
+                DIFF,
+                ToggleLinesStaged,
+                os(&["cmd-alt-a"], &["ctrl-alt-a"]),
+                os(&["cmd-k cmd-alt-s"], &["ctrl-k ctrl-alt-s"]),
+            )],
+        ),
         command(
             "gitHistory",
             tr!(
@@ -876,6 +1076,42 @@ fn git() -> Vec<Operation> {
                 "Git: 새 브랜치…"
             ),
             [on(WORKBENCH, CreateBranch, &[], &[])],
+        ),
+        command(
+            "gitResolveConflicts",
+            tr!(
+                "Git: 競合を解決…",
+                "Git: Resolve conflicts…",
+                "Git: 충돌 해결…"
+            ),
+            [on(WORKBENCH, ResolveConflicts, &[], &[])],
+        ),
+        command(
+            "gitContinue",
+            tr!(
+                "Git: マージやリベースなどを続ける",
+                "Git: Continue merge, rebase, etc.",
+                "Git: 병합·리베이스 등 계속"
+            ),
+            [on(WORKBENCH, ContinueOperation, &[], &[])],
+        ),
+        command(
+            "gitAbort",
+            tr!(
+                "Git: マージやリベースなどを中止…",
+                "Git: Abort merge, rebase, etc.…",
+                "Git: 병합·리베이스 등 중단…"
+            ),
+            [on(WORKBENCH, AbortOperation, &[], &[])],
+        ),
+        command(
+            "gitInteractiveRebase",
+            tr!(
+                "Git: 選んだコミットから対話的にリベース…",
+                "Git: Interactive rebase from selected commit…",
+                "Git: 선택한 커밋부터 대화형 리베이스…"
+            ),
+            [on(WORKBENCH, RebaseInteractively, &[], &[])],
         ),
         command(
             "gitWorktrees",
@@ -943,6 +1179,70 @@ fn switch_tabs() -> [Operation; 2] {
                     previous,
                 ),
             ],
+        ),
+    ]
+}
+
+/// エディタの分割の操作。
+fn splits() -> [Operation; 5] {
+    let split = |id, name, action: Target| command(id, name, [action]);
+    [
+        split(
+            "splitRight",
+            tr!(
+                "エディタを右に分割",
+                "Split editor right",
+                "편집기를 오른쪽으로 분할"
+            ),
+            on(EDITOR_TABS, SplitRight, &[], os(&["cmd-\\"], &["ctrl-\\"])),
+        ),
+        split(
+            "splitDown",
+            tr!(
+                "エディタを下に分割",
+                "Split editor down",
+                "편집기를 아래로 분할"
+            ),
+            on(
+                EDITOR_TABS,
+                SplitDown,
+                &[],
+                os(&["cmd-k cmd-\\"], &["ctrl-k ctrl-\\"]),
+            ),
+        ),
+        split(
+            "focusNextSplit",
+            tr!("次の分割へ移動", "Go to next split", "다음 분할로 이동"),
+            on(
+                EDITOR_TABS,
+                FocusNextSplit,
+                &["alt-tab"],
+                os(&["cmd-k cmd-right"], &["ctrl-k ctrl-right"]),
+            ),
+        ),
+        split(
+            "focusPreviousSplit",
+            tr!("前の分割へ移動", "Go to previous split", "이전 분할로 이동"),
+            on(
+                EDITOR_TABS,
+                FocusPreviousSplit,
+                &["alt-shift-tab"],
+                os(&["cmd-k cmd-left"], &["ctrl-k ctrl-left"]),
+            ),
+        ),
+        split(
+            "moveTabToNextSplit",
+            tr!(
+                "タブを次の分割へ移す",
+                "Move tab to next split",
+                "탭을 다음 분할로 옮기기"
+            ),
+            on(
+                EDITOR_TABS,
+                MoveTabToNextSplit,
+                &[],
+                os(&["cmd-ctrl-right"], &["ctrl-alt-right"]),
+            ),
         ),
     ]
 }
@@ -1198,6 +1498,16 @@ pub fn fixed() -> Vec<Fixed> {
         "Row selection in the GitHub list",
         "GitHub 목록의 행 선택"
     );
+    let rebase = tr!(
+        "リベースするコミットの選択と並べ替え",
+        "Selecting and moving commits to rebase",
+        "리베이스할 커밋 선택 및 이동"
+    );
+    let versions = tr!(
+        "ローカル履歴の版の選択",
+        "Version selection in local history",
+        "로컬 기록의 버전 선택"
+    );
     let external = tr!(
         "外部ファイルの行の操作",
         "Row actions in external files",
@@ -1241,6 +1551,27 @@ pub fn fixed() -> Vec<Fixed> {
         fixed(github, github::LIST, "up", git_log::SelectPrevious),
         fixed(github, github::LIST, "down", git_log::SelectNext),
         fixed(github, github::LIST, "enter", git_log::Activate),
+        fixed(rebase, rebase_dialog::LIST, "up", git_log::SelectPrevious),
+        fixed(rebase, rebase_dialog::LIST, "down", git_log::SelectNext),
+        fixed(rebase, rebase_dialog::LIST, "alt-up", rebase_dialog::MoveUp),
+        fixed(
+            rebase,
+            rebase_dialog::LIST,
+            "alt-down",
+            rebase_dialog::MoveDown,
+        ),
+        fixed(
+            versions,
+            local_history::view::CONTEXT,
+            "up",
+            git_log::SelectPrevious,
+        ),
+        fixed(
+            versions,
+            local_history::view::CONTEXT,
+            "down",
+            git_log::SelectNext,
+        ),
         fixed(
             external,
             external_files::CONTEXT,

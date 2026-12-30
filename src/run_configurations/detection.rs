@@ -2,7 +2,7 @@
 //!
 //! ファイルを読むだけで決め、`npm` や `cargo` などのプログラムは動かさない（制限モードでも使うため）。
 
-mod parse;
+pub mod parse;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File, FileType};

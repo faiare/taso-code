@@ -242,7 +242,7 @@ impl Workbench {
         let operations = Self::operations(this, edit, cx).await?;
         let wanted = operations.len();
         let step = tree
-            .update(cx, |_, cx| FileTree::run_step(operations, cx))
+            .update(cx, |tree, cx| tree.run_step(operations, cx))
             .await;
         let complete = step.len() == wanted;
         let paths: Vec<PathBuf> = step

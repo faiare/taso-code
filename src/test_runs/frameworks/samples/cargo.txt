@@ -1,0 +1,81 @@
+^[[1m^[[92m   Compiling^[[0m my-app v0.1.0 (/work/my-app)
+^[[1m^[[92m    Finished^[[0m `test` profile [unoptimized + debuginfo] target(s) in 0.62s
+^[[1m^[[92m     Running^[[0m unittests src/lib.rs (target/debug/build/my-app/2aa996f3237abb57/out/my_app-2aa996f3237abb57)
+
+running 6 tests
+test tests::ok ... ^[[32mok^[(B^[[m
+test tests::slow ... ^[[33mignored, slow^[(B^[[m
+test tests::err ... ^[[31mFAILED^[(B^[[m
+test tests::panics - should panic ... ^[[32mok^[(B^[[m
+test tests::panics_wrong - should panic ... ^[[31mFAILED^[(B^[[m
+test tests::bad ... ^[[31mFAILED^[(B^[[m
+
+failures:
+
+---- tests::err stdout ----
+Error: "no"
+
+---- tests::panics_wrong stdout ----
+
+thread 'tests::panics_wrong' (66734301) panicked at src/lib.rs:19:25:
+x
+note: panic did not contain expected string
+      panic message: "x"
+ expected substring: "zzz"
+---- tests::bad stdout ----
+noise
+
+thread 'tests::bad' (66734297) panicked at src/lib.rs:10:35:
+assertion `left == right` failed: 計算 1
+  left: 2
+ right: 3
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    tests::bad
+    tests::err
+    tests::panics_wrong
+
+test result: ^[[31mFAILED^[(B^[[m. 2 passed; 3 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+^[[1m^[[91merror^[[0m: test failed, to rerun pass `--lib`
+^[[1m^[[92m     Running^[[0m unittests src/main.rs (target/debug/build/my-app/a36a3c04fbb4bf5d/out/my_app-a36a3c04fbb4bf5d)
+
+running 1 test
+test in_main ... ^[[32mok^[(B^[[m
+
+test result: ^[[32mok^[(B^[[m. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+^[[1m^[[92m     Running^[[0m tests/it.rs (target/debug/build/my-app/08005ffd51eb1ff6/out/it-08005ffd51eb1ff6)
+
+running 1 test
+test whole ... ^[[31mFAILED^[(B^[[m
+
+failures:
+
+---- whole stdout ----
+
+thread 'whole' (66734314) panicked at tests/it.rs:2:14:
+multi
+line
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    whole
+
+test result: ^[[31mFAILED^[(B^[[m. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+^[[1m^[[91merror^[[0m: test failed, to rerun pass `--test it`
+^[[1m^[[92m   Doc-tests^[[0m my_app
+
+running 1 test
+test src/lib.rs - two (line 1) ... ^[[32mok^[(B^[[m
+
+test result: ^[[32mok^[(B^[[m. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+all doctests ran in 0.36s; merged doctests compilation took 0.15s
+^[[1m^[[91merror^[[0m: 2 targets failed:
+    `--lib`
+    `--test it`

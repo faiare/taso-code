@@ -37,6 +37,7 @@ use crate::file_ops::{FileOperation, describe_paths, display_name};
 use crate::file_watcher::FileChanges;
 use crate::git::{Comparison, HistoryTarget, PathStatus};
 use crate::git_state::GitState;
+use crate::local_history::LocalHistory;
 use crate::localization::{plural, tr, tr_format};
 use crate::notifications::Notice;
 use crate::selected_row;
@@ -115,6 +116,8 @@ pub struct FileTree {
     git: Option<GitLink>,
     /// 検索などの対象から外したディレクトリ。色を変える。
     exclusions: Option<ExclusionLink>,
+    /// 削除や書き換えの直前の内容を残す所。
+    local_history: Option<LocalHistory>,
     /// 子と 1 行にまとめず、分けて出すディレクトリ。
     split: SplitDirs,
     undo: UndoHistory,
@@ -199,6 +202,7 @@ impl FileTree {
             typed: (String::new(), Instant::now()),
             git: None,
             exclusions: None,
+            local_history: None,
             undo: UndoHistory::default(),
             updates_references: false,
             operating: 0,
@@ -226,6 +230,11 @@ impl FileTree {
             exclusions,
         });
         cx.notify();
+    }
+
+    /// 削除や書き換えの直前の内容を `history` に残す。
+    pub fn keep_history(&mut self, history: LocalHistory) {
+        self.local_history = Some(history);
     }
 
     fn exclusion(&self, path: &Path, cx: &App) -> Option<Exclusion> {

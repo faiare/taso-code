@@ -464,8 +464,13 @@ mod tests {
     #[gpui_kit::test]
     async fn control_c_interrupts_the_running_command(cx: &mut TestAppContext) {
         let f = setup(cx).await;
-        // 打った行も画面に出るので、出力は計算で作り、行そのものと区別する。
-        type_line(cx, f.handle, "echo started-$((2 + 3)); sleep 300");
+        // 打った行も画面に出るので、出力は計算で作り、行そのものと区別する。始まりは、待つプロセス
+        // 自身に知らせさせる（シェルが知らせると、まだ `sleep` を起動していないことがある）。
+        type_line(
+            cx,
+            f.handle,
+            "sh -c 'echo started-$((2 + 3)); exec sleep 300'",
+        );
         wait_until(cx, f.handle, |cx| {
             active_screen(cx, &f.tabs).contains("started-5")
         });

@@ -33,7 +33,16 @@ pub fn is_compose(path: &Path) -> bool {
 pub struct Compose {
     pub references: Vec<Reference>,
     pub builds: Vec<Build>,
+    pub services: Vec<Service>,
+}
+
+/// サービスの名前と、コンテナに見せているもの。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Service {
+    pub name: String,
     pub mounts: Vec<Mount>,
+    /// 見せている手元のパス。コンテナの中のパスが変数で決まらず、`mounts` にないものも含む。
+    pub shown: Vec<PathBuf>,
 }
 
 /// コンテナに見せている、手元のファイルかディレクトリ。
@@ -129,7 +138,11 @@ impl<'a> Reader<'a> {
         for (key, section) in project {
             match key {
                 "services" => {
-                    for (_, service) in self.pairs(section) {
+                    for (name, service) in self.pairs(section) {
+                        self.found.services.push(Service {
+                            name: name.to_owned(),
+                            ..Service::default()
+                        });
                         self.read_service(service);
                     }
                 }
@@ -263,11 +276,16 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// 読んでいるサービスに、見せているものを加える。
     fn add_mount(&mut self, local: Option<PathBuf>, container: &str) {
+        let (Some(local), Some(service)) = (local, self.found.services.last_mut()) else {
+            return;
+        };
+        service.shown.push(local.clone());
         let container = fixed_part(container, false)
             .filter(|container| container.complete && container.path.starts_with('/'));
-        if let (Some(local), Some(container)) = (local, container) {
-            self.found.mounts.push(Mount {
+        if let Some(container) = container {
+            service.mounts.push(Mount {
                 local,
                 container: container.path,
             });
@@ -530,6 +548,7 @@ services:
       - named:/named
       - /only/in/container
       - ${UNKNOWN}:/x
+      - ./more:${UNKNOWN}
       - type: bind
         source: ./long
         target: /long
@@ -547,9 +566,14 @@ services:
         required: false
     extends: a
 ";
-        let mounts = read(source, Path::new(DIRECTORY), Some(Path::new("/home/me"))).mounts;
-        let mounts: Vec<_> = mounts
+        let services = read(source, Path::new(DIRECTORY), Some(Path::new("/home/me"))).services;
+        let names: Vec<_> = services.iter().map(|service| &*service.name).collect();
+        assert_eq!(names, ["a", "b"]);
+        assert_eq!(services[0].shown.len(), 5);
+        assert_eq!(services[0].shown[3], Path::new(&at("./more")));
+        let mounts: Vec<_> = services
             .iter()
+            .flat_map(|service| &service.mounts)
             .map(|mount| (mount.local.display().to_string(), &*mount.container))
             .collect();
         assert_eq!(
@@ -569,6 +593,7 @@ services:
                 ("./src", at("./src")),
                 ("${DATA:-./data}", at("./data")),
                 ("~/.ssh", "/home/me/.ssh".to_owned()),
+                ("./more", at("./more")),
                 ("./long", at("./long")),
                 ("./web", at("./web")),
                 ("one.env", at("one.env")),

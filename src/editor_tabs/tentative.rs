@@ -1,15 +1,16 @@
 //! 仮のタブ。設定で入にしたときだけ使う。
 //!
-//! 眺めるだけのファイルは、1 つだけの仮のタブに出し、次に眺めるファイルで置き換える。編集・保存・
+//! 眺めるだけのファイルは、分割ごとに 1 つだけの仮のタブに出し、次に眺めるファイルで置き換える。編集・保存・
 //! ダブルクリック・並べ替えなど、使い続けると分かる操作で、残るタブにする。
 
 use std::path::{Path, PathBuf};
 
 use gpui_kit::{App, ClickEvent, Context, Entity, Subscription};
 
-use super::{EditorState, EditorTabs, OpenTab};
+use super::{EditorState, EditorTabs, OpenTab, PaneId, TabAt};
 use crate::document::fingerprint;
 use crate::settings::Settings;
+use crate::tabs::Tabs;
 
 /// 開いたファイルのタブを残すか。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,26 +40,32 @@ impl EditorTabs {
     /// 設定を切にしたら、いまの仮のタブを残す。
     pub(super) fn watch_preview_setting(cx: &mut Context<Self>) -> Subscription {
         cx.observe_global::<Settings>(|this, cx| {
-            if !Settings::opens_preview_tabs(cx) && this.tentative.take().is_some() {
+            if !Settings::opens_preview_tabs(cx) && !this.tentative.is_empty() {
+                this.tentative.clear();
                 cx.notify();
             }
         })
     }
 
     pub(super) fn is_tentative(&self, tab: &OpenTab) -> bool {
-        self.tentative.is_some() && tab.path() == self.tentative.as_deref()
+        tab.path()
+            .is_some_and(|path| self.tentative.iter().any(|tentative| tentative == path))
     }
 
     /// `path` のタブが仮のものなら、残るタブにする。
     pub(super) fn keep(&mut self, path: &Path, cx: &mut Context<Self>) {
-        if self.tentative.as_deref() == Some(path) {
-            self.tentative = None;
+        if let Some(ix) = self
+            .tentative
+            .iter()
+            .position(|tentative| tentative == path)
+        {
+            self.tentative.remove(ix);
             cx.notify();
         }
     }
 
-    pub(super) fn keep_at(&mut self, ix: usize, cx: &mut Context<Self>) {
-        if let Some(path) = self.tabs.get(ix).and_then(OpenTab::path) {
+    pub(super) fn keep_at(&mut self, at: TabAt, cx: &mut Context<Self>) {
+        if let Some(path) = self.tabs.get(at).and_then(OpenTab::path) {
             let path = path.to_path_buf();
             self.keep(&path, cx);
         }
@@ -67,8 +74,8 @@ impl EditorTabs {
     /// 前面のタブを残す。その中から定義などへ移動するときに呼ぶ（読んでいた所を、移動した先で
     /// 置き換えない）。
     pub fn keep_active(&mut self, cx: &mut Context<Self>) {
-        if let Some(ix) = self.tabs.active() {
-            self.keep_at(ix, cx);
+        if let Some(at) = self.tabs.active() {
+            self.keep_at(at, cx);
         }
     }
 
@@ -76,7 +83,7 @@ impl EditorTabs {
     pub(super) fn keep_if_edited(&mut self, state: &Entity<EditorState>, cx: &mut Context<Self>) {
         let edited = self
             .position_of(state)
-            .and_then(|ix| self.tabs.get(ix))
+            .and_then(|at| self.tabs.get(at))
             .filter(|tab| self.is_tentative(tab))
             .and_then(OpenTab::file)
             .filter(|file| fingerprint(&state.read(cx).value()) != file.on_disk)
@@ -86,19 +93,48 @@ impl EditorTabs {
         }
     }
 
-    /// 開いて前面に出した `path` を仮のタブにし、前の仮のタブを閉じる。
+    /// 開いて前面に出した `path` を仮のタブにし、同じ分割の、前の仮のタブを閉じる。
     pub(super) fn replace_tentative(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let Some(old) = self.tentative.replace(path) else {
-            return;
-        };
-        // 編集した時点で残るタブになっているが、未保存の変更は何があっても捨てない。
-        if let Some(ix) = self
-            .tabs
-            .position(|tab| tab.path() == Some(&old) && !tab.is_dirty())
-        {
-            self.remove(ix, cx);
+        let old = self.tentative_in(self.tabs.active_pane());
+        self.tentative.retain(|tentative| !old.contains(tentative));
+        self.tentative.push(path);
+        for old in old {
+            // 編集した時点で残るタブになっているが、未保存の変更は何があっても捨てない。
+            if let Some(at) = self
+                .tabs
+                .position(|tab| tab.path() == Some(&old) && !tab.is_dirty())
+            {
+                self.remove(at, cx);
+            }
         }
         cx.notify();
+    }
+
+    /// `pane` の仮のタブのファイル。
+    fn tentative_in(&self, pane: PaneId) -> Vec<PathBuf> {
+        let tabs = self.tabs.pane(pane).into_iter().flat_map(Tabs::iter);
+        tabs.filter(|tab| self.is_tentative(tab))
+            .filter_map(OpenTab::path)
+            .map(Path::to_path_buf)
+            .collect()
+    }
+
+    /// 前の状態から戻したタブのうち、`restored` を仮のタブにする。仮のタブは分割ごとに 1 つなので、
+    /// もうある分割では、残るタブにする。
+    pub(super) fn settle_tentative(&mut self, restored: Vec<PathBuf>) {
+        // 先にあったものを優先する。
+        self.tentative.extend(restored);
+        let mut kept = Vec::new();
+        for pane in self.tabs.pane_ids() {
+            let here = self.tentative_in(pane);
+            kept.extend(
+                self.tentative
+                    .iter()
+                    .find(|path| here.contains(path))
+                    .cloned(),
+            );
+        }
+        self.tentative = kept;
     }
 }
 
@@ -356,7 +392,7 @@ mod tests {
         it.open(cx, "a");
         it.show(cx, "b");
         let saved = cx.read(|cx| it.tabs.read(cx).saved_tabs(cx));
-        assert_eq!(saved.tentative, Some(it.path("b")));
+        assert_eq!(saved.tentative, [it.path("b")]);
         let restore = |cx: &mut TestAppContext| {
             let saved = saved.clone();
             it.update(cx, |tabs, window, cx| {

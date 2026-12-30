@@ -7,6 +7,7 @@ use gpui_kit::{App, Window, actions};
 use gpui_kit::{ClipboardItem, Context, Div, Entity, Focusable as _, InteractiveElement as _};
 
 use super::{GitIntegration, ToolWindow, Workbench};
+use crate::diff_view::DiffView;
 use crate::file_tree::history_target;
 use crate::git::{Comparison, HistoryTarget, Operation, Revisions, Rollback, rollback};
 use crate::git_log::change_list::ChangeList;
@@ -32,6 +33,8 @@ actions!(
         RollBackChanges,
         /// 対象のファイルの、コミットしていない変更を比べる。
         CompareChanges,
+        /// 前面の比較で選んだ行をステージする、またはステージを取り消す。
+        ToggleLinesStaged,
         /// 対象のファイルの履歴を Git のツールウィンドウに出す。
         ShowFileHistory,
         /// 前面のエディタに、行ごとの最後のコミットを出すか、消す。
@@ -50,8 +53,9 @@ actions!(
 impl Workbench {
     /// Git のアクションを `element` で受ける。
     pub(super) fn on_git_actions(element: Div, cx: &Context<Self>) -> Div {
-        Self::on_commit_actions(element, cx)
+        Self::on_ongoing_actions(Self::on_commit_actions(element, cx), cx)
             .on_action(cx.listener(Self::open_git_popup))
+            .on_action(cx.listener(Self::rebase_interactively))
             .on_action(cx.listener(Self::show_branches))
             .on_action(cx.listener(Self::show_worktrees))
             .on_action(cx.listener(|this, _: &PullBranch, window, cx| {
@@ -64,6 +68,7 @@ impl Workbench {
             .on_action(cx.listener(Self::push_branch))
             .on_action(cx.listener(Self::roll_back_changes))
             .on_action(cx.listener(Self::compare_changes))
+            .on_action(cx.listener(Self::toggle_lines_staged))
             .on_action(cx.listener(Self::show_file_history))
             .on_action(cx.listener(Self::toggle_blame))
             .on_action(cx.listener(Self::create_branch))
@@ -159,10 +164,13 @@ impl Workbench {
         if let Some(comparison) = editor.active_comparison(cx) {
             return Some(comparison.file().path().to_owned());
         }
+        if let Some(path) = editor.active_conflict(cx) {
+            return Some(path.to_owned());
+        }
         repository.repo_path(editor.active_path()?)
     }
 
-    fn target_paths(&self, window: &Window, cx: &App) -> Vec<String> {
+    pub(super) fn target_paths(&self, window: &Window, cx: &App) -> Vec<String> {
         let targets = self.git_targets(window, cx).into_iter();
         targets.map(|(path, _)| path).collect()
     }
@@ -289,16 +297,39 @@ impl Workbench {
     }
 
     fn compare_changes(&mut self, _: &CompareChanges, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(state) = self.usable_git(window, cx) else {
+        if self.usable_git(window, cx).is_none() {
             return;
-        };
+        }
         let Some(comparison) = self.target_comparison(window, cx) else {
             self.show_notice(Notice::info(no_changes()), window, cx);
             return;
         };
-        self.editor.update(cx, |editor, cx| {
-            editor.open_diff(comparison, &state, window, cx);
-        });
+        self.open_comparison(comparison, window, cx);
+    }
+
+    fn toggle_lines_staged(
+        &mut self,
+        _: &ToggleLinesStaged,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.idle_git(window, cx).is_none() {
+            return;
+        }
+        let diff = self.editor.read(cx).active_diff().cloned();
+        let result = diff.map_or_else(
+            || {
+                Err(tr!(
+                    "コミットしていない変更の比較を開いて、行を選んでください。",
+                    "Open the diff of an uncommitted change and select lines in it.",
+                    "커밋하지 않은 변경 사항의 차이를 열고 줄을 선택하세요."
+                ))
+            },
+            |diff| diff.update(cx, DiffView::toggle_picked_lines),
+        );
+        if let Err(reason) = result {
+            self.show_notice(Notice::info(reason), window, cx);
+        }
     }
 
     fn show_file_history(

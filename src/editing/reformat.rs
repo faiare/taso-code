@@ -5,11 +5,10 @@
 
 use std::ops::Range;
 
-use similar::{Algorithm, DiffOp, capture_diff_slices};
-
 use super::scanner::Family;
 use super::selection::bracket_pairs;
 use super::{Edit, TextChange, covered_lines, indent_of, line_end, line_start, merge};
+use crate::line_hunks::{Lines, hunks};
 
 /// 整形する範囲。選択から両端の空白を除き、同じ行にかかるものをまとめて、前から順に並べる。
 /// カーソルだけのものと、空白だけの選択は含めない。
@@ -41,39 +40,14 @@ fn next_line(text: &str, offset: usize) -> usize {
 
 /// `old` を `new` にする、行ごとの置き換え。
 fn line_edits(old: &str, new: &str) -> Vec<Edit> {
-    let lines = |text: &'_ str| -> Vec<Range<usize>> {
-        let mut at = 0;
-        text.split_inclusive('\n')
-            .map(|line| {
-                at += line.len();
-                at - line.len()..at
-            })
-            .collect()
-    };
-    let (old_lines, new_lines) = (lines(old), lines(new));
-    let contents = |text, lines: &[Range<usize>]| -> Vec<_> {
-        lines.iter().map(|line| slice(text, line)).collect()
-    };
-    let bytes = |text: &str, lines: &[Range<usize>], range: Range<usize>| {
-        let at = |ix: usize| lines.get(ix).map_or(text.len(), |line| line.start);
-        at(range.start)..at(range.end)
-    };
-    capture_diff_slices(
-        Algorithm::Myers,
-        &contents(old, &old_lines),
-        &contents(new, &new_lines),
-    )
-    .into_iter()
-    .filter(|op| !matches!(op, DiffOp::Equal { .. }))
-    .map(|op| Edit {
-        range: bytes(old, &old_lines, op.old_range()),
-        text: new[bytes(new, &new_lines, op.new_range())].to_owned(),
-    })
-    .collect()
-}
-
-fn slice<'a>(text: &'a str, range: &Range<usize>) -> &'a str {
-    &text[range.clone()]
+    let (old, new) = (Lines::of(old), Lines::of(new));
+    hunks(&old, &new)
+        .into_iter()
+        .map(|hunk| Edit {
+            range: old.bytes(&hunk.old),
+            text: new.text(&hunk.new).to_owned(),
+        })
+        .collect()
 }
 
 /// `old` を `new` に整形した結果が、`targets` から離れた所を変えていないか。

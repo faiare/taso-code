@@ -14,6 +14,7 @@ use crate::git::{ChangedFile, HistoryTarget, PathStatus, Repository, Stage};
 use crate::git_menus;
 use crate::git_state::GitState;
 use crate::localization::{tr, tr_format};
+use crate::workbench::local_history::ShowLocalHistory;
 
 pub fn reveal_label() -> &'static str {
     if cfg!(target_os = "macos") {
@@ -101,6 +102,10 @@ pub fn build(
                 "기본 앱으로 열기"
             ),
             OpenWithSystem,
+        ));
+        menu = menu.item(item(
+            tr!("ローカル履歴", "Local history", "로컬 기록"),
+            ShowLocalHistory,
         ));
     }
     menu = menu.item(item(

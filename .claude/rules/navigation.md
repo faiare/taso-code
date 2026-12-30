@@ -3,16 +3,20 @@ paths:
   - "src/lsp.rs"
   - "src/lsp/definitions.rs"
   - "src/lsp/references.rs"
+  - "src/lsp/call_hierarchy.rs"
   - "src/lsp/providers.rs"
   - "src/editor_tabs.rs"
   - "src/editor_tabs/history.rs"
+  - "src/editor_tabs/places.rs"
   - "src/editor_scroll.rs"
   - "src/usages.rs"
   - "src/usages/**"
+  - "src/call_hierarchy.rs"
+  - "src/place_picker.rs"
   - "src/workbench.rs"
 ---
 
-# 定義へ移動・使用箇所・戻る・進む
+# 定義へ移動・使用箇所・呼び出し階層・戻る・進む
 
 ## 定義へ移動
 
@@ -21,6 +25,7 @@ paths:
   - 語に重ねて出る説明のカードは、近くの行を覆ってクリックを遮る。⌘ を押したら `Workbench` が閉じる（`EditorTabs::close_hover`）。
   - 準備中のサーバー（`Server::is_preparing`）があれば、空の答えを返さずに待ち、準備が進むたびに尋ね直す（`lsp/definitions.rs`）。読み込み中のサーバーは、実在する定義も「ない」と即座に答えるため。`content modified` のエラーも尋ね直す（rust-analyzer が、読み込み終えた直後に返す）。定義の受け口は、サーバーの起動前からエディタに付ける。
   - 準備の状態（`servers`・`indexing`・`loading`）を変えたら、必ず `readiness_changed` を呼ぶ（呼ばないと、待っている移動が進まず、ステータスバーの表示も残る）。rust-analyzer の読み込みは、進み具合でなく `experimental/serverStatus` の `quiescent` で知る。
+- 実装・型定義へ移動（`editor_tabs/places.rs`）も、尋ね方と移り方は定義と同じ経路（`lsp/definitions.rs`）を通す。定義は最初の候補を開き、この 2 つは候補が 2 つ以上なら選ばせる（`src/place_picker.rs`）。
 
 ## 使用箇所
 
@@ -28,6 +33,11 @@ paths:
   - 宣言は、定義の答えと始まりの位置を照らして見分ける（vtsls と CSS のサーバーは、`includeDeclaration` を下ろしても宣言を除かない）。
   - サーバーごとに列の数え方が違うので、同じ場所かどうかは、本文でエディタの単位に直してから比べる。
   - 一覧は尋ねたときの写しで、編集に合わせて尋ね直さない。行がファイルの外になっても出せるようにする。
+
+## 呼び出し階層
+
+- 呼び出し階層（`src/call_hierarchy.rs`）は、関数を開いたときにだけ、その下を尋ねる。受け取った項目は、`data` も含めて、答えたサーバーにそのまま返す（サーバーが覚えに使う）。
+  - 呼び出し元の行は呼び出している所へ、呼び出し先の行は宣言へ移る（呼び出し先の `fromRanges` は、相手でなく、呼び出す側のファイルの中の位置）。
 
 ## 戻る・進む
 

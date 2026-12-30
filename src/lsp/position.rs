@@ -88,6 +88,36 @@ pub fn from_lsp(text: &Rope, position: Position, encoding: Encoding) -> usize {
     text.line_start_offset(row) + byte_from_column(&line, position.character, encoding)
 }
 
+/// [`from_lsp`] を、すべての `positions` に行う。同じ行を 1 度だけなめるので、長い行に多くの位置が
+/// あっても遅くならない。
+pub fn from_lsp_all(text: &Rope, positions: &[Position], encoding: Encoding) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..positions.len()).collect();
+    order.sort_unstable_by_key(|ix| (positions[*ix].line, positions[*ix].character));
+    let mut offsets = vec![text.len(); positions.len()];
+    let mut positions = order
+        .into_iter()
+        .map(|ix| (ix, positions[ix]))
+        .take_while(|(_, position)| (position.line as usize) < text.lines_len())
+        .peekable();
+    while let Some((_, Position { line: row, .. })) = positions.peek().copied() {
+        let start = text.line_start_offset(row as usize);
+        let line = line_text(text, row as usize);
+        let (mut byte, mut units) = (0, 0);
+        while let Some((ix, position)) = positions.next_if(|(_, position)| position.line == row) {
+            for ch in line[byte..].chars() {
+                let next = units + encoding.units(ch);
+                if next > position.character as usize {
+                    break;
+                }
+                units = next;
+                byte += ch.len_utf8();
+            }
+            offsets[ix] = start + byte;
+        }
+    }
+    offsets
+}
+
 /// LSP の位置を、エディタの位置（列は文字で数える）にする。
 pub fn to_editor(text: &Rope, position: Position, encoding: Encoding) -> Position {
     if encoding == Encoding::Utf32 {
@@ -107,7 +137,9 @@ mod tests {
     use gpui_kit::component::input::Rope;
     use lsp_types::{Position, PositionEncodingKind};
 
-    use super::{Encoding, byte_from_column, column_from_byte, from_lsp, to_editor, to_lsp};
+    use super::{
+        Encoding, byte_from_column, column_from_byte, from_lsp, from_lsp_all, to_editor, to_lsp,
+    };
 
     // 「a」1 バイト、「あ」3 バイト・UTF-16 で 1、「😀」4 バイト・UTF-16 で 2。
     const LINE: &str = "aあ😀b";
@@ -154,6 +186,22 @@ mod tests {
         }
         for unstated in [Encoding::Utf8, Encoding::Utf16, Encoding::Utf32] {
             assert_eq!(Encoding::from_server(None, unstated), unstated);
+        }
+    }
+
+    #[test]
+    fn many_positions_are_converted_like_each_of_them() {
+        let text = Rope::from("aあ😀b\r\n\n😀c");
+        let positions: Vec<_> = (0..5)
+            .rev()
+            .flat_map(|line| (0..12).map(move |column| Position::new(line, column)))
+            .collect();
+        for encoding in [Encoding::Utf8, Encoding::Utf16, Encoding::Utf32] {
+            let each: Vec<_> = positions
+                .iter()
+                .map(|position| from_lsp(&text, *position, encoding))
+                .collect();
+            assert_eq!(from_lsp_all(&text, &positions, encoding), each);
         }
     }
 

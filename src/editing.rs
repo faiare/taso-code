@@ -7,7 +7,7 @@ pub mod comments;
 pub mod line_break;
 pub mod lines;
 pub mod reformat;
-mod scanner;
+pub mod scanner;
 pub mod selection;
 pub mod statement;
 #[cfg(test)]

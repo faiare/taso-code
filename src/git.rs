@@ -8,12 +8,19 @@
 
 mod blame;
 mod comparison;
+pub mod conflict;
+mod content;
 mod github;
 pub mod graph;
 mod grep;
+mod interactive_rebase;
+mod line_patch;
 mod log;
+mod ongoing;
 mod operation;
+mod partial_stage;
 mod path_filter;
+pub mod rebase_plan;
 mod refs;
 mod rollback;
 mod stash;
@@ -37,16 +44,20 @@ pub use github::GithubRemote;
 pub use grep::{
     GrepCancel, GrepError, GrepFile, GrepLine, GrepQuery, GrepResult, GrepSource, grep,
 };
+pub use line_patch::PickedLines;
 pub use log::{
     ChangeKind, ChangedFile, Commit, CommitDetails, HistoryTarget, PathHistory, compact_age,
     relative_time,
 };
+pub use ongoing::{Ongoing, OngoingKind};
 pub use operation::{Operation, ResetMode, short_rev};
+pub use partial_stage::{PartialStage, no_picked_change, patch_fingerprint, stageable_blocks};
 pub use path_filter::PathFilter;
+pub use rebase_plan::RebaseRange;
 pub use refs::{Head, LogScope, Ref, RefKind};
 pub use rollback::{Rollback, rollback};
 pub use stash::{Stash, StashFiles};
-pub use status::{InProgress, WorkingChanges};
+pub use status::WorkingChanges;
 pub use tree_status::{PathStatus, Stage, TreeStatus, compose};
 pub use worktree::Worktree;
 
@@ -278,35 +289,8 @@ impl Repository {
             "--ignored=matching",
             "--find-renames",
         ])?);
-        changes.set_in_progress(self.in_progress());
+        changes.set_ongoing(self.ongoing());
         Ok(changes)
-    }
-
-    /// マージ・チェリーピック・リバートの途中なら、その様子。途中でなければ `git` を呼ばない。
-    fn in_progress(&self) -> Option<InProgress> {
-        // 作業ツリー専用のものが先にある。
-        let dir = self.git_dirs.first()?;
-        let merging = dir.join("MERGE_HEAD").exists();
-        if !merging
-            && !["CHERRY_PICK_HEAD", "REVERT_HEAD"]
-                .iter()
-                .any(|name| dir.join(name).exists())
-        {
-            return None;
-        }
-        // 競合したファイルの一覧などの、コメントの行を除く。
-        let message = std::fs::read_to_string(dir.join("MERGE_MSG"))
-            .ok()
-            .and_then(|message| {
-                let mut command = git_command(&self.workdir);
-                command.args(["stripspace", "--strip-comments"]);
-                run_with_input(&mut command, &message).ok()
-            })
-            .unwrap_or_default();
-        Some(InProgress {
-            merging,
-            message: message.trim_end().to_owned(),
-        })
     }
 
     /// スタッシュを、新しい順に読む。
@@ -581,6 +565,12 @@ impl Repository {
 
     /// `comparison` のパッチ。違いがなければ空。
     pub fn patch(&self, comparison: &Comparison) -> Result<String> {
+        self.patch_bytes(comparison)
+            .map(|patch| String::from_utf8_lossy(&patch).into_owned())
+    }
+
+    /// [`Self::patch`] の、`git` が出したままのもの。中身は UTF-8 とは限らない。
+    fn patch_bytes(&self, comparison: &Comparison) -> Result<Vec<u8>> {
         let file = comparison.file();
         // 追跡していないものには、入れ子のリポジトリやディレクトリへのリンクもある。
         // `git diff --no-index` はディレクトリとファイルを比べられない。
@@ -625,19 +615,28 @@ impl Repository {
         if !output.status.success() && (output.status.code() != Some(1) || patch.is_empty()) {
             return Err(failure(&output));
         }
-        Ok(String::from_utf8_lossy(&patch).into_owned())
+        Ok(patch)
     }
 
     /// 操作を実行する。成功したら `git` の出力を返す。アプリの終了は、`shutdown` で少し待たせる。
     pub fn perform(&self, operation: &Operation, shutdown: &Shutdown) -> Result<String> {
-        let run = |args: Vec<String>| {
-            run_change(
-                git_command(&self.workdir).args(args),
-                operation.input(),
-                shutdown,
-            )
+        let run_with = |args: Vec<String>, input: Option<&[u8]>| {
+            run_change(git_command(&self.workdir).args(args), input, shutdown)
         };
+        let run = |args| run_with(args, operation.input().map(str::as_bytes));
+        let run_args = |args: &[&str]| run(args.iter().map(ToString::to_string).collect());
         match operation {
+            Operation::Stage { paths } => {
+                self.refuse_markers(paths)?;
+                run(operation.args())
+            }
+            Operation::Continue(kind) => self.proceed(*kind, run_args),
+            Operation::Abort(kind) => self.abort(*kind, run_args, shutdown),
+            Operation::TakeSide {
+                path,
+                side,
+                fingerprint,
+            } => self.take_side(path, *side, *fingerprint, run_args),
             // メッセージは直す前のコミットのものなので、ほかのコミットに付けない。
             Operation::Commit {
                 amend: Some(oid), ..
@@ -673,6 +672,10 @@ impl Repository {
                 let mut args = operation.args();
                 args.push(self.stash_name(oid)?);
                 run(args)
+            }
+            Operation::InteractiveRebase(plan) => self.rebase_interactively(plan, shutdown),
+            Operation::StageLines(part) => {
+                run_with(operation.args(), Some(&self.partial_patch(part)?))
             }
             _ => run(operation.args()),
         }
@@ -836,9 +839,8 @@ fn reload_for_git_file(path: &Path) -> Option<Reload> {
         "HEAD" | "packed-refs" | "refs" | "reftable" | "config" => Some(Reload::All),
         // いちばん新しいもののほかのスタッシュを消すと、これだけが変わる。
         "logs" if path.ends_with("refs/stash") => Some(Reload::All),
-        "index" | "info" | "MERGE_HEAD" | "CHERRY_PICK_HEAD" | "REVERT_HEAD" => {
-            Some(Reload::Changes)
-        }
+        "index" | "info" | "MERGE_HEAD" | "CHERRY_PICK_HEAD" | "REVERT_HEAD" | "rebase-merge"
+        | "rebase-apply" | "sequencer" => Some(Reload::Changes),
         _ => None,
     }
 }
@@ -894,7 +896,7 @@ fn run(command: &mut Command) -> Result<String> {
 ///
 /// アプリが先に終わると、`git` は出力先を失い、作業ツリーを書き換えている途中でも止まりうる。
 /// 終了を待たせ、長引いたら、`git` が起動したフックや `ssh` ごと SIGTERM で止める。
-fn run_change(command: &mut Command, input: Option<&str>, shutdown: &Shutdown) -> Result<String> {
+fn run_change(command: &mut Command, input: Option<&[u8]>, shutdown: &Shutdown) -> Result<String> {
     command
         // 端末がなければ `ssh` は画面のダイアログで尋ねる。いつもそうさせる。
         .env("SSH_ASKPASS_REQUIRE", "force")
@@ -909,7 +911,7 @@ fn run_change(command: &mut Command, input: Option<&str>, shutdown: &Shutdown) -
 /// `input` を標準入力に渡して実行する。
 fn run_with_input(command: &mut Command, input: &str) -> Result<String> {
     finished(
-        &child_process::output_with_input(command, Some(input), |_| ())
+        &child_process::output_with_input(command, Some(input.as_bytes()), |_| ())
             .map_err(|error| cannot_run(&error))?,
     )
 }
@@ -1782,7 +1784,7 @@ mod tests {
         git(dir.path(), &["switch", "-q", "main"]);
         commit(dir.path(), "README.md", "On main");
         let repo = Repository::discover(dir.path()).unwrap();
-        assert_eq!(repo.changes().unwrap().in_progress(), None);
+        assert_eq!(repo.changes().unwrap().ongoing(), None);
         let error = repo
             .run_operation(&Operation::Merge {
                 rev: "topic".into(),
@@ -1793,9 +1795,9 @@ mod tests {
 
         let changes = repo.changes().unwrap();
         assert!(changes.has_conflicts());
-        let in_progress = changes.in_progress().unwrap();
-        assert!(in_progress.merging);
-        assert_eq!(in_progress.message, "Merge branch 'topic'");
+        let ongoing = changes.ongoing().unwrap();
+        assert_eq!(ongoing.kind, super::OngoingKind::Merge);
+        assert_eq!(ongoing.message, "Merge branch 'topic'");
 
         // 自分の側をそのまま選ぶと、HEAD との違いはなくなる。
         git(dir.path(), &["checkout", "-q", "--ours", "README.md"]);
@@ -1809,7 +1811,7 @@ mod tests {
                 .count(),
             2
         );
-        assert_eq!(repo.changes().unwrap().in_progress(), None);
+        assert_eq!(repo.changes().unwrap().ongoing(), None);
     }
 
     #[test]

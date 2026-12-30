@@ -7,6 +7,8 @@
 //! 左ストリップの上半分が左ペイン、下半分が下パネル、右ストリップが右ペインに対応する。
 //! ウィンドウの下端にはステータスバーを出す。
 
+pub mod bookmarks;
+mod calls;
 mod code_actions;
 mod debugging;
 mod dock_sizes;
@@ -18,12 +20,17 @@ mod git_popup;
 mod github;
 mod indexes;
 mod layout;
+pub mod local_history;
+pub mod ongoing;
+pub mod rebase;
 mod refactoring;
 mod running;
 mod saved_panes;
 mod search;
 mod session;
 mod strip;
+mod testing;
+pub mod todos;
 mod tool_window;
 
 use gpui_kit::assets::IconName;
@@ -45,6 +52,7 @@ use gpui_kit::{
 
 use std::path::{Path, PathBuf};
 
+use crate::call_hierarchy::CallHierarchy;
 use crate::commit_panel::{self, CommitPanel};
 use crate::dependencies::DependencyVersions;
 use crate::download_dialog;
@@ -53,6 +61,7 @@ use crate::editor_tabs::{
 };
 use crate::exclusions::Exclusions;
 use crate::external_files::{ExternalFiles, ExternalFilesEvent};
+use crate::file_ops::display_name;
 use crate::file_tree::{FileTree, FileTreeEvent};
 use crate::file_watcher::{FileChanges, FileWatcher};
 use crate::git::{Head, HistoryTarget, Repository, UnmergedBranch};
@@ -73,7 +82,9 @@ use crate::run_tabs::RunTabs;
 use crate::status_bar::StatusBar;
 use crate::terminal::Program;
 use crate::terminal_tabs::{TerminalTabs, TerminalTabsEvent};
+use crate::test_runs::runs::TestRuns;
 use crate::text_search::{self, TextSearch};
+use crate::todos as todo_list;
 use crate::trust::TrustStore;
 use crate::unsaved_dialog;
 use crate::usages::{self, OpenUsage, Usages};
@@ -82,18 +93,22 @@ use crate::windows::{
     self, CloseProject, CloseWindow, RevokeTrust, SearchEverywhere, SelectOpenFile, ToggleGit,
     ToggleProject, ToggleTerminal,
 };
+use bookmarks::BookmarkList;
 use debugging::Debugging;
 use dock_sizes::DockSizes;
 use double_shift::DoubleShift;
 use git_popup::GitPopup;
 use github::GithubTools;
 use layout::{DockSide, ToolWindowLayout};
+use local_history::Recording;
 pub use saved_panes::PaneStateStore;
 use saved_panes::SavedPanes;
 use search::OpenSearch;
 use session::CurrentSession;
 pub use session::SessionStore;
 use strip::ToolStrip;
+use testing::Testing;
+use todos::TodoList;
 use tool_window::ToolWindow;
 
 actions!(
@@ -136,13 +151,19 @@ pub struct Workbench {
     run: Entity<RunTabs>,
     _run_events: [Subscription; 3],
     debugging: Debugging,
+    testing: Testing,
     status_bar: Entity<StatusBar>,
     notifications: Entity<Notifications>,
     problems: Entity<Problems>,
     usages: Entity<Usages>,
+    calls: calls::Calls,
     external_files: Entity<ExternalFiles>,
     graphql_schemas: Entity<GraphqlSchemas>,
     text_search: Entity<TextSearch>,
+    todos: TodoList,
+    bookmarks: BookmarkList,
+    /// データを保存しないなら `None`。
+    recording: Option<Recording>,
     dependencies: Entity<DependencyVersions>,
     git: GitIntegration,
     /// 信頼したプロジェクトでだけ持つ。
@@ -189,14 +210,11 @@ enum GitIntegration {
 
 impl Workbench {
     /// `root` をプロジェクトのディレクトリとして開く。ターミナルでは `shell` を動かす。
+    #[expect(clippy::too_many_lines, reason = "部品を作って並べるだけ")]
     pub fn new(root: PathBuf, shell: Program, window: &mut Window, cx: &mut Context<Self>) -> Self {
         // ウィンドウのアクション（閉じるなど）は、フォーカスがこのビューの中にあるときに届く。
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
-        let name = root.file_name().map_or_else(
-            || root.display().to_string(),
-            |name| name.to_string_lossy().into_owned(),
-        );
         let trusted = TrustStore::is_trusted(&root, cx);
         let panes = Self::initial_panes(&root, trusted, window, cx);
         Self::restore_terminal(&panes.layout, window, cx);
@@ -217,6 +235,7 @@ impl Workbench {
         // ターミナルは、制限モードでも使える（利用者自身のシェルを動かすだけなので）。
         let terminal = cx.new(|cx| TerminalTabs::new(shell.clone(), root.clone(), cx));
         let terminal_events = cx.subscribe_in(&terminal, window, Self::terminal_event);
+        let tests = TestRuns::new(shell.clone(), root.clone(), trusted, exclusions.clone());
         let (run, run_events) = Self::new_run_tabs(shell, root.clone(), trusted, window, cx);
         let status_bar = cx.new(|cx| StatusBar::new(&editor, cx));
         let notifications = cx.new(|_| Notifications::default());
@@ -241,9 +260,14 @@ impl Workbench {
         windows::uncover_dialogs(&focus_handle, window, cx);
         Self {
             debugging: Self::new_debugging(&root, trusted, &editor, window, cx),
+            testing: Self::new_testing(tests, &editor, window, cx),
+            todos: Self::new_todo_list(&root, &editor, &exclusions, window, cx),
+            bookmarks: Self::new_bookmark_list(&root, &editor, window, cx),
+            recording: Self::record_history(&root, &editor, &file_tree, &exclusions, cx),
             focus_handle,
+            calls: Self::new_calls(root.clone(), window, cx),
+            name: display_name(&root).into(),
             root,
-            name: name.into(),
             trusted,
             layout: panes.layout.clone(),
             strips: ToolStrip::both(&panes.layout, cx),
@@ -668,6 +692,9 @@ impl Workbench {
                     .into_any_element(),
             );
         }
+        if tool == ToolWindow::Todo && self.trusted {
+            return Some(Self::render_todo_actions(cx).into_any_element());
+        }
         if tool != ToolWindow::Project {
             return None;
         }
@@ -798,6 +825,9 @@ impl Workbench {
         self.debugging
             .debugger
             .update(cx, |debugger, cx| debugger.set_trusted(true, cx));
+        self.testing
+            .runs
+            .update(cx, |runs, cx| runs.set_trusted(true, cx));
         cx.notify();
     }
 
@@ -828,6 +858,8 @@ impl Workbench {
                     this.editor
                         .update(cx, |tabs, cx| tabs.jumped_within(editor, *from, cx));
                 }
+                // エディタが受ける。
+                LanguageServersEvent::AnswersOutdated => {}
                 LanguageServersEvent::ApplyAction(action) => {
                     this.apply_code_action(action.clone(), window, cx);
                 }
@@ -857,6 +889,9 @@ impl Workbench {
         });
         self.file_tree
             .update(cx, |tree, _| tree.set_updates_references(true));
+        self.editor.update(cx, |editor, cx| {
+            editor.set_language_servers(Some(servers.clone()), cx);
+        });
         self.language_servers = Some(LanguageIntegration {
             servers,
             _subscriptions: [events, notices],
@@ -1021,10 +1056,12 @@ impl Workbench {
         self.git = GitIntegration::Restricted;
         self.leave_branch(window, cx);
         self.file_tree.update(cx, |tree, cx| tree.set_git(None, cx));
+        self.record_git(None, cx);
         self.editor.update(cx, |editor, cx| {
             editor.close_diffs(window, cx);
             editor.close_github(window, cx);
             editor.keep_annotations(None, cx);
+            editor.set_git(None, cx);
         });
         self.git_popup = None;
         self.file_tree
@@ -1040,6 +1077,9 @@ impl Workbench {
         self.debugging
             .debugger
             .update(cx, |debugger, cx| debugger.set_trusted(false, cx));
+        self.testing
+            .runs
+            .update(cx, |runs, cx| runs.set_trusted(false, cx));
         // 落とすと、言語サーバーのプロセスを止める。
         if let Some(language) = self.language_servers.take() {
             language.servers.update(cx, LanguageServers::detach_editors);
@@ -1049,6 +1089,9 @@ impl Workbench {
                 problems.set_language_servers(None, cx);
             });
             self.usages.update(cx, Usages::clear);
+            self.calls.panel.update(cx, CallHierarchy::clear);
+            self.editor
+                .update(cx, |editor, cx| editor.set_language_servers(None, cx));
         }
         cx.notify();
     }
@@ -1126,6 +1169,9 @@ impl Workbench {
                     GitIntegration::Repository { state, .. } => Some(state.clone()),
                     _ => None,
                 };
+                this.record_git(state.as_ref(), cx);
+                this.editor
+                    .update(cx, |editor, cx| editor.set_git(state.clone(), cx));
                 this.file_tree
                     .update(cx, |tree, cx| tree.set_git(state, cx));
                 // ログや変更の一覧を読み終えるのは待たない。
@@ -1172,14 +1218,15 @@ impl Workbench {
         let log_events = cx.subscribe_in(&log, window, {
             let state = state.clone();
             move |this, _, event: &GitLogEvent, window, cx| match event {
-                GitLogEvent::Compare(comparison) => this.editor.update(cx, |editor, cx| {
-                    editor.open_diff(comparison.clone(), &state, window, cx);
-                }),
+                GitLogEvent::Compare(comparison) => {
+                    this.open_comparison(comparison.clone(), window, cx);
+                }
                 GitLogEvent::Open(path) => {
                     let path = state.read(cx).repository().full_path(path);
                     this.editor
                         .update(cx, |editor, cx| editor.open(path, window, cx));
                 }
+                GitLogEvent::Rebase(oid) => this.rebase_from(oid.clone(), window, cx),
                 GitLogEvent::PanesResized(sizes) => {
                     this.log_panes = *sizes;
                     cx.notify();
@@ -1405,6 +1452,7 @@ impl Workbench {
             ToolWindow::Terminal => self.terminal.clone().into_any_element(),
             ToolWindow::Run => self.run.clone().into_any_element(),
             ToolWindow::Debug => self.debugging.panel.clone().into_any_element(),
+            ToolWindow::Tests => self.testing.panel.clone().into_any_element(),
             ToolWindow::Notifications => self.notifications.clone().into_any_element(),
             ToolWindow::Problems if !self.trusted => problems::message(
                 tr!(
@@ -1424,6 +1472,8 @@ impl Workbench {
                 cx,
             ),
             ToolWindow::Usages => unless_changed(&self.usages),
+            ToolWindow::Calls if !self.trusted => calls::restricted(cx),
+            ToolWindow::Calls => unless_changed(&self.calls.panel),
             ToolWindow::ExternalFiles => unless_changed(&self.external_files),
             ToolWindow::Search if !self.trusted => text_search::message(
                 tr!(
@@ -1434,6 +1484,16 @@ impl Workbench {
                 cx,
             ),
             ToolWindow::Search => unless_changed(&self.text_search),
+            ToolWindow::Todo if !self.trusted => todo_list::message(
+                tr!(
+                    "制限モードでは Git を使えないので、TODO を調べられません",
+                    "TODOs are unavailable because Git can't be used in restricted mode",
+                    "제한 모드에서는 Git을 사용할 수 없으므로 TODO를 찾을 수 없습니다"
+                ),
+                cx,
+            ),
+            ToolWindow::Todo => unless_changed(&self.todos.list),
+            ToolWindow::Bookmarks => unless_changed(&self.bookmarks.panel),
         }
     }
 
@@ -1512,6 +1572,7 @@ impl Workbench {
                 .update(cx, |terminal, cx| terminal.focus_terminal(window, cx)),
             (ToolWindow::Run, _) => self.run.update(cx, |run, cx| run.focus_active(window, cx)),
             (ToolWindow::Debug, _) => self.debugging.panel.focus_handle(cx).focus(window, cx),
+            (ToolWindow::Tests, _) => self.testing.panel.focus_handle(cx).focus(window, cx),
             (ToolWindow::Search, _) if self.trusted => {
                 self.text_search.focus_handle(cx).focus(window, cx);
             }
@@ -1566,9 +1627,9 @@ impl Workbench {
             return;
         };
         match event {
-            ChangeListEvent::Compare(comparison) => self.editor.update(cx, |editor, cx| {
-                editor.open_diff(comparison.clone(), state, window, cx);
-            }),
+            ChangeListEvent::Compare(comparison) => {
+                self.open_comparison(comparison.clone(), window, cx);
+            }
             ChangeListEvent::Open(path) => {
                 let path = state.read(cx).repository().full_path(path);
                 self.editor
@@ -1762,22 +1823,9 @@ impl Workbench {
     fn render_editor(&self) -> impl IntoElement {
         div().flex_1().min_w_0().h_full().child(self.editor.clone())
     }
-}
 
-/// `view` を親の大きさいっぱいに出し、変わらない間は前のフレームの描画を使い回す。
-///
-/// エディタでの入力やタブの開閉のたびに、行の多いパネルまで描き直さないため。`view` は、描画で
-/// 読むほかのエンティティが変わったら、自分で `notify` すること。
-fn unless_changed<V: Render>(view: &Entity<V>) -> AnyElement {
-    view.clone()
-        .cached(StyleRefinement::default().size_full())
-        .into_any_element()
-}
-
-impl Render for Workbench {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.prepare_commit_panel(window, cx);
-        self.prepare_github(window, cx);
+    /// アイコンの列と、それに挟まれたエディタとペイン。
+    fn render_body(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         // ストリップに挟まれた領域。ペインの大きさはこの領域の端からポインタまでの距離で決まる。
         let dock_area = v_flex()
             .id("dock-area")
@@ -1796,7 +1844,7 @@ impl Render for Workbench {
             )
             .children(self.render_dock(DockSide::Bottom, window, cx));
 
-        let body = h_flex()
+        h_flex()
             .flex_1()
             .min_h_0()
             .w_full()
@@ -1816,16 +1864,38 @@ impl Render for Workbench {
                     .border_l_1()
                     .border_color(cx.theme().border)
                     .child(ToolStrip::element(&self.strips[1])),
-            );
+            )
+    }
+}
 
+/// `view` を親の大きさいっぱいに出し、変わらない間は前のフレームの描画を使い回す。
+///
+/// エディタでの入力やタブの開閉のたびに、行の多いパネルまで描き直さないため。`view` は、描画で
+/// 読むほかのエンティティが変わったら、自分で `notify` すること。
+fn unless_changed<V: Render>(view: &Entity<V>) -> AnyElement {
+    view.clone()
+        .cached(StyleRefinement::default().size_full())
+        .into_any_element()
+}
+
+impl Render for Workbench {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.prepare_commit_panel(window, cx);
+        self.prepare_todos(window, cx);
+        self.prepare_github(window, cx);
         let element = Self::on_navigation(
-            Self::on_debug_actions(Self::on_run_actions(v_flex(), cx), cx),
+            Self::on_test_actions(
+                Self::on_debug_actions(Self::on_run_actions(v_flex(), cx), cx),
+                cx,
+            ),
             cx,
         );
-        Self::on_git_actions(element, cx)
+        Self::on_history_actions(Self::on_git_actions(element, cx), cx)
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::close_focused))
+            .on_action(cx.listener(Self::show_todos))
+            .on_action(cx.listener(Self::show_bookmarks))
             .on_action(cx.listener(|this, _: &CloseProject, window, cx| {
                 this.close_window(window, cx);
             }))
@@ -1862,14 +1932,20 @@ impl Render for Workbench {
             .on_action(cx.listener(|this, _: &GoToLine, window, cx| {
                 editor_tabs::prompt_for_line(&this.editor, window, cx);
             }))
+            .on_action(cx.listener(Self::show_structure))
+            .on_action(cx.listener(Self::go_to_implementation))
+            .on_action(cx.listener(Self::go_to_type_definition))
             .on_action(cx.listener(Self::find_usages))
+            .on_action(cx.listener(Self::show_calls))
             .on_action(cx.listener(Self::reformat_code))
             .on_action(cx.listener(Self::organize_imports))
             .child(self.render_title_bar(cx))
             .children(self.render_restricted_banner(cx))
-            .child(body)
+            .children(self.render_ongoing_banner(cx))
+            .child(self.render_body(window, cx))
             .child(StatusBar::unless_changed(&self.status_bar))
             .children(self.search.as_ref().map(|open| open.view.clone()))
+            .children(self.editor.read(cx).structure())
             .children(self.render_git_popup(cx))
     }
 }
@@ -1927,9 +2003,11 @@ pub(crate) mod tests {
         cx.update(|cx| ExclusionStore::init_with_file(None, cx));
         cx.update(|cx| CommitPanelStore::init_with_file(None, cx));
         cx.update(|cx| crate::github::GithubStore::init_with_file(None, cx));
+        cx.update(|cx| crate::test_runs::places::TestPlaceStore::init_with_file(None, cx));
         cx.update(|cx| crate::file_tree::SplitDirsStore::init_with_file(None, cx));
         cx.update(|cx| RunConfigurationStore::init_with_file(None, cx));
         cx.update(|cx| crate::debugger::BreakpointStore::init_with_file(None, cx));
+        cx.update(|cx| crate::bookmarks::BookmarkStore::init_with_file(None, cx));
         if trusted {
             cx.update(|cx| TrustStore::trust(root.clone(), cx));
         }
@@ -2036,8 +2114,11 @@ pub(crate) mod tests {
                     ToolWindow::Terminal,
                     ToolWindow::Run,
                     ToolWindow::Debug,
+                    ToolWindow::Tests,
                     ToolWindow::Usages,
-                    ToolWindow::Search
+                    ToolWindow::Calls,
+                    ToolWindow::Search,
+                    ToolWindow::Todo
                 ]
             );
         });
@@ -2638,9 +2719,11 @@ pub(crate) mod tests {
         cx.update(|cx| ExclusionStore::init_with_file(None, cx));
         cx.update(|cx| CommitPanelStore::init_with_file(None, cx));
         cx.update(|cx| crate::github::GithubStore::init_with_file(None, cx));
+        cx.update(|cx| crate::test_runs::places::TestPlaceStore::init_with_file(None, cx));
         cx.update(|cx| crate::file_tree::SplitDirsStore::init_with_file(None, cx));
         cx.update(|cx| RunConfigurationStore::init_with_file(None, cx));
         cx.update(|cx| crate::debugger::BreakpointStore::init_with_file(None, cx));
+        cx.update(|cx| crate::bookmarks::BookmarkStore::init_with_file(None, cx));
         cx.update(|cx| crate::windows::init(Program::login_shell(), cx));
         // 信頼の確認ダイアログが開いていると、キーはダイアログが受ける。
         cx.update(|cx| TrustStore::trust(root.clone(), cx));
@@ -3255,18 +3338,32 @@ pub(crate) mod tests {
         cx: &mut TestAppContext,
         handle: AnyWindowHandle,
     ) -> Entity<crate::lsp::LanguageServers> {
+        let workbench = workbench(cx, handle);
+        cx.read(|cx| {
+            let language = workbench.read(cx).language_servers.as_ref();
+            language.expect("信頼したプロジェクト").servers.clone()
+        })
+    }
+
+    /// `handle` のプロジェクトのウィンドウのエディタ。
+    pub(crate) fn editor_tabs(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+    ) -> Entity<crate::editor_tabs::EditorTabs> {
+        let workbench = workbench(cx, handle);
+        cx.read(|cx| workbench.read(cx).editor.clone())
+    }
+
+    fn workbench(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Entity<Workbench> {
         cx.update_window(handle, |root, _, cx| {
             let root = root
                 .downcast::<gpui_kit::base::Root>()
                 .expect("window root");
-            let workbench = root
-                .read(cx)
+            root.read(cx)
                 .view()
                 .clone()
                 .downcast::<Workbench>()
-                .expect("workbench");
-            let language = workbench.read(cx).language_servers.as_ref();
-            language.expect("信頼したプロジェクト").servers.clone()
+                .expect("workbench")
         })
         .expect("window is open")
     }

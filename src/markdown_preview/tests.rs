@@ -826,7 +826,7 @@ async fn a_restored_tab_opens_in_the_layout_of_the_link(cx: &mut TestAppContext)
             view: EditorView::default(),
         }],
         active: None,
-        tentative: None,
+        ..SavedTabs::default()
     };
     project.open_preview(cx, "a.md");
     cx.update_window(project.handle, |_, window, cx| {
