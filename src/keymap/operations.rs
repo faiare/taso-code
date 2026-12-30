@@ -10,8 +10,9 @@ use gpui_kit::component::input::{GoToDefinition, ShowCompletions, ShowHover, Tog
 use crate::debugger::panel as debug_panel;
 use crate::editor_tabs::{
     self, AcceptCompletion, CompleteStatement, DeleteLine, DuplicateLine, ExpandSelection,
-    FindUsages, GoBack, GoForward, GoToLine, JoinLines, MoveLineDown, MoveLineUp, OrganizeImports,
-    ReformatCode, RenameSymbol, Save, ShrinkSelection, StartNewLine, StartNewLineBefore,
+    FindUsages, FocusNextSplit, FocusPreviousSplit, GoBack, GoForward, GoToLine, JoinLines,
+    MoveLineDown, MoveLineUp, MoveTabToNextSplit, OrganizeImports, ReformatCode, RenameSymbol,
+    Save, ShrinkSelection, SplitDown, SplitRight, StartNewLine, StartNewLineBefore,
     ToggleBlockComment, ToggleBreakpoint, ToggleCase, ToggleLineComment, TogglePreview,
     ToggleSplitPreview,
 };
@@ -192,6 +193,7 @@ pub fn operations() -> Vec<Operation> {
     operations.extend(windows());
     operations.extend(git());
     operations.extend(switch_tabs());
+    operations.extend(splits());
     operations.extend(tabs());
     operations.extend(file_tree_operations());
     operations
@@ -943,6 +945,70 @@ fn switch_tabs() -> [Operation; 2] {
                     previous,
                 ),
             ],
+        ),
+    ]
+}
+
+/// エディタの分割の操作。
+fn splits() -> [Operation; 5] {
+    let split = |id, name, action: Target| command(id, name, [action]);
+    [
+        split(
+            "splitRight",
+            tr!(
+                "エディタを右に分割",
+                "Split editor right",
+                "편집기를 오른쪽으로 분할"
+            ),
+            on(EDITOR_TABS, SplitRight, &[], os(&["cmd-\\"], &["ctrl-\\"])),
+        ),
+        split(
+            "splitDown",
+            tr!(
+                "エディタを下に分割",
+                "Split editor down",
+                "편집기를 아래로 분할"
+            ),
+            on(
+                EDITOR_TABS,
+                SplitDown,
+                &[],
+                os(&["cmd-k cmd-\\"], &["ctrl-k ctrl-\\"]),
+            ),
+        ),
+        split(
+            "focusNextSplit",
+            tr!("次の分割へ移動", "Go to next split", "다음 분할로 이동"),
+            on(
+                EDITOR_TABS,
+                FocusNextSplit,
+                &["alt-tab"],
+                os(&["cmd-k cmd-right"], &["ctrl-k ctrl-right"]),
+            ),
+        ),
+        split(
+            "focusPreviousSplit",
+            tr!("前の分割へ移動", "Go to previous split", "이전 분할로 이동"),
+            on(
+                EDITOR_TABS,
+                FocusPreviousSplit,
+                &["alt-shift-tab"],
+                os(&["cmd-k cmd-left"], &["ctrl-k ctrl-left"]),
+            ),
+        ),
+        split(
+            "moveTabToNextSplit",
+            tr!(
+                "タブを次の分割へ移す",
+                "Move tab to next split",
+                "탭을 다음 분할로 옮기기"
+            ),
+            on(
+                EDITOR_TABS,
+                MoveTabToNextSplit,
+                &[],
+                os(&["cmd-ctrl-right"], &["ctrl-alt-right"]),
+            ),
         ),
     ]
 }

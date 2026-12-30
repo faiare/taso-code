@@ -33,9 +33,7 @@ impl Session {
     /// 1 行の JSON に書けない（UTF-8 でない）パスを除いたもの。
     fn without_unprintable_paths(mut self) -> Self {
         let printable = |path: &Path| path.to_str().is_some();
-        self.files.tabs.retain(|tab| printable(&tab.path));
-        self.files.active = self.files.active.filter(|path| printable(path));
-        self.files.tentative = self.files.tentative.filter(|path| printable(path));
+        self.files.retain(printable);
         self.dirs.retain(|dir| printable(dir));
         self
     }
@@ -282,7 +280,7 @@ mod tests {
                 })
                 .collect(),
             active: active.map(Path::to_path_buf),
-            tentative: None,
+            ..SavedTabs::default()
         }
     }
 
