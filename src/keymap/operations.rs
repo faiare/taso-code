@@ -16,6 +16,7 @@ use crate::editor_tabs::{
     SplitRight, StartNewLine, StartNewLineBefore, ToggleBlockComment, ToggleBookmark,
     ToggleBreakpoint, ToggleCase, ToggleLineComment, TogglePreview, ToggleSplitPreview,
 };
+use crate::local_history;
 use crate::localization::tr;
 use crate::settings::KeymapScheme;
 use crate::windows::{
@@ -32,6 +33,7 @@ use crate::workbench::git_actions::{
     PullBranch, PushBranch, RollBackChanges, ShowBranches, ShowFileHistory, ShowWorktrees,
     ToggleBlame, ToggleLinesStaged,
 };
+use crate::workbench::local_history::{ShowDeletedFiles, ShowLocalHistory};
 use crate::workbench::ongoing::{AbortOperation, ContinueOperation, ResolveConflicts};
 use crate::workbench::rebase::RebaseInteractively;
 use crate::workbench::todos::ShowTodos;
@@ -758,6 +760,16 @@ fn windows() -> Vec<Operation> {
             [on(WORKBENCH, ShowTodos, &[], &[])],
         ),
         command(
+            "showLocalHistory",
+            tr!("ローカル履歴", "Local history", "로컬 기록"),
+            [on(WORKBENCH, ShowLocalHistory, &[], &[])],
+        ),
+        command(
+            "showDeletedFiles",
+            tr!("削除したファイル", "Deleted files", "삭제된 파일"),
+            [on(WORKBENCH, ShowDeletedFiles, &[], &[])],
+        ),
+        command(
             "toggleGit",
             "Git",
             [
@@ -1467,6 +1479,11 @@ pub fn fixed() -> Vec<Fixed> {
         "Selecting and moving commits to rebase",
         "리베이스할 커밋 선택 및 이동"
     );
+    let versions = tr!(
+        "ローカル履歴の版の選択",
+        "Version selection in local history",
+        "로컬 기록의 버전 선택"
+    );
     let external = tr!(
         "外部ファイルの行の操作",
         "Row actions in external files",
@@ -1518,6 +1535,18 @@ pub fn fixed() -> Vec<Fixed> {
             rebase_dialog::LIST,
             "alt-down",
             rebase_dialog::MoveDown,
+        ),
+        fixed(
+            versions,
+            local_history::view::CONTEXT,
+            "up",
+            git_log::SelectPrevious,
+        ),
+        fixed(
+            versions,
+            local_history::view::CONTEXT,
+            "down",
+            git_log::SelectNext,
         ),
         fixed(
             external,

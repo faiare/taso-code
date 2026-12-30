@@ -19,6 +19,7 @@ mod git_popup;
 mod github;
 mod indexes;
 mod layout;
+pub mod local_history;
 pub mod ongoing;
 pub mod rebase;
 mod refactoring;
@@ -97,6 +98,7 @@ use double_shift::DoubleShift;
 use git_popup::GitPopup;
 use github::GithubTools;
 use layout::{DockSide, ToolWindowLayout};
+use local_history::Recording;
 pub use saved_panes::PaneStateStore;
 use saved_panes::SavedPanes;
 use search::OpenSearch;
@@ -157,6 +159,8 @@ pub struct Workbench {
     text_search: Entity<TextSearch>,
     todos: TodoList,
     bookmarks: BookmarkList,
+    /// データを保存しないなら `None`。
+    recording: Option<Recording>,
     dependencies: Entity<DependencyVersions>,
     git: GitIntegration,
     /// 信頼したプロジェクトでだけ持つ。
@@ -203,6 +207,7 @@ enum GitIntegration {
 
 impl Workbench {
     /// `root` をプロジェクトのディレクトリとして開く。ターミナルでは `shell` を動かす。
+    #[expect(clippy::too_many_lines, reason = "部品を作って並べるだけ")]
     pub fn new(root: PathBuf, shell: Program, window: &mut Window, cx: &mut Context<Self>) -> Self {
         // ウィンドウのアクション（閉じるなど）は、フォーカスがこのビューの中にあるときに届く。
         let focus_handle = cx.focus_handle();
@@ -255,6 +260,7 @@ impl Workbench {
             testing: Self::new_testing(tests, &editor, window, cx),
             todos: Self::new_todo_list(&root, &editor, &exclusions, window, cx),
             bookmarks: Self::new_bookmark_list(&root, &editor, window, cx),
+            recording: Self::record_history(&root, &editor, &file_tree, &exclusions, cx),
             focus_handle,
             name: display_name(&root).into(),
             root,
@@ -1041,6 +1047,7 @@ impl Workbench {
         self.git = GitIntegration::Restricted;
         self.leave_branch(window, cx);
         self.file_tree.update(cx, |tree, cx| tree.set_git(None, cx));
+        self.record_git(None, cx);
         self.editor.update(cx, |editor, cx| {
             editor.close_diffs(window, cx);
             editor.close_github(window, cx);
@@ -1150,6 +1157,7 @@ impl Workbench {
                     GitIntegration::Repository { state, .. } => Some(state.clone()),
                     _ => None,
                 };
+                this.record_git(state.as_ref(), cx);
                 this.editor
                     .update(cx, |editor, cx| editor.set_git(state.clone(), cx));
                 this.file_tree
@@ -1865,7 +1873,7 @@ impl Render for Workbench {
             ),
             cx,
         );
-        Self::on_git_actions(element, cx)
+        Self::on_history_actions(Self::on_git_actions(element, cx), cx)
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::close_focused))

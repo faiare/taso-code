@@ -19,6 +19,7 @@ use crate::file_ops::{
     self, Done, Failed, FileOperation, OperationLabel, describe_paths, display_name, rebase,
     run_all, run_each,
 };
+use crate::local_history::LocalHistory;
 use crate::localization::{tr, tr_format};
 use crate::name_dialog::{self, NamePrompt};
 use crate::notifications::Notice;
@@ -82,6 +83,21 @@ struct Clipped {
     cut: bool,
 }
 
+/// `run` で `operations` を行う。書き換えるか消すファイルの、直前の内容を `history` に残す。
+fn keeping(
+    history: Option<&LocalHistory>,
+    operations: Vec<FileOperation>,
+    run: fn(Vec<FileOperation>) -> (Done, Failed),
+) -> (Done, Failed) {
+    let Some(history) = history else {
+        return run(operations);
+    };
+    history.before_file_operations(&operations);
+    let (done, failed) = run(operations);
+    history.after_file_operations(done.iter().map(|(operation, _)| operation));
+    (done, failed)
+}
+
 fn clip(paths: &[PathBuf], cut: bool) -> ClipboardItem {
     let paths: Vec<_> = paths.iter().map(|path| path.to_string_lossy()).collect();
     ClipboardItem::new_string_with_json_metadata(
@@ -130,6 +146,15 @@ impl FileTree {
                 .filter_map(Row::path)
                 .filter(|path| *path != self.root),
         )
+    }
+
+    /// 選んでいる、ただ 1 つのファイル。
+    pub fn selected_file(&self) -> Option<PathBuf> {
+        let mut rows = self.rows.selected_rows();
+        let row = rows.next().filter(|row| row.dir_state().is_none())?;
+        rows.next()
+            .is_none()
+            .then(|| row.path().map(Path::to_path_buf))?
     }
 
     /// 選択の中心の行のパス。
@@ -185,11 +210,12 @@ impl FileTree {
         }
         self.operating += 1;
         let writing = shutdown::of(cx).hold();
+        let history = self.local_history.clone();
         cx.spawn_in(window, async move |this, cx| {
             let (done, failed) = cx
                 .background_spawn(async move {
                     let _writing = writing;
-                    run_all(operations)
+                    keeping(history.as_ref(), operations, run_all)
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -227,13 +253,14 @@ impl FileTree {
     }
 
     /// [`Self::begin_step`] の後の操作の一部を行い、済んだものを返す。失敗は通知に出す。
-    pub fn run_step(operations: Vec<FileOperation>, cx: &mut Context<Self>) -> Task<Done> {
+    pub fn run_step(&self, operations: Vec<FileOperation>, cx: &mut Context<Self>) -> Task<Done> {
         let writing = shutdown::of(cx).hold();
+        let history = self.local_history.clone();
         cx.spawn(async move |this, cx| {
             let (done, failed) = cx
                 .background_spawn(async move {
                     let _writing = writing;
-                    run_all(operations)
+                    keeping(history.as_ref(), operations, run_all)
                 })
                 .await;
             this.update(cx, |this, cx| this.reflect(&done, &failed, cx))
@@ -245,15 +272,17 @@ impl FileTree {
     /// [`Self::run_step`] と同じだが、互いに関わりのない操作を行う。1 つが失敗してもほかは戻さず、
     /// 失敗は通知に出さずに返す。
     pub fn run_independent_step(
+        &self,
         operations: Vec<FileOperation>,
         cx: &mut Context<Self>,
     ) -> Task<(Done, Failed)> {
         let writing = shutdown::of(cx).hold();
+        let history = self.local_history.clone();
         cx.spawn(async move |this, cx| {
             let (done, failed) = cx
                 .background_spawn(async move {
                     let _writing = writing;
-                    run_each(operations)
+                    keeping(history.as_ref(), operations, run_each)
                 })
                 .await;
             this.update(cx, |this, cx| this.reflect(&done, &Failed::new(), cx))
