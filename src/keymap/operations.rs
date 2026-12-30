@@ -635,7 +635,8 @@ fn windows() -> Vec<Operation> {
                 github::CONTEXT,
                 github::Refresh,
                 os(&["cmd-r"], &["f5"]),
-                os(&["cmd-r"], &["f5"]),
+                // VS Code の F5 は、デバッグ。
+                os(&["cmd-r"], &["ctrl-r"]),
             )],
         ),
         command(
