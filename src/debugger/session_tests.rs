@@ -7,6 +7,7 @@
 
 mod c;
 mod chrome;
+mod csharp;
 mod go;
 mod node;
 mod php;
