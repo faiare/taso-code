@@ -45,7 +45,28 @@ pub enum ServerMessage {
     },
 }
 
-type Pending = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value>>>>>;
+/// 応答を待っている要求。サーバーが終わったら `None` にする。送る側を捨てると、待っている側には
+/// 終わったことが伝わる。終わった後に足そうとした要求も、足さずに捨てて、待たせ続けない。
+type Pending = Arc<Mutex<Option<HashMap<i64, oneshot::Sender<Result<Value>>>>>>;
+
+/// `pending` に要求を足す。サーバーが終わっていれば、`sender` を捨てる。
+fn add_pending(pending: &Pending, id: i64, sender: oneshot::Sender<Result<Value>>) {
+    if let Some(waiting) = &mut *pending
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
+        waiting.insert(id, sender);
+    }
+}
+
+/// `pending` から要求を除いて返す。
+fn take_pending(pending: &Pending, id: i64) -> Option<oneshot::Sender<Result<Value>>> {
+    pending
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_mut()?
+        .remove(&id)
+}
 
 /// サーバーの求める編集の渡し先。受け入れている間だけある。
 type EditSink = Arc<Mutex<Option<async_mpsc::UnboundedSender<EditRequest>>>>;
@@ -250,11 +271,7 @@ impl LanguageServer {
         let processes = self.processes.take()?;
         let id = self.requester.next_id.fetch_add(1, Ordering::Relaxed);
         let (sender, answer) = oneshot::channel();
-        self.requester
-            .pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id, sender);
+        add_pending(&self.requester.pending, id, sender);
         self.requester
             .outgoing
             .send(
@@ -315,11 +332,7 @@ struct InFlight {
 impl Drop for InFlight {
     fn drop(&mut self) {
         // 応答が届いていれば、すでに `pending` から除かれている。
-        let waiting = self
-            .pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.id);
+        let waiting = take_pending(&self.pending, self.id);
         if waiting.is_some()
             && let Ok(body) = serde_json::to_vec(&json!({
                 "jsonrpc": "2.0",
@@ -340,10 +353,7 @@ impl Requester {
     ) -> impl Future<Output = Result<R::Result>> + use<R> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (sender, receiver) = oneshot::channel();
-        self.pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id, sender);
+        add_pending(&self.pending, id, sender);
         let sent = serde_json::to_vec(&json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -403,7 +413,7 @@ impl LanguageServer {
         let (stdin, stdout, mut stderr) = pipes(child)?;
 
         let (outgoing, outgoing_rx) = mpsc::channel::<Vec<u8>>();
-        let pending: Pending = Arc::default();
+        let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
         let edits: EditSink = Arc::default();
         let settings = Arc::new(Mutex::new(settings));
 
@@ -453,14 +463,9 @@ impl LanguageServer {
                     dispatch(&message, &settings, &pending, &edits, &outgoing, &incoming);
                 }
                 stop_accepting(&edits);
-                // 応答を待っているものには、終わったことを返す。
-                for (_, waiting) in pending
+                *pending
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .drain()
-                {
-                    waiting.send(Err(exited())).ok();
-                }
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                 stderr_thread.join().ok();
                 let stderr = std::mem::take(
                     &mut *stderr_tail
@@ -570,12 +575,7 @@ fn dispatch(
     match (method, id) {
         // 応答。
         (None, Some(id)) => {
-            let Some(waiting) = id.as_i64().and_then(|id| {
-                pending
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&id)
-            }) else {
+            let Some(waiting) = id.as_i64().and_then(|id| take_pending(pending, id)) else {
                 return;
             };
             let result = match message.get("error") {
@@ -690,16 +690,25 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use futures::channel::mpsc as async_mpsc;
+    use futures::{FutureExt as _, StreamExt as _};
+    use lsp_types::request::Shutdown as ShutdownRequest;
     use serde_json::{Value, json};
 
-    use super::{LanguageServer, answer_server_request, without_nulls};
-    use crate::child_process::tests::{is_running, wait_for_pids, wait_until_gone};
+    use super::{Exited, LanguageServer, ServerMessage, answer_server_request, without_nulls};
+    use crate::child_process::tests::{is_running, wait_for, wait_for_pids, wait_until_gone};
     use crate::shutdown::Shutdown;
 
     /// `script` を `dir` で動かす偽のサーバー。
     fn spawn(dir: &Path, script: &str) -> LanguageServer {
-        let (incoming, _messages) = async_mpsc::unbounded();
-        LanguageServer::spawn(
+        spawn_with_messages(dir, script).0
+    }
+
+    fn spawn_with_messages(
+        dir: &Path,
+        script: &str,
+    ) -> (LanguageServer, async_mpsc::UnboundedReceiver<ServerMessage>) {
+        let (incoming, messages) = async_mpsc::unbounded();
+        let server = LanguageServer::spawn(
             "/bin/sh".as_ref(),
             &["-c".to_owned(), script.to_owned()],
             Value::Null,
@@ -708,7 +717,24 @@ mod tests {
             incoming,
             Shutdown::default(),
         )
-        .unwrap()
+        .unwrap();
+        (server, messages)
+    }
+
+    /// 起動してすぐに終わるサーバーでは、最初の要求が、終わったと分かった後になりうる。
+    #[test]
+    fn a_request_after_the_server_exited_fails_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, mut messages) = spawn_with_messages(dir.path(), "exit 7");
+        let message = wait_for("サーバーの終了", || {
+            messages.next().now_or_never().flatten()
+        });
+        assert!(matches!(message, ServerMessage::Exited { .. }));
+
+        let answer = server.request::<ShutdownRequest>(&()).now_or_never();
+
+        let error = answer.expect("答えを待ち続ける").unwrap_err();
+        assert!(error.is::<Exited>(), "{error}");
     }
 
     #[test]
