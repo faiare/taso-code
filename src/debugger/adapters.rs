@@ -11,6 +11,7 @@ mod lldb;
 mod node;
 mod php;
 mod python;
+mod ruby;
 mod rust;
 
 use std::collections::BTreeMap;
@@ -32,6 +33,7 @@ pub static LANGUAGES: &[&dyn Language] = &[
     &node::Node,
     &chrome::Chrome,
     &python::Python,
+    &ruby::Ruby,
     &rust::Rust,
     #[cfg(test)]
     &fake::Fake,

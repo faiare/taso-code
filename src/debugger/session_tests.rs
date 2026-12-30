@@ -9,6 +9,7 @@ mod chrome;
 mod node;
 mod php;
 mod python;
+mod ruby;
 mod rust;
 
 use std::cell::RefCell;
