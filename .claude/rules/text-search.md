@@ -4,6 +4,8 @@ paths:
   - "src/git/path_filter.rs"
   - "src/text_search.rs"
   - "src/text_search/**"
+  - "src/todos.rs"
+  - "src/todos/**"
   - "src/workbench/find_in_files.rs"
   - "src/e2e/searching.rs"
 ---
@@ -20,6 +22,11 @@ paths:
 - 一覧は、入力欄にフォーカスを置いたまま上下のキーで選び、Enter で開く。Esc はフォーカスのある欄を消し、空ならパネルを閉じる。どの欄でも同じで、Enter で置換はしない。
   - 欄の部品より先に受けるので（`capture_action`）、日本語の変換中は何もせずに部品へ渡す（`field_for_keys`）。
   - 結果が欄の文と合っていない間（`running`）の Enter は、すぐに探すだけにする。見ていない結果を開かない。
+
+## TODO の一覧
+
+- `src/todos.rs` が、同じ `git grep` と除外で調べる。調べるのは、見えるようになったときと頼まれたときだけで、制限モードでは調べない。編集や保存のたびには調べ直さず、移動するときに行の文から探し直す（`line_anchor.rs`）。
+- コメントの中かどうかは、字句だけで見分ける（`todos/comments.rs`）。読み違えたときは、取りこぼすより、余分に出す側に倒す。
 
 ## 置換
 

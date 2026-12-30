@@ -15,9 +15,10 @@ use crate::editor_tabs::{
     GoToLine, GoToTypeDefinition, JoinLines, MoveLineDown, MoveLineUp, MoveTabToNextSplit,
     NextChange, OrganizeImports, PreviousChange, ReformatCode, RenameSymbol, RevertChange, Save,
     ShowStructure, ShrinkSelection, SplitDown, SplitRight, StartNewLine, StartNewLineBefore,
-    ToggleBlockComment, ToggleBreakpoint, ToggleCase, ToggleLineComment, TogglePreview,
-    ToggleSplitPreview,
+    ToggleBlockComment, ToggleBookmark, ToggleBreakpoint, ToggleCase, ToggleLineComment,
+    TogglePreview, ToggleSplitPreview,
 };
+use crate::local_history;
 use crate::localization::tr;
 use crate::settings::KeymapScheme;
 use crate::windows::{
@@ -28,15 +29,19 @@ use crate::windows::{
     SearchEverywhere, SelectOpenFile, ShowOpenSourceLicenses, StartDebugging, StepInto, StepOut,
     StepOver, StopRunning, StopTests, ToggleGit, ToggleProject, ToggleTerminal,
 };
+use crate::workbench::bookmarks::ShowBookmarks;
 use crate::workbench::git_actions::{
     CommitFile, CompareChanges, CopyBranchName, CreateBranch, FetchRemotes, OpenGitPopup,
     PullBranch, PushBranch, RollBackChanges, ShowBranches, ShowFileHistory, ShowWorktrees,
     ToggleBlame, ToggleLinesStaged,
 };
+use crate::workbench::local_history::{ShowDeletedFiles, ShowLocalHistory};
 use crate::workbench::ongoing::{AbortOperation, ContinueOperation, ResolveConflicts};
+use crate::workbench::rebase::RebaseInteractively;
+use crate::workbench::todos::ShowTodos;
 use crate::{
-    commit_panel, external_files, file_tree, file_window, git_log, github, run_tabs, settings,
-    terminal, terminal_tabs,
+    commit_panel, external_files, file_tree, file_window, git_log, github, rebase_dialog, run_tabs,
+    settings, terminal, terminal_tabs,
 };
 use crate::{welcome, workbench};
 
@@ -752,6 +757,42 @@ fn windows() -> Vec<Operation> {
                 os(&["cmd-shift-h"], &["ctrl-shift-h"]),
             )],
         ),
+        // JetBrains の macOS 以外のキー（F11）は、VS Code では「ステップイン」。
+        command(
+            "toggleBookmark",
+            tr!("ブックマークを切り替え", "Toggle bookmark", "북마크 전환"),
+            [on(
+                EDITOR_TABS,
+                ToggleBookmark,
+                os(&["f3"], &["f11"]),
+                macos(&["f3"]),
+            )],
+        ),
+        command(
+            "showBookmarks",
+            tr!("ブックマークの一覧", "Bookmarks list", "북마크 목록"),
+            [on(
+                WORKBENCH,
+                ShowBookmarks,
+                os(&["cmd-f3"], &["shift-f11"]),
+                macos(&["cmd-f3"]),
+            )],
+        ),
+        command(
+            "showTodos",
+            tr!("TODO の一覧", "TODO list", "TODO 목록"),
+            [on(WORKBENCH, ShowTodos, &[], &[])],
+        ),
+        command(
+            "showLocalHistory",
+            tr!("ローカル履歴", "Local history", "로컬 기록"),
+            [on(WORKBENCH, ShowLocalHistory, &[], &[])],
+        ),
+        command(
+            "showDeletedFiles",
+            tr!("削除したファイル", "Deleted files", "삭제된 파일"),
+            [on(WORKBENCH, ShowDeletedFiles, &[], &[])],
+        ),
         command(
             "toggleGit",
             "Git",
@@ -1062,6 +1103,15 @@ fn git() -> Vec<Operation> {
                 "Git: 병합·리베이스 등 중단…"
             ),
             [on(WORKBENCH, AbortOperation, &[], &[])],
+        ),
+        command(
+            "gitInteractiveRebase",
+            tr!(
+                "Git: 選んだコミットから対話的にリベース…",
+                "Git: Interactive rebase from selected commit…",
+                "Git: 선택한 커밋부터 대화형 리베이스…"
+            ),
+            [on(WORKBENCH, RebaseInteractively, &[], &[])],
         ),
         command(
             "gitWorktrees",
@@ -1448,6 +1498,16 @@ pub fn fixed() -> Vec<Fixed> {
         "Row selection in the GitHub list",
         "GitHub 목록의 행 선택"
     );
+    let rebase = tr!(
+        "リベースするコミットの選択と並べ替え",
+        "Selecting and moving commits to rebase",
+        "리베이스할 커밋 선택 및 이동"
+    );
+    let versions = tr!(
+        "ローカル履歴の版の選択",
+        "Version selection in local history",
+        "로컬 기록의 버전 선택"
+    );
     let external = tr!(
         "外部ファイルの行の操作",
         "Row actions in external files",
@@ -1491,6 +1551,27 @@ pub fn fixed() -> Vec<Fixed> {
         fixed(github, github::LIST, "up", git_log::SelectPrevious),
         fixed(github, github::LIST, "down", git_log::SelectNext),
         fixed(github, github::LIST, "enter", git_log::Activate),
+        fixed(rebase, rebase_dialog::LIST, "up", git_log::SelectPrevious),
+        fixed(rebase, rebase_dialog::LIST, "down", git_log::SelectNext),
+        fixed(rebase, rebase_dialog::LIST, "alt-up", rebase_dialog::MoveUp),
+        fixed(
+            rebase,
+            rebase_dialog::LIST,
+            "alt-down",
+            rebase_dialog::MoveDown,
+        ),
+        fixed(
+            versions,
+            local_history::view::CONTEXT,
+            "up",
+            git_log::SelectPrevious,
+        ),
+        fixed(
+            versions,
+            local_history::view::CONTEXT,
+            "down",
+            git_log::SelectNext,
+        ),
         fixed(
             external,
             external_files::CONTEXT,

@@ -8,6 +8,7 @@ use std::time::Duration;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::list::ListItem;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, h_flex, v_flex};
@@ -19,6 +20,7 @@ use gpui_kit::{
 };
 
 use super::frameworks::Status;
+use super::places::{Choice, Place};
 use super::runs::{RunStatus, TestRuns};
 use super::tree::{CaseId, Counts, Folds, Row};
 use crate::grouped_rows::{self, ROW_HEIGHT};
@@ -82,6 +84,43 @@ impl TestPanel {
         }
     }
 
+    /// 動かす場所を選ぶボタン。候補は、メニューを開いてから探す。
+    fn render_place(&self, cx: &Context<Self>) -> impl IntoElement {
+        let runs = self.runs.clone();
+        let name = self.runs.read(cx).place_name(cx);
+        let name = SharedString::from(name.unwrap_or_else(|| local_name().to_owned()));
+        let what = tr!(
+            "テストを動かす場所",
+            "Where tests run",
+            "테스트를 실행할 위치"
+        );
+        Button::new("test-place")
+            .ghost()
+            .xsmall()
+            .accessibility_label(name.clone())
+            .child(div().max_w(px(200.)).truncate().child(name))
+            .dropdown_caret(true)
+            .tooltip(what)
+            .dropdown_menu(move |menu, window, cx| {
+                let runs = runs.clone();
+                let finding = runs.update(cx, |runs, cx| runs.find_choices(cx));
+                cx.spawn_in(window, async move |menu, cx| {
+                    let choices = finding.await;
+                    menu.update_in(cx, |menu, window, cx| {
+                        menu.rebuild(window, cx, |menu, _, cx| {
+                            place_items(menu, &runs, choices, cx)
+                        });
+                    })
+                    .ok();
+                })
+                .detach();
+                menu.scrollable(true).max_h(px(400.)).item(
+                    PopupMenuItem::new(tr!("探しています…", "Searching…", "찾는 중…"))
+                        .disabled(true),
+                )
+            })
+    }
+
     fn render_controls(&self, cx: &Context<Self>) -> impl IntoElement {
         let runs = self.runs.read(cx);
         let is_running = runs.is_running();
@@ -138,6 +177,7 @@ impl TestPanel {
                         this.runs.update(cx, TestRuns::stop);
                     })),
             )
+            .child(self.render_place(cx))
             .child(
                 div()
                     .id("test-status")
@@ -322,6 +362,62 @@ impl TestPanel {
             )
             .into_any_element()
     }
+}
+
+fn local_name() -> &'static str {
+    tr!("手元", "This machine", "이 컴퓨터")
+}
+
+/// ディレクトリごとの、動かす場所の項目。
+fn place_items(
+    mut menu: PopupMenu,
+    runs: &Entity<TestRuns>,
+    choices: Vec<Choice>,
+    cx: &App,
+) -> PopupMenu {
+    if choices.is_empty() {
+        let text = tr!(
+            "テストのディレクトリをマウントしている Compose のサービスが見つかりません",
+            "No Compose service mounts a test directory",
+            "테스트 디렉터리를 마운트하는 Compose 서비스를 찾을 수 없습니다"
+        );
+        return menu
+            .item(PopupMenuItem::new(local_name()).checked(true))
+            .item(PopupMenuItem::new(text).disabled(true));
+    }
+    let is_titled = choices.len() > 1;
+    for (ix, choice) in choices.into_iter().enumerate() {
+        let directory = choice.directory;
+        let current = runs.read(cx).place_of(&directory, cx);
+        if ix > 0 {
+            menu = menu.separator();
+        }
+        if is_titled {
+            let title = if directory.is_empty() {
+                ".".to_owned()
+            } else {
+                directory.clone()
+            };
+            menu = menu.label(title);
+        }
+        let containers = choice.containers.iter();
+        let places = containers.map(|it| (it.name.clone(), current.is(it), Place::of(it)));
+        let local = (
+            local_name().to_owned(),
+            current == Place::Local,
+            Place::Local,
+        );
+        for (name, is_current, place) in std::iter::once(local).chain(places) {
+            let (runs, directory) = (runs.clone(), directory.clone());
+            menu = menu.item(PopupMenuItem::new(name).checked(is_current).on_click(
+                move |_, _, cx| {
+                    let (directory, place) = (directory.clone(), place.clone());
+                    runs.update(cx, |runs, cx| runs.choose_place(directory, place, cx));
+                },
+            ));
+        }
+    }
+    menu
 }
 
 /// 改行などを含む名前も、1 行に出す。

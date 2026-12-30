@@ -6,6 +6,7 @@ use std::fs;
 use std::path::Path;
 
 use super::log::ChangeKind;
+use super::rebase_plan::{self, MESSAGES};
 use super::{Operation, Repository, Result, git_command, run_with_input};
 use crate::localization::{tr, tr_format};
 use crate::shutdown::Shutdown;
@@ -210,32 +211,42 @@ fn read(git_dir: &Path) -> Option<Ongoing> {
     };
 
     // リベースの途中にも、`MERGE_HEAD` などができることがある。
-    let rebase = [
-        ("rebase-merge", "msgnum", "end"),
-        ("rebase-apply", "next", "last"),
-    ]
-    .into_iter()
-    // `git am` も `rebase-apply` を使うが、続け方が違う。
-    .find(|(dir, ..)| {
-        git_dir.join(dir).is_dir()
-            && (*dir == "rebase-merge" || git_dir.join(dir).join("rebasing").exists())
-    });
-    if let Some((dir, next, last)) = rebase {
+    let rebase = ["rebase-merge", "rebase-apply"]
+        .into_iter()
+        // `git am` も `rebase-apply` を使うが、続け方が違う。
+        .find(|dir| {
+            git_dir.join(dir).is_dir()
+                && (*dir == "rebase-merge" || git_dir.join(dir).join("rebasing").exists())
+        });
+    if let Some(dir) = rebase {
         let state = |name: &str| text(&format!("{dir}/{name}"));
         let count = |name: &str| state(name)?.parse().ok();
-        // コミットを直すために、利用者が止めさせた所。
-        let is_editing = state("amend").is_some();
+        let done = state("done").unwrap_or_default();
+        // コミットを直すために、利用者が止めさせた所。まとめる途中の競合にも、同じファイルができる。
+        let is_editing = state("amend").is_some() && !rebase_plan::ends_with_meld(&done);
         let is_stopped_by_conflict =
             !is_editing && (dir == "rebase-apply" || state("stopped-sha").is_some());
+        // アプリが組み立てたリベースは、競合のほかは、メッセージをフックに断られたときにだけ止まる。
+        // そこで足したコミットには、別のコミットのメッセージが付いてしまう。
+        let has_plan = git_dir.join(dir).join(MESSAGES).is_dir();
+        let must_continue = is_stopped_by_conflict || has_plan;
+        // 手順にはコミットを当てないものも混じるので、`git` の数えた数は使わない。
+        let step = if dir == "rebase-merge" {
+            let done = rebase_plan::count_commits(&done);
+            let left = state("git-rebase-todo").unwrap_or_default();
+            Some((done, done + rebase_plan::count_commits(&left)))
+        } else {
+            count("next").zip(count("last"))
+        };
         return Some(Ongoing {
             kind: OngoingKind::Rebase,
             incoming: commit("REBASE_HEAD"),
             branch: state("head-name")
                 .and_then(|name| name.strip_prefix("refs/heads/").map(str::to_owned)),
             onto: state("onto"),
-            step: count(next).zip(count(last)),
-            can_commit: !is_stopped_by_conflict,
-            can_amend: !is_stopped_by_conflict && !is_concluded_by_commit,
+            step,
+            can_commit: !must_continue,
+            can_amend: !must_continue && !is_concluded_by_commit,
             message: message(),
         });
     }
@@ -424,6 +435,27 @@ mod tests {
         repo.run_operation(&Operation::Continue(OngoingKind::Rebase))
             .unwrap();
         assert_eq!(repo.ongoing(), None);
+    }
+
+    #[test]
+    fn a_conflict_while_melding_is_not_a_stop_for_editing() {
+        let (dir, repo) = diverged();
+        git(dir.path(), &["switch", "-q", "topic"]);
+        commit(dir.path(), "README.md", "Third on topic");
+        // 2 件目を消し、3 件目を 1 件目にまとめる。
+        let editor = "perl -ni -e 's/^pick/fixup/ if $. == 3; print if $. != 2'";
+        let stopped = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["rebase", "-q", "-i", "topic~3"])
+            .env("GIT_SEQUENCE_EDITOR", editor)
+            .output()
+            .unwrap();
+        assert!(!stopped.status.success());
+
+        let ongoing = repo.ongoing().unwrap();
+        assert!(!ongoing.can_commit && !ongoing.can_amend);
+        assert_eq!(ongoing.step, Some((2, 2)));
     }
 
     #[test]

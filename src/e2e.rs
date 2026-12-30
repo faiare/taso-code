@@ -6,6 +6,7 @@
 //! バックグラウンドの処理はテストの実行器が進めるが、ファイルの見張り・シェル・言語サーバーは
 //! 別のスレッドやプロセスから届くので、固定の時間は待たず、[`wait_for`] で条件を待つ。
 
+mod bookmarks;
 mod call_hierarchy;
 mod code_actions;
 mod code_assist;
@@ -31,7 +32,9 @@ mod graphql_schemas;
 mod idle;
 mod indexes;
 mod inlay_hints;
+mod interactive_rebase;
 mod line_changes;
+mod local_history;
 mod markdown;
 mod name_colors;
 mod nesting;
@@ -49,6 +52,8 @@ mod shortcuts;
 mod splits;
 mod structure;
 mod testing;
+mod testing_in_containers;
+mod todos;
 mod tools;
 mod unsaved;
 mod vim;
@@ -92,6 +97,11 @@ fn secondary(key: &str) -> String {
 
 /// `main` と同じ手順でアプリを用意する。保存するものは `data_dir` に置く。
 fn start(cx: &mut TestAppContext, data_dir: &Path) {
+    start_with(cx, data_dir, Vec::new());
+}
+
+/// [`start`] と同じ。シェルには、環境変数 `env` も渡す。
+fn start_with(cx: &mut TestAppContext, data_dir: &Path, env: Vec<(String, String)>) {
     // 見張り・シェル・言語サーバーは、GPUI の外のスレッドから起こされる。
     cx.executor().allow_parking();
     let data_dir = data_dir.to_path_buf();
@@ -100,7 +110,7 @@ fn start(cx: &mut TestAppContext, data_dir: &Path) {
         path: "/bin/sh".into(),
         arg0: "sh".into(),
         args: Vec::new(),
-        env: Vec::new(),
+        env,
     };
     cx.update(|cx| {
         app::init(Some(data_dir), shell, cx);

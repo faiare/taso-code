@@ -10,6 +10,9 @@ pub(super) const FORMAT: &str = "--format=%H%x1f%P%x1f%an%x1f%at%x1f%ad%x1f%s";
 /// 最後の US の後に、変わったファイルが続く。
 pub(super) const HISTORY_FORMAT: &str = "--format=%x1e%H%x1f%P%x1f%an%x1f%at%x1f%ad%x1f%s%x1f";
 
+/// 本文も含む `log -z` の書式。
+pub(super) const MESSAGE_FORMAT: &str = "--format=%H%x1f%P%x1f%an%x1f%at%x1f%ad%x1f%s%x1f%B";
+
 /// `show -s -z` の書式。項目を NUL で区切り、最後に本文を置く。
 pub(super) const DETAILS_FORMAT: &str =
     "--format=%H%x00%P%x00%an <%ae>%x00%ad%x00%cn <%ce>%x00%cd%x00%B";
@@ -63,6 +66,19 @@ pub(super) fn parse_log(output: &str) -> Vec<Commit> {
         .filter_map(|record| {
             // 2 件目からは、前のコミットとの間に改行が入る。
             parse_commit(&mut record.trim_start_matches('\n').split('\x1f'))
+        })
+        .collect()
+}
+
+/// [`MESSAGE_FORMAT`] の出力を、コミットとメッセージの組として読む。
+pub(super) fn parse_messages(output: &str) -> Vec<(Commit, String)> {
+    output
+        .split('\0')
+        .filter_map(|record| {
+            let mut fields = record.trim_start_matches('\n').splitn(7, '\x1f');
+            let commit = parse_commit(&mut fields)?;
+            // 入力欄は改行を `\n` に揃えるので、開いただけで変えたことにならないよう、先に揃える。
+            Some((commit, fields.next()?.replace("\r\n", "\n")))
         })
         .collect()
 }

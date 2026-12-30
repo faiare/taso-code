@@ -7,6 +7,7 @@
 //! 左ストリップの上半分が左ペイン、下半分が下パネル、右ストリップが右ペインに対応する。
 //! ウィンドウの下端にはステータスバーを出す。
 
+pub mod bookmarks;
 mod calls;
 mod code_actions;
 mod debugging;
@@ -19,7 +20,9 @@ mod git_popup;
 mod github;
 mod indexes;
 mod layout;
+pub mod local_history;
 pub mod ongoing;
+pub mod rebase;
 mod refactoring;
 mod running;
 mod saved_panes;
@@ -27,6 +30,7 @@ mod search;
 mod session;
 mod strip;
 mod testing;
+pub mod todos;
 mod tool_window;
 
 use gpui_kit::assets::IconName;
@@ -80,6 +84,7 @@ use crate::terminal::Program;
 use crate::terminal_tabs::{TerminalTabs, TerminalTabsEvent};
 use crate::test_runs::runs::TestRuns;
 use crate::text_search::{self, TextSearch};
+use crate::todos as todo_list;
 use crate::trust::TrustStore;
 use crate::unsaved_dialog;
 use crate::usages::{self, OpenUsage, Usages};
@@ -88,12 +93,14 @@ use crate::windows::{
     self, CloseProject, CloseWindow, RevokeTrust, SearchEverywhere, SelectOpenFile, ToggleGit,
     ToggleProject, ToggleTerminal,
 };
+use bookmarks::BookmarkList;
 use debugging::Debugging;
 use dock_sizes::DockSizes;
 use double_shift::DoubleShift;
 use git_popup::GitPopup;
 use github::GithubTools;
 use layout::{DockSide, ToolWindowLayout};
+use local_history::Recording;
 pub use saved_panes::PaneStateStore;
 use saved_panes::SavedPanes;
 use search::OpenSearch;
@@ -101,6 +108,7 @@ use session::CurrentSession;
 pub use session::SessionStore;
 use strip::ToolStrip;
 use testing::Testing;
+use todos::TodoList;
 use tool_window::ToolWindow;
 
 actions!(
@@ -152,6 +160,10 @@ pub struct Workbench {
     external_files: Entity<ExternalFiles>,
     graphql_schemas: Entity<GraphqlSchemas>,
     text_search: Entity<TextSearch>,
+    todos: TodoList,
+    bookmarks: BookmarkList,
+    /// データを保存しないなら `None`。
+    recording: Option<Recording>,
     dependencies: Entity<DependencyVersions>,
     git: GitIntegration,
     /// 信頼したプロジェクトでだけ持つ。
@@ -198,11 +210,11 @@ enum GitIntegration {
 
 impl Workbench {
     /// `root` をプロジェクトのディレクトリとして開く。ターミナルでは `shell` を動かす。
+    #[expect(clippy::too_many_lines, reason = "部品を作って並べるだけ")]
     pub fn new(root: PathBuf, shell: Program, window: &mut Window, cx: &mut Context<Self>) -> Self {
         // ウィンドウのアクション（閉じるなど）は、フォーカスがこのビューの中にあるときに届く。
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
-        let name = display_name(&root);
         let trusted = TrustStore::is_trusted(&root, cx);
         let panes = Self::initial_panes(&root, trusted, window, cx);
         Self::restore_terminal(&panes.layout, window, cx);
@@ -249,10 +261,13 @@ impl Workbench {
         Self {
             debugging: Self::new_debugging(&root, trusted, &editor, window, cx),
             testing: Self::new_testing(tests, &editor, window, cx),
+            todos: Self::new_todo_list(&root, &editor, &exclusions, window, cx),
+            bookmarks: Self::new_bookmark_list(&root, &editor, window, cx),
+            recording: Self::record_history(&root, &editor, &file_tree, &exclusions, cx),
             focus_handle,
             calls: Self::new_calls(root.clone(), window, cx),
+            name: display_name(&root).into(),
             root,
-            name: name.into(),
             trusted,
             layout: panes.layout.clone(),
             strips: ToolStrip::both(&panes.layout, cx),
@@ -677,6 +692,9 @@ impl Workbench {
                     .into_any_element(),
             );
         }
+        if tool == ToolWindow::Todo && self.trusted {
+            return Some(Self::render_todo_actions(cx).into_any_element());
+        }
         if tool != ToolWindow::Project {
             return None;
         }
@@ -1038,6 +1056,7 @@ impl Workbench {
         self.git = GitIntegration::Restricted;
         self.leave_branch(window, cx);
         self.file_tree.update(cx, |tree, cx| tree.set_git(None, cx));
+        self.record_git(None, cx);
         self.editor.update(cx, |editor, cx| {
             editor.close_diffs(window, cx);
             editor.close_github(window, cx);
@@ -1150,6 +1169,7 @@ impl Workbench {
                     GitIntegration::Repository { state, .. } => Some(state.clone()),
                     _ => None,
                 };
+                this.record_git(state.as_ref(), cx);
                 this.editor
                     .update(cx, |editor, cx| editor.set_git(state.clone(), cx));
                 this.file_tree
@@ -1206,6 +1226,7 @@ impl Workbench {
                     this.editor
                         .update(cx, |editor, cx| editor.open(path, window, cx));
                 }
+                GitLogEvent::Rebase(oid) => this.rebase_from(oid.clone(), window, cx),
                 GitLogEvent::PanesResized(sizes) => {
                     this.log_panes = *sizes;
                     cx.notify();
@@ -1463,6 +1484,16 @@ impl Workbench {
                 cx,
             ),
             ToolWindow::Search => unless_changed(&self.text_search),
+            ToolWindow::Todo if !self.trusted => todo_list::message(
+                tr!(
+                    "制限モードでは Git を使えないので、TODO を調べられません",
+                    "TODOs are unavailable because Git can't be used in restricted mode",
+                    "제한 모드에서는 Git을 사용할 수 없으므로 TODO를 찾을 수 없습니다"
+                ),
+                cx,
+            ),
+            ToolWindow::Todo => unless_changed(&self.todos.list),
+            ToolWindow::Bookmarks => unless_changed(&self.bookmarks.panel),
         }
     }
 
@@ -1792,22 +1823,9 @@ impl Workbench {
     fn render_editor(&self) -> impl IntoElement {
         div().flex_1().min_w_0().h_full().child(self.editor.clone())
     }
-}
 
-/// `view` を親の大きさいっぱいに出し、変わらない間は前のフレームの描画を使い回す。
-///
-/// エディタでの入力やタブの開閉のたびに、行の多いパネルまで描き直さないため。`view` は、描画で
-/// 読むほかのエンティティが変わったら、自分で `notify` すること。
-fn unless_changed<V: Render>(view: &Entity<V>) -> AnyElement {
-    view.clone()
-        .cached(StyleRefinement::default().size_full())
-        .into_any_element()
-}
-
-impl Render for Workbench {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.prepare_commit_panel(window, cx);
-        self.prepare_github(window, cx);
+    /// アイコンの列と、それに挟まれたエディタとペイン。
+    fn render_body(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         // ストリップに挟まれた領域。ペインの大きさはこの領域の端からポインタまでの距離で決まる。
         let dock_area = v_flex()
             .id("dock-area")
@@ -1826,7 +1844,7 @@ impl Render for Workbench {
             )
             .children(self.render_dock(DockSide::Bottom, window, cx));
 
-        let body = h_flex()
+        h_flex()
             .flex_1()
             .min_h_0()
             .w_full()
@@ -1846,8 +1864,25 @@ impl Render for Workbench {
                     .border_l_1()
                     .border_color(cx.theme().border)
                     .child(ToolStrip::element(&self.strips[1])),
-            );
+            )
+    }
+}
 
+/// `view` を親の大きさいっぱいに出し、変わらない間は前のフレームの描画を使い回す。
+///
+/// エディタでの入力やタブの開閉のたびに、行の多いパネルまで描き直さないため。`view` は、描画で
+/// 読むほかのエンティティが変わったら、自分で `notify` すること。
+fn unless_changed<V: Render>(view: &Entity<V>) -> AnyElement {
+    view.clone()
+        .cached(StyleRefinement::default().size_full())
+        .into_any_element()
+}
+
+impl Render for Workbench {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.prepare_commit_panel(window, cx);
+        self.prepare_todos(window, cx);
+        self.prepare_github(window, cx);
         let element = Self::on_navigation(
             Self::on_test_actions(
                 Self::on_debug_actions(Self::on_run_actions(v_flex(), cx), cx),
@@ -1855,10 +1890,12 @@ impl Render for Workbench {
             ),
             cx,
         );
-        Self::on_git_actions(element, cx)
+        Self::on_history_actions(Self::on_git_actions(element, cx), cx)
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::close_focused))
+            .on_action(cx.listener(Self::show_todos))
+            .on_action(cx.listener(Self::show_bookmarks))
             .on_action(cx.listener(|this, _: &CloseProject, window, cx| {
                 this.close_window(window, cx);
             }))
@@ -1905,7 +1942,7 @@ impl Render for Workbench {
             .child(self.render_title_bar(cx))
             .children(self.render_restricted_banner(cx))
             .children(self.render_ongoing_banner(cx))
-            .child(body)
+            .child(self.render_body(window, cx))
             .child(StatusBar::unless_changed(&self.status_bar))
             .children(self.search.as_ref().map(|open| open.view.clone()))
             .children(self.editor.read(cx).structure())
@@ -1966,9 +2003,11 @@ pub(crate) mod tests {
         cx.update(|cx| ExclusionStore::init_with_file(None, cx));
         cx.update(|cx| CommitPanelStore::init_with_file(None, cx));
         cx.update(|cx| crate::github::GithubStore::init_with_file(None, cx));
+        cx.update(|cx| crate::test_runs::places::TestPlaceStore::init_with_file(None, cx));
         cx.update(|cx| crate::file_tree::SplitDirsStore::init_with_file(None, cx));
         cx.update(|cx| RunConfigurationStore::init_with_file(None, cx));
         cx.update(|cx| crate::debugger::BreakpointStore::init_with_file(None, cx));
+        cx.update(|cx| crate::bookmarks::BookmarkStore::init_with_file(None, cx));
         if trusted {
             cx.update(|cx| TrustStore::trust(root.clone(), cx));
         }
@@ -2078,7 +2117,8 @@ pub(crate) mod tests {
                     ToolWindow::Tests,
                     ToolWindow::Usages,
                     ToolWindow::Calls,
-                    ToolWindow::Search
+                    ToolWindow::Search,
+                    ToolWindow::Todo
                 ]
             );
         });
@@ -2679,9 +2719,11 @@ pub(crate) mod tests {
         cx.update(|cx| ExclusionStore::init_with_file(None, cx));
         cx.update(|cx| CommitPanelStore::init_with_file(None, cx));
         cx.update(|cx| crate::github::GithubStore::init_with_file(None, cx));
+        cx.update(|cx| crate::test_runs::places::TestPlaceStore::init_with_file(None, cx));
         cx.update(|cx| crate::file_tree::SplitDirsStore::init_with_file(None, cx));
         cx.update(|cx| RunConfigurationStore::init_with_file(None, cx));
         cx.update(|cx| crate::debugger::BreakpointStore::init_with_file(None, cx));
+        cx.update(|cx| crate::bookmarks::BookmarkStore::init_with_file(None, cx));
         cx.update(|cx| crate::windows::init(Program::login_shell(), cx));
         // 信頼の確認ダイアログが開いていると、キーはダイアログが受ける。
         cx.update(|cx| TrustStore::trust(root.clone(), cx));

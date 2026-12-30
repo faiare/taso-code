@@ -3,6 +3,7 @@
 //! 画像（`ImageView`）と、ファイルの新旧の比較（`DiffView`）も、同じ並びのタブに出す。
 
 mod annotations;
+mod bookmarks;
 mod breakpoints;
 mod changes;
 mod code_assist;
@@ -15,6 +16,7 @@ mod gutter;
 mod history;
 mod inlay_hints;
 mod latest;
+mod local_history;
 mod name_colors;
 mod occurrences;
 mod panes;
@@ -74,15 +76,19 @@ use crate::github::{Github, Page, PageKey};
 use crate::graphql_schemas::GraphqlSchemas;
 use crate::image_view::ImageView;
 use crate::languages::PLAIN_TEXT;
+use crate::local_history::LocalHistory;
+use crate::local_history::view::{LocalHistoryView, Target};
 use crate::localization::{tr, tr_format};
 use crate::notifications::Notice;
 use crate::path_location::PathLocation;
 use crate::settings::Settings;
+use crate::workbench::local_history::ShowLocalHistory;
 use crate::{
     document, external_files, file_types, languages, open_source_licenses, shutdown, unopenable,
     unsaved_dialog,
 };
 use annotations::Annotations;
+pub use bookmarks::ToggleBookmark;
 use changes::Changes;
 pub use changes::{NextChange, PreviousChange, RevertChange};
 use code_assist::ListFiles;
@@ -243,6 +249,10 @@ pub struct EditorTabs {
     servers: Option<servers::Source>,
     /// 開いている、ファイルの構造か、移動する先の候補の一覧。
     structure: Option<OpenStructure>,
+    /// 行の左に出すブックマーク。プロジェクトのないウィンドウでは `None`。
+    bookmarks: Option<bookmarks::Source>,
+    /// 保存などの直前の内容を残す所。プロジェクトのないウィンドウでは `None`。
+    local_history: Option<LocalHistory>,
 }
 
 /// 初めて開くので、読んでいるファイル。
@@ -262,6 +272,7 @@ enum OpenTab {
     Unloaded(UnloadedFile),
     Diff(Entity<DiffView>),
     Conflict(Entity<ConflictView>),
+    LocalHistory(Entity<LocalHistoryView>),
     /// GitHub の issue・プルリクエストの詳細か、作成の画面。
     Github(Page),
 }
@@ -275,6 +286,7 @@ impl OpenTab {
             | Self::Unloaded(_)
             | Self::Diff(_)
             | Self::Conflict(_)
+            | Self::LocalHistory(_)
             | Self::Github(_) => None,
         }
     }
@@ -286,6 +298,7 @@ impl OpenTab {
             | Self::Unloaded(_)
             | Self::Diff(_)
             | Self::Conflict(_)
+            | Self::LocalHistory(_)
             | Self::Github(_) => None,
         }
     }
@@ -296,7 +309,7 @@ impl OpenTab {
             Self::File(file) => Some(&file.path),
             Self::Image(file) => Some(&file.path),
             Self::Unloaded(file) => Some(&file.path),
-            Self::Diff(_) | Self::Conflict(_) | Self::Github(_) => None,
+            Self::Diff(_) | Self::Conflict(_) | Self::LocalHistory(_) | Self::Github(_) => None,
         }
     }
 
@@ -445,6 +458,8 @@ impl EditorTabs {
             tests: None,
             servers: None,
             structure: None,
+            bookmarks: None,
+            local_history: None,
         }
     }
 
@@ -951,6 +966,7 @@ impl EditorTabs {
                 file.note_completed_call(event, cx);
             }
             this.move_breakpoints(&state, event, cx);
+            this.move_bookmarks(&state, event, cx);
             this.changes_edited(&state, cx);
             this.answers_outdated(&state, cx);
             this.move_tests(&state, event, cx);
@@ -1114,6 +1130,9 @@ impl EditorTabs {
             Some(OpenTab::Conflict(view)) if focus => {
                 view.update(cx, |view, cx| view.focus(window, cx));
             }
+            Some(OpenTab::LocalHistory(view)) if focus => {
+                view.update(cx, |view, cx| view.focus(window, cx));
+            }
             Some(OpenTab::Github(page)) if focus => page.focus(window, cx),
             // 画像には、フォーカスを受けるものがない。読んでいないファイルは、読み終えたら
             // ここからエディタに移す。
@@ -1171,7 +1190,10 @@ impl EditorTabs {
                     OpenTab::File(file) => EditorView::of(file.state.read(cx), file.layout()),
                     OpenTab::Image(_) => EditorView::default(),
                     OpenTab::Unloaded(file) => file.view,
-                    OpenTab::Diff(_) | OpenTab::Conflict(_) | OpenTab::Github(_) => return None,
+                    OpenTab::Diff(_)
+                    | OpenTab::Conflict(_)
+                    | OpenTab::LocalHistory(_)
+                    | OpenTab::Github(_) => return None,
                 };
                 Some(SavedTab {
                     path: tab.path()?.to_path_buf(),
@@ -1345,16 +1367,14 @@ impl EditorTabs {
                 return true;
             };
             let written = fingerprint(&text);
+            let history = this
+                .read_with(cx, |this, _| this.local_history.clone())
+                .ok()
+                .flatten();
             let result = cx
                 .background_spawn(async move {
                     let _writing = writing;
-                    match mode {
-                        SaveMode::Explicit => document::save(&path, &text)
-                            .map_err(|error| SaveOverError::Failed(LoadError::Io(error))),
-                        SaveMode::Auto => document::save_over(&path, &text, |current| {
-                            fingerprint(current) == on_disk
-                        }),
-                    }
+                    local_history::save(history.as_ref(), mode, &path, &text, on_disk)
                 })
                 .await;
             this.update_in(cx, |this, window, cx| match result {
@@ -1608,6 +1628,8 @@ impl EditorTabs {
         let root = self.root.clone();
         file_types::renamed(root.as_deref(), from, to, cx);
         self.breakpoints_renamed(from, to, cx);
+        self.bookmarks_renamed(from, to, cx);
+        self.local_history_renamed(from, to, cx);
         let mut moved = Vec::new();
         for tab in self.tabs.iter_mut() {
             let Some(path) = tab.path().and_then(renamed) else {
@@ -1628,7 +1650,10 @@ impl EditorTabs {
                     file.path = path;
                     continue;
                 }
-                OpenTab::Diff(_) | OpenTab::Conflict(_) | OpenTab::Github(_) => continue,
+                OpenTab::Diff(_)
+                | OpenTab::Conflict(_)
+                | OpenTab::LocalHistory(_)
+                | OpenTab::Github(_) => continue,
             };
             file.path = path;
             file.name = display_name(&file.path).into();
@@ -1673,6 +1698,7 @@ impl EditorTabs {
         self.recent.forget(gone);
         file_types::forget(self.root.as_deref(), gone, cx);
         self.forget_breakpoints(path, cx);
+        self.forget_bookmarks(path, cx);
         self.remember_recent(cx);
         cx.notify();
     }
@@ -1703,6 +1729,7 @@ impl EditorTabs {
         for reload in self.reload(changes, window, cx) {
             reload.detach();
         }
+        self.local_history_files_changed(changes, cx);
     }
 
     /// `changes` の、エディタで開いているファイルを読み直す。それぞれ、反映し終えると終わる。
@@ -1730,11 +1757,17 @@ impl EditorTabs {
                         return;
                     };
                     // 消えたり、開けない中身になったりしていたら、開いている内容を残す。
-                    let Ok(text) = cx
+                    let text = match cx
                         .background_spawn(async move { document::load(&path) })
                         .await
-                    else {
-                        return;
+                    {
+                        Ok(text) => text,
+                        Err(error) => {
+                            if matches!(&error, LoadError::Io(error) if error.kind() == std::io::ErrorKind::NotFound) {
+                                this.update(cx, |this, cx| this.keep_vanished(&state, cx)).ok();
+                            }
+                            return;
+                        }
                     };
                     this.update_in(cx, |this, window, cx| {
                         this.sync_with_disk(&state, &text, window, cx);
@@ -1794,6 +1827,11 @@ impl EditorTabs {
         }
         let wrap = !file.wrapped && document::needs_wrap(text);
         file.wrapped |= wrap;
+        let path = file.path.clone();
+        if let Some(history) = &self.local_history {
+            history.before_reload(path, &before, cx);
+        }
+        self.set_bookmarks_reloading(state, true, cx);
         state.update(cx, |state, cx| {
             let cursor = state.cursor_position();
             let scroll = state.scroll_offset();
@@ -1812,6 +1850,7 @@ impl EditorTabs {
         let this = cx.entity().downgrade();
         cx.defer(move |cx| {
             this.update(cx, |this, cx| {
+                this.set_bookmarks_reloading(&state, false, cx);
                 if let Some(file) = this.file_of(&state) {
                     file.revision.saved(file.revision.start_save());
                     file.auto_save_paused = false;
@@ -1848,8 +1887,10 @@ impl EditorTabs {
                 continue;
             };
             let text = file.state.read(cx).value();
-            let expected = |current: &str| fingerprint(current) == file.on_disk;
-            if let Err(error) = document::save_over(&file.path, &text, expected) {
+            let history = self.local_history.as_ref();
+            let saved =
+                local_history::save(history, SaveMode::Auto, &file.path, &text, file.on_disk);
+            if let Err(error) = saved {
                 eprintln!("{} を保存できません: {error:?}", file.path.display());
             }
         }
@@ -2080,6 +2121,7 @@ impl EditorTabs {
             OpenTab::Image(file) => file.view.clone().into_any_element(),
             OpenTab::Diff(view) => view.clone().into_any_element(),
             OpenTab::Conflict(view) => view.clone().into_any_element(),
+            OpenTab::LocalHistory(view) => view.clone().into_any_element(),
             OpenTab::Github(github) => github.render(),
         };
         element
@@ -2132,6 +2174,14 @@ impl EditorTabs {
             OpenTab::Conflict(view) => {
                 let view = view.read(cx);
                 (view.title(), format!("conflict:{}", view.path()))
+            }
+            OpenTab::LocalHistory(view) => {
+                let view = view.read(cx);
+                let key = match view.target() {
+                    Target::File(path) => format!("local-history:{}", path.display()),
+                    Target::Deleted => "deleted-files".to_owned(),
+                };
+                (view.title(), key)
             }
             OpenTab::Github(page) => (page.title(cx), format!("github:{:?}", page.key())),
         };
@@ -2203,6 +2253,14 @@ fn with_project_items(menu: NativeMenu) -> NativeMenu {
         tr!("名前を変更…", "Rename…", "이름 바꾸기…"),
         Box::new(RenameSymbol),
     )
+    .menu(
+        tr!("ブックマークを切り替え", "Toggle bookmark", "북마크 전환"),
+        Box::new(ToggleBookmark),
+    )
+    .menu(
+        tr!("ローカル履歴", "Local history", "로컬 기록"),
+        Box::new(ShowLocalHistory),
+    )
     .separator()
 }
 
@@ -2265,6 +2323,7 @@ impl Render for EditorTabs {
         .on_action(cx.listener(Self::run_marked_test))
         .on_action(cx.listener(Self::debug_marked_test))
         .on_action(cx.listener(Self::break_on_marked_test))
+        .on_action(cx.listener(Self::toggle_bookmark))
         .on_action(cx.listener(Self::save))
         .on_action(cx.listener(Self::close_tab))
         .on_action(cx.listener(Self::toggle_preview))

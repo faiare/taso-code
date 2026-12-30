@@ -668,6 +668,7 @@ mod empty { fn nothing() {} }
             directory: root.to_path_buf(),
             scope,
             report: "/tmp/unused".into(),
+            container: None,
         }
     }
 

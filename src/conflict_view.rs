@@ -33,6 +33,7 @@ use crate::git::{ChangedFile, Head, Ongoing, OngoingKind, Operation, short_rev};
 use crate::git_dialogs::{self, Confirmation};
 use crate::git_state::{GitState, Loaded};
 use crate::languages;
+use crate::local_history::Reason;
 use crate::localization::{tr, tr_format};
 use crate::notifications::Notice;
 use crate::shutdown;
@@ -881,10 +882,20 @@ impl Target {
     ) -> Option<()> {
         let hold = cx.update(|_, cx| shutdown::of(cx).hold()).ok()?;
         let full = self.full.clone();
+        let history = self
+            .editor
+            .read_with(cx, |editor, _| editor.local_history().cloned())
+            .ok()?;
         let written = cx
             .background_spawn(async move {
                 let _hold = hold;
-                document::save_over(&full, &resolved, |current| current == shown)
+                document::save_over(&full, &resolved, |current| {
+                    let is_shown = current == shown;
+                    if is_shown && let Some(history) = &history {
+                        history.keep(&full, current, Reason::Git);
+                    }
+                    is_shown
+                })
             })
             .await;
         match written {

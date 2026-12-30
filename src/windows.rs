@@ -35,8 +35,8 @@ use crate::editor_tabs::{
     FocusNextSplit, GoBack, GoForward, GoToImplementation, GoToLine, GoToTypeDefinition, JoinLines,
     MoveLineDown, MoveLineUp, MoveTabToNextSplit, NextChange, OrganizeImports, PreviousChange,
     ReformatCode, RenameSymbol, ShowStructure, ShrinkSelection, SplitDown, SplitRight,
-    StartNewLine, StartNewLineBefore, ToggleBlockComment, ToggleBreakpoint, ToggleCase,
-    ToggleLineComment, TogglePreview, ToggleSplitPreview,
+    StartNewLine, StartNewLineBefore, ToggleBlockComment, ToggleBookmark, ToggleBreakpoint,
+    ToggleCase, ToggleLineComment, TogglePreview, ToggleSplitPreview,
 };
 use crate::file_window::FileWindow;
 use crate::keymap::{self, Keymap};
@@ -51,6 +51,9 @@ use crate::unsaved_dialog;
 use crate::welcome::{self, Welcome, first_run};
 use crate::window_state::{SavedFileWindow, SavedWindow, WindowStateStore};
 use crate::workbench::Workbench;
+use crate::workbench::bookmarks::ShowBookmarks;
+use crate::workbench::local_history::{ShowDeletedFiles, ShowLocalHistory};
+use crate::workbench::todos::ShowTodos;
 pub use open_paths::{launch, open_paths};
 use placement::{OpenWindow, WindowSizes};
 use registry::{AfterClose, WindowRegistry};
@@ -360,6 +363,15 @@ fn menus() -> [Menu; 8] {
                 ShowStructure,
             ),
             MenuItem::separator(),
+            MenuItem::action(
+                tr!("ブックマークを切り替え", "Toggle bookmark", "북마크 전환"),
+                ToggleBookmark,
+            ),
+            MenuItem::action(
+                tr!("ブックマークの一覧", "Bookmarks list", "북마크 목록"),
+                ShowBookmarks,
+            ),
+            MenuItem::separator(),
             MenuItem::action(tr!("次の変更", "Next change", "다음 변경 사항"), NextChange),
             MenuItem::action(
                 tr!("前の変更", "Previous change", "이전 변경 사항"),
@@ -541,6 +553,15 @@ fn view_menu() -> Menu {
                 "열린 파일을 트리에서 표시"
             ),
             SelectOpenFile,
+        ),
+        MenuItem::action(tr!("TODO の一覧", "TODO list", "TODO 목록"), ShowTodos),
+        MenuItem::action(
+            tr!("ローカル履歴", "Local history", "로컬 기록"),
+            ShowLocalHistory,
+        ),
+        MenuItem::action(
+            tr!("削除したファイル", "Deleted files", "삭제된 파일"),
+            ShowDeletedFiles,
         ),
         MenuItem::action(
             tr!(
@@ -1233,10 +1254,12 @@ mod tests {
         cx.update(|cx| crate::exclusions::ExclusionStore::init_with_file(None, cx));
         cx.update(|cx| crate::commit_panel::CommitPanelStore::init_with_file(None, cx));
         cx.update(|cx| crate::github::GithubStore::init_with_file(None, cx));
+        cx.update(|cx| crate::test_runs::places::TestPlaceStore::init_with_file(None, cx));
         cx.update(|cx| crate::file_tree::SplitDirsStore::init_with_file(None, cx));
         cx.update(|cx| {
             crate::run_configurations::RunConfigurationStore::init_with_file(None, cx);
             crate::debugger::BreakpointStore::init_with_file(None, cx);
+            crate::bookmarks::BookmarkStore::init_with_file(None, cx);
         });
         cx.update(|cx| super::init(Program::login_shell(), cx));
     }
