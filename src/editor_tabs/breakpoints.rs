@@ -6,12 +6,12 @@ use std::rc::Rc;
 
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::input::{
-    EditorState, GutterColumn, InputEditsEvent, InputHitArea, LineDecoration,
-    LineDecorationCollection, LineDecorationProvider,
+    EditorState, InputEditsEvent, LineDecoration, LineDecorationProvider,
 };
-use gpui_kit::{App, Context, Entity, MouseButton, MouseDownEvent, Pixels, Point, Window};
+use gpui_kit::{App, Context, Entity, MouseButton, Window};
 
-use super::{EditorTabs, OpenFile, OpenTab};
+use super::gutter::{Layer, row_of};
+use super::{EditorTabs, OpenTab};
 use crate::assets;
 use crate::debugger::adapters::is_debuggable;
 use crate::debugger::{Breakpoint, Debugger, Position, ValueHover, breakpoint_dialog};
@@ -59,11 +59,6 @@ impl LineDecorationProvider for Marks {
     }
 }
 
-/// 1 から数えた行の、0 から数えた番号。
-fn row_of(line: u32) -> Option<usize> {
-    usize::try_from(line).ok()?.checked_sub(1)
-}
-
 fn icon(breakpoint: &Breakpoint) -> &'static str {
     if !breakpoint.enabled {
         assets::BREAKPOINT_DISABLED
@@ -74,19 +69,6 @@ fn icon(breakpoint: &Breakpoint) -> &'static str {
     }
 }
 
-/// `position` が印の列の上なら、その行（1 から数える）。
-fn marked_line(state: &EditorState, position: Point<Pixels>) -> Option<u32> {
-    let hit = state.hit_test(position)?;
-    let InputHitArea::Gutter {
-        column: Some(GutterColumn::Icons),
-        ..
-    } = hit.area
-    else {
-        return None;
-    };
-    u32::try_from(hit.row?).ok()?.checked_add(1)
-}
-
 impl EditorTabs {
     /// ブレークポイントの印と止まっている行を、`debugger` から出す。ファイルを開く前に呼ぶ。
     pub fn show_debugger(&mut self, debugger: Entity<Debugger>, cx: &mut Context<Self>) {
@@ -94,68 +76,46 @@ impl EditorTabs {
         self.debugger = Some((debugger, changes));
     }
 
-    /// `path` のファイルに印を付ける。ブレークポイントを置けないファイルなら `None`。
-    pub(super) fn marks_for(
+    /// `path` のファイルの印。ブレークポイントを置けないファイルなら `None`。
+    pub(super) fn breakpoint_layer(
         &self,
         path: &Path,
         language: &'static str,
         readonly: bool,
         state: &Entity<EditorState>,
         cx: &mut App,
-    ) -> Option<Box<LineDecorationCollection>> {
+    ) -> Option<Layer> {
         let (debugger, _) = self.debugger.as_ref()?;
         if readonly || !is_debuggable(language) {
             return None;
         }
-        let marks = Rc::new(Marks {
-            path: path.to_path_buf(),
-            debugger: debugger.clone(),
-        });
         let values = ValueHover::new(debugger.downgrade(), path.to_path_buf());
-        let marks = state.update(cx, |state, cx| {
+        state.update(cx, |state, _| {
             // 言語サーバーにつなぐと、その答えと合わせたものに替わる。
             let hover = &mut state.lsp_mut().hover_provider;
             hover.get_or_insert_with(|| Rc::new(values));
-            state.create_line_decorations_collection(marks, cx)
         });
-        Some(Box::new(marks))
+        Some(Rc::new(Marks {
+            path: path.to_path_buf(),
+            debugger: debugger.clone(),
+        }))
     }
 
-    /// パスか種類が変わったファイルの印を、付け直す。
-    pub(super) fn refresh_marks(&mut self, state: &Entity<EditorState>, cx: &mut Context<Self>) {
-        let Some(file) = self.file_of(state) else {
-            return;
-        };
-        if let Some(old) = file.breakpoint_marks.take() {
-            old.dispose(cx);
-        }
-        let (path, language, readonly) = (file.path.clone(), file.language, file.readonly);
-        let marks = self.marks_for(&path, language, readonly, state, cx);
-        if let Some(file) = self.file_of(state) {
-            file.breakpoint_marks = marks;
-        }
-    }
-
-    /// 印の列のクリックで置くか取り除き、印の右クリックで条件などを直す。
-    pub(super) fn click_marks(
+    /// 印の列のクリックで `line` に置くか取り除き、右クリックで条件などを直す。
+    pub(super) fn click_breakpoint(
         &mut self,
         state: &Entity<EditorState>,
-        event: &MouseDownEvent,
+        line: u32,
+        button: MouseButton,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(line) = marked_line(state.read(cx), event.position) else {
-            return;
-        };
-        let Some(path) = self.marked_path(state) else {
-            return;
-        };
-        let Some((debugger, _)) = &self.debugger else {
+        let (Some(path), Some((debugger, _))) = (self.breakable_path(state), &self.debugger) else {
             return;
         };
         let breakpoints = debugger.read(cx).breakpoints().clone();
         cx.stop_propagation();
-        match event.button {
+        match button {
             MouseButton::Left => {
                 breakpoints.update(cx, |breakpoints, cx| breakpoints.toggle(&path, line, cx));
             }
@@ -164,11 +124,12 @@ impl EditorTabs {
         }
     }
 
-    /// 印を付けているファイルのパス。
-    fn marked_path(&mut self, state: &Entity<EditorState>) -> Option<PathBuf> {
-        let file: &OpenFile = self.file_of(state)?;
-        file.breakpoint_marks.as_ref()?;
-        Some(file.path.clone())
+    /// ブレークポイントを置けるファイルなら、そのパス。
+    fn breakable_path(&self, state: &Entity<EditorState>) -> Option<PathBuf> {
+        let mut files = self.tabs.iter().filter_map(OpenTab::file);
+        let file = files.find(|file| file.state == *state)?;
+        let can_break = !file.readonly && is_debuggable(file.language);
+        can_break.then(|| file.path.clone())
     }
 
     /// 前面のエディタの、カーソルの行のブレークポイントを置くか取り除く。
@@ -176,7 +137,8 @@ impl EditorTabs {
         let Some(state) = self.active_editor().cloned() else {
             return;
         };
-        let (Some(path), Some((debugger, _))) = (self.marked_path(&state), &self.debugger) else {
+        let (Some(path), Some((debugger, _))) = (self.breakable_path(&state), &self.debugger)
+        else {
             return;
         };
         let line = state.read(cx).cursor_position().line + 1;
@@ -195,7 +157,7 @@ impl EditorTabs {
         if edits.is_empty() {
             return;
         }
-        let (Some(path), Some((debugger, _))) = (self.marked_path(state), &self.debugger) else {
+        let (Some(path), Some((debugger, _))) = (self.breakable_path(state), &self.debugger) else {
             return;
         };
         let breakpoints = debugger.read(cx).breakpoints().clone();

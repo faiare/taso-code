@@ -10,6 +10,7 @@ mod completed_call;
 mod content;
 mod file_links;
 mod go_to_line;
+mod gutter;
 mod history;
 mod latest;
 mod panes;
@@ -337,8 +338,8 @@ struct OpenFile {
     links: Option<Box<Links>>,
     /// 行の左に出す、最後に変えたコミット。
     annotations: Option<Box<Annotations>>,
-    /// ブレークポイントの印。置けないファイルなら `None`。
-    breakpoint_marks: Option<Box<LineDecorationCollection>>,
+    /// 行の左の印。出すものがないファイルなら `None`。
+    gutter: Option<Box<LineDecorationCollection>>,
     _changes: Subscription,
     _edits: Subscription,
     _selections: Subscription,
@@ -889,7 +890,7 @@ impl EditorTabs {
             editor: state.clone(),
         });
         Self::connect_links(state.clone(), cx);
-        let breakpoint_marks = self.marks_for(&path, language, readonly, &state, cx);
+        let gutter = self.gutter_for(&path, language, readonly, &state, cx);
         OpenFile {
             name: display_name(&path).into(),
             path,
@@ -911,7 +912,7 @@ impl EditorTabs {
             vim: Box::default(),
             links: None,
             annotations: None,
-            breakpoint_marks,
+            gutter,
             _changes: changes,
             _edits: edits,
             _selections: selections,
@@ -1359,7 +1360,7 @@ impl EditorTabs {
             editor: editor.clone(),
         });
         self.refresh_links(&editor, cx);
-        self.refresh_marks(&editor, cx);
+        self.refresh_gutter(&editor, cx);
         cx.notify();
     }
 
@@ -1396,7 +1397,7 @@ impl EditorTabs {
                 move |event, window, cx| {
                     // 定義への移動はこのビューを更新するので、更新の外で行う。
                     go_to_clicked_definition(&state, event, window, cx);
-                    this.update(cx, |this, cx| this.click_marks(&state, event, window, cx))
+                    this.update(cx, |this, cx| this.click_gutter(&state, event, window, cx))
                         .ok();
                 }
             })
@@ -1548,7 +1549,7 @@ impl EditorTabs {
         }
         for editor in moved {
             self.refresh_links(&editor, cx);
-            self.refresh_marks(&editor, cx);
+            self.refresh_gutter(&editor, cx);
         }
         cx.notify();
     }

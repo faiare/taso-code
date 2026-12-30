@@ -42,6 +42,8 @@ paths:
   - タブを増減させたら `show_active` を呼ぶ（分割のフォーカスの見張りと、新しく見えたファイルの読み込みを合わせる）。
   - 分割していない間は、分割のための要素も見張りも作らない。
 
+- 行の左の印の列は、いくつもの機能で分け合う（`editor_tabs/gutter.rs`）。印を足す機能は `gutter_for` に優先の順で並べ、部品の `create_line_decorations_collection` を直接呼ばない（同じ行の印が重なって描かれる）。クリックは `click_gutter` が振り分ける。変更の帯は、別の列（部品の `GutterDecoration`）に出す。
+
 ## 仮のタブ
 
 - 設定（`Item::PreviewTabs`。既定は切）が入なら、眺めるだけのファイルは分割ごとに 1 つだけの仮のタブ（`editor_tabs/tentative.rs`）に開き、次のもので置き換える。開く処理を足すときは、残すかを `Tenure` で決める。
