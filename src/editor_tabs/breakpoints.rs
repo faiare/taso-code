@@ -14,7 +14,8 @@ use gpui_kit::{App, Context, Entity, MouseButton, MouseDownEvent, Pixels, Point,
 use super::{EditorTabs, OpenFile, OpenTab};
 use crate::assets;
 use crate::debugger::adapters::is_debuggable;
-use crate::debugger::{Breakpoint, Debugger, LineEdit, Position, ValueHover, breakpoint_dialog};
+use crate::debugger::{Breakpoint, Debugger, Position, ValueHover, breakpoint_dialog};
+use crate::line_edit::LineEdit;
 
 /// 1 つのファイルの印。描くたびに、デバッグの状態から作る。
 struct Marks {
@@ -190,19 +191,7 @@ impl EditorTabs {
         event: &InputEditsEvent,
         cx: &mut Context<Self>,
     ) {
-        let edits: Vec<LineEdit> = event
-            .edits()
-            .iter()
-            .map(|(edit, _)| {
-                let point = |row, column| (u32::try_from(row).unwrap_or(u32::MAX), column);
-                LineEdit {
-                    start: point(edit.start_position.row, edit.start_position.column),
-                    old_end: point(edit.old_end_position.row, edit.old_end_position.column),
-                    new_end: point(edit.new_end_position.row, edit.new_end_position.column),
-                }
-            })
-            .filter(LineEdit::changes_lines)
-            .collect();
+        let edits = LineEdit::of(event);
         if edits.is_empty() {
             return;
         }

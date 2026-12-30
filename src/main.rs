@@ -39,6 +39,8 @@ mod image_file;
 mod image_view;
 mod keymap;
 mod languages;
+mod line_edit;
+mod line_hunks;
 mod localization;
 mod lost_focus;
 mod lsp;
