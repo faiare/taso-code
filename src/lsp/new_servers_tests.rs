@@ -17,6 +17,7 @@ use super::multi_server_tests::{
 use super::tests::{Project, logged, open_window, project, wait_until};
 use super::vue_tests::install_vue_servers;
 use super::{LanguageServers, Package, ServerKind};
+use crate::child_process::tests::write_executable;
 
 /// gopls がないという知らせか。
 fn is_missing_gopls(seen: &Seen) -> bool {
@@ -100,23 +101,21 @@ async fn ruby_lsp_runs_through_bundler_in_the_directory_of_the_gemfile(cx: &mut 
 
 #[gpui_kit::test]
 async fn the_reason_a_server_failed_to_start_is_reported(cx: &mut TestAppContext) {
-    use std::os::unix::fs::PermissionsExt as _;
     let fixture = Fixture::empty();
     let backend = add_ruby_project(&fixture);
-    let bundle = fixture.bin.join("bundle");
     // 標準エラーをつかんだまま残る子プロセスがあっても、理由を知らせる。
     let body = "#!/bin/sh\n/bin/sleep 60 >/dev/null &\necho 'Run `bundle install`' >&2\nexit 7\n";
-    fs::write(&bundle, body).unwrap();
-    fs::set_permissions(&bundle, fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable(&fixture.bin.join("bundle"), body);
     let window = open_window(cx).await;
     let session = fixture.start(cx);
     session.open(cx, window, &backend.join("a.rb"), "a = 1\n");
-    let is_reason =
-        |seen: &Seen| matches!(seen, Seen::Notice(text) if text.contains("Run `bundle install`"));
-    wait_until(cx, |_| session.count(is_reason) == 1);
-    cx.run_until_parked();
+    wait_until(cx, |_| !session.events.borrow().is_empty());
 
-    assert_eq!(session.events.borrow().len(), 1);
+    let events = session.events.borrow();
+    assert!(
+        matches!(&events[..], [Seen::Notice(text)] if text.contains("Run `bundle install`")),
+        "{events:?}"
+    );
 }
 
 #[gpui_kit::test]

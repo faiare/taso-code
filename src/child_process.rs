@@ -238,6 +238,20 @@ pub mod tests {
         set_signal_mask(None).unwrap();
     }
 
+    /// `contents` を、実行できるファイルとして `path` に書く。
+    ///
+    /// 書き込み用に開いたままのファイルを、並行するテストの子プロセスが引き継ぐと、Linux では実行に
+    /// 失敗する（Text file busy）。このプロセスでは開かず、子プロセスに書かせる。
+    pub fn write_executable(path: &Path, contents: &str) {
+        let script = r#"printf '%s' "$1" > "$2" && chmod 755 "$2""#;
+        let status = Command::new("/bin/sh")
+            .args(["-c", script, "sh", contents])
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
     /// `ready` が値を返すまで待つ。
     #[track_caller]
     pub fn wait_for<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
