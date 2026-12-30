@@ -1,7 +1,7 @@
 //! Python（`debugpy` を使う）。
 //!
-//! 子プロセスは追わない（`subProcess`）。つないだ先が子を作ると `startDebugging` で知らせてくるが、
-//! 接続を足せないと断れば、子はそのまま動く。
+//! つないだときは、つないだ先の子プロセスも追う（`startDebugging` で知らせてくる）。起動したときは、
+//! 標準入出力で話すので接続を足せず、追わない（`subProcess`）。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use super::{Field, Input, Language, Setup, Suggestion, Text, argument};
 use crate::child_process::ProcessGroup;
-use crate::debugger::process::Transport;
+use crate::debugger::process::{AdapterSource, Transport};
 use crate::debugger::session::{Plan, StartRequest};
 use crate::localization::{tr, tr_format};
 use crate::lsp::download::{Artifact, Digest, Fetch, Format, Source};
@@ -72,17 +72,13 @@ os.wait()
 os.execv(sys.argv[1], sys.argv[1:])
 ";
 
-/// 動いている debugpy に標準入出力をつなぐ。つながらなければ（`nc` は、つながった後なら 0 で終わる）、
-/// 最初の要求が届いてから、2 つめの引数を応答として返す。
-const RELAY: &str = r#"/usr/bin/nc 127.0.0.1 "$1" || { read -r _; printf %s "$2"; }"#;
-
 const PROGRAM: Field = Field {
     key: "program",
     label: || tr!("ファイル", "File", "파일"),
     hint: None,
     placeholder: || "main.py",
     input: Input::Line,
-    when: Some(("mode", "file")),
+    when: Some(("mode", &["file"])),
 };
 
 static FIELDS: &[Field] = &[
@@ -111,7 +107,7 @@ static FIELDS: &[Field] = &[
         hint: None,
         placeholder: || "",
         input: Input::Line,
-        when: Some(("mode", "file")),
+        when: Some(("mode", &["file"])),
     },
     Field {
         key: "module",
@@ -125,7 +121,7 @@ static FIELDS: &[Field] = &[
         }),
         placeholder: || "pytest tests",
         input: Input::Line,
-        when: Some(("mode", "module")),
+        when: Some(("mode", &["module"])),
     },
     Field {
         key: "port",
@@ -139,7 +135,7 @@ static FIELDS: &[Field] = &[
         }),
         placeholder: || "5678",
         input: Input::Line,
-        when: Some(("mode", "attach")),
+        when: Some(("mode", &["attach"])),
     },
     Field {
         key: "mappings",
@@ -153,21 +149,21 @@ static FIELDS: &[Field] = &[
         }),
         placeholder: || "/app=.",
         input: Input::Lines,
-        when: Some(("mode", "attach")),
+        when: Some(("mode", &["attach"])),
     },
     Field {
         key: "python",
         label: || "Python",
         hint: Some(|| {
             tr!(
-                "Python か仮想環境のパス。空なら、プロジェクトの .venv か venv、なければ python3。つなぐときは使いません。",
-                "Path to Python or a virtual environment. If empty, uses the project's .venv or venv, or else python3. Not used when attaching.",
-                "Python 또는 가상 환경의 경로. 비워 두면 프로젝트의 .venv나 venv, 없으면 python3을 사용합니다. 연결할 때는 사용하지 않습니다."
+                "Python か仮想環境のパス。空なら、プロジェクトの .venv か venv、なければ python3。",
+                "Path to Python or a virtual environment. If empty, uses the project's .venv or venv, or else python3.",
+                "Python 또는 가상 환경의 경로. 비워 두면 프로젝트의 .venv나 venv, 없으면 python3을 사용합니다."
             )
         }),
         placeholder: || ".venv",
         input: Input::Line,
-        when: None,
+        when: Some(("mode", &["file", "module"])),
     },
 ];
 
@@ -188,8 +184,8 @@ impl Language for Python {
         FIELDS
     }
 
-    fn artifact(&self) -> Option<&'static Artifact> {
-        Some(&DEBUGPY)
+    fn artifact(&self, setup: &Setup) -> Option<&'static Artifact> {
+        (!is_attaching(setup)).then_some(&DEBUGPY)
     }
 
     fn suggest(&self, place: &Place, _: &[Candidate]) -> Vec<Suggestion> {
@@ -214,12 +210,16 @@ impl Language for Python {
     }
 
     fn prepare(&self, setup: &Setup) -> Result<Plan> {
-        if setup.choice("mode", "file") == "attach" {
+        if is_attaching(setup) {
             attach(setup)
         } else {
             launch(setup)
         }
     }
+}
+
+fn is_attaching(setup: &Setup) -> bool {
+    setup.choice("mode", "file") == "attach"
 }
 
 fn launch(setup: &Setup) -> Result<Plan> {
@@ -265,36 +265,18 @@ fn launch(setup: &Setup) -> Result<Plan> {
 /// 接続を先に試すと、debugpy は次の接続に答えなくなる。つながるかは、始めてから分かる。
 fn attach(setup: &Setup) -> Result<Plan> {
     let port = setup.port(DEBUGPY_PORT)?;
-    let refused = tr_format!(
-        "127.0.0.1:{port} につながりません。プログラムを python -m debugpy --listen {port} main.py のように動かしてから、つないでください。",
-        "Couldn't connect to 127.0.0.1:{port}. Start the program first, for example with python -m debugpy --listen {port} main.py.",
-        "127.0.0.1:{port}에 연결할 수 없습니다. 먼저 python -m debugpy --listen {port} main.py와 같이 프로그램을 실행하세요."
-    );
-    // 最初の要求（`initialize`）の番号は 1。
-    let refused = json!({
-        "seq": 1,
-        "type": "response",
-        "request_seq": 1,
-        "command": "initialize",
-        "success": false,
-        "message": refused,
-    })
-    .to_string();
-    let refused = format!("Content-Length: {}\r\n\r\n{refused}", refused.len());
-    let args = vec![
-        "-c".into(),
-        RELAY.into(),
-        "sh".into(),
-        port.to_string(),
-        refused,
-    ];
+    let mappings: Vec<Value> = setup
+        .mappings()?
+        .into_iter()
+        .map(|(remote, local)| json!({ "remoteRoot": remote, "localRoot": local }))
+        .collect();
     Ok(Plan {
-        adapter: setup.adapter("/bin/sh".into(), args, Transport::Stdio),
+        adapter: AdapterSource::Running { port },
         adapter_id: "debugpy".into(),
         request: StartRequest::Attach,
         arguments: json!({
             "connect": { "host": "127.0.0.1", "port": port },
-            "pathMappings": mappings(setup)?,
+            "pathMappings": mappings,
         }),
     })
 }
@@ -389,34 +371,6 @@ fn version(output: &str) -> Option<(u32, u32)> {
     Some((major.parse().ok()?, minor.parse().ok()?))
 }
 
-/// Python から見たパスと、手元のパス。
-fn mappings(setup: &Setup) -> Result<Vec<Value>> {
-    let lines = setup.value("mappings").unwrap_or_default().lines();
-    lines
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(|line| {
-            let (remote, local) = line
-                .split_once('=')
-                .map(|(remote, local)| (remote.trim(), local.trim()))
-                .filter(|(remote, local)| !remote.is_empty() && !local.is_empty())
-                .with_context(|| {
-                    tr_format!(
-                        "パスの対応を読めません: {line}",
-                        "Couldn't read the path mapping: {line}",
-                        "경로 매핑을 읽을 수 없습니다: {line}"
-                    )
-                })?;
-            let local = if local == "." {
-                setup.directory.clone()
-            } else {
-                setup.directory.join(local)
-            };
-            Ok(json!({ "remoteRoot": remote, "localRoot": argument(&local)? }))
-        })
-        .collect()
-}
-
 fn uses_pytest(place: &Place) -> bool {
     place.has("pytest.ini")
         || [
@@ -446,7 +400,7 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{Python, mappings, python};
+    use super::{Python, python};
     use crate::debugger::adapters::{Language as _, Setup};
     use crate::exclusions::ExcludedDirs;
     use crate::run_configurations::detection::detect;
@@ -535,19 +489,6 @@ mod tests {
         Python
             .prepare(&setup(root, &[("program", "main.py")]))
             .unwrap();
-    }
-
-    #[test]
-    fn mappings_are_relative_to_the_working_directory() {
-        let values = [("mappings", "/app = .\n\n/lib=vendor/lib\n/x=/y")];
-        assert_eq!(
-            json!(mappings(&setup(Path::new("/p"), &values)).unwrap()),
-            json!([
-                { "remoteRoot": "/app", "localRoot": "/p" },
-                { "remoteRoot": "/lib", "localRoot": "/p/vendor/lib" },
-                { "remoteRoot": "/x", "localRoot": "/y" },
-            ])
-        );
     }
 
     #[test]

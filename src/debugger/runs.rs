@@ -328,8 +328,8 @@ impl Debugger {
             )));
             return;
         };
-        let mut installed = None;
-        if let Some(artifact) = language.artifact() {
+        let mut setup = self.setup(&configuration, cx);
+        if let Some(artifact) = language.artifact(&setup) {
             let Some(destination) = self.adapters_dir.clone() else {
                 cx.emit(Notice::error(tr!(
                     "デバッグアダプタを置くディレクトリを決められません",
@@ -338,8 +338,8 @@ impl Debugger {
                 )));
                 return;
             };
-            installed = artifact.installed(&destination);
-            if installed.is_none() {
+            setup.installed = artifact.installed(&destination);
+            if setup.installed.is_none() {
                 cx.emit(DebuggerEvent::OfferDownload(AdapterOffer {
                     artifact,
                     destination,
@@ -348,7 +348,7 @@ impl Debugger {
                 return;
             }
         }
-        let preparing = self.prepare(language, &configuration, installed, cx);
+        let preparing = Self::prepare(language, configuration.id, setup, cx);
         self.replace(configuration, language, Phase::Preparing(preparing), cx);
     }
 
@@ -398,7 +398,9 @@ impl Debugger {
                         let Some(configuration) = configuration else {
                             return;
                         };
-                        Phase::Preparing(this.prepare(language, &configuration, Some(dir), cx))
+                        let mut setup = this.setup(&configuration, cx);
+                        setup.installed = Some(dir);
+                        Phase::Preparing(Self::prepare(language, id, setup, cx))
                     }
                     Err(error) => Phase::Failed(Some(tr_format!(
                         "ダウンロードできません: {error:#}",
@@ -464,25 +466,24 @@ impl Debugger {
         dirs
     }
 
-    /// 始め方を決め、決まったら始める。
-    fn prepare(
-        &self,
-        language: &'static dyn Language,
-        configuration: &RunConfiguration,
-        installed: Option<PathBuf>,
-        cx: &mut Context<Self>,
-    ) -> Task<()> {
-        let id = configuration.id;
-        let setup = Setup {
+    fn setup(&self, configuration: &RunConfiguration, cx: &App) -> Setup {
+        let debug = configuration.debug.as_ref();
+        Setup {
             directory: configuration.working_directory(&self.root),
             environment: configuration.environment.clone(),
-            values: configuration
-                .debug
-                .as_ref()
-                .map_or_default(|debug| debug.values.clone()),
+            values: debug.map_or_default(|debug| debug.values.clone()),
             search_path: self.search_path(cx),
-            installed,
-        };
+            installed: None,
+        }
+    }
+
+    /// 始め方を決め、決まったら始める。
+    fn prepare(
+        language: &'static dyn Language,
+        id: RunConfigurationId,
+        setup: Setup,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
         let plan = cx.background_spawn(async move {
             if !setup.directory.is_dir() {
                 let directory = setup.directory.display();

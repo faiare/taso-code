@@ -111,13 +111,30 @@ fn attaching_with_mapped_paths(cx: &mut TestAppContext) {
     assert!(target.wait().unwrap().success());
 }
 
+/// 自動で読み直すサーバーのように、つないだ先の子プロセスで動くプログラムも止められる。
 #[gpui_kit::test]
-#[ignore = "debugpy を使う"]
-fn attaching_to_nothing_explains_how_to_start_the_program(cx: &mut TestAppContext) {
+#[ignore = "debugpy と Python を使う"]
+fn attaching_follows_child_processes(cx: &mut TestAppContext) {
+    let (_temp, source) = project("main.py", PYTHON);
+    let (_parent, parent) = project(
+        "parent.py",
+        &format!(
+            "import subprocess, sys\nsubprocess.run([sys.executable, {:?}], check=True)\n",
+            source.to_str().unwrap()
+        ),
+    );
+    let (mut target, port) = listening(&parent);
+    conforms(cx, case(source, &[("mode", "attach"), ("port", &*port)]));
+    assert!(target.wait().unwrap().success());
+}
+
+#[gpui_kit::test]
+#[ignore = "本物のアダプタのテストと一緒に流す"]
+fn attaching_to_nothing_is_explained(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let (_temp, source) = project("main.py", PYTHON);
     let values = [("mode", "attach"), ("port", "1")];
-    let plan = plan("python", &source, DEBUGPY, &values);
+    let plan = plan("python", &source, None, &values);
     let session = cx.update(|cx| cx.new(|cx| Session::start(plan, [].into(), cx)));
     wait_until(cx, |cx| {
         session.read_with(cx, |session, _| {
@@ -128,7 +145,7 @@ fn attaching_to_nothing_explains_how_to_start_the_program(cx: &mut TestAppContex
         let Status::Ended(Some(reason)) = session.status() else {
             panic!("{:?}", session.status());
         };
-        assert!(reason.contains("--listen 1 "), "{reason}");
+        assert!(reason.contains("ポート 1 につなげません"), "{reason}");
     });
 }
 
