@@ -1,5 +1,6 @@
 //! リポジトリを変える操作。
 
+use super::PartialStage;
 use crate::localization::{tr, tr_format};
 
 /// `reset` で、作業ツリーとインデックスをどこまで戻すか。
@@ -87,6 +88,8 @@ pub enum Operation {
     Unstage {
         paths: Vec<String>,
     },
+    /// 比較で選んだ行だけをステージする、またはステージを取り消す。
+    StageLines(PartialStage),
     /// 作業ツリーの変更を捨てて、インデックスの中身に戻す。
     Discard {
         paths: Vec<String>,
@@ -178,6 +181,21 @@ impl Operation {
             ],
             Self::Stage { paths } => with_paths(&["add"], paths),
             Self::Unstage { paths } => with_paths(&["reset", "--quiet"], paths),
+            // パッチは `Repository::perform` が作り、標準入力に渡す。空白についての利用者の設定に、
+            // 中身を変えさせない。
+            Self::StageLines(part) => {
+                let mut args = vec![
+                    "apply",
+                    "--cached",
+                    "--whitespace=nowarn",
+                    "--no-ignore-whitespace",
+                ];
+                if part.is_unstaging() {
+                    args.push("--reverse");
+                }
+                args.push("-");
+                args
+            }
             Self::Discard { paths } => with_paths(&["restore", "--worktree"], paths),
             // 打った文をそのまま使う（`#` で始まる行も、利用者の設定で消させない）。
             Self::Commit { amend, .. } => {
@@ -328,6 +346,22 @@ impl Operation {
                     "Unstaging {files}…",
                     "{files} 스테이지 해제 중…"
                 )
+            }
+            Self::StageLines(part) => {
+                let path = part.path();
+                if part.is_unstaging() {
+                    tr_format!(
+                        "{path} の一部をアンステージしています…",
+                        "Unstaging part of {path}…",
+                        "{path} 일부 스테이지 해제 중…"
+                    )
+                } else {
+                    tr_format!(
+                        "{path} の一部をステージしています…",
+                        "Staging part of {path}…",
+                        "{path} 일부 스테이지 중…"
+                    )
+                }
             }
             Self::Commit { .. } => tr!("コミットしています…", "Committing…", "커밋 중…").to_owned(),
             Self::StashPush { .. } => {
@@ -497,7 +531,7 @@ impl Operation {
                     "{files}의 변경 사항을 버렸습니다"
                 )
             }
-            Self::Stage { .. } | Self::Unstage { .. } => return None,
+            Self::Stage { .. } | Self::Unstage { .. } | Self::StageLines(_) => return None,
         };
         Some(label)
     }
@@ -618,6 +652,22 @@ impl Operation {
                     "Couldn't unstage {files}",
                     "{files}을(를) 스테이지 해제할 수 없습니다"
                 )
+            }
+            Self::StageLines(part) => {
+                let path = part.path();
+                if part.is_unstaging() {
+                    tr_format!(
+                        "{path} の一部をアンステージできませんでした",
+                        "Couldn't unstage part of {path}",
+                        "{path}의 일부를 스테이지 해제할 수 없습니다"
+                    )
+                } else {
+                    tr_format!(
+                        "{path} の一部をステージできませんでした",
+                        "Couldn't stage part of {path}",
+                        "{path}의 일부를 스테이지할 수 없습니다"
+                    )
+                }
             }
             Self::Commit { .. } => tr!(
                 "コミットできませんでした",

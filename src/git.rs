@@ -12,8 +12,10 @@ mod content;
 mod github;
 pub mod graph;
 mod grep;
+mod line_patch;
 mod log;
 mod operation;
+mod partial_stage;
 mod path_filter;
 mod refs;
 mod rollback;
@@ -38,11 +40,13 @@ pub use github::GithubRemote;
 pub use grep::{
     GrepCancel, GrepError, GrepFile, GrepLine, GrepQuery, GrepResult, GrepSource, grep,
 };
+pub use line_patch::PickedLines;
 pub use log::{
     ChangeKind, ChangedFile, Commit, CommitDetails, HistoryTarget, PathHistory, compact_age,
     relative_time,
 };
 pub use operation::{Operation, ResetMode, short_rev};
+pub use partial_stage::{PartialStage, no_picked_change, patch_fingerprint, stageable_blocks};
 pub use path_filter::PathFilter;
 pub use refs::{Head, LogScope, Ref, RefKind};
 pub use rollback::{Rollback, rollback};
@@ -582,6 +586,12 @@ impl Repository {
 
     /// `comparison` のパッチ。違いがなければ空。
     pub fn patch(&self, comparison: &Comparison) -> Result<String> {
+        self.patch_bytes(comparison)
+            .map(|patch| String::from_utf8_lossy(&patch).into_owned())
+    }
+
+    /// [`Self::patch`] の、`git` が出したままのもの。中身は UTF-8 とは限らない。
+    fn patch_bytes(&self, comparison: &Comparison) -> Result<Vec<u8>> {
         let file = comparison.file();
         // 追跡していないものには、入れ子のリポジトリやディレクトリへのリンクもある。
         // `git diff --no-index` はディレクトリとファイルを比べられない。
@@ -626,18 +636,15 @@ impl Repository {
         if !output.status.success() && (output.status.code() != Some(1) || patch.is_empty()) {
             return Err(failure(&output));
         }
-        Ok(String::from_utf8_lossy(&patch).into_owned())
+        Ok(patch)
     }
 
     /// 操作を実行する。成功したら `git` の出力を返す。アプリの終了は、`shutdown` で少し待たせる。
     pub fn perform(&self, operation: &Operation, shutdown: &Shutdown) -> Result<String> {
-        let run = |args: Vec<String>| {
-            run_change(
-                git_command(&self.workdir).args(args),
-                operation.input(),
-                shutdown,
-            )
+        let run_with = |args: Vec<String>, input: Option<&[u8]>| {
+            run_change(git_command(&self.workdir).args(args), input, shutdown)
         };
+        let run = |args| run_with(args, operation.input().map(str::as_bytes));
         match operation {
             // メッセージは直す前のコミットのものなので、ほかのコミットに付けない。
             Operation::Commit {
@@ -674,6 +681,9 @@ impl Repository {
                 let mut args = operation.args();
                 args.push(self.stash_name(oid)?);
                 run(args)
+            }
+            Operation::StageLines(part) => {
+                run_with(operation.args(), Some(&self.partial_patch(part)?))
             }
             _ => run(operation.args()),
         }
@@ -895,7 +905,7 @@ fn run(command: &mut Command) -> Result<String> {
 ///
 /// アプリが先に終わると、`git` は出力先を失い、作業ツリーを書き換えている途中でも止まりうる。
 /// 終了を待たせ、長引いたら、`git` が起動したフックや `ssh` ごと SIGTERM で止める。
-fn run_change(command: &mut Command, input: Option<&str>, shutdown: &Shutdown) -> Result<String> {
+fn run_change(command: &mut Command, input: Option<&[u8]>, shutdown: &Shutdown) -> Result<String> {
     command
         // 端末がなければ `ssh` は画面のダイアログで尋ねる。いつもそうさせる。
         .env("SSH_ASKPASS_REQUIRE", "force")
@@ -910,7 +920,7 @@ fn run_change(command: &mut Command, input: Option<&str>, shutdown: &Shutdown) -
 /// `input` を標準入力に渡して実行する。
 fn run_with_input(command: &mut Command, input: &str) -> Result<String> {
     finished(
-        &child_process::output_with_input(command, Some(input), |_| ())
+        &child_process::output_with_input(command, Some(input.as_bytes()), |_| ())
             .map_err(|error| cannot_run(&error))?,
     )
 }

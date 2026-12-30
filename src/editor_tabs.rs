@@ -1338,6 +1338,14 @@ impl EditorTabs {
         }
     }
 
+    /// 前面の比較。
+    pub fn active_diff(&self) -> Option<&Entity<DiffView>> {
+        match self.tabs.active_item()? {
+            OpenTab::Diff(view) => Some(view),
+            _ => None,
+        }
+    }
+
     /// 前面のタブで編集しているファイル。
     fn active_file(&self) -> Option<&OpenFile> {
         self.tabs.active_item()?.file()

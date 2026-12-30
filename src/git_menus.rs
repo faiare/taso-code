@@ -770,8 +770,33 @@ fn stage_label(conflicted: usize, all: usize) -> &'static str {
 
 /// 同じ見出しの下の `comparisons` を、ステージするかステージを取り消す。コミットの変更には何もしない。
 pub fn toggle_staged(state: &Entity<GitState>, comparisons: &[Comparison], cx: &mut App) {
-    if let Some(operation) = toggle_staged_operation(comparisons) {
+    let comparisons = without_partly_staged(comparisons, state, cx);
+    if let Some(operation) = toggle_staged_operation(&comparisons) {
         state.update(cx, |state, cx| state.run(operation, cx));
+    }
+}
+
+/// まとめてステージする `comparisons` のうち、一部だけをステージしたファイルを除いたもの。ほかの
+/// ファイルと一緒に、選ばなかった残りまでコミットに入れないようにする。それだけを選んだときは、
+/// 残りを入れるつもりなので除かない。
+pub fn without_partly_staged(
+    comparisons: &[Comparison],
+    state: &Entity<GitState>,
+    cx: &App,
+) -> Vec<Comparison> {
+    let changes = state.read(cx).loaded().snapshot().changes();
+    let rest: Vec<Comparison> = comparisons
+        .iter()
+        .filter(|comparison| {
+            *comparison.revisions() != Revisions::Unstaged
+                || changes.staged_file(comparison.file().path()).is_none()
+        })
+        .cloned()
+        .collect();
+    if rest.is_empty() {
+        comparisons.to_vec()
+    } else {
+        rest
     }
 }
 

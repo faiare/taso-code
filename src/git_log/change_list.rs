@@ -413,12 +413,22 @@ impl ChangeList {
         cx: &Context<Self>,
     ) -> AnyElement {
         let (title, count) = (kind.title(), comparisons.len());
+        let skips_partial = git_menus::without_partly_staged(comparisons, &self.state, cx).len()
+            < comparisons.len();
         let tooltips = [
-            tr!(
-                "表示中のファイルをすべてステージ",
-                "Stage all shown files",
-                "표시된 파일 모두 스테이지"
-            ),
+            if skips_partial {
+                tr!(
+                    "一部だけステージしたファイルのほかをすべてステージ",
+                    "Stage all shown files except partially staged ones",
+                    "일부만 스테이지된 파일을 제외하고 모두 스테이지"
+                )
+            } else {
+                tr!(
+                    "表示中のファイルをすべてステージ",
+                    "Stage all shown files",
+                    "표시된 파일 모두 스테이지"
+                )
+            },
             tr!(
                 "表示中のファイルをすべてアンステージ",
                 "Unstage all shown files",
@@ -565,6 +575,7 @@ impl ChangeList {
         &self,
         id: &SharedString,
         comparison: &Comparison,
+        partial: bool,
         cx: &Context<Self>,
     ) -> Option<Checkbox> {
         let section = match comparison.revisions() {
@@ -576,8 +587,13 @@ impl ChangeList {
             return None;
         }
         let comparison = comparison.clone();
+        let tooltips = if partial {
+            partial_tooltips()
+        } else {
+            stage_tooltips()
+        };
         Some(
-            self.checkbox(id, section, String::new(), stage_tooltips(), cx)
+            self.checkbox(id, section, String::new(), tooltips, cx)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     git_menus::toggle_staged(&this.state, std::slice::from_ref(&comparison), cx);
@@ -606,7 +622,7 @@ impl ChangeList {
         let state = self.state.clone();
         let clicked = id.clone();
         let (opened, from_menu) = (comparison.clone(), comparison.clone());
-        let checkbox = self.file_checkbox(id, comparison, cx);
+        let checkbox = self.file_checkbox(id, comparison, partial, cx);
         let partial = (self.checkboxes && partial).then_some(Stage::Partial);
         let label = match partial {
             Some(mark) => format!("{}, {}", file.path(), mark.label()),
@@ -657,7 +673,12 @@ impl ChangeList {
                             .flex_none()
                             .text_color(muted)
                             .tooltip(move |window, cx| Tooltip::new(stage.label()).build(window, cx))
-                            .child(stage.mark())
+                            .text_xs()
+                            .child(format!(
+                                "{} {}",
+                                stage.mark(),
+                                tr!("一部", "Partial", "일부")
+                            ))
                     }))
                     // ふだんは隠しておく。同じ操作は、Space と右クリックメニューからもできる。
                     .children(button.map(|button| {
@@ -699,6 +720,22 @@ fn stage_tooltips() -> [&'static str; 2] {
             "アンステージ（Space）",
             "Unstage (Space)",
             "스테이지 해제(Space)"
+        ),
+    ]
+}
+
+/// 一部だけをステージしたファイルの、残りをステージするときと、ステージした分を取り消すときの説明。
+fn partial_tooltips() -> [&'static str; 2] {
+    [
+        tr!(
+            "残りの変更もステージ（Space）",
+            "Stage the remaining changes too (Space)",
+            "나머지 변경 사항도 스테이지(Space)"
+        ),
+        tr!(
+            "ステージした分をアンステージ（Space）",
+            "Unstage the staged part (Space)",
+            "스테이지된 부분 스테이지 해제(Space)"
         ),
     ]
 }

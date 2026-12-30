@@ -152,7 +152,7 @@ pub enum Overdue {
 /// アプリの終了を待たせ、長引いたら `overdue` に従う。
 pub fn run_to_end(
     command: &mut Command,
-    input: Option<&str>,
+    input: Option<&[u8]>,
     shutdown: &Shutdown,
     overdue: Overdue,
 ) -> io::Result<Output> {
@@ -180,7 +180,7 @@ pub fn run_to_end(
 /// `input` を標準入力に渡して実行する。`started` の返したものは、終わるまで持つ。
 pub fn output_with_input<T>(
     command: &mut Command,
-    input: Option<&str>,
+    input: Option<&[u8]>,
     started: impl FnOnce(&Child) -> T,
 ) -> io::Result<Output> {
     if input.is_some() {
@@ -194,7 +194,7 @@ pub fn output_with_input<T>(
         if let Some((mut stdin, input)) = stdin.zip(input) {
             scope.spawn(move || {
                 // 読まずに終わったときの理由は、プログラムの出力で分かる。
-                stdin.write_all(input.as_bytes()).ok();
+                stdin.write_all(input).ok();
             });
         }
         child.wait_with_output()
