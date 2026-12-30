@@ -42,6 +42,7 @@ mod sessions;
 mod settings;
 mod shortcuts;
 mod splits;
+mod testing;
 mod tools;
 mod unsaved;
 mod vim;
@@ -307,22 +308,25 @@ fn open_welcome(cx: &mut TestAppContext) -> Win {
     welcome_window(cx).expect("welcome window")
 }
 
-/// `window` のプロジェクトの GitHub の状態。
-fn github(cx: &mut TestAppContext, window: Win) -> Option<gpui_kit::Entity<crate::github::Github>> {
+/// `window` のプロジェクトのビュー。
+fn workbench(
+    cx: &mut TestAppContext,
+    window: Win,
+) -> Option<gpui_kit::Entity<crate::workbench::Workbench>> {
     cx.update(|cx| {
         let root = window
             .0
             .downcast::<gpui_kit::base::Root>()?
             .entity(cx)
             .ok()?;
-        let workbench = root
-            .read(cx)
-            .view()
-            .clone()
-            .downcast::<crate::workbench::Workbench>()
-            .ok()?;
-        workbench.read(cx).github().cloned()
+        root.read(cx).view().clone().downcast().ok()
     })
+}
+
+/// `window` のプロジェクトの GitHub の状態。
+fn github(cx: &mut TestAppContext, window: Win) -> Option<gpui_kit::Entity<crate::github::Github>> {
+    let workbench = workbench(cx, window)?;
+    cx.update(|cx| workbench.read(cx).github().cloned())
 }
 
 /// `before` のほかに開いた、プロジェクトのウィンドウを待つ。ウェルカム画面が閉じるのも待つ。

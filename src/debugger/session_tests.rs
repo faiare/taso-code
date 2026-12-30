@@ -17,6 +17,7 @@ mod python;
 mod ruby;
 mod rust;
 mod swift;
+mod test_frameworks;
 
 use std::cell::RefCell;
 use std::fs;
@@ -194,8 +195,18 @@ fn project(name: &str, text: &str) -> (tempfile::TempDir, PathBuf) {
 
 /// `language` の構成に `values` を入れて始める。ダウンロードするものは、`tools` の `installed` を使う。
 fn plan(language: &str, source: &Path, installed: Option<&str>, values: &[(&str, &str)]) -> Plan {
+    plan_in(source.parent().unwrap(), language, installed, values)
+}
+
+/// [`plan`] と同じ。作業ディレクトリは `directory`。
+fn plan_in(
+    directory: &Path,
+    language: &str,
+    installed: Option<&str>,
+    values: &[(&str, &str)],
+) -> Plan {
     let setup = Setup {
-        directory: source.parent().unwrap().to_path_buf(),
+        directory: directory.to_path_buf(),
         environment: vec![("TASO_TEST".into(), "1".into())],
         values: values
             .iter()

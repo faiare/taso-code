@@ -19,11 +19,12 @@ use crate::editor_tabs::{
 use crate::localization::tr;
 use crate::settings::KeymapScheme;
 use crate::windows::{
-    ClearAllIndexes, ClearProjectIndexes, CloseProject, CloseWindow, EditRunConfigurations,
-    FindInFiles, InstallCommandLineTool, OpenFiles, OpenProject, OpenSettings, PauseDebugging,
-    Quit, RecentFiles, ReplaceInFiles, ResumeDebugging, RevokeTrust, RunConfigured,
+    ClearAllIndexes, ClearProjectIndexes, CloseProject, CloseWindow, DebugTestAtCursor,
+    EditRunConfigurations, FindInFiles, InstallCommandLineTool, OpenFiles, OpenProject,
+    OpenSettings, PauseDebugging, Quit, RecentFiles, ReplaceInFiles, RerunFailedTests,
+    ResumeDebugging, RevokeTrust, RunAllTests, RunConfigured, RunFileTests, RunTestAtCursor,
     SearchEverywhere, SelectOpenFile, ShowOpenSourceLicenses, StartDebugging, StepInto, StepOut,
-    StepOver, StopRunning, ToggleGit, ToggleProject, ToggleTerminal,
+    StepOver, StopRunning, StopTests, ToggleGit, ToggleProject, ToggleTerminal,
 };
 use crate::workbench::git_actions::{
     CommitFile, CompareChanges, CopyBranchName, CreateBranch, FetchRemotes, OpenGitPopup,
@@ -595,6 +596,83 @@ fn windows() -> Vec<Operation> {
                 ToggleBreakpoint,
                 os(&["cmd-f8"], &["ctrl-f8"]),
                 &["f9"],
+            )],
+        ),
+        // JetBrains のキーは、Windows・Linux では「構成を実行」と同じ並びの F10。
+        command(
+            "runTestAtCursor",
+            tr!(
+                "カーソルの位置のテストを実行",
+                "Run test at cursor",
+                "커서 위치의 테스트 실행"
+            ),
+            [on(
+                WORKBENCH,
+                RunTestAtCursor,
+                os(&["ctrl-shift-r"], &["ctrl-shift-f10"]),
+                os(&["cmd-; c"], &["ctrl-; c"]),
+            )],
+        ),
+        command(
+            "debugTestAtCursor",
+            tr!(
+                "カーソルの位置のテストをデバッグ",
+                "Debug test at cursor",
+                "커서 위치의 테스트 디버그"
+            ),
+            [on(
+                WORKBENCH,
+                DebugTestAtCursor,
+                macos(&["ctrl-shift-d"]),
+                os(&["cmd-; cmd-c"], &["ctrl-; ctrl-c"]),
+            )],
+        ),
+        command(
+            "runFileTests",
+            tr!(
+                "ファイルのテストを実行",
+                "Run tests in file",
+                "파일의 테스트 실행"
+            ),
+            [on(
+                WORKBENCH,
+                RunFileTests,
+                &[],
+                os(&["cmd-; f"], &["ctrl-; f"]),
+            )],
+        ),
+        command(
+            "runAllTests",
+            tr!("すべてのテストを実行", "Run all tests", "모든 테스트 실행"),
+            [on(
+                WORKBENCH,
+                RunAllTests,
+                &[],
+                os(&["cmd-; a"], &["ctrl-; a"]),
+            )],
+        ),
+        command(
+            "rerunFailedTests",
+            tr!(
+                "失敗したテストだけを実行",
+                "Rerun failed tests",
+                "실패한 테스트만 다시 실행"
+            ),
+            [on(
+                WORKBENCH,
+                RerunFailedTests,
+                &[],
+                os(&["cmd-; e"], &["ctrl-; e"]),
+            )],
+        ),
+        command(
+            "stopTests",
+            tr!("テストを停止", "Stop tests", "테스트 중지"),
+            [on(
+                WORKBENCH,
+                StopTests,
+                &[],
+                os(&["cmd-; cmd-x"], &["ctrl-; ctrl-x"]),
             )],
         ),
         command(

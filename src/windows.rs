@@ -118,6 +118,18 @@ actions!(
         StepInto,
         /// いまの関数を抜けるまで進める。
         StepOut,
+        /// カーソルを囲むテストを実行する。なければ、ファイルのすべて。プロジェクトのウィンドウが受ける。
+        RunTestAtCursor,
+        /// カーソルを囲むテストをデバッグする。なければ、ファイルのすべて。
+        DebugTestAtCursor,
+        /// 前面のファイルのテストを実行する。
+        RunFileTests,
+        /// プロジェクトのすべてのテストを実行する。
+        RunAllTests,
+        /// 前の実行で失敗したテストだけを実行する。
+        RerunFailedTests,
+        /// テストの実行を止める。
+        StopTests,
         /// 実行の構成を編集するダイアログを開く。プロジェクトのウィンドウが受ける。
         EditRunConfigurations
     ]
@@ -443,6 +455,44 @@ fn menus() -> [Menu; 8] {
                 ),
                 ToggleBreakpoint,
             ),
+            MenuItem::separator(),
+            MenuItem::action(
+                tr!(
+                    "カーソルの位置のテストを実行",
+                    "Run test at cursor",
+                    "커서 위치의 테스트 실행"
+                ),
+                RunTestAtCursor,
+            ),
+            MenuItem::action(
+                tr!(
+                    "カーソルの位置のテストをデバッグ",
+                    "Debug test at cursor",
+                    "커서 위치의 테스트 디버그"
+                ),
+                DebugTestAtCursor,
+            ),
+            MenuItem::action(
+                tr!(
+                    "ファイルのテストを実行",
+                    "Run tests in file",
+                    "파일의 테스트 실행"
+                ),
+                RunFileTests,
+            ),
+            MenuItem::action(
+                tr!("すべてのテストを実行", "Run all tests", "모든 테스트 실행"),
+                RunAllTests,
+            ),
+            MenuItem::action(
+                tr!(
+                    "失敗したテストだけを実行",
+                    "Rerun failed tests",
+                    "실패한 테스트만 다시 실행"
+                ),
+                RerunFailedTests,
+            ),
+            MenuItem::action(tr!("テストを停止", "Stop tests", "테스트 중지"), StopTests),
             MenuItem::separator(),
             MenuItem::action(
                 tr!(

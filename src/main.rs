@@ -67,6 +67,7 @@ mod svg_preview;
 mod tabs;
 mod terminal;
 mod terminal_tabs;
+mod test_runs;
 #[cfg(test)]
 mod test_wait;
 mod text_search;

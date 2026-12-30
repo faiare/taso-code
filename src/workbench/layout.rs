@@ -210,6 +210,7 @@ mod tests {
                 ToolWindow::Git,
                 ToolWindow::Run,
                 ToolWindow::Debug,
+                ToolWindow::Tests,
                 ToolWindow::Usages,
                 ToolWindow::Search
             ]

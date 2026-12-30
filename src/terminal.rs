@@ -69,6 +69,9 @@ pub const EXITED_CONTEXT: &str = "exited";
 /// プログラムが途中で終わっても出力を読み返せるよう、マウスの報告と代替画面をやめ、カーソルを隠す。
 const RESET_MODES: &[u8] = b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1049l\x1b[?25l";
 
+/// [`TerminalView::keep_transcript`] で残す出力の長さの上限。
+const MAX_TRANSCRIPT: usize = 16 * 1024 * 1024;
+
 /// 大きさが決まる（最初に描く）までの仮の大きさ。
 const INITIAL_SIZE: (u16, u16) = (80, 24);
 
@@ -126,6 +129,8 @@ pub struct TerminalView {
     pending_scroll: Pixels,
     launch: Launch,
     links: LinkState,
+    /// プログラムの出力そのもの。読み取る機能が頼んだときだけ残す。
+    transcript: Option<Vec<u8>>,
     _output: Task<()>,
     _focus: [Subscription; 2],
 }
@@ -215,6 +220,7 @@ impl TerminalView {
             pending_scroll: Pixels::ZERO,
             launch,
             links: LinkState::default(),
+            transcript: None,
             _output: output_task,
             _focus: [focus_in, focus_out],
         }
@@ -246,8 +252,22 @@ impl TerminalView {
         self.pty.stop()
     }
 
+    /// これから届く出力を残す。起動してすぐ、イベントループに戻る前に呼ぶ。
+    pub fn keep_transcript(&mut self) {
+        self.transcript = Some(Vec::new());
+    }
+
+    /// 残してある出力。色などの指定を含み、画面の幅では折り返さない。
+    pub fn transcript(&self) -> &[u8] {
+        self.transcript.as_deref().unwrap_or_default()
+    }
+
     fn receive(&mut self, chunks: &[Vec<u8>], cx: &mut Context<Self>) {
         for chunk in chunks {
+            if let Some(transcript) = &mut self.transcript {
+                let rest = MAX_TRANSCRIPT.saturating_sub(transcript.len());
+                transcript.extend(chunk.iter().take(rest));
+            }
             self.emulator.write(chunk);
         }
         if let Some(title) = self.emulator.take_title_change() {
