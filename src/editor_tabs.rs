@@ -28,6 +28,8 @@ mod saved_tabs;
 mod servers;
 mod splits;
 mod structure;
+mod tab_drag;
+mod tab_menu;
 mod tentative;
 mod test_marks;
 mod vim_actions;
@@ -213,8 +215,8 @@ pub struct EditorTabs {
     tabs: Panes<OpenTab>,
     /// 分割のそれぞれのフォーカス。分割していなければ空。
     pane_focus: Vec<PaneFocus>,
-    /// 最後にマウスのボタンを押した分割。タブのドラッグの元を知るのに使う。
-    pressed_pane: Option<PaneId>,
+    /// ドラッグしているタブを離したときの行き先。
+    drop_target: Option<tab_drag::DropTarget>,
     /// 仮のタブのファイル。1 つの分割に 1 つまで。閉じたら除く。
     tentative: Vec<PathBuf>,
     _preview_setting: Subscription,
@@ -310,6 +312,40 @@ impl OpenTab {
             Self::Image(file) => Some(&file.path),
             Self::Unloaded(file) => Some(&file.path),
             Self::Diff(_) | Self::Conflict(_) | Self::LocalHistory(_) | Self::Github(_) => None,
+        }
+    }
+
+    /// タブに出す名前。
+    fn label(&self, cx: &App) -> SharedString {
+        match self {
+            Self::File(file) => file.name.clone(),
+            Self::Image(file) => file.name.clone(),
+            Self::Unloaded(file) => file.name.clone(),
+            Self::Diff(view) => view.read(cx).title(),
+            Self::Conflict(view) => view.read(cx).title(),
+            Self::LocalHistory(view) => view.read(cx).title(),
+            Self::Github(page) => page.title(cx),
+        }
+    }
+
+    /// ほかのタブと見分ける名前。位置と違い、タブが増減しても変わらない。
+    fn key(&self, cx: &App) -> String {
+        match self {
+            Self::File(OpenFile { path, .. })
+            | Self::Image(ImageFile { path, .. })
+            | Self::Unloaded(UnloadedFile { path, .. }) => path.display().to_string(),
+            Self::Diff(view) => {
+                let comparison = view.read(cx).comparison();
+                // 題は言語で変わるので、版で見分ける。
+                let revisions = comparison.revisions();
+                format!("diff:{revisions:?}:{}", comparison.file().path())
+            }
+            Self::Conflict(view) => format!("conflict:{}", view.read(cx).path()),
+            Self::LocalHistory(view) => match view.read(cx).target() {
+                Target::File(path) => format!("local-history:{}", path.display()),
+                Target::Deleted => "deleted-files".to_owned(),
+            },
+            Self::Github(page) => format!("github:{:?}", page.key()),
         }
     }
 
@@ -437,7 +473,7 @@ impl EditorTabs {
             root: None,
             tabs: Panes::new(),
             pane_focus: Vec::new(),
-            pressed_pane: None,
+            drop_target: None,
             tentative: Vec::new(),
             _preview_setting: Self::watch_preview_setting(cx),
             loading: Vec::new(),
@@ -1290,7 +1326,8 @@ impl EditorTabs {
     }
 
     /// 前面のタブを `step` だけ右（負なら左）へ移す。端では反対の端へ回る。
-    fn cycle(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
+    /// 前面を、`step` だけ右（負なら左）のタブに移す。
+    pub fn cycle(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
         self.tabs.activate_by(step);
         if let Some(at) = self.tabs.active() {
             self.activate(at, window, cx);
@@ -2090,6 +2127,7 @@ impl EditorTabs {
             .and_then(|tabs| Some((tabs, tabs.active_item()?)))
         else {
             return element
+                .relative()
                 .items_center()
                 .justify_center()
                 .text_sm()
@@ -2098,7 +2136,8 @@ impl EditorTabs {
                     "開いているファイルはありません",
                     "No open files",
                     "열려 있는 파일이 없습니다"
-                ));
+                ))
+                .children(self.render_drop_zone(pane, cx));
         };
         let switch = active
             .file()
@@ -2128,67 +2167,40 @@ impl EditorTabs {
             OpenTab::LocalHistory(view) => view.clone().into_any_element(),
             OpenTab::Github(github) => github.render(),
         };
-        element
-            .child(
-                TabBar::new("editor-tab-bar")
+        let bar = TabBar::new("editor-tab-bar")
                     .selected_index(tabs.active().unwrap_or_default())
                     // どの分割に開くかが分かるように、使っていないほうを薄くする。
                     .when(!is_used, |this| this.opacity(0.7))
                     .on_click(cx.listener(move |this, ix: &usize, window, cx| {
                         this.activate(TabAt { pane, ix: *ix }, window, cx);
                     }))
-                    .on_reorder({
-                        let this = cx.entity().downgrade();
-                        move |from, to, window, cx| {
-                            this.update(cx, |this, cx| {
-                                this.drop_tab(pane, from, to, window, cx);
-                            })
-                            .ok();
-                        }
-                    })
+                    .context_menu(Self::tab_menu(pane, cx))
                     .children(
                         tabs.iter()
                             .enumerate()
                             .map(|(ix, tab)| self.render_tab(TabAt { pane, ix }, tab, cx)),
-                    ),
-            )
+                    );
+        element
+            .child(Self::tab_strip(pane, tabs.len(), bar, cx))
             .children(switch)
             .children(light)
             .children(readonly)
             .children(schemas)
-            .child(div().flex_1().min_h_0().child(body))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(body)
+                    .children(self.render_drop_zone(pane, cx)),
+            )
             .children(is_used.then(|| self.render_vim_bar(cx)).flatten())
     }
 
     fn render_tab(&self, at: TabAt, tab: &OpenTab, cx: &Context<Self>) -> Tab {
         let dirty = tab.is_dirty();
-        let (label, key) = match tab {
-            OpenTab::File(file) => (file.name.clone(), file.path.display().to_string()),
-            OpenTab::Image(file) => (file.name.clone(), file.path.display().to_string()),
-            OpenTab::Unloaded(file) => (file.name.clone(), file.path.display().to_string()),
-            OpenTab::Diff(view) => {
-                let view = view.read(cx);
-                let title = view.title();
-                let comparison = view.comparison();
-                // 題は言語で変わるので、版で見分ける。
-                let revisions = comparison.revisions();
-                let key = format!("diff:{revisions:?}:{}", comparison.file().path());
-                (title, key)
-            }
-            OpenTab::Conflict(view) => {
-                let view = view.read(cx);
-                (view.title(), format!("conflict:{}", view.path()))
-            }
-            OpenTab::LocalHistory(view) => {
-                let view = view.read(cx);
-                let key = match view.target() {
-                    Target::File(path) => format!("local-history:{}", path.display()),
-                    Target::Deleted => "deleted-files".to_owned(),
-                };
-                (view.title(), key)
-            }
-            OpenTab::Github(page) => (page.title(cx), format!("github:{:?}", page.key())),
-        };
+        let label = tab.label(cx);
+        let key = tab.key(cx);
         let close = Button::new(ElementId::Name(format!("close:{key}").into()))
             .ghost()
             .xsmall()
@@ -2205,7 +2217,7 @@ impl EditorTabs {
                 "{label}, 임시 탭"
             )
         });
-        Tab::new()
+        self.draggable(Tab::new(), at, key, label.clone(), cx)
             .label(label)
             .when_some(tentative, |this, description| {
                 this.italic()
@@ -2221,6 +2233,7 @@ impl EditorTabs {
             })
             .suffix(
                 h_flex()
+                    .relative()
                     .gap_1()
                     .when(dirty, |this| {
                         this.child(
@@ -2230,7 +2243,8 @@ impl EditorTabs {
                                 .child("●"),
                         )
                     })
-                    .child(close),
+                    .child(close)
+                    .children(self.drop_line(at, true, cx)),
             )
     }
 }

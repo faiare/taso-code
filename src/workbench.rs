@@ -57,7 +57,8 @@ use crate::commit_panel::{self, CommitPanel};
 use crate::dependencies::DependencyVersions;
 use crate::download_dialog;
 use crate::editor_tabs::{
-    self, CloseTab, EditorTabs, EditorTabsEvent, FindUsages, GoBack, GoForward, GoToLine, Tenure,
+    self, CloseTab, EditorTabs, EditorTabsEvent, FindUsages, GoBack, GoForward, GoToLine, NextTab,
+    PreviousTab, Tenure,
 };
 use crate::exclusions::Exclusions;
 use crate::external_files::{ExternalFiles, ExternalFilesEvent};
@@ -1894,6 +1895,14 @@ impl Render for Workbench {
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::close_focused))
+            .on_action(cx.listener(|this, _: &NextTab, window, cx| {
+                this.editor
+                    .update(cx, |editor, cx| editor.cycle(1, window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &PreviousTab, window, cx| {
+                this.editor
+                    .update(cx, |editor, cx| editor.cycle(-1, window, cx));
+            }))
             .on_action(cx.listener(Self::show_todos))
             .on_action(cx.listener(Self::show_bookmarks))
             .on_action(cx.listener(|this, _: &CloseProject, window, cx| {

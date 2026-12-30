@@ -51,6 +51,7 @@ mod settings;
 mod shortcuts;
 mod splits;
 mod structure;
+mod tab_actions;
 mod testing;
 mod testing_in_containers;
 mod todos;
