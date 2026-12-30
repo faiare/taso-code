@@ -4,6 +4,7 @@
 //! 画面・保存・セッションの側は、言語を名前で見分けない。言語の違いで分けたくなったら、
 //! [`Language`] に尋ねることを足す。
 
+mod chrome;
 #[cfg(test)]
 mod fake;
 mod lldb;
@@ -28,6 +29,7 @@ use crate::run_configurations::detection::{Candidate, Place};
 pub static LANGUAGES: &[&dyn Language] = &[
     &php::Php,
     &node::Node,
+    &chrome::Chrome,
     &rust::Rust,
     #[cfg(test)]
     &fake::Fake,
