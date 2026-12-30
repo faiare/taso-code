@@ -3,12 +3,14 @@ paths:
   - "src/git.rs"
   - "src/git/**"
   - "src/git_state.rs"
+  - "src/conflict_view.rs"
   - "src/git_menus.rs"
   - "src/git_dialogs.rs"
   - "src/git_log.rs"
   - "src/git_log/**"
   - "src/workbench/git_actions.rs"
   - "src/workbench/git_popup.rs"
+  - "src/workbench/ongoing.rs"
   - "src/editor_tabs/annotations.rs"
   - "src/commit_panel.rs"
   - "src/commit_panel/**"
@@ -30,6 +32,13 @@ paths:
 - 新旧の比較は `src/diff_view.rs` の `DiffView`（gpui-component の `Diff` を使う。読むだけ）。`EditorTabs` のタブに、編集中のファイルと並べて出す。何と何を比べるかと `git` の引数は `git/comparison.rs` で決める。
   - パッチはファイル全体を含めて取り（畳んだ行を開けるように）、`MAX_PATCH_BYTES` を超えたら読むのをやめる。差分の書式に効く利用者の設定（外部の差分ツール・接頭辞など）は、引数で打ち消す。
   - コミットしていない変更の比較は、`GitState` を読み直すたびに追従する。信頼を取り消したら比較のタブを閉じる。
+
+## 途中の操作と競合
+
+- 途中で止まっている操作（マージ・リベース・チェリーピック・リバート）の種類・続行・中止は `git/ongoing.rs`、競合しているファイルの読み取りと解決は `git/conflict.rs` に置く。画面は、帯（`workbench/ongoing.rs`）と解決のタブ（`src/conflict_view.rs`）。スタッシュの競合には、続行も中止もない。
+- リベースでは、「自分の側」がリベース先になる。画面には「自分・相手」とだけ書かず、ブランチの名前などで示す。
+- 競合の印が残ったファイルのステージは、`Repository::perform` が断る。解決の書き込みは、見せた中身のままで、エディタに未保存の変更もないときだけ行う。
+- 競合で止まったリベースの途中では、コミットも直前のコミットの修正もさせない（元の作者が失われるか、リベース先のコミットを直してしまう）。
 
 ## メニューとダイアログ
 

@@ -9,6 +9,7 @@ use std::sync::Arc;
 use gpui_kit::{App, AppContext as _, Context, EventEmitter, Task};
 
 use crate::file_watcher::FileChanges;
+use crate::git::conflict::Conflict;
 use crate::git::graph::{self, GraphRow};
 use crate::git::{
     Blame, BranchDifference, CommitDetails, Comparison, GitError, HistoryTarget, LogScope,
@@ -118,6 +119,8 @@ enum Failure {
     Git(GitError),
     /// スタッシュを戻したら競合した。スタッシュは残っている。
     StashConflict,
+    /// マージなどが、競合して途中で止まった。
+    Conflict,
     Unmerged(UnmergedBranch),
 }
 
@@ -279,15 +282,20 @@ impl GitState {
                             operation,
                             Operation::StashApply { .. } | Operation::StashPop { .. }
                         );
+                        let may_conflict = operation.may_conflict();
                         let has_conflicts = || {
                             repository
                                 .changes()
                                 .is_ok_and(|changes| changes.has_conflicts())
                         };
-                        let conflicted_before = restores_stash && has_conflicts();
+                        let conflicted_before = may_conflict && has_conflicts();
                         repository.perform(&operation, &shutdown).map_err(|error| {
-                            if restores_stash && !conflicted_before && has_conflicts() {
-                                return Failure::StashConflict;
+                            if may_conflict && !conflicted_before && has_conflicts() {
+                                return if restores_stash {
+                                    Failure::StashConflict
+                                } else {
+                                    Failure::Conflict
+                                };
                             }
                             let unmerged = match &operation {
                                 Operation::DeleteBranch { name, force: false } => {
@@ -296,15 +304,18 @@ impl GitState {
                                 _ => None,
                             };
                             unmerged.map_or(Failure::Git(error), Failure::Unmerged)
-                        })
+                        })?;
+                        // コミットを直すために止まるなどで、続けても終わっていないことがある。
+                        Ok(matches!(operation, Operation::Continue(_))
+                            && repository.ongoing().is_some())
                     }
                 })
                 .await;
             this.update(cx, |this, cx| {
                 this.running = None;
                 match result {
-                    Ok(_) => {
-                        if let Some(label) = operation.success_label() {
+                    Ok(is_unfinished) => {
+                        if let Some(label) = operation.success_label().filter(|_| !is_unfinished) {
                             cx.emit(Notice::success(label));
                         }
                         cx.emit(Completed(operation));
@@ -325,6 +336,18 @@ impl GitState {
                             "スタッシュを戻したら競合しました",
                             "Restoring the stash caused conflicts",
                             "스태시를 복원하는 중 충돌이 발생했습니다"
+                        )),
+                    ),
+                    Err(Failure::Conflict) => cx.emit(
+                        Notice::warning(tr!(
+                            "競合しているファイルを解決してから、続けてください。中止して、始める前に戻すこともできます。",
+                            "Resolve the conflicting files, then continue. You can also abort to return to the state before it.",
+                            "충돌하는 파일을 해결한 뒤 계속하세요. 중단하고 시작 전 상태로 되돌릴 수도 있습니다."
+                        ))
+                        .title(tr!(
+                            "競合したので、途中で止まりました",
+                            "Stopped because of conflicts",
+                            "충돌이 발생하여 도중에 멈췄습니다"
                         )),
                     ),
                     Err(Failure::Git(error)) => {
@@ -385,6 +408,12 @@ impl GitState {
     ) -> Task<crate::git::Result<BranchDifference>> {
         let repository = self.repository.clone();
         cx.background_spawn(async move { repository.branch_difference(&base, &head) })
+    }
+
+    /// 競合しているファイル `path` をバックグラウンドで読む。
+    pub fn conflict(&self, path: String, cx: &App) -> Task<crate::git::Result<Option<Conflict>>> {
+        let repository = self.repository.clone();
+        cx.background_spawn(async move { repository.conflict(&path) })
     }
 
     /// スタッシュの一覧をバックグラウンドで読む。

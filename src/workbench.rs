@@ -18,6 +18,7 @@ mod git_popup;
 mod github;
 mod indexes;
 mod layout;
+pub mod ongoing;
 mod refactoring;
 mod running;
 mod saved_panes;
@@ -1172,9 +1173,9 @@ impl Workbench {
         let log_events = cx.subscribe_in(&log, window, {
             let state = state.clone();
             move |this, _, event: &GitLogEvent, window, cx| match event {
-                GitLogEvent::Compare(comparison) => this.editor.update(cx, |editor, cx| {
-                    editor.open_diff(comparison.clone(), &state, window, cx);
-                }),
+                GitLogEvent::Compare(comparison) => {
+                    this.open_comparison(comparison.clone(), window, cx);
+                }
                 GitLogEvent::Open(path) => {
                     let path = state.read(cx).repository().full_path(path);
                     this.editor
@@ -1566,9 +1567,9 @@ impl Workbench {
             return;
         };
         match event {
-            ChangeListEvent::Compare(comparison) => self.editor.update(cx, |editor, cx| {
-                editor.open_diff(comparison.clone(), state, window, cx);
-            }),
+            ChangeListEvent::Compare(comparison) => {
+                self.open_comparison(comparison.clone(), window, cx);
+            }
             ChangeListEvent::Open(path) => {
                 let path = state.read(cx).repository().full_path(path);
                 self.editor
@@ -1867,6 +1868,7 @@ impl Render for Workbench {
             .on_action(cx.listener(Self::organize_imports))
             .child(self.render_title_bar(cx))
             .children(self.render_restricted_banner(cx))
+            .children(self.render_ongoing_banner(cx))
             .child(body)
             .child(StatusBar::unless_changed(&self.status_bar))
             .children(self.search.as_ref().map(|open| open.view.clone()))

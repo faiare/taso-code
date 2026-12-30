@@ -50,7 +50,7 @@ actions!(
 impl Workbench {
     /// Git のアクションを `element` で受ける。
     pub(super) fn on_git_actions(element: Div, cx: &Context<Self>) -> Div {
-        Self::on_commit_actions(element, cx)
+        Self::on_ongoing_actions(Self::on_commit_actions(element, cx), cx)
             .on_action(cx.listener(Self::open_git_popup))
             .on_action(cx.listener(Self::show_branches))
             .on_action(cx.listener(Self::show_worktrees))
@@ -159,10 +159,13 @@ impl Workbench {
         if let Some(comparison) = editor.active_comparison(cx) {
             return Some(comparison.file().path().to_owned());
         }
+        if let Some(path) = editor.active_conflict(cx) {
+            return Some(path.to_owned());
+        }
         repository.repo_path(editor.active_path()?)
     }
 
-    fn target_paths(&self, window: &Window, cx: &App) -> Vec<String> {
+    pub(super) fn target_paths(&self, window: &Window, cx: &App) -> Vec<String> {
         let targets = self.git_targets(window, cx).into_iter();
         targets.map(|(path, _)| path).collect()
     }
@@ -289,16 +292,14 @@ impl Workbench {
     }
 
     fn compare_changes(&mut self, _: &CompareChanges, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(state) = self.usable_git(window, cx) else {
+        if self.usable_git(window, cx).is_none() {
             return;
-        };
+        }
         let Some(comparison) = self.target_comparison(window, cx) else {
             self.show_notice(Notice::info(no_changes()), window, cx);
             return;
         };
-        self.editor.update(cx, |editor, cx| {
-            editor.open_diff(comparison, &state, window, cx);
-        });
+        self.open_comparison(comparison, window, cx);
     }
 
     fn show_file_history(
