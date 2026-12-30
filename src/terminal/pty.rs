@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::Instant;
 
-use futures::SinkExt as _;
 use futures::channel::{mpsc as async_mpsc, oneshot};
+use futures::{SinkExt as _, StreamExt as _};
 use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
 use rustix::process::{
@@ -313,6 +313,25 @@ impl Pty {
     }
 }
 
+/// `program` を画面に出さずに動かし、終わるのを待つ。分からなければ `None`。待つのをやめると止める。
+///
+/// 対話的なシェルは制御端末がないと止まることがあるので、ターミナルと同じように PTY で動かす。
+pub async fn run_hidden(
+    program: &Program,
+    cwd: &Path,
+    shutdown: Shutdown,
+) -> io::Result<Option<ExitStatus>> {
+    let size = PtySize {
+        cols: 80,
+        rows: 24,
+        width_px: 0,
+        height_px: 0,
+    };
+    let (mut pty, mut output) = Pty::spawn(program, cwd, size, shutdown)?;
+    while output.next().await.is_some() {}
+    Ok(pty.wait().await)
+}
+
 #[cfg(target_os = "linux")]
 fn working_directory(pid: Pid) -> Option<PathBuf> {
     std::fs::read_link(format!("/proc/{}/cwd", pid.as_raw_nonzero())).ok()
@@ -437,10 +456,10 @@ fn read_output(mut master: File, mut output: async_mpsc::Sender<Vec<u8>>) {
 
 #[cfg(test)]
 mod tests {
+    use futures::StreamExt as _;
     use std::path::Path;
     use std::time::Instant;
 
-    use futures::StreamExt as _;
     use futures::channel::mpsc as async_mpsc;
     use rustix::process::{Pid, Signal};
 

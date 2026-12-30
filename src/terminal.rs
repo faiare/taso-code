@@ -33,7 +33,7 @@ use libghostty_vt::key::Mods;
 use element::{Metrics, TerminalElement};
 use emulator::{Emulator, MouseButton, MouseInput};
 use link_actions::LinkState;
-pub use pty::Program;
+pub use pty::{Program, run_hidden};
 use pty::{Pty, PtySize};
 
 use crate::path_location::PathLocation;

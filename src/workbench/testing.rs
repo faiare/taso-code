@@ -177,6 +177,9 @@ impl Workbench {
                 self.show_source(at.path.clone(), at.line, 1, window, cx);
             }
             TestRunsEvent::ShowPath(location) => self.show_path(location, window, cx),
+            TestRunsEvent::Again { target, debug } => {
+                self.run_tests(target.clone(), *debug, window, cx);
+            }
             TestRunsEvent::Debug(configuration) => {
                 let configuration = RunConfiguration::clone(configuration);
                 self.debugging

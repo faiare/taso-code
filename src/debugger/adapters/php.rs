@@ -162,14 +162,14 @@ impl Language for Php {
     }
 
     fn prepare(&self, setup: &Setup) -> Result<Plan> {
-        let arguments = if setup.choice("mode", "listen") == "script" {
-            script(setup)?
-        } else {
-            json!({
+        let arguments = match setup.choice("mode", "listen") {
+            "script" => script(setup)?,
+            "command" => command(setup)?,
+            _ => json!({
                 "hostname": setup.value("host").unwrap_or("127.0.0.1"),
                 "port": setup.port(XDEBUG_PORT)?,
                 "pathMappings": BTreeMap::from_iter(setup.mappings()?),
-            })
+            }),
         };
         Ok(Plan {
             adapter: setup.adapter(
@@ -183,6 +183,28 @@ impl Language for Php {
             passing_stops: &[],
         })
     }
+}
+
+/// コンテナの中などの PHP を始めるコマンドを、空いているポートで待ち受けてから動かす。
+///
+/// コンテナの中のテスト（`test_runs/frameworks/php/in_container.rs`）だけが使い、構成のダイアログには
+/// 出さない。`command` の `${port}` は、アダプタが待ち受けたポートに置き換える。
+fn command(setup: &Setup) -> Result<Value> {
+    let words = setup.words("command")?;
+    let Some((program, options)) = words.split_first() else {
+        bail!("no command");
+    };
+    let mappings: Value = serde_json::from_str(setup.value("path_mappings").unwrap_or("{}"))?;
+    Ok(json!({
+        "hostname": "127.0.0.1",
+        "port": 0,
+        "args": setup.words("args")?,
+        "cwd": setup.directory,
+        "env": setup.environment(),
+        "runtimeExecutable": program,
+        "runtimeArgs": options,
+        "pathMappings": mappings,
+    }))
 }
 
 /// スクリプトを、空いているポートにつなぎに来るようにして動かす。

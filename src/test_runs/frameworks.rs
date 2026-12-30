@@ -12,12 +12,14 @@ use std::collections::{BTreeSet, VecDeque};
 use std::fs;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use gpui_kit::component::highlighter::LanguageRegistry;
 use tree_sitter::Node;
 
+use super::containers::{Connected, Container};
 use crate::docker_paths::parse;
 use crate::document::LIGHT_BYTES;
 use crate::exclusions::ExcludedDirs;
@@ -47,6 +49,12 @@ pub trait Framework: Sync {
 
     /// [`Self::is_project`] のディレクトリがないときの理由。
     fn missing(&self) -> &'static str;
+
+    /// `directory` のテストを動かせるコンテナ。コンテナの中で動かすことに対応していなければ `None`。
+    /// 制限モードでも呼ぶので、`root` の中のファイルを読むだけで決める。
+    fn containers(&self, _root: &Path, _directory: &Path) -> Option<Vec<Container>> {
+        None
+    }
 
     /// 結果を、端末への出力でなく、[`Request::report`] のファイルから読むか。
     fn writes_report(&self) -> bool;
@@ -218,6 +226,8 @@ pub struct Request {
     pub scope: Scope,
     /// 結果を書くファイル。リポジトリの外にある。
     pub report: PathBuf,
+    /// 動かすコンテナ。手元で動かすなら `None`。ほかの欄のパスは、どちらでも手元のもの。
+    pub container: Option<Arc<Connected>>,
 }
 
 /// テストか、そのまとまりの名前。形は言語ごとに決める。
@@ -317,7 +327,7 @@ pub struct Report {
 }
 
 /// `words` を、シェルの 1 行にする。
-fn shell_line<'a>(words: impl IntoIterator<Item = &'a str>) -> Result<String> {
+pub(super) fn shell_line<'a>(words: impl IntoIterator<Item = &'a str>) -> Result<String> {
     let words: Result<Vec<String>> = words
         .into_iter()
         .map(|word| {
@@ -334,7 +344,7 @@ fn shell_line<'a>(words: impl IntoIterator<Item = &'a str>) -> Result<String> {
     Ok(words?.join(" "))
 }
 
-fn utf8(path: &Path) -> Result<&str> {
+pub(super) fn utf8(path: &Path) -> Result<&str> {
     path.to_str().with_context(|| {
         let path = path.display();
         tr_format!(
@@ -389,7 +399,7 @@ fn children(node: Node<'_>) -> Vec<Node<'_>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{

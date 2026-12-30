@@ -12,16 +12,19 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, bail};
 use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, Subscription, Task, Window};
 
+use super::containers;
 use super::frameworks::{self, Case, Framework, Location, Report, Request, Scope, Status, TestRef};
+use super::places::{self, Choice, Place, TestPlaceStore, TestPlaces};
 use super::plain_text;
 use super::tree::{CaseId, Tree};
 use crate::exclusions::{ExcludedDirs, Exclusions};
 use crate::file_ops::display_name;
 use crate::file_types;
-use crate::localization::tr;
-use crate::notifications::Notice;
+use crate::localization::{tr, tr_format};
+use crate::notifications::{Notice, NoticeAction};
 use crate::path_location::PathLocation;
 use crate::run_configurations::{RunConfiguration, RunConfigurationId};
+use crate::shutdown::{self, Shutdown};
 use crate::terminal::{Exit, Program, TerminalEvent, TerminalKind, TerminalView};
 
 /// 途中の結果を読む間隔。
@@ -56,6 +59,11 @@ pub enum TestRunsEvent {
     ShowPath(PathLocation),
     /// この構成でデバッグを始める。
     Debug(Box<RunConfiguration>),
+    /// 動かす場所を変えたので、もう一度始める。
+    Again {
+        target: Target,
+        debug: bool,
+    },
 }
 
 impl EventEmitter<TestRunsEvent> for TestRuns {}
@@ -70,6 +78,8 @@ pub struct TestRuns {
     /// 前のものが止まるのを待って、次に動かすものを決めている処理。
     preparing: Option<Task<()>>,
     run: Option<Run>,
+    /// デバッグする構成を決めている処理。
+    debugging: Option<Task<()>>,
     /// 選んだテストの行を探している処理。
     locating: Option<Task<()>>,
 }
@@ -131,6 +141,7 @@ impl TestRuns {
             exclusions,
             preparing: None,
             run: None,
+            debugging: None,
             locating: None,
         }
     }
@@ -289,6 +300,7 @@ impl TestRuns {
             return;
         }
         let stopped = self.stop_current(cx);
+        let locator = self.locator(cx);
         self.preparing = Some(cx.spawn_in(window, async move |this, cx| {
             if let Some(stopped) = stopped {
                 // 送り手がなくなるのは、すでに終わっていたとき。
@@ -297,16 +309,17 @@ impl TestRuns {
             let planned = cx
                 .background_spawn(async move {
                     let reports = ReportDir::new()?;
-                    let planned = plan.settle(&reports.0).await?;
-                    anyhow::Ok((reports, planned))
+                    let (planned, unset) = plan.settle(&reports.0, &locator).await?;
+                    anyhow::Ok((reports, planned, unset))
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {
                 this.preparing = None;
                 // 待つ間に、信頼を取り消していたら動かさない。
                 match planned {
-                    Ok((reports, planned)) if this.trusted => {
-                        this.launch(target, reports, planned, window, cx);
+                    Ok((reports, planned, unset)) if this.trusted => {
+                        this.launch(target.clone(), reports, planned, window, cx);
+                        this.suggest_containers(unset, target, false, cx);
                     }
                     Ok(_) => {}
                     Err(error) => cx.emit(cannot_run(&error)),
@@ -479,6 +492,7 @@ impl TestRuns {
     /// 止める。それまでの結果と出力は残す。
     pub fn stop(&mut self, cx: &mut Context<Self>) {
         self.preparing = None;
+        self.debugging = None;
         self.stop_current(cx);
         cx.notify();
     }
@@ -505,8 +519,10 @@ impl TestRuns {
             Target::All | Target::Failed => tr!("テスト", "Tests", "테스트").to_owned(),
         };
         let plan = self.plan(target, cx);
+        let locator = self.locator(cx);
         let configuration = cx.background_spawn(async move {
-            let mut chosen = plan.choose(Path::new("")).await?;
+            let scratch = ReportDir::new()?;
+            let (mut chosen, unset) = plan.choose(&scratch.0, &locator).await?;
             let (Some((framework, request)), true) = (chosen.pop(), chosen.is_empty()) else {
                 bail!(tr!(
                     "デバッグできるのは、1 つのファイルの中のテストです",
@@ -519,7 +535,9 @@ impl TestRuns {
                 Scope::Project | Scope::File(_) => None,
             }
             .unwrap_or(name);
-            Ok(RunConfiguration {
+            let container = request.container.as_ref();
+            let environment = container.map_or_default(|it| it.environment().to_vec());
+            let configuration = RunConfiguration {
                 id: DEBUG_ID,
                 name,
                 command: String::new(),
@@ -534,13 +552,18 @@ impl TestRuns {
                         "The directory name can't be read",
                         "디렉터리 이름을 읽을 수 없습니다"
                     ))?,
-                environment: Vec::new(),
-            })
+                environment,
+            };
+            Ok((configuration, unset))
         });
-        cx.spawn_in(window, async move |this, cx| {
+        let target = target.clone();
+        self.debugging = Some(cx.spawn_in(window, async move |this, cx| {
             let configuration = configuration.await;
-            this.update(cx, |_, cx| match configuration {
-                Ok(configuration) => cx.emit(TestRunsEvent::Debug(Box::new(configuration))),
+            this.update(cx, |this, cx| match configuration {
+                Ok((configuration, unset)) => {
+                    cx.emit(TestRunsEvent::Debug(Box::new(configuration)));
+                    this.suggest_containers(unset, target, true, cx);
+                }
                 Err(error) => cx.emit(Notice::error(format!("{error:#}")).title(tr!(
                     "テストをデバッグできません",
                     "Couldn't debug the tests",
@@ -548,8 +571,104 @@ impl TestRuns {
                 ))),
             })
             .ok();
-        })
-        .detach();
+        }));
+    }
+
+    // 動かす場所
+
+    fn places(&self, cx: &App) -> TestPlaces {
+        TestPlaceStore::get(&self.root, cx)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn locator(&self, cx: &App) -> Locator {
+        Locator {
+            root: self.root.clone(),
+            places: self.places(cx),
+            shell: self.shell.clone(),
+            shutdown: shutdown::of(cx),
+        }
+    }
+
+    /// 選んでいるコンテナの名前。どこも手元なら `None`。
+    pub fn place_name(&self, cx: &App) -> Option<String> {
+        let places = TestPlaceStore::get(&self.root, cx)?;
+        let names = places.container_names();
+        (!names.is_empty()).then(|| names.join(", "))
+    }
+
+    /// `directory` のテストを動かす場所として選んだもの。
+    pub fn place_of(&self, directory: &str, cx: &App) -> Place {
+        let places = TestPlaceStore::get(&self.root, cx);
+        let chosen = places.and_then(|places| places.get(directory));
+        chosen.cloned().unwrap_or(Place::Local)
+    }
+
+    /// `directory` のテストを動かす場所を選ぶ。次に動かすときから使う。
+    pub fn choose_place(&mut self, directory: String, place: Place, cx: &mut Context<Self>) {
+        let mut places = self.places(cx);
+        places.set(directory, place);
+        TestPlaceStore::record(self.root.clone(), places, cx);
+        cx.notify();
+    }
+
+    /// コンテナでも動かせるディレクトリを探す。
+    pub fn find_choices(&self, cx: &mut Context<Self>) -> Task<Vec<Choice>> {
+        let excluded = self
+            .exclusions
+            .update(cx, |exclusions, cx| exclusions.settled(cx));
+        let root = self.root.clone();
+        cx.background_spawn(async move { places::choices(&root, &excluded.await) })
+    }
+
+    /// 場所を選ばずに手元で動かした `unset` は、コンテナでも動かせることを 1 度だけ知らせる。
+    fn suggest_containers(
+        &mut self,
+        mut unset: Vec<Choice>,
+        target: Target,
+        debug: bool,
+        cx: &mut Context<Self>,
+    ) {
+        // 動かす用意の間に、利用者が選んでいるかもしれない。
+        let places = self.places(cx);
+        unset.retain(|choice| places.get(&choice.directory).is_none());
+        for choice in &unset {
+            self.choose_place(choice.directory.clone(), Place::Local, cx);
+        }
+        let mut names: Vec<&str> = Vec::new();
+        for container in unset.iter().flat_map(|choice| &choice.containers) {
+            if !names.contains(&&*container.name) {
+                names.push(&container.name);
+            }
+        }
+        if names.is_empty() {
+            return;
+        }
+        let names = names.join(", ");
+        let mut notice = Notice::info(tr_format!(
+            "手元で動かしました。コンテナ（{names}）でも動かせます。場所は、テストのツールウィンドウの上で選べます。",
+            "The tests ran on this machine. They can also run in a container ({names}). Choose where at the top of the Tests tool window.",
+            "이 컴퓨터에서 실행했습니다. 컨테이너({names})에서도 실행할 수 있습니다. 위치는 테스트 도구 창 위쪽에서 선택할 수 있습니다."
+        ));
+        if let [choice] = &unset[..]
+            && let [container] = &choice.containers[..]
+        {
+            let (directory, place) = (choice.directory.clone(), Place::of(container));
+            let name = &container.name;
+            let label = tr_format!("{name} で動かす", "Run in {name}", "{name}에서 실행");
+            let this = cx.entity().downgrade();
+            notice = notice.action(NoticeAction::new(label, move |cx| {
+                let (directory, place) = (directory.clone(), place.clone());
+                let target = target.clone();
+                this.update(cx, |this, cx| {
+                    this.choose_place(directory, place, cx);
+                    cx.emit(TestRunsEvent::Again { target, debug });
+                })
+                .ok();
+            }));
+        }
+        cx.emit(notice);
     }
 
     /// `id` のテストの行を見せる。失敗していれば失敗した行、なければ書いた所。
@@ -608,12 +727,71 @@ enum Plan {
         path: PathBuf,
         line: Option<u32>,
     },
-    Chosen(Vec<(&'static dyn Framework, Request)>),
+    Chosen(Chosen),
+}
+
+type Chosen = Vec<(&'static dyn Framework, Request)>;
+
+/// 動かす場所を決めるもの。
+struct Locator {
+    root: PathBuf,
+    places: TestPlaces,
+    shell: Program,
+    shutdown: Shutdown,
+}
+
+impl Locator {
+    /// `request` を動かす場所を、選んであるものにする。選んでいなければ手元にし、候補のコンテナが
+    /// あれば返す。`docker` の答えは、`scratch` のディレクトリに置く。
+    async fn place(
+        &self,
+        framework: &dyn Framework,
+        request: &mut Request,
+        scratch: &Path,
+    ) -> Result<Option<Choice>> {
+        // 前に動かしたときのものは、もう変わっているかもしれない。
+        request.container = None;
+        let directory = &request.directory;
+        let Some(key) = places::key(&self.root, directory) else {
+            return Ok(None);
+        };
+        let chosen = self.places.get(&key);
+        if chosen == Some(&Place::Local) {
+            return Ok(None);
+        }
+        let Some(found) = framework.containers(&self.root, directory) else {
+            return Ok(None);
+        };
+        let Some(place) = chosen else {
+            return Ok((!found.is_empty()).then_some(Choice {
+                directory: key,
+                containers: found,
+            }));
+        };
+        let Some(container) = found.into_iter().find(|it| place.is(it)) else {
+            let Place::Container { name, .. } = place else {
+                return Ok(None);
+            };
+            bail!(tr_format!(
+                "選んだコンテナ「{name}」が、Compose のファイルに見つかりません。テストのツールウィンドウの上で、動かす場所を選び直してください。",
+                "The chosen container “{name}” is no longer in the Compose files. Choose where to run the tests at the top of the Tests tool window.",
+                "선택한 컨테이너 ‘{name}’을(를) Compose 파일에서 찾을 수 없습니다. 테스트 도구 창 위쪽에서 실행할 위치를 다시 선택하세요."
+            ));
+        };
+        fs::create_dir(scratch)?;
+        let shutdown = self.shutdown.clone();
+        let connected =
+            containers::connect(container, directory, &self.shell, scratch, shutdown).await;
+        // 環境変数の値などが入っているので、すぐに消す。
+        fs::remove_dir_all(scratch).ok();
+        request.container = Some(Arc::new(connected?));
+        Ok(None)
+    }
 }
 
 impl Plan {
-    /// 道具ごとの範囲。結果は `reports` に書かせる。
-    async fn choose(self, reports: &Path) -> Result<Vec<(&'static dyn Framework, Request)>> {
+    /// 道具ごとの範囲と、コンテナでも動かせるのに場所を選んでいないもの。結果は `reports` に書かせる。
+    async fn choose(self, reports: &Path, locator: &Locator) -> Result<(Chosen, Vec<Choice>)> {
         let mut chosen = match self {
             Self::Chosen(chosen) => chosen,
             Self::All(root, excluded) => {
@@ -630,6 +808,7 @@ impl Plan {
                         directory,
                         scope: Scope::Project,
                         report: PathBuf::new(),
+                        container: None,
                     };
                     (framework, request)
                 };
@@ -655,18 +834,26 @@ impl Plan {
                     directory,
                     scope,
                     report: PathBuf::new(),
+                    container: None,
                 };
                 vec![(framework, request)]
             }
         };
-        for (ix, (_, request)) in chosen.iter_mut().enumerate() {
+        let mut unset = Vec::new();
+        for (ix, (framework, request)) in chosen.iter_mut().enumerate() {
             request.report = reports.join(ix.to_string());
+            let scratch = reports.join(format!("docker-{ix}"));
+            unset.extend(locator.place(*framework, request, &scratch).await?);
         }
-        Ok(chosen)
+        Ok((chosen, unset))
     }
 
-    async fn settle(self, reports: &Path) -> Result<Vec<Planned>> {
-        let chosen = self.choose(reports).await?;
+    async fn settle(
+        self,
+        reports: &Path,
+        locator: &Locator,
+    ) -> Result<(Vec<Planned>, Vec<Choice>)> {
+        let (chosen, unset) = self.choose(reports, locator).await?;
         let planned = chosen.into_iter().map(|(framework, request)| {
             let command = framework.command(&request)?;
             if command.len() > MAX_COMMAND {
@@ -682,7 +869,8 @@ impl Plan {
                 command,
             })
         });
-        planned.collect()
+        let planned: Result<Vec<Planned>> = planned.collect();
+        Ok((planned?, unset))
     }
 }
 

@@ -2,6 +2,8 @@
 //!
 //! 名前は、PHPUnit なら「クラス・メソッド（・データの名前）」、Pest なら「空・まとまり…・名前」と並べる。
 
+mod in_container;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -15,6 +17,7 @@ use super::{
 };
 use crate::localization::tr;
 use crate::run_configurations::DebugTarget;
+use crate::test_runs::containers::{Connected, Container};
 
 pub struct Php;
 
@@ -51,22 +54,33 @@ impl Framework for Php {
         )
     }
 
+    fn containers(&self, root: &Path, directory: &Path) -> Option<Vec<Container>> {
+        Some(in_container::find(root, directory))
+    }
+
     fn writes_report(&self) -> bool {
         true
     }
 
     fn command(&self, request: &Request) -> Result<String> {
-        let mut words = vec![
-            program(&request.directory).to_owned(),
-            "--log-teamcity".into(),
-            utf8(&request.report)?.to_owned(),
-        ];
-        words.extend(arguments(request)?);
-        shell_line(words.iter().map(String::as_str))
+        let report = match &request.container {
+            Some(_) => in_container::REPORT,
+            None => utf8(&request.report)?,
+        };
+        let arguments = arguments(request)?;
+        let mut words = vec![program(&request.directory), "--log-teamcity", report];
+        words.extend(arguments.iter().map(String::as_str));
+        match &request.container {
+            Some(container) => container.command(&words, &request.report),
+            None => shell_line(words),
+        }
     }
 
     fn debug(&self, request: &Request) -> Result<DebugTarget> {
         let arguments = arguments(request)?;
+        if let Some(container) = &request.container {
+            return in_container::debug(container, program(&request.directory), &arguments);
+        }
         let arguments = shell_line(arguments.iter().map(String::as_str))?;
         let values = [
             ("mode", "script"),
@@ -82,7 +96,7 @@ impl Framework for Php {
     }
 
     fn read(&self, request: &Request, text: &str) -> Report {
-        read(&request.directory, text)
+        read(&request.directory, request.container.as_deref(), text)
     }
 
     fn is_same(&self, found: &TestRef, test: &TestRef) -> bool {
@@ -118,7 +132,10 @@ fn arguments(request: &Request) -> Result<Vec<String>> {
     }
     // 古い PHPUnit は、ファイルを 1 つしか受け取らない。いくつもあれば、クラスの名前だけで絞る。
     if let [file] = files(&request.scope)[..] {
-        words.push(relative(directory, file)?.to_owned());
+        words.push(match &request.container {
+            Some(container) if !file.starts_with(directory) => in_container::path(container, file)?,
+            _ => relative(directory, file)?.to_owned(),
+        });
     } else if request.scope == Scope::Project && !is_configured(directory) {
         if !directory.join("tests").is_dir() {
             bail!(tr!(
@@ -427,10 +444,11 @@ fn pest_file(directory: &Path, class: &str) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
-/// `TeamCity` の形の結果を読む。
-fn read(directory: &Path, text: &str) -> Report {
+/// `TeamCity` の形の結果を読む。`container` の中で動かしたなら、中のパスを手元のものに直す。
+fn read(directory: &Path, container: Option<&Connected>, text: &str) -> Report {
     let mut reader = Reader {
         directory,
+        container,
         sources: Vec::new(),
         report: Report::default(),
     };
@@ -452,7 +470,10 @@ fn read(directory: &Path, text: &str) -> Report {
                 } else {
                     Status::Skipped
                 };
-                let details = message.get("details").unwrap_or_default();
+                let mut details = message.get("details").unwrap_or_default();
+                if let Some(container) = container {
+                    details = in_container::local_lines(container, &details);
+                }
                 if is_failure {
                     let file = case.test.file.as_deref();
                     case.at = failed_at(&details, file, directory);
@@ -480,6 +501,7 @@ fn read(directory: &Path, text: &str) -> Report {
 
 struct Reader<'a> {
     directory: &'a Path,
+    container: Option<&'a Connected>,
     /// クラスごとの、書いたファイルと、その中のテスト。
     sources: Vec<(String, Option<PathBuf>, Vec<Found>)>,
     report: Report,
@@ -520,9 +542,12 @@ impl Reader<'_> {
         } else {
             let mut names = vec![class.to_owned(), method.to_owned()];
             names.extend(data.map(str::to_owned));
-            let file = Path::new(place);
+            let file = match self.container {
+                Some(container) => container.to_local(place),
+                None => Some(PathBuf::from(place)),
+            };
             let test = TestRef {
-                file: file.is_file().then(|| file.to_path_buf()),
+                file: file.filter(|file| file.is_file()),
                 path: names,
                 kind: Kind::Qualified,
             };
@@ -648,6 +673,7 @@ mod tests {
     use super::super::tests::{found, summary, write};
     use super::super::{Framework, Kind, Request, Scope, Status, TestRef};
     use super::Php;
+    use crate::test_runs::containers::tests::connected;
 
     const CLASS: &str = r"<?php
 
@@ -704,6 +730,7 @@ test("made of $name", fn () => true);
             directory: root.to_path_buf(),
             scope,
             report: "/tmp/a b/report".into(),
+            container: None,
         }
     }
 
@@ -873,6 +900,52 @@ test("made of $name", fn () => true);
             let report = Php.read(&request(dir.path(), Scope::Project), partial);
             assert_eq!(report.cases.len(), 2);
         }
+    }
+
+    #[test]
+    fn results_in_a_container_lead_to_local_files_and_run_again() {
+        crate::languages::grammars::init();
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        write(
+            &root,
+            &[
+                ("api/tests/Unit/CalcTest.php", CLASS),
+                ("api/tests/Unit/ThingTest.php", PEST),
+                ("api/vendor/bin/pest", ""),
+            ],
+        );
+        let api = root.join("api");
+        let container = connected(&api, &[(&root, "/srv/my app")]).unwrap();
+        let text = include_str!("samples/pest.txt").replace("/work", "/srv/my app/api");
+        let request = Request {
+            container: Some(container.into()),
+            ..request(&api, Scope::Project)
+        };
+        let report = Php.read(&request, &text);
+        let local = Php.read(
+            &Request {
+                container: None,
+                ..request.clone()
+            },
+            &sample(include_str!("samples/pest.txt"), &api),
+        );
+        // 手元で動かしたときと、同じ木・行・もう一度動かすときの名前になる。
+        assert_eq!(report, local);
+        assert!(report.cases[1].at.as_ref().unwrap().path.starts_with(&api));
+
+        let failed = report.cases.iter().filter(|it| it.status == Status::Failed);
+        let again = Request {
+            scope: Scope::Tests(failed.map(|case| case.test.clone()).collect()),
+            ..request
+        };
+        let command = Php.command(&again).unwrap();
+        assert!(
+            command.contains(" -w '/srv/my app/api' app sh "),
+            "{command}"
+        );
+        assert!(command.contains(" vendor/bin/pest --log-teamcity php://fd/3 "));
+        assert!(!command.contains("api/tests"), "{command}");
     }
 
     #[test]
