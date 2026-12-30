@@ -51,6 +51,7 @@ use crate::welcome::{self, Welcome, first_run};
 use crate::window_state::{SavedFileWindow, SavedWindow, WindowStateStore};
 use crate::workbench::Workbench;
 use crate::workbench::bookmarks::ShowBookmarks;
+use crate::workbench::local_history::{ShowDeletedFiles, ShowLocalHistory};
 use crate::workbench::todos::ShowTodos;
 pub use open_paths::{launch, open_paths};
 use placement::{OpenWindow, WindowSizes};
@@ -541,6 +542,14 @@ fn view_menu() -> Menu {
             SelectOpenFile,
         ),
         MenuItem::action(tr!("TODO の一覧", "TODO list", "TODO 목록"), ShowTodos),
+        MenuItem::action(
+            tr!("ローカル履歴", "Local history", "로컬 기록"),
+            ShowLocalHistory,
+        ),
+        MenuItem::action(
+            tr!("削除したファイル", "Deleted files", "삭제된 파일"),
+            ShowDeletedFiles,
+        ),
         MenuItem::action(
             tr!(
                 "エディタとプレビューの切り替え",

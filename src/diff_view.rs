@@ -329,12 +329,9 @@ impl DiffView {
     fn render_content(&self, cx: &Context<Self>) -> AnyElement {
         let (text, color) = match &self.content {
             Content::Diff(diff) => {
-                let diff = Diff::new(diff)
-                    // 名前は見出しとタブに出している。
-                    .header_visible(false)
-                    .hunk_separator(DiffHunkSeparator::Simple)
-                    .size_full();
-                return self.with_block_buttons(diff, cx).into_any_element();
+                return self
+                    .with_block_buttons(side_by_side(diff), cx)
+                    .into_any_element();
             }
             Content::Loading => (
                 tr!("読み込んでいます…", "Loading…", "불러오는 중…").into(),
@@ -355,7 +352,17 @@ impl DiffView {
     }
 }
 
-fn change_button(
+/// 新旧を並べた比較の見た目。
+pub fn side_by_side(diff: &Entity<DiffState>) -> Diff {
+    Diff::new(diff)
+        // 名前は見出しとタブに出している。
+        .header_visible(false)
+        .hunk_separator(DiffHunkSeparator::Simple)
+        .size_full()
+}
+
+/// 変更の間を移るボタン。
+pub fn change_button(
     id: &'static str,
     icon: IconName,
     tooltip: &'static str,

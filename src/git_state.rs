@@ -16,6 +16,7 @@ use crate::git::{
     Operation, PathHistory, RebaseRange, Ref, Reload, Repository, Snapshot, Stash, StashFiles,
     TreeStatus, UnmergedBranch, WorkingChanges, Worktree,
 };
+use crate::local_history::LocalHistory;
 use crate::localization::tr;
 use crate::notifications::Notice;
 use crate::shutdown;
@@ -99,6 +100,8 @@ pub struct GitState {
     running: Option<String>,
     /// すべてを読み直した回数。
     full_reloads: u64,
+    /// 操作で失われうる変更を残す所。
+    local_history: Option<LocalHistory>,
 }
 
 impl EventEmitter<Notice> for GitState {}
@@ -138,9 +141,15 @@ impl GitState {
             reload_pending: None,
             running: None,
             full_reloads: 0,
+            local_history: None,
         };
         state.refresh(cx);
         state
+    }
+
+    /// 作業ツリーを変える操作の直前に、コミットしていない変更を `history` に残す。
+    pub fn keep_history(&mut self, history: LocalHistory) {
+        self.local_history = Some(history);
     }
 
     pub fn repository(&self) -> &Repository {
@@ -275,6 +284,7 @@ impl GitState {
         self.running = Some(operation.progress_label());
         let repository = self.repository.clone();
         let shutdown = shutdown::of(cx);
+        let history = self.local_history.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn({
@@ -293,6 +303,7 @@ impl GitState {
                         let conflicted_before = may_conflict && has_conflicts();
                         let starts_rebase = matches!(operation, Operation::InteractiveRebase(_))
                             && repository.ongoing().is_none();
+                        keep_changes(history.as_ref(), &repository, &operation, &shutdown);
                         repository.perform(&operation, &shutdown).map_err(|error| {
                             if may_conflict && !conflicted_before && has_conflicts() {
                                 return if restores_stash {
@@ -502,6 +513,19 @@ impl GitState {
     ) -> Task<crate::git::Result<String>> {
         let repository = self.repository.clone();
         cx.background_spawn(async move { repository.patch(&comparison) })
+    }
+}
+
+/// `operation` で失われうるコミットしていない変更を、`history` に残す。
+fn keep_changes(
+    history: Option<&LocalHistory>,
+    repository: &Repository,
+    operation: &Operation,
+    shutdown: &shutdown::Shutdown,
+) {
+    if let Some(history) = history {
+        let _writing = shutdown.hold();
+        history.before_git(repository, operation);
     }
 }
 

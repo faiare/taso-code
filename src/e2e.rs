@@ -31,6 +31,7 @@ mod idle;
 mod indexes;
 mod interactive_rebase;
 mod line_changes;
+mod local_history;
 mod markdown;
 mod nesting;
 mod open_source_licenses;

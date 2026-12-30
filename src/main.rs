@@ -46,6 +46,7 @@ mod languages;
 mod line_anchor;
 mod line_edit;
 mod line_hunks;
+mod local_history;
 mod localization;
 mod lost_focus;
 mod lsp;

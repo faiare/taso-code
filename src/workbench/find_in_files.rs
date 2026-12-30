@@ -10,7 +10,6 @@ use super::Workbench;
 use super::refactoring::undo_hint;
 use super::tool_window::ToolWindow;
 use crate::file_ops::{Done, FileOperation, OperationLabel};
-use crate::file_tree::FileTree;
 use crate::localization::{plural, tr, tr_format};
 use crate::lsp::Encoding;
 use crate::notifications::Notice;
@@ -196,7 +195,7 @@ impl Workbench {
                     }
                     operations.push(operation);
                 }
-                let run = tree.update(cx, |_, cx| FileTree::run_independent_step(operations, cx));
+                let run = tree.update(cx, |tree, cx| tree.run_independent_step(operations, cx));
                 let (written, failed) = run.await;
                 for (operation, error) in failed {
                     if let FileOperation::Rewrite(rewrite) = operation {
