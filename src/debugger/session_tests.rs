@@ -5,10 +5,12 @@
 //! 道具は `TASO_DEBUG_TOOLS`（なければ `~/.cache/taso-debug-tools`）から探す。
 //! `cargo test debugger::session_tests -- --ignored` で実行する。
 
+mod c;
 mod chrome;
 mod node;
 mod php;
 mod rust;
+mod swift;
 
 use std::cell::RefCell;
 use std::fs;

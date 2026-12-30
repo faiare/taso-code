@@ -4,6 +4,7 @@
 //! 画面・保存・セッションの側は、言語を名前で見分けない。言語の違いで分けたくなったら、
 //! [`Language`] に尋ねることを足す。
 
+mod c;
 mod chrome;
 #[cfg(test)]
 mod fake;
@@ -11,6 +12,7 @@ mod lldb;
 mod node;
 mod php;
 mod rust;
+mod swift;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -31,6 +33,8 @@ pub static LANGUAGES: &[&dyn Language] = &[
     &node::Node,
     &chrome::Chrome,
     &rust::Rust,
+    &c::C,
+    &swift::Swift,
     #[cfg(test)]
     &fake::Fake,
 ];
