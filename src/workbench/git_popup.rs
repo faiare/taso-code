@@ -19,6 +19,7 @@ use super::git_actions::{
     ShowBranches, ShowFileHistory, ShowWorktrees, ToggleBlame,
 };
 use super::ongoing::{AbortOperation, ContinueOperation, ResolveConflicts};
+use super::rebase::RebaseInteractively;
 use super::{OpenCommitPanel, ShowStashes, StashChanges, Workbench};
 use crate::app_data::home_dir;
 use crate::git::Snapshot;
@@ -276,6 +277,18 @@ impl Workbench {
                 ),
             ],
             vec![
+                Item::new(
+                    None,
+                    "gitInteractiveRebase",
+                    IconName::ListTree,
+                    tr!(
+                        "選んだコミットから対話的にリベース…",
+                        "Interactive rebase from selected commit…",
+                        "선택한 커밋부터 대화형 리베이스…"
+                    ),
+                    RebaseInteractively,
+                    is_idle && self.selected_commit(cx).is_some() && !self.can_abort(cx),
+                ),
                 Item::new(
                     None,
                     "gitWorktrees",

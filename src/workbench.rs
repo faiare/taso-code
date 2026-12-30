@@ -19,6 +19,7 @@ mod github;
 mod indexes;
 mod layout;
 pub mod ongoing;
+pub mod rebase;
 mod refactoring;
 mod running;
 mod saved_panes;
@@ -1194,6 +1195,7 @@ impl Workbench {
                     this.editor
                         .update(cx, |editor, cx| editor.open(path, window, cx));
                 }
+                GitLogEvent::Rebase(oid) => this.rebase_from(oid.clone(), window, cx),
                 GitLogEvent::PanesResized(sizes) => {
                     this.log_panes = *sizes;
                     cx.notify();

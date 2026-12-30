@@ -13,12 +13,14 @@ mod content;
 mod github;
 pub mod graph;
 mod grep;
+mod interactive_rebase;
 mod line_patch;
 mod log;
 mod ongoing;
 mod operation;
 mod partial_stage;
 mod path_filter;
+pub mod rebase_plan;
 mod refs;
 mod rollback;
 mod stash;
@@ -51,6 +53,7 @@ pub use ongoing::{Ongoing, OngoingKind};
 pub use operation::{Operation, ResetMode, short_rev};
 pub use partial_stage::{PartialStage, no_picked_change, patch_fingerprint, stageable_blocks};
 pub use path_filter::PathFilter;
+pub use rebase_plan::RebaseRange;
 pub use refs::{Head, LogScope, Ref, RefKind};
 pub use rollback::{Rollback, rollback};
 pub use stash::{Stash, StashFiles};
@@ -670,6 +673,7 @@ impl Repository {
                 args.push(self.stash_name(oid)?);
                 run(args)
             }
+            Operation::InteractiveRebase(plan) => self.rebase_interactively(plan, shutdown),
             Operation::StageLines(part) => {
                 run_with(operation.args(), Some(&self.partial_patch(part)?))
             }

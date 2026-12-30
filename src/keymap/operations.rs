@@ -32,9 +32,10 @@ use crate::workbench::git_actions::{
     ToggleBlame, ToggleLinesStaged,
 };
 use crate::workbench::ongoing::{AbortOperation, ContinueOperation, ResolveConflicts};
+use crate::workbench::rebase::RebaseInteractively;
 use crate::{
-    commit_panel, external_files, file_tree, file_window, git_log, github, run_tabs, settings,
-    terminal, terminal_tabs,
+    commit_panel, external_files, file_tree, file_window, git_log, github, rebase_dialog, run_tabs,
+    settings, terminal, terminal_tabs,
 };
 use crate::{welcome, workbench};
 
@@ -1040,6 +1041,15 @@ fn git() -> Vec<Operation> {
             [on(WORKBENCH, AbortOperation, &[], &[])],
         ),
         command(
+            "gitInteractiveRebase",
+            tr!(
+                "Git: 選んだコミットから対話的にリベース…",
+                "Git: Interactive rebase from selected commit…",
+                "Git: 선택한 커밋부터 대화형 리베이스…"
+            ),
+            [on(WORKBENCH, RebaseInteractively, &[], &[])],
+        ),
+        command(
             "gitWorktrees",
             tr!("Git: ワークツリー…", "Git: Worktrees…", "Git: 워크트리…"),
             [on(WORKBENCH, ShowWorktrees, &[], &[])],
@@ -1424,6 +1434,11 @@ pub fn fixed() -> Vec<Fixed> {
         "Row selection in the GitHub list",
         "GitHub 목록의 행 선택"
     );
+    let rebase = tr!(
+        "リベースするコミットの選択と並べ替え",
+        "Selecting and moving commits to rebase",
+        "리베이스할 커밋 선택 및 이동"
+    );
     let external = tr!(
         "外部ファイルの行の操作",
         "Row actions in external files",
@@ -1467,6 +1482,15 @@ pub fn fixed() -> Vec<Fixed> {
         fixed(github, github::LIST, "up", git_log::SelectPrevious),
         fixed(github, github::LIST, "down", git_log::SelectNext),
         fixed(github, github::LIST, "enter", git_log::Activate),
+        fixed(rebase, rebase_dialog::LIST, "up", git_log::SelectPrevious),
+        fixed(rebase, rebase_dialog::LIST, "down", git_log::SelectNext),
+        fixed(rebase, rebase_dialog::LIST, "alt-up", rebase_dialog::MoveUp),
+        fixed(
+            rebase,
+            rebase_dialog::LIST,
+            "alt-down",
+            rebase_dialog::MoveDown,
+        ),
         fixed(
             external,
             external_files::CONTEXT,
