@@ -1,10 +1,11 @@
 //! PHP（Xdebug を入れた PHP に、`vscode-php-debug` でつなぐ）。
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
 
-use anyhow::{Context as _, Result, bail};
-use serde_json::{Map, Value, json};
+use anyhow::{Result, bail};
+use serde_json::{Value, json};
 
 use super::{Field, Input, Language, Setup, Suggestion, Text, argument};
 use crate::child_process::ProcessGroup;
@@ -147,7 +148,7 @@ impl Language for Php {
         FIELDS
     }
 
-    fn artifact(&self) -> Option<&'static Artifact> {
+    fn artifact(&self, _: &Setup) -> Option<&'static Artifact> {
         Some(&PHP_DEBUG)
     }
 
@@ -167,7 +168,7 @@ impl Language for Php {
             json!({
                 "hostname": setup.value("host").unwrap_or("127.0.0.1"),
                 "port": setup.port(XDEBUG_PORT)?,
-                "pathMappings": mappings(setup)?,
+                "pathMappings": BTreeMap::from_iter(setup.mappings()?),
             })
         };
         Ok(Plan {
@@ -249,59 +250,4 @@ fn has_php(directory: &Path) -> bool {
     ["composer.json", "index.php", "public/index.php"]
         .iter()
         .any(|file| directory.join(file).is_file())
-}
-
-/// PHP から見たパスと、手元のパス。
-fn mappings(setup: &Setup) -> Result<Map<String, Value>> {
-    let lines = setup.value("mappings").unwrap_or_default().lines();
-    lines
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(|line| {
-            let (server, local) = line
-                .split_once('=')
-                .map(|(server, local)| (server.trim(), local.trim()))
-                .filter(|(server, local)| !server.is_empty() && !local.is_empty())
-                .with_context(|| {
-                    tr_format!(
-                        "パスの対応を読めません: {line}",
-                        "Couldn't read the path mapping: {line}",
-                        "경로 매핑을 읽을 수 없습니다: {line}"
-                    )
-                })?;
-            let local = if local == "." {
-                setup.directory.clone()
-            } else {
-                setup.directory.join(local)
-            };
-            Ok((server.to_owned(), argument(&local)?.into()))
-        })
-        .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::mappings;
-    use crate::debugger::adapters::Setup;
-
-    #[test]
-    fn mappings_are_relative_to_the_working_directory() {
-        let setup = |text: &str| Setup {
-            directory: "/p".into(),
-            environment: Vec::new(),
-            values: [("mappings".to_owned(), text.to_owned())].into(),
-            search_path: Vec::new(),
-            installed: None,
-        };
-        let read = mappings(&setup("/var/www/html = .\n\n/lib=vendor/lib\n/x=/y")).unwrap();
-        assert_eq!(
-            json!(read),
-            json!({"/var/www/html": "/p", "/lib": "/p/vendor/lib", "/x": "/y"})
-        );
-        for broken in ["/var/www", "=.", "/a="] {
-            assert!(mappings(&setup(broken)).is_err(), "{broken}");
-        }
-    }
 }

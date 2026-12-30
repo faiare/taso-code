@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, anyhow};
 use serde_json::{Map, Value};
 
-use super::process::{AdapterCommand, Transport};
+use super::process::{AdapterCommand, AdapterSource, Transport};
 use super::session::Plan;
 use crate::localization::{tr, tr_format};
 use crate::lsp::download::{Artifact, Text};
@@ -79,8 +79,9 @@ pub trait Language: Sync {
 
     fn fields(&self) -> &'static [Field];
 
-    /// 要るもののうち、アプリがダウンロードするもの。
-    fn artifact(&self) -> Option<&'static Artifact> {
+    /// `setup` で始めるのに要るもののうち、アプリがダウンロードするもの。利用者の入れたものを使える
+    /// なら `None`。すぐに答えられることだけを調べる。
+    fn artifact(&self, _setup: &Setup) -> Option<&'static Artifact> {
         None
     }
 
@@ -171,6 +172,34 @@ impl Setup {
         ))
     }
 
+    /// `mappings` の欄に 1 行に 1 つずつ書いた、プログラムから見たパスと、手元のパス。
+    fn mappings(&self) -> Result<Vec<(String, String)>> {
+        let lines = self.value("mappings").unwrap_or_default().lines();
+        lines
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(|line| {
+                let (remote, local) = line
+                    .split_once('=')
+                    .map(|(remote, local)| (remote.trim(), local.trim()))
+                    .filter(|(remote, local)| !remote.is_empty() && !local.is_empty())
+                    .with_context(|| {
+                        tr_format!(
+                            "パスの対応を読めません: {line}",
+                            "Couldn't read the path mapping: {line}",
+                            "경로 매핑을 읽을 수 없습니다: {line}"
+                        )
+                    })?;
+                let local = if local == "." {
+                    self.directory.clone()
+                } else {
+                    self.directory.join(local)
+                };
+                Ok((remote.to_owned(), argument(&local)?))
+            })
+            .collect()
+    }
+
     fn environment(&self) -> Value {
         let items = self.environment.iter();
         Value::Object(
@@ -200,14 +229,14 @@ impl Setup {
         Ok(dir.join(file))
     }
 
-    fn adapter(&self, program: PathBuf, args: Vec<String>, transport: Transport) -> AdapterCommand {
-        AdapterCommand {
+    fn adapter(&self, program: PathBuf, args: Vec<String>, transport: Transport) -> AdapterSource {
+        AdapterSource::Start(AdapterCommand {
             program,
             args,
             directory: self.directory.clone(),
             search_path: self.search_path.clone(),
             transport,
-        }
+        })
     }
 }
 
@@ -267,7 +296,7 @@ fn split_words(text: &str) -> Result<Vec<String>> {
 mod tests {
     use std::collections::BTreeSet;
 
-    use super::{Input, LANGUAGES, split_words};
+    use super::{Input, LANGUAGES, Setup, split_words};
 
     #[test]
     fn arguments_are_split_like_a_shell_without_expansion() {
@@ -285,6 +314,30 @@ mod tests {
         }
         for text in ["\"a", "'a", "a\\"] {
             assert!(split_words(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn mappings_are_relative_to_the_working_directory() {
+        let setup = |text: &str| Setup {
+            directory: "/p".into(),
+            environment: Vec::new(),
+            values: [("mappings".to_owned(), text.to_owned())].into(),
+            search_path: Vec::new(),
+            installed: None,
+        };
+        let read = setup("/var/www/html = .\n\n/lib=vendor/lib\n/x=/y").mappings();
+        let expected = [
+            ("/var/www/html", "/p"),
+            ("/lib", "/p/vendor/lib"),
+            ("/x", "/y"),
+        ];
+        assert_eq!(
+            read.unwrap(),
+            expected.map(|(remote, local)| (remote.to_owned(), local.to_owned()))
+        );
+        for broken in ["/var/www", "=.", "/a="] {
+            assert!(setup(broken).mappings().is_err(), "{broken}");
         }
     }
 

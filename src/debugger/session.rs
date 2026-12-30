@@ -22,7 +22,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use super::client::{Client, Incoming, ReverseRequest};
-use super::process::{Adapter, AdapterCommand};
+use super::process::{Adapter, AdapterSource};
 use super::protocol::{
     Capabilities, Evaluated, Frame, ReportedBreakpoint, Scope, SourceBreakpoint, ThreadInfo,
     Variable,
@@ -51,7 +51,7 @@ impl StartRequest {
 /// デバッグの始め方。言語ごとの違いは、すべてここに収める。
 #[derive(Clone, Debug)]
 pub struct Plan {
-    pub adapter: AdapterCommand,
+    pub adapter: AdapterSource,
     /// アダプタに名乗らせる種類。
     pub adapter_id: String,
     pub request: StartRequest,
@@ -139,7 +139,7 @@ impl EventEmitter<SessionEvent> for Session {}
 impl Session {
     pub fn start(plan: Plan, breakpoints: FileBreakpoints, cx: &mut Context<Self>) -> Self {
         let Plan {
-            adapter: command,
+            adapter: source,
             adapter_id,
             request,
             arguments,
@@ -147,7 +147,7 @@ impl Session {
         cx.spawn(async move |this, cx| {
             let (sender, incoming) = unbounded();
             let started = cx
-                .background_spawn(async move { Adapter::start(&command, sender) })
+                .background_spawn(async move { Adapter::open(&source, sender) })
                 .await;
             this.update(cx, |this, cx| match started {
                 // 起動を待つ間に止められた。
@@ -630,6 +630,19 @@ impl Session {
             return;
         };
         self.last_stop += 1;
+        // 使えるようになったことを知らせないアダプタもある（js-debug でつないだとき）。
+        let hit = body["hitBreakpointIds"].as_array();
+        let hit: Vec<i64> = hit
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_i64)
+            .collect();
+        for (_, reported) in connection.breakpoints.values_mut().flatten() {
+            if reported.id.is_some_and(|id| hit.contains(&id)) {
+                reported.verified = true;
+                reported.message = None;
+            }
+        }
         let text = |key: &str| body[key].as_str().map(str::to_owned);
         let stop = Stop {
             number: self.last_stop,
@@ -802,6 +815,13 @@ impl Session {
         cx.spawn(async move |this, cx| {
             let root = connections.remove(&0);
             let children: Vec<Connection> = connections.into_values().collect();
+            if root
+                .as_ref()
+                .is_some_and(|root| root.request == StartRequest::Attach)
+            {
+                let all: Vec<&Connection> = children.iter().chain(&root).collect();
+                release(&all, cx).await;
+            }
             disconnect(&children, cx).await;
             disconnect(root.as_slice(), cx).await;
             drop((children, root));
@@ -846,19 +866,63 @@ async fn receive(
     }
 }
 
+/// つないだだけのプログラムを、デバッガーがなくても動き続けるようにする。
+///
+/// 切断しただけでは、止まったままになるアダプタや、残ったブレークポイントで後から止まるアダプタが
+/// ある（`--accept-multiclient` の Delve）。
+async fn release(connections: &[&Connection], cx: &AsyncApp) {
+    let cleared = connections.iter().flat_map(|connection| {
+        let client = &connection.client;
+        let lines = connection.breakpoints.keys().map(move |path| {
+            let name = path.file_name().map(|name| name.to_string_lossy());
+            let source = json!({ "name": name, "path": path });
+            client.request(
+                "setBreakpoints",
+                &json!({ "source": source, "breakpoints": [] }),
+            )
+        });
+        let has_filters = connection
+            .capabilities
+            .as_ref()
+            .is_some_and(|it| !it.exception_breakpoint_filters.is_empty());
+        let exceptions = has_filters
+            .then(|| client.request("setExceptionBreakpoints", &json!({ "filters": [] })));
+        lines.chain(exceptions).collect::<Vec<_>>()
+    });
+    wait_briefly(cleared, cx).await;
+    let resumed = connections.iter().flat_map(|connection| {
+        let threads = connection.threads.iter();
+        threads
+            .filter(|(_, thread)| thread.stop.is_some())
+            .map(|(id, _)| {
+                let arguments = json!({ "threadId": id });
+                connection.client.request("continue", &arguments)
+            })
+    });
+    wait_briefly(resumed, cx).await;
+}
+
 /// まとめて切断を頼み、答えを少しだけ待つ。
 async fn disconnect(connections: &[Connection], cx: &AsyncApp) {
-    let answers = join_all(connections.iter().map(|connection| {
+    let answers = connections.iter().map(|connection| {
         let terminate = connection.request == StartRequest::Launch;
         connection
             .client
             .request("disconnect", &json!({ "terminateDebuggee": terminate }))
-    }));
-    if !connections.is_empty() {
-        let timeout = cx.background_executor().timer(STOP_GRACE);
-        match select(answers.boxed(), timeout.boxed()).await {
-            Either::Left(_) | Either::Right(_) => {}
-        }
+    });
+    wait_briefly(answers, cx).await;
+}
+
+/// 送った要求の答えを、少しだけ待つ。
+async fn wait_briefly(
+    answers: impl Iterator<Item = impl Future<Output = Result<Value>> + Send>,
+    cx: &AsyncApp,
+) {
+    // 待つものがなくても、要求はここで送られる。
+    let answers = join_all(answers);
+    let timeout = cx.background_executor().timer(STOP_GRACE);
+    match select(answers.boxed(), timeout.boxed()).await {
+        Either::Left(_) | Either::Right(_) => {}
     }
 }
 

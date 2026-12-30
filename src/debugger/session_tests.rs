@@ -196,8 +196,8 @@ fn plan(language: &str, source: &Path, installed: Option<&str>, values: &[(&str,
         installed: installed.map(|dir| tools().join(dir)),
     };
     let language = adapters::language(language).unwrap();
-    assert_eq!(language.artifact().is_some(), installed.is_some());
-    if let (Some(artifact), Some(dir)) = (language.artifact(), &setup.installed) {
+    if let Some(artifact) = language.artifact(&setup) {
+        let dir = setup.installed.as_ref().unwrap();
         assert!(dir.join(artifact.marker).is_file(), "{}", artifact.marker);
     }
     language.prepare(&setup).unwrap()

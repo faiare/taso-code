@@ -122,7 +122,7 @@ impl Language for Node {
         FIELDS
     }
 
-    fn artifact(&self) -> Option<&'static Artifact> {
+    fn artifact(&self, _: &Setup) -> Option<&'static Artifact> {
         Some(&JS_DEBUG)
     }
 
