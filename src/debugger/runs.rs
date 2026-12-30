@@ -813,15 +813,7 @@ impl Debugger {
         let Some(session) = run.session().cloned() else {
             return;
         };
-        let state = session.read(cx);
-        let running = |key: &ThreadKey| state.stop_of(*key).is_none();
-        let Some(thread) = run
-            .thread
-            .filter(running)
-            .or_else(|| state.threads().map(|(key, _)| key).find(running))
-        else {
-            return;
-        };
+        let thread = run.thread;
         let answer = session.update(cx, |session, cx| session.pause(thread, cx));
         cx.spawn(async move |this, cx| {
             if let Err(error) = answer.await {

@@ -170,6 +170,26 @@ fn a_program_that_never_starts_the_debugger_is_explained(cx: &mut TestAppContext
     }
 }
 
+/// rdbg は、スレッドの始まりを知らせない。
+#[gpui_kit::test]
+#[ignore = "Ruby と debug を使う"]
+fn a_program_that_never_stopped_can_be_paused(cx: &mut TestAppContext) {
+    let (_temp, session, _pids) = start_with_child(cx);
+    let answer = session.update(cx, |session, cx| session.pause(None, cx));
+    cx.foreground_executor().block_test(answer).unwrap();
+    wait_until(cx, |cx| {
+        session.read_with(cx, |session, _| {
+            session.threads().any(|(_, thread)| thread.stop.is_some())
+        })
+    });
+    session.update(cx, Session::stop);
+    wait_until(cx, |cx| {
+        session.read_with(cx, |session, _| {
+            matches!(session.status(), Status::Ended(_))
+        })
+    });
+}
+
 /// 間に入るスクリプト・プログラム・その子の番号を書いて、待ち続けるプログラムを始める。
 fn start_with_child(cx: &mut TestAppContext) -> (tempfile::TempDir, Entity<Session>, Vec<Pid>) {
     cx.executor().allow_parking();

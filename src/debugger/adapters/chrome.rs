@@ -384,13 +384,9 @@ mod tests {
         fails(&[], "URL を入れてください");
         fails(&[("url", "localhost:5173")], "http://");
         fails(&[("web-root", "missing")], "missing");
-        let closed = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|listener| listener.local_addr())
-            .unwrap()
-            .port()
-            .to_string();
-        let port = [("mode", "attach"), ("port", &*closed)];
-        fails(&port, &format!("--remote-debugging-port={closed}"));
+        // 空いていたポートを選ぶと、並行するほかのテストが使い始めることがある。
+        let port = [("mode", "attach"), ("port", "1")];
+        fails(&port, "--remote-debugging-port=1 ");
     }
 
     #[test]

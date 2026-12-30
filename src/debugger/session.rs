@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use futures::channel::mpsc::{UnboundedReceiver, unbounded};
 use futures::future::{Either, join_all, select};
 use futures::{FutureExt as _, StreamExt as _};
@@ -27,7 +27,7 @@ use super::protocol::{
     Capabilities, Evaluated, Frame, ReportedBreakpoint, Scope, SourceBreakpoint, ThreadInfo,
     Variable,
 };
-use crate::localization::tr;
+use crate::localization::{tr, tr_format};
 use crate::shutdown::{self, STOP_GRACE};
 
 /// 開始の要求。
@@ -136,6 +136,8 @@ pub struct Session {
     last_stop: u64,
     breakpoints: FileBreakpoints,
     passing_stops: &'static [&'static str],
+    /// アダプタが対応していないと、もう知らせた指定。
+    unsupported: Vec<&'static str>,
 }
 
 impl EventEmitter<SessionEvent> for Session {}
@@ -177,6 +179,7 @@ impl Session {
             last_stop: 0,
             breakpoints,
             passing_stops,
+            unsupported: Vec::new(),
         }
     }
 
@@ -358,11 +361,17 @@ impl Session {
         }
     }
 
-    fn send_breakpoints(&self, id: ConnectionId, path: &Path, cx: &mut Context<Self>) -> Task<()> {
+    fn send_breakpoints(
+        &mut self,
+        id: ConnectionId,
+        path: &Path,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        let breakpoints = self.breakpoints.get(path).cloned().unwrap_or_default();
+        self.warn_unsupported(id, &breakpoints, cx);
         let Some(connection) = self.connections.get(&id) else {
             return Task::ready(());
         };
-        let breakpoints = self.breakpoints.get(path).cloned().unwrap_or_default();
         let name = path.file_name().map(|name| name.to_string_lossy());
         let answer = connection.client.request(
             "setBreakpoints",
@@ -400,6 +409,52 @@ impl Session {
             })
             .ok();
         })
+    }
+
+    /// 対応していない指定を、アダプタは黙って無視して毎回止まるので、出力で 1 度だけ知らせる。
+    fn warn_unsupported(
+        &mut self,
+        id: ConnectionId,
+        breakpoints: &[SourceBreakpoint],
+        cx: &mut Context<Self>,
+    ) {
+        let connection = self.connections.get(&id);
+        let Some(can) = connection.and_then(|connection| connection.capabilities.as_ref()) else {
+            return;
+        };
+        let uses = |of: fn(&SourceBreakpoint) -> bool| breakpoints.iter().any(of);
+        let kinds = [
+            (
+                "condition",
+                tr!("条件", "Condition", "조건"),
+                !can.supports_conditional_breakpoints && uses(|it| it.condition.is_some()),
+            ),
+            (
+                "hit-condition",
+                tr!("通った回数", "Hit count", "통과 횟수"),
+                !can.supports_hit_conditional_breakpoints && uses(|it| it.hit_condition.is_some()),
+            ),
+            (
+                "log-message",
+                tr!("記録する文", "Log message", "기록할 메시지"),
+                !can.supports_log_points && uses(|it| it.log_message.is_some()),
+            ),
+        ];
+        for (key, kind, is_ignored) in kinds {
+            if !is_ignored || self.unsupported.contains(&key) {
+                continue;
+            }
+            self.unsupported.push(key);
+            let text = tr_format!(
+                "このデバッガーは、ブレークポイントの「{kind}」に対応していません。指定した行では毎回止まります。",
+                "This debugger doesn't support “{kind}” on breakpoints. It pauses on those lines every time.",
+                "이 디버거는 중단점의 ‘{kind}’을(를) 지원하지 않습니다. 지정한 줄에서 매번 멈춥니다."
+            );
+            cx.emit(SessionEvent::Output {
+                category: "console".to_owned(),
+                text: text + "\n",
+            });
+        }
     }
 
     /// `path` の `line` 行に置いたブレークポイントについての、アダプタの答え。使えると答えた
@@ -464,10 +519,39 @@ impl Session {
         })
     }
 
-    /// 動いているスレッドを、いまの所で止めるよう頼む。
-    pub fn pause(&self, key: ThreadKey, cx: &Context<Self>) -> Task<Result<()>> {
-        let answer = self.request(key.connection, "pause", &json!({ "threadId": key.id }));
-        cx.background_spawn(async move { answer.await.map(drop) })
+    /// 動いているスレッドを、いまの所で止めるよう頼む。`preferred` が動いていれば、それを選ぶ。
+    pub fn pause(&self, preferred: Option<ThreadKey>, cx: &mut Context<Self>) -> Task<Result<()>> {
+        let is_running = |key: &ThreadKey| self.stop_of(*key).is_none();
+        let running = preferred
+            .filter(is_running)
+            .or_else(|| self.threads().map(|(key, _)| key).find(is_running));
+        if let Some(key) = running {
+            let answer = self.request(key.connection, "pause", &json!({ "threadId": key.id }));
+            return cx.background_spawn(async move { answer.await.map(drop) });
+        }
+        if self.threads().next().is_some() {
+            return Task::ready(Ok(()));
+        }
+        // スレッドの始まりを知らせないアダプタ（rdbg など）もあるので、尋ねる。プログラムを
+        // 動かしているのは、子のセッションがあれば、そちら。
+        let connections = self.connections.values().rev();
+        let clients: Vec<_> = connections.map(|it| it.client.clone()).collect();
+        cx.spawn(async move |_, _| {
+            for client in clients {
+                let mut body = client.request("threads", &json!({})).await?;
+                let listed: Vec<ThreadInfo> =
+                    serde_json::from_value(body["threads"].take()).unwrap_or_default();
+                if let Some(thread) = listed.first() {
+                    let arguments = json!({ "threadId": thread.id });
+                    return client.request("pause", &arguments).await.map(drop);
+                }
+            }
+            bail!(tr!(
+                "一時停止できるスレッドが、まだありません",
+                "There is no thread to pause yet",
+                "일시 중지할 수 있는 스레드가 아직 없습니다"
+            ))
+        })
     }
 
     fn request(
