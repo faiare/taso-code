@@ -93,6 +93,7 @@ mod tests {
     use lsp_types::{DocumentHighlight, DocumentHighlightKind, Position, Range};
 
     use super::super::Encoding;
+    use super::super::file_requests::FileFeatures;
     use super::*;
 
     fn highlight(
@@ -113,6 +114,7 @@ mod tests {
         Answer {
             text: Rope::from("😀 a = a;\nb\n"),
             encoding,
+            features: FileFeatures::declared(&lsp_types::ServerCapabilities::default()),
             result,
         }
     }

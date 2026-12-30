@@ -16,11 +16,11 @@ use lsp_types::{
 use super::client::ContentModified;
 use super::position::Encoding;
 use super::refactoring::ask;
-use super::{Document, LanguageServers, Running, Server, ServerKind};
+use super::{Document, LanguageServers, Running, Server, ServerKind, semantic_tokens};
 use crate::localization::tr;
 
 /// 開いているファイルについて、サーバーに尋ねられること。
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "サーバーが 1 つずつ宣言し、組み合わせに制約がない"
@@ -36,6 +36,8 @@ pub(super) struct FileFeatures {
     pub(super) occurrences: bool,
     /// インレイヒント（`textDocument/inlayHint`）。
     pub(super) inlay_hints: bool,
+    /// 名前の種類（`textDocument/semanticTokens`）。答えられなければ `None`。
+    pub(super) semantic_tokens: Option<semantic_tokens::Declared>,
 }
 
 impl FileFeatures {
@@ -57,6 +59,9 @@ impl FileFeatures {
                 .inlay_hint_provider
                 .as_ref()
                 .is_some_and(|provider| !matches!(provider, OneOf::Left(false))),
+            semantic_tokens: semantic_tokens::Declared::from_server(
+                capabilities.semantic_tokens_provider.as_ref(),
+            ),
             type_definitions: !matches!(
                 capabilities.type_definition_provider,
                 None | Some(TypeDefinitionProviderCapability::Simple(false))
@@ -70,6 +75,8 @@ pub(super) struct Answer<T> {
     /// 尋ねたときの本文。答えの位置は、これの上で数える。
     pub(super) text: Rope,
     pub(super) encoding: Encoding,
+    /// 答えたサーバーの宣言。
+    pub(super) features: FileFeatures,
     pub(super) result: T,
 }
 
@@ -155,6 +162,7 @@ async fn ask_server<R: Request>(
                 return Ok(Some(Answer {
                     text,
                     encoding,
+                    features: connection.file_features,
                     result: answer?,
                 }));
             }

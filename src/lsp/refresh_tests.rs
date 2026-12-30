@@ -21,6 +21,11 @@ async fn tells_editors_to_ask_again(cx: &mut TestAppContext, method: &str) {
 }
 
 #[gpui_kit::test]
+async fn name_kinds_are_asked_again_when_the_server_requests_it(cx: &mut TestAppContext) {
+    tells_editors_to_ask_again(cx, "workspace/semanticTokens/refresh").await;
+}
+
+#[gpui_kit::test]
 async fn hints_are_asked_again_when_the_server_requests_it(cx: &mut TestAppContext) {
     tells_editors_to_ask_again(cx, "workspace/inlayHint/refresh").await;
 }

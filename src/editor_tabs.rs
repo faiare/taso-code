@@ -15,6 +15,7 @@ mod gutter;
 mod history;
 mod inlay_hints;
 mod latest;
+mod name_colors;
 mod occurrences;
 mod panes;
 mod places;

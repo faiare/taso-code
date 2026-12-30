@@ -11,6 +11,7 @@ use gpui_kit::component::input::{EditorState, Rope, RopeExt as _};
 use gpui_kit::{Context, Entity, Subscription};
 
 use super::inlay_hints::Hints;
+use super::name_colors::NameColors;
 use super::occurrences::Occurrences;
 use super::{EditorTabs, OpenTab};
 use crate::lsp::{LanguageServers, LanguageServersEvent};
@@ -40,6 +41,8 @@ pub(super) struct Answers {
     pub(super) occurrences: Occurrences,
     /// 本文の間に出す、型や引数の名前。設定が切なら `None`。
     pub(super) hints: Option<Hints>,
+    /// 種類で色を付けた名前。
+    pub(super) name_colors: NameColors,
 }
 
 /// 尋ねる言語サーバー。
@@ -66,6 +69,7 @@ impl EditorTabs {
                 cx.subscribe(&servers, |this, _, event: &LanguageServersEvent, cx| {
                     if matches!(event, LanguageServersEvent::AnswersOutdated) {
                         this.hints_outdated(cx);
+                        this.name_colors_outdated(cx);
                     }
                 }),
                 Self::watch_hint_setting(cx),
@@ -83,6 +87,7 @@ impl EditorTabs {
     fn forget_answers(&mut self, cx: &mut Context<Self>) {
         for file in self.tabs.iter_mut().filter_map(OpenTab::file_mut) {
             file.answers.occurrences.clear(cx);
+            file.answers.name_colors.clear(cx);
         }
     }
 
@@ -99,6 +104,7 @@ impl EditorTabs {
         for state in fronts {
             self.retry_occurrences(&state, cx);
             self.retry_hints(&state, cx);
+            self.retry_name_colors(&state, cx);
         }
     }
 
@@ -106,6 +112,7 @@ impl EditorTabs {
     pub(super) fn answers_outdated(&mut self, state: &Entity<EditorState>, cx: &mut Context<Self>) {
         if let Some(file) = self.file_of(state) {
             file.answers.occurrences.clear(cx);
+            file.answers.name_colors.outdate();
         }
     }
 
@@ -114,6 +121,7 @@ impl EditorTabs {
         if self.servers.is_some() {
             self.follow_cursor(state, cx);
             self.follow_scroll_of_hints(state, cx);
+            self.color_names(state, cx);
         }
     }
 

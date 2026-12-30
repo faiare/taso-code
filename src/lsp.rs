@@ -59,6 +59,7 @@ mod references_tests;
 #[cfg(test)]
 mod refresh_tests;
 pub mod ruby;
+mod semantic_tokens;
 pub mod servers;
 mod snippet;
 mod swift;
@@ -93,7 +94,7 @@ use lsp_types::notification::{
 };
 use lsp_types::request::{
     DocumentDiagnosticRequest, InlayHintRefreshRequest, RegisterCapability, Request,
-    UnregisterCapability,
+    SemanticTokensRefresh, UnregisterCapability,
 };
 use lsp_types::{
     ClientCapabilities, ClientInfo, CompletionClientCapabilities, CompletionItemCapability,
@@ -107,11 +108,12 @@ use lsp_types::{
     InlayHintWorkspaceClientCapabilities, MarkupKind, MessageType, OneOf, PartialResultParams,
     Position, PositionEncodingKind, ProgressParams, ProgressParamsValue, ProgressToken,
     PublishDiagnosticsClientCapabilities, PublishDiagnosticsParams, RenameClientCapabilities,
-    ResourceOperationKind, ShowMessageParams, SignatureHelpClientCapabilities,
-    TextDocumentClientCapabilities, TextDocumentContentChangeEvent, TextDocumentIdentifier,
-    TextDocumentItem, TextDocumentSyncCapability, TextDocumentSyncClientCapabilities,
-    TextDocumentSyncKind, Uri, VersionedTextDocumentIdentifier, WindowClientCapabilities,
-    WorkDoneProgress, WorkDoneProgressParams, WorkspaceEditClientCapabilities,
+    ResourceOperationKind, SemanticTokensWorkspaceClientCapabilities, ShowMessageParams,
+    SignatureHelpClientCapabilities, TextDocumentClientCapabilities,
+    TextDocumentContentChangeEvent, TextDocumentIdentifier, TextDocumentItem,
+    TextDocumentSyncCapability, TextDocumentSyncClientCapabilities, TextDocumentSyncKind, Uri,
+    VersionedTextDocumentIdentifier, WindowClientCapabilities, WorkDoneProgress,
+    WorkDoneProgressParams, WorkspaceEditClientCapabilities,
     WorkspaceFileOperationsClientCapabilities, WorkspaceFolder,
 };
 
@@ -144,6 +146,7 @@ use problems::{EDITOR_ENCODING, Unopened};
 use providers::{CompletionSupport, DocumentProvider};
 pub use refactoring::Symbol;
 pub use references::Reference;
+pub use semantic_tokens::NameToken;
 use servers::Located;
 pub use servers::ServerKind;
 pub use symbols::SymbolLocation;
@@ -1624,7 +1627,9 @@ impl LanguageServers {
                 }
                 SERVER_STATUS => self.track_loading(kind, &params, cx),
                 client::DIAGNOSTIC_REFRESH => self.pull_diagnostics(kind, cx),
-                InlayHintRefreshRequest::METHOD => cx.emit(LanguageServersEvent::AnswersOutdated),
+                InlayHintRefreshRequest::METHOD | SemanticTokensRefresh::METHOD => {
+                    cx.emit(LanguageServersEvent::AnswersOutdated);
+                }
                 ShowMessage::METHOD | client::SHOW_MESSAGE_REQUEST => {
                     show_message(kind, params, cx);
                 }
@@ -2152,6 +2157,9 @@ fn workspace_capabilities(kind: ServerKind) -> lsp_types::WorkspaceClientCapabil
             will_rename: Some(true),
             ..Default::default()
         }),
+        semantic_tokens: Some(SemanticTokensWorkspaceClientCapabilities {
+            refresh_support: Some(true),
+        }),
         inlay_hint: Some(InlayHintWorkspaceClientCapabilities {
             refresh_support: Some(true),
         }),
@@ -2240,6 +2248,7 @@ fn typed_initialize_params(
                 }),
                 document_highlight: Some(DynamicRegistrationClientCapabilities::default()),
                 inlay_hint: Some(InlayHintClientCapabilities::default()),
+                semantic_tokens: Some(semantic_tokens::client_capabilities()),
                 document_symbol: Some(document_symbols::client_capabilities()),
                 publish_diagnostics: Some(PublishDiagnosticsClientCapabilities {
                     // コードアクションを尋ねるときに、そのまま返す。
@@ -2291,7 +2300,7 @@ pub(crate) mod tests {
     const CONFIG_ENV: &str = "TASO_FAKE_LSP_CONFIG";
 
     /// 偽のサーバーがログに残すメソッド。
-    const RECORDED: [&str; 32] = [
+    const RECORDED: [&str; 34] = [
         "initialize",
         "textDocument/didOpen",
         "textDocument/didChange",
@@ -2307,6 +2316,8 @@ pub(crate) mod tests {
         "textDocument/diagnostic",
         "textDocument/documentHighlight",
         "textDocument/inlayHint",
+        "textDocument/semanticTokens/full",
+        "textDocument/semanticTokens/range",
         "textDocument/documentSymbol",
         "textDocument/references",
         "textDocument/prepareRename",

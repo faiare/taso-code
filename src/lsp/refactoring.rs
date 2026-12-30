@@ -546,7 +546,7 @@ impl LanguageServers {
                     encoding: running.encoding,
                     will_rename: running.will_rename,
                     finds_references: running.finds_references,
-                    file_features: running.file_features,
+                    file_features: running.file_features.clone(),
                 });
             }
             Some(Server::Running(_) | Server::Starting | Server::Downloading) => {}

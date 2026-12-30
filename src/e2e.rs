@@ -32,6 +32,7 @@ mod indexes;
 mod inlay_hints;
 mod line_changes;
 mod markdown;
+mod name_colors;
 mod nesting;
 mod occurrences;
 mod open_source_licenses;

@@ -70,6 +70,7 @@ fn merge(answers: Vec<Answer<Option<Vec<InlayHint>>>>) -> Vec<InlayHint> {
         text,
         encoding,
         result,
+        ..
     } in answers
     {
         let rows = text.lines_len();
@@ -114,6 +115,7 @@ mod tests {
     use lsp_types::{InlayHintLabelPart, Position};
     use serde_json::json;
 
+    use super::super::file_requests::FileFeatures;
     use super::*;
 
     fn hint(line: u32, character: u32, label: &str) -> InlayHint {
@@ -140,6 +142,7 @@ mod tests {
         let answer = |encoding, result| Answer {
             text: Rope::from("😀 let a = 1;\nb\n"),
             encoding,
+            features: FileFeatures::declared(&lsp_types::ServerCapabilities::default()),
             result,
         };
         let found = merge(vec![

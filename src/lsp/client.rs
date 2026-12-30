@@ -21,8 +21,8 @@ use futures::channel::{mpsc as async_mpsc, oneshot};
 use futures::{FutureExt as _, StreamExt as _};
 use lsp_types::notification::{Cancel, Exit, Notification};
 use lsp_types::request::{
-    ApplyWorkspaceEdit, InlayHintRefreshRequest, RegisterCapability, Request, Shutdown,
-    UnregisterCapability,
+    ApplyWorkspaceEdit, InlayHintRefreshRequest, RegisterCapability, Request,
+    SemanticTokensRefresh, Shutdown, UnregisterCapability,
 };
 use lsp_types::{ApplyWorkspaceEditParams, WorkspaceEdit};
 use serde::Deserialize as _;
@@ -617,6 +617,7 @@ fn dispatch(
                 method,
                 DIAGNOSTIC_REFRESH
                     | InlayHintRefreshRequest::METHOD
+                    | SemanticTokensRefresh::METHOD
                     | SHOW_MESSAGE_REQUEST
                     | RegisterCapability::METHOD
                     | UnregisterCapability::METHOD
