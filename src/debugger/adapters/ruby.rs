@@ -62,7 +62,9 @@ end
 [$stdin, $stdout].each(&:binmode)
 $stdout.sync = true
 start = receive($stdin)
-answer(start, success: true, body: { supportsConfigurationDoneRequest: true })
+answer(start, success: true, body: {
+  supportsConfigurationDoneRequest: true, supportsConditionalBreakpoints: true
+})
 launch = receive($stdin)
 exit unless launch && launch["command"] == "launch"
 arguments = launch["arguments"]

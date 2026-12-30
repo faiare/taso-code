@@ -1,6 +1,7 @@
 """テスト用のデバッグアダプタ。ソースの行を、上から 1 行ずつ「実行」する。
 
 `print 文` の行は出力になり、`x = 値` の行で変数が変わる。`crash` の行で、アダプタごと落ちる。
+`wait` の行では、一時停止を頼まれるまで待つ。スレッドの始まりは知らせない。
 """
 import json
 import sys
@@ -11,6 +12,9 @@ lines = open(source, encoding="utf-8").read().splitlines()
 breakpoints = {}
 variables = {}
 line = 0
+# 一時停止で抜けた `wait` の行と、まだ応じていない一時停止の頼み。
+woken = 0
+is_pausing = False
 
 
 def send(message):
@@ -30,6 +34,10 @@ def advance(is_step):
     global line
     while line < len(lines):
         if line > 0:
+            if lines[line - 1] == "wait" and woken != line:
+                if is_pausing:
+                    pause()
+                return
             run(lines[line - 1])
         line += 1
         if is_step or line in breakpoints:
@@ -39,6 +47,14 @@ def advance(is_step):
     if lines:
         run(lines[-1])
     event("terminated")
+
+
+def pause():
+    """`wait` の行で止まる。"""
+    global woken, is_pausing
+    woken = line
+    is_pausing = False
+    event("stopped", {"reason": "pause", "threadId": 1, "allThreadsStopped": True})
 
 
 def run(text):
@@ -110,5 +126,11 @@ while True:
         advance(False)
     elif command in ("next", "stepIn", "stepOut"):
         advance(True)
+    elif command == "pause":
+        # 動き出す前に届くこともある。
+        if 0 < line <= len(lines) and lines[line - 1] == "wait":
+            pause()
+        else:
+            is_pausing = True
     elif command == "disconnect":
         break

@@ -304,14 +304,11 @@ mod tests {
 
     #[test]
     fn a_port_nobody_listens_on_is_named() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
         let (sender, _incoming) = unbounded();
-        let error = Adapter::open(&AdapterSource::Running { port }, sender)
+        let error = Adapter::open(&AdapterSource::Running { port: 1 }, sender)
             .err()
             .unwrap();
-        assert!(error.to_string().contains(&port.to_string()), "{error}");
+        assert!(error.to_string().contains("ポート 1 "), "{error}");
     }
 
     #[test]

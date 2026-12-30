@@ -134,6 +134,42 @@ fn an_adapter_that_dies_tells_why(cx: &mut TestAppContext) {
     window.wait_label(cx, "debug-status", "adapter crashed");
 }
 
+/// 1 度も止まらず、スレッドがあることも知らせていないプログラムを止める。
+#[gpui_kit::test]
+fn a_program_that_never_stopped_can_be_paused(cx: &mut TestAppContext) {
+    let (project, _data) = project(cx, "a = 1\nwait\nprint bye\n");
+    let window = open_trusted(cx, &project.path);
+    window.click(cx, "debug-selected");
+    window.wait_label(cx, "debug-status", "実行中");
+    window.click(cx, "pause-debugging");
+    window.wait_for_label(cx, "inner main.rs:2");
+    window.click(cx, "resume-debugging");
+    window.wait_label(cx, "debug-status", "終了");
+}
+
+/// テスト用のアダプタは、条件に対応していない。
+#[gpui_kit::test]
+fn an_ignored_condition_is_reported(cx: &mut TestAppContext) {
+    let (project, data) = project(cx, SOURCE);
+    let window = open_trusted(cx, &project.path);
+    open_file(cx, window, &project, "main.rs");
+    click_mark(cx, window, 2, MouseButton::Left);
+    wait_breakpoints(cx, &data, &[2]);
+    click_mark(cx, window, 2, MouseButton::Right);
+    window.wait(cx, "remove-breakpoint");
+    window.input(cx, "a > 1");
+    window.click(cx, "ok");
+    window.wait_dialog_closed(cx, "ok");
+    window.click(cx, "debug-selected");
+    window.wait_label(cx, "debug-status", "停止中");
+    window.click(cx, "copy-debug-output");
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(
+        copied.unwrap().trim_end(),
+        "このデバッガーは、ブレークポイントの「条件」に対応していません。指定した行では毎回止まります。"
+    );
+}
+
 #[gpui_kit::test]
 fn breakpoints_follow_edits_and_are_edited_by_right_click(cx: &mut TestAppContext) {
     let (project, data) = project(cx, SOURCE);
