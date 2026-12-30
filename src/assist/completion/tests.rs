@@ -20,6 +20,7 @@ fn declaration(name: &str, kind: DeclarationKind) -> Declaration {
         range: 1000..1001,
         kind,
         scope: 0..2000,
+        end: 1001,
         takes_arguments: false,
     }
 }

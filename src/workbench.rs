@@ -1881,6 +1881,7 @@ impl Render for Workbench {
             .on_action(cx.listener(|this, _: &GoToLine, window, cx| {
                 editor_tabs::prompt_for_line(&this.editor, window, cx);
             }))
+            .on_action(cx.listener(Self::show_structure))
             .on_action(cx.listener(Self::find_usages))
             .on_action(cx.listener(Self::reformat_code))
             .on_action(cx.listener(Self::organize_imports))
@@ -1890,6 +1891,7 @@ impl Render for Workbench {
             .child(body)
             .child(StatusBar::unless_changed(&self.status_bar))
             .children(self.search.as_ref().map(|open| open.view.clone()))
+            .children(self.editor.read(cx).structure())
             .children(self.render_git_popup(cx))
     }
 }

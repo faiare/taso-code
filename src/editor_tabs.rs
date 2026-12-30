@@ -20,6 +20,7 @@ mod recent;
 mod revision;
 mod saved_tabs;
 mod splits;
+mod structure;
 mod tentative;
 mod test_marks;
 mod vim_actions;
@@ -97,6 +98,8 @@ pub use recent::RecentFilesStore;
 use revision::Revision;
 pub use saved_tabs::{EditorView, Layout, SavedTab, SavedTabs};
 use splits::PaneFocus;
+use structure::OpenStructure;
+pub use structure::{ShowStructure, SymbolServers};
 pub use tentative::Tenure;
 use test_marks::TestMarks;
 pub use test_marks::TestRequest;
@@ -228,6 +231,8 @@ pub struct EditorTabs {
     change_popup: Option<changes::Popup>,
     /// テストの行の、実行のボタン。
     tests: Option<TestMarks>,
+    /// 開いている、ファイルの構造の一覧。
+    structure: Option<OpenStructure>,
 }
 
 /// 初めて開くので、読んでいるファイル。
@@ -426,6 +431,7 @@ impl EditorTabs {
             git: None,
             change_popup: None,
             tests: None,
+            structure: None,
         }
     }
 

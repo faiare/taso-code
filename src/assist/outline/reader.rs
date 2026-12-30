@@ -350,6 +350,7 @@ impl Reader<'_> {
             range: self.tokens.start(name)..self.tokens.end(name),
             kind,
             scope: scope.start..scope.end.max(scope.start),
+            end: self.tokens.end(name),
             takes_arguments,
         });
         self.outline.declarations.len() - 1
@@ -499,7 +500,8 @@ impl Reader<'_> {
                 frame.scope.clone()
             };
             let takes_arguments = tokens.close(open) > open + 1;
-            self.declare(name, DeclarationKind::Function, scope, takes_arguments);
+            let declared = self.declare(name, DeclarationKind::Function, scope, takes_arguments);
+            self.outline.declarations[declared].end = end;
             if let Some(angle) = function.type_parameters {
                 self.type_parameters(angle, &(tokens.start(function.start)..end));
             }
@@ -550,7 +552,8 @@ impl Reader<'_> {
         ) {
             scope.start = tokens.end(name);
         }
-        self.declare(name, DeclarationKind::Type, scope, false);
+        let declared = self.declare(name, DeclarationKind::Type, scope, false);
+        self.outline.declarations[declared].end = end;
         if let Some(angle) = angle {
             self.type_parameters(angle, &(tokens.end(name)..end));
         }

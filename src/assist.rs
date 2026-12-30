@@ -7,6 +7,7 @@
 pub mod completion;
 pub mod definition;
 pub mod outline;
+pub mod structure;
 pub mod vocabulary;
 
 /// 組み込みで扱う言語。

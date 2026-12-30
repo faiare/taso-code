@@ -42,6 +42,7 @@ mod sessions;
 mod settings;
 mod shortcuts;
 mod splits;
+mod structure;
 mod testing;
 mod tools;
 mod unsaved;

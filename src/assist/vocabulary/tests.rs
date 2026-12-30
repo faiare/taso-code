@@ -311,6 +311,7 @@ fn a_type_declared_in_the_file_shadows_the_library() {
         range: 6..10,
         kind,
         scope: 0..source.len(),
+        end: 10,
         takes_arguments: false,
     };
     let date = find(Java, "java.util", "Date");

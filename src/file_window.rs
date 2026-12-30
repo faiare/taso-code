@@ -15,7 +15,8 @@ use gpui_kit::{
 
 use crate::app_data::home_dir;
 use crate::editor_tabs::{
-    self, CloseTab, EditorTabs, EditorTabsEvent, GoBack, GoForward, GoToLine,
+    self, CloseTab, EditorTabs, EditorTabsEvent, GoBack, GoForward, GoToLine, ShowStructure,
+    SymbolServers,
 };
 use crate::file_ops::display_name;
 use crate::file_watcher::{FileChanges, FileWatcher};
@@ -110,9 +111,9 @@ impl FileWindow {
 
     /// ⌘W。前面のタブを閉じ、タブがなければウィンドウを閉じる。
     fn close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
-        let closed = self
-            .editor
-            .update(cx, |editor, cx| editor.close_active(window, cx));
+        let closed = self.editor.update(cx, |editor, cx| {
+            editor.close_structure(window, cx) || editor.close_active(window, cx)
+        });
         if !closed {
             window_closing::close_window(&self.editor, window, cx);
         }
@@ -139,6 +140,11 @@ impl Render for FileWindow {
             .on_action(cx.listener(|this, _: &GoToLine, window, cx| {
                 editor_tabs::prompt_for_line(&this.editor, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &ShowStructure, window, cx| {
+                this.editor.update(cx, |editor, cx| {
+                    editor.show_structure(SymbolServers::WithoutProject, window, cx);
+                });
+            }))
             .on_action(cx.listener(|this, _: &GoBack, window, cx| {
                 this.editor
                     .update(cx, |editor, cx| editor.go_back(window, cx));
@@ -152,6 +158,7 @@ impl Render for FileWindow {
             .text_color(cx.theme().foreground)
             .child(div().flex_1().min_h_0().child(self.editor.clone()))
             .child(StatusBar::unless_changed(&self.status_bar))
+            .children(self.editor.read(cx).structure())
     }
 }
 
