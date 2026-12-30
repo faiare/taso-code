@@ -17,7 +17,8 @@ use futures::{FutureExt as _, StreamExt as _, pin_mut, select_biased};
 use gpui_kit::component::input::{HoverProvider, Rope, RopeExt as _};
 use gpui_kit::{App, AppContext as _, BackgroundExecutor, Task, Window};
 use lsp_types::request::{
-    Completion, GotoDefinition, HoverRequest, ResolveCompletionItem, SignatureHelpRequest,
+    Completion, GotoDefinition, GotoImplementation, HoverRequest, Request, ResolveCompletionItem,
+    SignatureHelpRequest,
 };
 use lsp_types::{
     CompletionContext, CompletionItem, CompletionParams, CompletionResponse, CompletionTextEdit,
@@ -32,6 +33,7 @@ use super::client::{LanguageServer, Requester};
 use super::completion_items::{
     arrange, in_server_order, is_word, with_edit, without_snippet, word_before,
 };
+use super::definitions::Goto;
 use super::position::{self, Encoding};
 use crate::languages::comments::language_at;
 
@@ -290,6 +292,14 @@ impl DocumentProvider {
                 .any(|trigger| typed.ends_with(trigger.as_str()))
     }
 
+    /// `offset` の名前の、`goto` の候補。
+    pub fn places(&self, goto: Goto, text: &Rope, offset: usize) -> Definition {
+        match goto {
+            Goto::Definition => self.definition(text, offset),
+            Goto::Implementation => self.ask_places::<GotoImplementation>(text, offset),
+        }
+    }
+
     /// `offset` の定義。エディタは、⌘ を押したままマウスが動くたびに尋ね、クリックでも尋ねる。
     /// 同じ単語の中では 1 つの問い合わせを分け合い、クリックしたときに答えが届いているようにする。
     pub fn definition(&self, text: &Rope, offset: usize) -> Definition {
@@ -301,7 +311,7 @@ impl DocumentProvider {
         {
             return asked.links.clone();
         }
-        let links = self.ask_definition(text, offset);
+        let links = self.ask_places::<GotoDefinition>(text, offset);
         *asked = Some(AskedDefinition {
             word,
             notified,
@@ -311,15 +321,17 @@ impl DocumentProvider {
         links
     }
 
-    /// `offset` の定義をサーバーに尋ねる。
-    fn ask_definition(&self, text: &Rope, offset: usize) -> Definition {
-        let request = self
-            .server
-            .request::<GotoDefinition>(&GotoDefinitionParams {
-                text_document_position_params: self.position_params(text, offset),
-                work_done_progress_params: WorkDoneProgressParams::default(),
-                partial_result_params: PartialResultParams::default(),
-            });
+    /// `offset` の定義などを、`R` の要求でサーバーに尋ねる。
+    fn ask_places<R>(&self, text: &Rope, offset: usize) -> Definition
+    where
+        R: 'static
+            + Request<Params = GotoDefinitionParams, Result = Option<GotoDefinitionResponse>>,
+    {
+        let request = self.server.request::<R>(&GotoDefinitionParams {
+            text_document_position_params: self.position_params(text, offset),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        });
         let text = text.clone();
         let encoding = self.encoding;
         let uri = self.uri.clone();

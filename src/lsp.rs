@@ -16,6 +16,8 @@ mod combined;
 pub mod completion_items;
 mod dart;
 mod definitions;
+#[cfg(test)]
+mod definitions_tests;
 pub mod developer_tools;
 mod document_symbols;
 #[cfg(test)]
@@ -125,6 +127,7 @@ pub use code_actions::OfferedAction;
 use code_actions::{ActionSource, ActionSupport, Offers};
 use combined::CombinedProvider;
 use definitions::DefinitionSource;
+pub use definitions::{Goto, Place};
 pub use download::{Package, Progress as DownloadProgress, Source as DownloadSource, Text};
 use file_requests::FileFeatures;
 pub use index_dirs::{IndexDir, Unremoved, find as find_indexes, remove as remove_indexes};
@@ -1499,18 +1502,8 @@ impl LanguageServers {
                             let Some(editor) = editor.upgrade() else {
                                 return;
                             };
-                            let from = editor.update(cx, |state, cx| {
-                                let from = state.cursor_position();
-                                let start = state.text().position_to_offset(&target.start);
-                                let end = state.text().position_to_offset(&target.end);
-                                state.set_selected_range(start..end, cx);
-                                center_cursor(state, cx);
-                                from
-                            });
-                            this.update(cx, |_, cx| {
-                                cx.emit(LanguageServersEvent::MovedWithin { editor, from });
-                            })
-                            .ok();
+                            this.update(cx, |_, cx| Self::move_within(editor, target, cx))
+                                .ok();
                         });
                         return true;
                     }
@@ -1542,6 +1535,20 @@ impl LanguageServers {
             lsp.show_document = Some(open_location);
             cx.notify();
         });
+    }
+
+    /// `editor` のファイルの中の `target`（エディタの単位）を選んで中央に寄せ、移動する前の位置を
+    /// 知らせる。
+    fn move_within(editor: Entity<EditorState>, target: lsp_types::Range, cx: &mut Context<Self>) {
+        let from = editor.update(cx, |state, cx| {
+            let from = state.cursor_position();
+            let start = state.text().position_to_offset(&target.start);
+            let end = state.text().position_to_offset(&target.end);
+            state.set_selected_range(start..end, cx);
+            center_cursor(state, cx);
+            from
+        });
+        cx.emit(LanguageServersEvent::MovedWithin { editor, from });
     }
 
     fn sync_edits(
@@ -1746,21 +1753,26 @@ impl LanguageServers {
         self.readiness_changed(cx);
     }
 
-    /// `editor` のファイルの `offset` の定義を、いま使えるサーバーに尋ねる。見せていない
-    /// ファイルなら `None`。
-    fn ask_definition(
+    /// `editor` のファイルの `offset` の名前の `goto` の候補を、いま使えるサーバーに尋ねる。
+    /// 見せていないファイルなら `None`。
+    fn ask_places(
         &mut self,
         editor: EntityId,
+        goto: Goto,
         text: &Rope,
         offset: usize,
+        cx: &App,
     ) -> Option<definitions::Asked> {
-        let views: Vec<_> = self
+        let document = self
             .documents
             .iter()
-            .find(|document| document.editor.entity_id() == editor)?
-            .views
-            .iter()
-            .collect();
+            .find(|document| document.editor.entity_id() == editor)?;
+        let mut views: Vec<_> = document.views.iter().collect();
+        // 定義は、カーソルでなくマウスの位置でも尋ねるので、すべてのサーバーに任せる。
+        if goto != Goto::Definition {
+            let kinds = self.kinds_at_cursor(document, cx);
+            views.retain(|view| kinds.contains(&view.kind));
+        }
         let preparing = views.iter().any(|view| {
             self.servers
                 .get(&view.kind)
@@ -1768,14 +1780,20 @@ impl LanguageServers {
         });
         let providers: Vec<_> = views
             .iter()
-            .filter_map(|view| view.provider.clone())
+            .filter_map(|view| {
+                let supports = match (goto, self.servers.get(&view.kind)) {
+                    (Goto::Definition, _) => true,
+                    (Goto::Implementation, Some(Server::Running(running))) => {
+                        running.file_features.implementations
+                    }
+                    _ => false,
+                };
+                Some((view.provider.clone()?, supports))
+            })
             .collect();
         let changed = preparing.then(|| self.wait_for_readiness());
         Some(definitions::Asked::new(
-            providers.into_iter(),
-            text,
-            offset,
-            changed,
+            goto, providers, text, offset, changed,
         ))
     }
 
@@ -2192,6 +2210,10 @@ fn typed_initialize_params(
                     link_support: Some(true),
                     ..Default::default()
                 }),
+                implementation: Some(GotoCapability {
+                    link_support: Some(true),
+                    ..Default::default()
+                }),
                 document_symbol: Some(document_symbols::client_capabilities()),
                 publish_diagnostics: Some(PublishDiagnosticsClientCapabilities {
                     // コードアクションを尋ねるときに、そのまま返す。
@@ -2243,7 +2265,7 @@ pub(crate) mod tests {
     const CONFIG_ENV: &str = "TASO_FAKE_LSP_CONFIG";
 
     /// 偽のサーバーがログに残すメソッド。
-    const RECORDED: [&str; 28] = [
+    const RECORDED: [&str; 29] = [
         "initialize",
         "textDocument/didOpen",
         "textDocument/didChange",
@@ -2254,6 +2276,7 @@ pub(crate) mod tests {
         "textDocument/signatureHelp",
         "textDocument/hover",
         "textDocument/definition",
+        "textDocument/implementation",
         "textDocument/diagnostic",
         "textDocument/documentSymbol",
         "textDocument/references",

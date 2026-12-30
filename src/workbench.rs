@@ -51,7 +51,8 @@ use crate::commit_panel::{self, CommitPanel};
 use crate::dependencies::DependencyVersions;
 use crate::download_dialog;
 use crate::editor_tabs::{
-    self, CloseTab, EditorTabs, EditorTabsEvent, FindUsages, GoBack, GoForward, GoToLine, Tenure,
+    self, CloseTab, EditorTabs, EditorTabsEvent, FindUsages, GoBack, GoForward, GoToImplementation,
+    GoToLine, Tenure,
 };
 use crate::exclusions::Exclusions;
 use crate::external_files::{ExternalFiles, ExternalFilesEvent};
@@ -67,7 +68,7 @@ use crate::git_state::GitState;
 use crate::graphql_schemas::GraphqlSchemas;
 use crate::localization::tr;
 use crate::lost_focus;
-use crate::lsp::{self, LanguageServers, LanguageServersEvent};
+use crate::lsp::{self, Goto, LanguageServers, LanguageServersEvent};
 use crate::notifications::{Notice, Notifications};
 use crate::path_location::PathLocation;
 use crate::problems::{self, OpenProblem, Problems};
@@ -1882,6 +1883,9 @@ impl Render for Workbench {
                 editor_tabs::prompt_for_line(&this.editor, window, cx);
             }))
             .on_action(cx.listener(Self::show_structure))
+            .on_action(cx.listener(|this, _: &GoToImplementation, window, cx| {
+                this.go_to_place(Goto::Implementation, window, cx);
+            }))
             .on_action(cx.listener(Self::find_usages))
             .on_action(cx.listener(Self::reformat_code))
             .on_action(cx.listener(Self::organize_imports))

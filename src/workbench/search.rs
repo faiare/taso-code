@@ -10,7 +10,7 @@ use gpui_kit::{
 use super::{GitIntegration, Workbench};
 use crate::editor_tabs::{EditorTabs, ShowStructure, SymbolServers, Tenure};
 use crate::git::Repository;
-use crate::lsp;
+use crate::lsp::{self, Goto};
 use crate::quick_search::{QuickSearch, QuickSearchEvent, Scope, Sources, project_files};
 use crate::windows::RecentFiles;
 
@@ -115,6 +115,15 @@ impl Workbench {
             .map_or(SymbolServers::Restricted, SymbolServers::Available);
         self.editor
             .update(cx, |tabs, cx| tabs.show_structure(servers, window, cx));
+    }
+
+    /// カーソルの位置の名前の、`goto` へ移動する。
+    pub(super) fn go_to_place(&self, goto: Goto, window: &mut Window, cx: &mut Context<Self>) {
+        let servers = self
+            .servers()
+            .map_or(SymbolServers::Restricted, SymbolServers::Available);
+        self.editor
+            .update(cx, |tabs, cx| tabs.go_to_place(goto, servers, window, cx));
     }
 
     /// 検索かファイルの構造を閉じて、フォーカスを戻す。どちらも開いていなければ `false`。

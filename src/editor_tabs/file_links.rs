@@ -226,7 +226,7 @@ impl EditorTabs {
 
     /// 移動する先が `found` で見つかったら、`arrive` で移る。待っている間にカーソルか本文か
     /// フォーカスが変われば、取りやめる。
-    fn follow<T: 'static>(
+    pub(super) fn follow<T: 'static>(
         &mut self,
         state: &Entity<EditorState>,
         found: impl Future<Output = Option<T>> + 'static,

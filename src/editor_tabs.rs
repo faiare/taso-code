@@ -15,6 +15,7 @@ mod gutter;
 mod history;
 mod latest;
 mod panes;
+mod places;
 mod preview;
 mod recent;
 mod revision;
@@ -92,6 +93,7 @@ pub use go_to_line::prompt_for_line;
 use history::{History, Place};
 pub use panes::SavedPanes;
 use panes::{PaneId, Panes, TabAt};
+pub use places::GoToImplementation;
 use preview::Shown;
 use recent::RecentFiles;
 pub use recent::RecentFilesStore;
@@ -231,7 +233,7 @@ pub struct EditorTabs {
     change_popup: Option<changes::Popup>,
     /// テストの行の、実行のボタン。
     tests: Option<TestMarks>,
-    /// 開いている、ファイルの構造の一覧。
+    /// 開いている、ファイルの構造か、移動する先の候補の一覧。
     structure: Option<OpenStructure>,
 }
 
@@ -2167,6 +2169,10 @@ impl EditorTabs {
 /// エディタの右クリックのメニューに、プロジェクトのウィンドウだけが受ける操作を足す。
 fn with_project_items(menu: NativeMenu) -> NativeMenu {
     menu.menu(
+        tr!("実装へ移動", "Go to implementation", "구현으로 이동"),
+        Box::new(GoToImplementation),
+    )
+    .menu(
         tr!("使用箇所を検索", "Find usages", "사용 위치 찾기"),
         Box::new(FindUsages),
     )

@@ -10,11 +10,11 @@ use gpui_kit::component::input::{GoToDefinition, ShowCompletions, ShowHover, Tog
 use crate::debugger::panel as debug_panel;
 use crate::editor_tabs::{
     self, AcceptCompletion, CompleteStatement, DeleteLine, DuplicateLine, ExpandSelection,
-    FindUsages, FocusNextSplit, FocusPreviousSplit, GoBack, GoForward, GoToLine, JoinLines,
-    MoveLineDown, MoveLineUp, MoveTabToNextSplit, NextChange, OrganizeImports, PreviousChange,
-    ReformatCode, RenameSymbol, RevertChange, Save, ShowStructure, ShrinkSelection, SplitDown,
-    SplitRight, StartNewLine, StartNewLineBefore, ToggleBlockComment, ToggleBreakpoint, ToggleCase,
-    ToggleLineComment, TogglePreview, ToggleSplitPreview,
+    FindUsages, FocusNextSplit, FocusPreviousSplit, GoBack, GoForward, GoToImplementation,
+    GoToLine, JoinLines, MoveLineDown, MoveLineUp, MoveTabToNextSplit, NextChange, OrganizeImports,
+    PreviousChange, ReformatCode, RenameSymbol, RevertChange, Save, ShowStructure, ShrinkSelection,
+    SplitDown, SplitRight, StartNewLine, StartNewLineBefore, ToggleBlockComment, ToggleBreakpoint,
+    ToggleCase, ToggleLineComment, TogglePreview, ToggleSplitPreview,
 };
 use crate::localization::tr;
 use crate::settings::KeymapScheme;
@@ -296,6 +296,13 @@ fn editing() -> Vec<Operation> {
             GoToDefinition,
             os(&["cmd-b"], &["ctrl-b"]),
             &["f12"],
+        ),
+        edit(
+            "goToImplementation",
+            tr!("実装へ移動", "Go to implementation", "구현으로 이동"),
+            GoToImplementation,
+            os(&["cmd-alt-b"], &["ctrl-alt-b"]),
+            os(&["cmd-f12"], &["ctrl-f12"]),
         ),
         edit(
             "findUsages",

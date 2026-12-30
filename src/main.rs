@@ -53,6 +53,7 @@ mod name_dialog;
 mod notifications;
 mod open_source_licenses;
 mod path_location;
+mod place_picker;
 mod problems;
 mod project_states;
 mod quick_search;

@@ -8,7 +8,9 @@ use futures::future::join_all;
 use gpui_kit::component::input::{EditorState, Rope};
 use gpui_kit::{AsyncApp, Entity, WeakEntity};
 use lsp_types::request::Request;
-use lsp_types::{OneOf, ServerCapabilities, TextDocumentIdentifier};
+use lsp_types::{
+    ImplementationProviderCapability, OneOf, ServerCapabilities, TextDocumentIdentifier,
+};
 
 use super::client::ContentModified;
 use super::position::Encoding;
@@ -21,6 +23,8 @@ use crate::localization::tr;
 pub(super) struct FileFeatures {
     /// シンボルの一覧（`textDocument/documentSymbol`）。
     pub(super) symbols: bool,
+    /// 実装へ移動（`textDocument/implementation`）。
+    pub(super) implementations: bool,
 }
 
 impl FileFeatures {
@@ -30,6 +34,10 @@ impl FileFeatures {
                 .document_symbol_provider
                 .as_ref()
                 .is_some_and(|provider| !matches!(provider, OneOf::Left(false))),
+            implementations: !matches!(
+                capabilities.implementation_provider,
+                None | Some(ImplementationProviderCapability::Simple(false))
+            ),
         }
     }
 }
