@@ -1624,6 +1624,56 @@ mod tests {
     }
 
     #[test]
+    fn updating_a_branch_fast_forwards_it_without_touching_the_work_tree() {
+        let remote = tempfile::tempdir().unwrap();
+        git(remote.path(), &["init", "-q", "--bare", "-b", "main"]);
+        let url = remote.path().to_str().unwrap();
+        let dir = init();
+        let path = dir.path();
+        git(path, &["remote", "add", "origin", url]);
+        git(path, &["branch", "topic"]);
+        git(path, &["push", "-q", "-u", "origin", "main", "topic"]);
+        // 手元がまだ知らないコミットを、別のクローンから送る。
+        let other = tempfile::tempdir().unwrap();
+        git(other.path(), &["clone", "-q", url, "."]);
+        git(other.path(), &["switch", "-q", "topic"]);
+        commit(other.path(), "a.txt", "From elsewhere");
+        git(other.path(), &["push", "-q"]);
+        std::fs::write(path.join("README.md"), "uncommitted\n").unwrap();
+        let rev = |dir: &Path, name: &str| git(dir, &["rev-parse", name]);
+        let head = rev(path, "HEAD");
+        let status = git(path, &["status", "--porcelain"]);
+        let repo = Repository::discover(path).unwrap();
+        let update = Operation::UpdateBranch {
+            branch: "topic".into(),
+            remote: "origin".into(),
+            upstream: "topic".into(),
+        };
+
+        repo.run_operation(&update).unwrap();
+
+        let updated = rev(other.path(), "topic");
+        assert_eq!(rev(path, "topic"), updated);
+        assert_eq!(rev(path, "origin/topic"), updated);
+        assert_eq!(rev(path, "HEAD"), head);
+        assert_eq!(git(path, &["branch", "--show-current"]), "main\n");
+        assert_eq!(git(path, &["status", "--porcelain"]), status);
+        assert!(!path.join("a.txt").exists());
+
+        // 分岐していると早送りできず、ブランチは動かない。
+        let diverged = git(
+            path,
+            &["commit-tree", "-p", "topic", "-m", "Local", "topic^{tree}"],
+        );
+        git(path, &["update-ref", "refs/heads/topic", diverged.trim()]);
+        commit(other.path(), "b.txt", "Further");
+        git(other.path(), &["push", "-q"]);
+
+        assert!(repo.run_operation(&update).is_err());
+        assert_eq!(rev(path, "topic"), diverged);
+    }
+
+    #[test]
     fn clone_copies_a_repository() {
         let source = init();
         let parent = tempfile::tempdir().unwrap();

@@ -69,6 +69,13 @@ pub enum Operation {
     },
     /// 今のブランチに上流の変更を取り込む。
     Pull,
+    /// チェックアウトしていないローカルブランチ `branch` を、`remote` の `upstream`（リモートでの名前）
+    /// まで早送りする。上流がローカルのブランチなら、`remote` は `.`。
+    UpdateBranch {
+        branch: String,
+        remote: String,
+        upstream: String,
+    },
     /// すべてのリモートから取ってくる。
     Fetch,
     CreateTag {
@@ -152,6 +159,7 @@ impl Operation {
     }
 
     /// `git` に渡す引数。名前やリビジョンは `--` の後か、オプションと取り違えない位置に置く。
+    #[expect(clippy::too_many_lines, reason = "操作ごとに引数を並べるだけ")]
     pub fn args(&self) -> Vec<String> {
         let args: Vec<&str> = match self {
             Self::Checkout { branch } => vec!["switch", "--no-guess", "--", branch],
@@ -199,6 +207,21 @@ impl Operation {
                 return args;
             }
             Self::Pull => vec!["pull", "--no-edit"],
+            // `+` を付けないので、早送りできなければ `git` が断る。取ってくる先がローカルの
+            // ブランチなので、利用者の設定（`fetch.prune`）で消させない。
+            Self::UpdateBranch {
+                branch,
+                remote,
+                upstream,
+            } => {
+                return vec![
+                    "fetch".into(),
+                    "--no-prune".into(),
+                    "--".into(),
+                    remote.clone(),
+                    format!("refs/heads/{upstream}:refs/heads/{branch}"),
+                ];
+            }
             Self::Fetch => vec!["fetch", "--all", "--prune"],
             Self::CreateTag { name, rev } => vec!["tag", "--", name, rev],
             Self::CherryPick { rev } => vec!["cherry-pick", rev],
@@ -335,6 +358,11 @@ impl Operation {
                 "{branch} 푸시 중…"
             ),
             Self::Pull => tr!("プルしています…", "Pulling…", "풀 중…").to_owned(),
+            Self::UpdateBranch { branch, .. } => tr_format!(
+                "{branch} を更新しています…",
+                "Updating {branch}…",
+                "{branch} 업데이트 중…"
+            ),
             Self::Fetch => tr!("フェッチしています…", "Fetching…", "페치 중…").to_owned(),
             Self::CreateTag { name, .. } => tr_format!(
                 "タグ {name} を作っています…",
@@ -507,6 +535,11 @@ impl Operation {
                 "{branch}을(를) {remote}에 푸시했습니다"
             ),
             Self::Pull => tr!("プルしました", "Pulled", "풀했습니다").to_owned(),
+            Self::UpdateBranch { branch, .. } => tr_format!(
+                "{branch} を更新しました",
+                "Updated {branch}",
+                "{branch}을(를) 업데이트했습니다"
+            ),
             Self::Fetch => tr!("フェッチしました", "Fetched", "페치했습니다").to_owned(),
             Self::CreateTag { name, .. } => tr_format!(
                 "タグ {name} を作りました",
@@ -660,6 +693,11 @@ impl Operation {
             Self::Pull => {
                 tr!("プルできませんでした", "Couldn't pull", "풀할 수 없습니다").to_owned()
             }
+            Self::UpdateBranch { branch, .. } => tr_format!(
+                "{branch} を更新できませんでした",
+                "Couldn't update {branch}",
+                "{branch}을(를) 업데이트할 수 없습니다"
+            ),
             Self::Fetch => tr!(
                 "フェッチできませんでした",
                 "Couldn't fetch",
@@ -861,6 +899,25 @@ mod tests {
             name: "feature/x".into(),
         };
         assert_eq!(op.args(), ["push", "--", "origin", ":refs/heads/feature/x"]);
+    }
+
+    #[test]
+    fn update_branch_fetches_into_the_local_branch_without_forcing_or_pruning() {
+        let op = Operation::UpdateBranch {
+            branch: "topic".into(),
+            remote: "origin".into(),
+            upstream: "feature/x".into(),
+        };
+        assert_eq!(
+            op.args(),
+            [
+                "fetch",
+                "--no-prune",
+                "--",
+                "origin",
+                "refs/heads/feature/x:refs/heads/topic"
+            ]
+        );
     }
 
     #[test]
