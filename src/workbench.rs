@@ -72,6 +72,7 @@ use crate::git_log::{GitLog, GitLogEvent, LogPaneSizes};
 use crate::git_menus;
 use crate::git_state::GitState;
 use crate::graphql_schemas::GraphqlSchemas;
+use crate::library_files::SERVERS_DIR;
 use crate::localization::tr;
 use crate::lost_focus;
 use crate::lsp::{self, LanguageServers, LanguageServersEvent};
@@ -80,7 +81,7 @@ use crate::path_location::PathLocation;
 use crate::problems::{self, OpenProblem, Problems};
 use crate::quick_search::Scope;
 use crate::run_tabs::RunTabs;
-use crate::status_bar::StatusBar;
+use crate::status_bar::{StatusBar, StatusBarEvent};
 use crate::terminal::Program;
 use crate::terminal_tabs::{TerminalTabs, TerminalTabsEvent};
 use crate::test_runs::runs::TestRuns;
@@ -180,7 +181,7 @@ pub struct Workbench {
     rename_check: Option<Task<()>>,
     /// プロジェクトのディレクトリの見張り。
     _watcher: Entity<FileWatcher>,
-    _subscriptions: [Subscription; 15],
+    _subscriptions: [Subscription; 16],
 }
 
 struct LanguageIntegration {
@@ -239,6 +240,13 @@ impl Workbench {
         let tests = TestRuns::new(shell.clone(), root.clone(), trusted, exclusions.clone());
         let (run, run_events) = Self::new_run_tabs(shell, root.clone(), trusted, window, cx);
         let status_bar = cx.new(|cx| StatusBar::new(&editor, cx));
+        let status_bar_events = cx.subscribe_in(
+            &status_bar,
+            window,
+            |this, _, event: &StatusBarEvent, window, cx| match event {
+                StatusBarEvent::ShowInTree(path) => this.show_in_tree(path.clone(), window, cx),
+            },
+        );
         let notifications = cx.new(|_| Notifications::default());
         // 見出しの「すべて消去」を描き直す。
         let notifications_changed = cx.observe(&notifications, |_, _, cx| cx.notify());
@@ -318,6 +326,7 @@ impl Workbench {
                 open_problem,
                 open_usage,
                 text_search_events,
+                status_bar_events,
                 lost_focus,
             ],
         }
@@ -838,7 +847,7 @@ impl Workbench {
         if !self.trusted || self.language_servers.is_some() {
             return;
         }
-        let servers_dir = crate::app_data::file("servers", cx);
+        let servers_dir = crate::app_data::file(SERVERS_DIR, cx);
         let servers = cx.new(|_| LanguageServers::new(self.root.clone(), servers_dir));
         let events = cx.subscribe_in(
             &servers,

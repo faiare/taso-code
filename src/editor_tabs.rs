@@ -22,6 +22,7 @@ mod occurrences;
 mod panes;
 mod places;
 mod preview;
+mod readonly;
 mod recent;
 mod revision;
 mod saved_tabs;
@@ -85,10 +86,7 @@ use crate::notifications::Notice;
 use crate::path_location::PathLocation;
 use crate::settings::Settings;
 use crate::workbench::local_history::ShowLocalHistory;
-use crate::{
-    document, external_files, file_types, languages, open_source_licenses, shutdown, unopenable,
-    unsaved_dialog,
-};
+use crate::{document, file_types, languages, shutdown, unopenable, unsaved_dialog};
 use annotations::Annotations;
 pub use bookmarks::ToggleBookmark;
 use changes::Changes;
@@ -108,6 +106,7 @@ pub use panes::SavedPanes;
 use panes::{PaneId, Panes, TabAt};
 pub use places::{GoToImplementation, GoToTypeDefinition};
 use preview::Shown;
+use readonly::ReadOnly;
 use recent::RecentFiles;
 pub use recent::RecentFilesStore;
 use revision::Revision;
@@ -385,10 +384,6 @@ impl Arrival {
     }
 }
 
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "それぞれ別の理由で決まり、組み合わせに制約がない"
-)]
 struct OpenFile {
     path: PathBuf,
     name: SharedString,
@@ -398,8 +393,8 @@ struct OpenFile {
     tab_size: TabSize,
     /// 大きいので、ハイライトと言語サーバーを使わずに開いているか。
     light: bool,
-    /// 外部ファイルか同梱したライセンス文なので、書き換えも保存もしないか。
-    readonly: bool,
+    /// 書き換えも保存もしないファイルなら、その理由。
+    readonly: Option<ReadOnly>,
     /// 折り返さないと重い行があるので、折り返しているか。
     wrapped: bool,
     revision: Revision,
@@ -963,15 +958,14 @@ impl EditorTabs {
         let on_disk = fingerprint(&text);
         let light = text.len() > document::light_bytes(&path, language);
         let wrapped = document::needs_wrap(&text);
-        let readonly =
-            external_files::contains(&path, cx) || open_source_licenses::is_bundled(&path, cx);
+        let readonly = ReadOnly::of(&path, cx);
         let state = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
                 .language(if light { PLAIN_TEXT } else { language })
                 .tab_size(tab_size)
                 .soft_wrap(wrapped)
                 .default_value(text);
-            state.set_readonly(readonly, cx);
+            state.set_readonly(readonly.is_some(), cx);
             state
         });
         let changes = cx.subscribe_in(
@@ -1024,7 +1018,7 @@ impl EditorTabs {
             editor: state.clone(),
         });
         Self::connect_links(state.clone(), cx);
-        let gutter = self.gutter_for(&path, language, readonly, &state, cx);
+        let gutter = self.gutter_for(&path, language, readonly.is_some(), &state, cx);
         OpenFile {
             name: display_name(&path).into(),
             path,
@@ -1377,7 +1371,7 @@ impl EditorTabs {
         let Some(file) = self.file(at) else {
             return Task::ready(false);
         };
-        if file.readonly {
+        if file.readonly.is_some() {
             return Task::ready(true);
         }
         let state = file.state.clone();
@@ -1459,6 +1453,11 @@ impl EditorTabs {
     /// 前面のタブのファイル。比較のタブなら `None`。
     pub fn active_path(&self) -> Option<&Path> {
         self.tabs.active_item()?.path()
+    }
+
+    /// プロジェクトのルート。単体のファイルのウィンドウでは `None`。
+    pub fn root(&self) -> Option<&Path> {
+        self.root.as_deref()
     }
 
     /// 前面の比較のタブで比べているもの。
@@ -1559,7 +1558,7 @@ impl EditorTabs {
             .child(
                 Editor::new(&file.state)
                     .bordered(false)
-                    .readonly(file.readonly)
+                    .readonly(file.readonly.is_some())
                     .context_menu({
                         // 部品はこれをエディタ自身に持たせるので、強く参照すると閉じても解放されない。
                         let state = file.state.downgrade();
@@ -1614,24 +1613,12 @@ impl EditorTabs {
 
     /// 前面のファイルを書き換えられないか。
     pub fn is_active_readonly(&self) -> bool {
-        self.active_file().is_some_and(|file| file.readonly)
+        self.active_file()
+            .is_some_and(|file| file.readonly.is_some())
     }
 
-    /// `file` を書き換えられないことを知らせる帯。
-    fn render_readonly_banner(file: &OpenFile, cx: &Context<Self>) -> impl IntoElement {
-        let text = if open_source_licenses::is_bundled(&file.path, cx) {
-            tr!(
-                "アプリに同梱したファイルなので、読み取り専用です",
-                "This file comes bundled with the app, so it's read-only",
-                "앱에 포함된 파일이므로 읽기 전용입니다"
-            )
-        } else {
-            tr!(
-                "外部ファイルは読み取り専用です。中身を変えるには、同じ名前のファイルを追加して置き換えます",
-                "External files are read-only. To change one, add a file with the same name to replace it",
-                "외부 파일은 읽기 전용입니다. 내용을 바꾸려면 같은 이름의 파일을 추가해 바꾸세요"
-            )
-        };
+    /// 書き換えられないことを知らせる帯。
+    fn render_readonly_banner(readonly: ReadOnly, cx: &Context<Self>) -> impl IntoElement {
         div()
             .id("readonly-file-banner")
             .test_support()
@@ -1643,7 +1630,7 @@ impl EditorTabs {
             .text_sm()
             .text_color(cx.theme().muted_foreground)
             .truncate()
-            .child(text)
+            .child(readonly.reason())
     }
 
     /// 見えているエディタの、語に重ねて出た説明のカードを閉じ、出そうとしているものも取りやめる。
@@ -1921,7 +1908,7 @@ impl EditorTabs {
     /// できない、OS からの終了で使う。自動で保存できない変更は書かない。
     pub fn flush_now(&self, cx: &App) {
         for file in self.tabs.iter().filter_map(OpenTab::file) {
-            if file.readonly || !file.revision.is_dirty() || file.auto_save_paused {
+            if file.readonly.is_some() || !file.revision.is_dirty() || file.auto_save_paused {
                 continue;
             }
             // 保存している途中なら、それに任せる。
@@ -2151,8 +2138,9 @@ impl EditorTabs {
             .map(|file| Self::render_light_banner(file, cx));
         let readonly = active
             .file()
-            .filter(|file| file.readonly && file.shows_editor())
-            .map(|file| Self::render_readonly_banner(file, cx));
+            .filter(|file| file.shows_editor())
+            .and_then(|file| file.readonly)
+            .map(|readonly| Self::render_readonly_banner(readonly, cx));
         let schemas = active
             .file()
             .filter(|file| file.shows_editor())

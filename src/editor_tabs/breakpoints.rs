@@ -137,7 +137,7 @@ impl EditorTabs {
     fn breakable_path(&self, state: &Entity<EditorState>) -> Option<PathBuf> {
         let mut files = self.tabs.iter().filter_map(OpenTab::file);
         let file = files.find(|file| file.state == *state)?;
-        let can_break = !file.readonly && is_debuggable(file.language);
+        let can_break = file.readonly.is_none() && is_debuggable(file.language);
         can_break.then(|| file.path.clone())
     }
 

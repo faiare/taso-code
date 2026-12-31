@@ -1,30 +1,46 @@
 //! プロジェクトと単体のファイルのウィンドウの下端に出すステータスバー。
 //!
-//! 左に vim のモードと、言語サーバーのダウンロードと準備の様子、右に前面のエディタのカーソルの
-//! 位置と選択の大きさ・ファイルの種類を出す。種類は、クリックすると選び直せる。
+//! 左に vim のモードと、前面のファイルのパンくず・言語サーバーのダウンロードと準備の様子、右に
+//! 前面のエディタのカーソルの位置と選択の大きさ・ファイルの種類を出す。パンくずはクリックすると
+//! ファイルツリーで見せ、種類はクリックすると選び直せる。
 
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 
+use gpui_kit::component::breadcrumb::{Breadcrumb, BreadcrumbItem};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::command::{Command, CommandItem, CommandState};
 use gpui_kit::component::input::{EditorState, Position, Rope, RopeExt as _};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::status_bar::StatusBar as Bar;
-use gpui_kit::component::{ActiveTheme as _, IndexPath, Sizable as _};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{ActiveTheme as _, IndexPath, Sizable as _, h_flex};
 use gpui_kit::{
-    Anchor, AppContext as _, Context, ElementId, Entity, Focusable as _, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement,
-    StyleRefinement, Styled as _, Subscription, TestSupportExt as _, WeakEntity, Window, div, px,
-    rems,
+    Anchor, AppContext as _, Context, ElementId, Entity, EventEmitter, Focusable as _,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, Role, SharedString,
+    StatefulInteractiveElement, StyleRefinement, Styled as _, Subscription, TestSupportExt as _,
+    WeakEntity, Window, div, px, rems,
 };
 
+use crate::app_data::home_dir;
+use crate::breadcrumbs::Breadcrumbs;
 use crate::editor_tabs::EditorTabs;
 use crate::file_types;
 use crate::localization::{plural, tr, tr_format};
 use crate::lsp::{Download, DownloadProgress, LanguageServers};
+use crate::welcome::display_path;
+
+pub enum StatusBarEvent {
+    /// プロジェクトの中のパスを、ファイルツリーで見せる。
+    ShowInTree(PathBuf),
+}
+
+impl EventEmitter<StatusBarEvent> for StatusBar {}
 
 pub struct StatusBar {
     tabs: Entity<EditorTabs>,
+    /// 前面のファイルと、そのパンくず。
+    place: Option<(PathBuf, Breadcrumbs)>,
     editor: Option<ObservedEditor>,
     /// vim の組での、エディタのモード。
     vim: Option<SharedString>,
@@ -70,11 +86,13 @@ impl StatusBar {
                 this.file_type = file_type;
                 cx.notify();
             }
+            this.follow_path(&tabs, cx);
             let state = tabs.read(cx).active_editor().cloned();
             this.follow(state, cx);
         });
         Self {
             tabs: tabs.clone(),
+            place: None,
             editor: None,
             vim: None,
             file_type: None,
@@ -102,6 +120,20 @@ impl StatusBar {
         self.language_servers = servers.map(|servers| ObservedServers {
             _changes: cx.observe(&servers, |_, _, cx| cx.notify()),
             servers,
+        });
+        cx.notify();
+    }
+
+    /// パンくずを前面のファイルのものにする。
+    fn follow_path(&mut self, tabs: &Entity<EditorTabs>, cx: &mut Context<Self>) {
+        let tabs = tabs.read(cx);
+        let path = tabs.active_path();
+        if self.place.as_ref().map(|(path, _)| path.as_path()) == path {
+            return;
+        }
+        self.place = path.map(|path| {
+            let crumbs = Breadcrumbs::of(path, tabs.root(), cx);
+            (path.to_path_buf(), crumbs)
         });
         cx.notify();
     }
@@ -189,16 +221,21 @@ impl Render for StatusBar {
         if let Some(vim) = &self.vim {
             bar = bar.left(item("vim-mode", vim.clone()));
         }
+        // 長いパスのときは、パンくずだけを縮める（ほかの項目は隠さない）。
+        let mut middle = h_flex().flex_1().min_w_0().gap_2();
+        if let Some((path, crumbs)) = &self.place {
+            middle = middle.child(render_breadcrumbs(path, crumbs, cx));
+        }
         if let Some(language) = &self.language_servers {
             let servers = language.servers.read(cx);
             for (ix, download) in servers.downloads().iter().enumerate() {
-                bar = bar.left(item(("download", ix), download_label(download)));
+                middle = middle.child(item(("download", ix), download_label(download)));
             }
             let preparing = servers.preparing();
             if !preparing.is_empty() {
                 let names = preparing.join(tr!("、", ", ", ", "));
                 let servers = plural(preparing.len(), "server", "servers");
-                bar = bar.left(item(
+                middle = middle.child(item(
                     "preparing-servers",
                     tr_format!(
                         "言語サーバーを準備中（{names}）",
@@ -208,6 +245,7 @@ impl Render for StatusBar {
                 ));
             }
         }
+        bar = bar.child(middle);
         if let Some(editor) = &self.editor {
             let CursorStatus {
                 position,
@@ -291,6 +329,45 @@ fn type_list(
                     .ok();
             }
         })
+}
+
+/// `path` のパンくず。入りきらなければ、上の階層から隠す。
+fn render_breadcrumbs(
+    path: &Path,
+    crumbs: &Breadcrumbs,
+    cx: &mut Context<StatusBar>,
+) -> impl IntoElement {
+    let crumbs = crumbs.crumbs();
+    let labels: Vec<&str> = crumbs.iter().map(|crumb| crumb.label.as_ref()).collect();
+    let label: SharedString = labels.join(" › ").into();
+    let shown_path: SharedString = display_path(path, home_dir().as_deref()).into();
+    let items = crumbs.into_iter().map(|crumb| {
+        let item = BreadcrumbItem::new(crumb.label)
+            .flex_none()
+            .whitespace_nowrap();
+        match crumb.in_project {
+            Some(path) => item.on_click(cx.listener(move |_, _, _, cx| {
+                cx.emit(StatusBarEvent::ShowInTree(path.clone()));
+            })),
+            None => item,
+        }
+    });
+    h_flex()
+        .id("breadcrumbs")
+        .test_support()
+        .role(Role::Group)
+        .aria_label(label)
+        .min_w_0()
+        .overflow_hidden()
+        .justify_end()
+        .tooltip(move |window, cx| Tooltip::new(shown_path.clone()).build(window, cx))
+        .child(
+            Breadcrumb::new()
+                .flex_none()
+                .gap_0p5()
+                .text_xs()
+                .children(items),
+        )
 }
 
 /// バーに並べる、読むだけの項目。

@@ -108,7 +108,8 @@ impl EditorTabs {
         if let Some(old) = file.gutter.take() {
             old.dispose(cx);
         }
-        let (path, language, readonly) = (file.path.clone(), file.language, file.readonly);
+        let (path, language, readonly) =
+            (file.path.clone(), file.language, file.readonly.is_some());
         let gutter = self.gutter_for(&path, language, readonly, state, cx);
         if let Some(file) = self.file_of(state) {
             file.gutter = gutter;
