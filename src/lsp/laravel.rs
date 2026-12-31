@@ -26,6 +26,28 @@ fn requires_laravel(dir: &Path) -> bool {
         .is_some_and(|manifest| manifest["require"]["laravel/framework"].is_string())
 }
 
+/// Laravel LSP がアプリの情報を集めるときに使う、PHP のコマンド。`php` は手元の PHP。
+///
+/// 任せると、起動したときに 1 度だけ選び、Sail のコンテナが止まっていても Sail を使い続ける。
+/// コンテナの状態を先に尋ねると、眠っている Docker の実行環境を起こすことがあるので、手元の PHP を
+/// 先に使い、アプリを起動できなかったときだけ Sail を試す。
+pub fn php_command(php: &Path) -> [String; 5] {
+    [
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        COLLECT.to_owned(),
+        "sh".to_owned(),
+        php.to_string_lossy().into_owned(),
+    ]
+}
+
+/// 引数は、手元の PHP と、PHP に渡すもの。アプリのディレクトリで動く。失敗した PHP の書いたものが
+/// Sail の答えに混ざらないよう、終わってから出す。
+const COLLECT: &str = "php=$1; shift; \
+    out=$(\"$php\" \"$@\") && { printf '%s\\n' \"$out\"; exit; }; s=$?; \
+    [ -x vendor/bin/sail ] || exit \"$s\"; \
+    exec ./vendor/bin/sail php \"$@\"";
+
 /// Blade のテンプレートか。
 pub fn is_blade(path: &Path) -> bool {
     languages::language_for(path) == "blade"
@@ -39,6 +61,10 @@ pub fn is_relevant(path: &Path, app: &Path) -> bool {
     let Ok(relative) = path.strip_prefix(app) else {
         return false;
     };
+    // アプリを起動するたびに書かれうる。知らせると、起動できないアプリを試し直し続けかねない。
+    if relative.starts_with("bootstrap/cache") {
+        return false;
+    }
     match relative.components().next() {
         Some(Component::Normal(first)) => !["storage", "vendor", "node_modules", ".git"]
             .iter()
@@ -50,9 +76,11 @@ pub fn is_relevant(path: &Path, app: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
     use std::path::Path;
+    use std::process::{Command, Output};
 
-    use super::{app_dir, is_blade, is_relevant};
+    use super::{app_dir, is_blade, is_relevant, php_command};
 
     const LARAVEL: &str = r#"{"require":{"laravel/framework":"^12.0"}}"#;
 
@@ -65,6 +93,50 @@ mod tests {
         if let Some(composer) = composer {
             fs::write(dir.join("composer.json"), composer).unwrap();
         }
+    }
+
+    fn write_script(path: &Path, body: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// `app` の情報を、`php` が手元の PHP のときに集める。
+    fn collect(app: &Path, php: &Path) -> Output {
+        let command = php_command(php);
+        Command::new(&command[0])
+            .args(&command[1..])
+            .args(["-d", "error_reporting=E_ALL & ~(E_WARNING)", "a b.php"])
+            .current_dir(app)
+            .output()
+            .unwrap()
+    }
+
+    #[test]
+    fn sail_is_tried_only_when_the_local_php_cannot_start_the_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path();
+        // 名前に空白があってもよい。
+        let php = app.join("local php");
+        let sail = app.join("vendor/bin/sail");
+        write_script(&sail, "touch used; echo \"sail:$1:$4\"");
+
+        write_script(&php, "echo \"local:$3\"");
+        let output = collect(app, &php);
+        assert_eq!(output.stdout, b"local:a b.php\n");
+        assert!(output.status.success());
+        assert!(!app.join("used").exists());
+
+        // 失敗した PHP の書いたものは、答えに混ざらない。
+        write_script(&php, "echo broken; exit 3");
+        let output = collect(app, &php);
+        assert_eq!(output.stdout, b"sail:php:a b.php\n");
+        assert!(output.status.success());
+
+        fs::remove_file(&sail).unwrap();
+        let output = collect(app, &php);
+        assert_eq!(output.stdout, b"");
+        assert_eq!(output.status.code(), Some(3));
     }
 
     #[test]
@@ -140,6 +212,7 @@ mod tests {
             "routes/web.php",
             "resources/views/home.blade.php",
             "config/app.php",
+            "bootstrap/app.php",
             "app/Models/storage.php",
             "resources/vendor/mail/header.blade.php",
         ] {
@@ -152,6 +225,7 @@ mod tests {
         let app = Path::new("/project/backend");
         for path in [
             "storage/framework/views/abc.php",
+            "bootstrap/cache/services.php",
             "vendor/autoload.php",
             "node_modules/vite/index.js",
             ".git/HEAD",

@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::download::{self, Package};
 use super::position::Encoding;
-use super::{clangd, dart, developer_tools, ruby, swift, vue};
+use super::{clangd, dart, developer_tools, laravel, ruby, swift, vue};
 use crate::app_data::home_dir;
 use crate::languages;
 
@@ -505,8 +505,11 @@ pub fn installed_launch(
         }
         Package::PhpTasoLsp => plain(dir.join("php-taso-lsp"), &[]),
         Package::LaravelLsp => Launch {
-            // 既定では、Pest の補完のためのファイルをプロジェクトに書く。
-            initialization_options: json!({"pestGenerateDocBlocks": false}),
+            initialization_options: json!({
+                // 既定では、Pest の補完のためのファイルをプロジェクトに書く。
+                "pestGenerateDocBlocks": false,
+                "phpCommand": laravel::php_command(runtime.unwrap_or(Path::new("php"))),
+            }),
             ..plain(dir.join("laravel-lsp"), &[])
         },
         Package::YamlServer => Launch {
@@ -1274,7 +1277,10 @@ mod tests {
         assert_eq!(launch.args, [] as [String; 0]);
         assert_eq!(
             launch.initialization_options,
-            json!({"pestGenerateDocBlocks": false})
+            json!({
+                "pestGenerateDocBlocks": false,
+                "phpCommand": super::laravel::php_command(&bin.join("php"))
+            })
         );
     }
 

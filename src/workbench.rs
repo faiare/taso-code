@@ -223,7 +223,7 @@ impl Workbench {
         // 開閉・移動・リサイズはどれも描き直しを頼むので、ここでまとめて覚える。
         let remember_panes = cx.observe_self(Self::remember_panes);
         Self::start_by_trust(&root, trusted, window, cx);
-        let activation = Self::refresh_git_on_activation(window, cx);
+        let activation = Self::refresh_on_activation(window, cx);
         // ファイルの名前を見るだけなので、制限モードでも使う。
         let exclusions = cx.new(|cx| Exclusions::new(root.clone(), cx));
         let file_tree = Self::new_file_tree(&root, &exclusions, cx);
@@ -403,13 +403,20 @@ impl Workbench {
         dependencies
     }
 
-    /// ほかのアプリ（ターミナルなど）で Git を操作して戻ってきたら、読み直す。
-    fn refresh_git_on_activation(window: &mut Window, cx: &mut Context<Self>) -> Subscription {
+    /// ほかのアプリ（ターミナルなど）で Git を操作したり、コンテナを起動したりして戻ってきたら、
+    /// 読み直す。
+    fn refresh_on_activation(window: &mut Window, cx: &mut Context<Self>) -> Subscription {
         cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active()
-                && let GitIntegration::Repository { state, .. } = &this.git
-            {
+            if !window.is_window_active() {
+                return;
+            }
+            if let GitIntegration::Repository { state, .. } = &this.git {
                 state.update(cx, GitState::refresh);
+            }
+            if let Some(language) = &this.language_servers {
+                language
+                    .servers
+                    .update(cx, LanguageServers::retry_laravel_app);
             }
         })
     }

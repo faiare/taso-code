@@ -34,6 +34,7 @@ mod html_class_tests;
 mod index_dirs;
 mod inlay_hints;
 mod laravel;
+mod laravel_app;
 mod moved_imports;
 #[cfg(test)]
 mod multi_server_tests;
@@ -141,6 +142,7 @@ pub use definitions::{Goto, Place};
 pub use download::{Package, Progress as DownloadProgress, Source as DownloadSource, Text};
 use file_requests::FileFeatures;
 pub use index_dirs::{IndexDir, Unremoved, find as find_indexes, remove as remove_indexes};
+use laravel_app::AppData;
 pub use occurrences::Occurrence;
 pub use position::{Encoding, to_editor as to_editor_position};
 pub use problems::{DiagnosticsChanged, Problem};
@@ -211,6 +213,7 @@ pub struct LanguageServers {
     /// Laravel LSP に見せるアプリのディレクトリ。最初に見つけたものにし、ほかのアプリの
     /// ファイルは見せない（1 つのサーバーは 1 つのアプリしか扱えない）。
     laravel_app: Option<PathBuf>,
+    laravel_data: AppData,
     /// ruby-lsp を動かすディレクトリ。最初に開いた Ruby のファイルで決める。
     ruby_project: Option<PathBuf>,
     /// Laravel LSP が次に起動したら、使えるようになったことを知らせる。初めてダウンロードした
@@ -471,6 +474,7 @@ impl LanguageServers {
             base_search_path,
             servers_dir,
             laravel_app: None,
+            laravel_data: AppData::default(),
             ruby_project: None,
             announce_laravel: false,
             restarts: HashMap::new(),
@@ -545,6 +549,9 @@ impl LanguageServers {
         kinds.extend(self.embedded_kinds(&path, &editor, cx));
         self.offer_xcode_setup(&path, &editor, cx);
         self.show_to(&kinds, path, editor, cx);
+        if kinds.contains(&ServerKind::Laravel) {
+            self.retry_laravel_app(cx);
+        }
     }
 
     /// `document` のカーソルの位置の名前を尋ねるサーバー。ほかの言語に埋め込んだ GraphQL の中では
@@ -1133,6 +1140,9 @@ impl LanguageServers {
                 this.servers.insert(kind, Server::Running(running));
                 this.report_files(kind, cx);
                 this.await_loading(kind, cx);
+                if kind == ServerKind::Laravel {
+                    this.check_laravel_app(cx);
+                }
                 for ix in 0..this.documents.len() {
                     this.open_on_server(ix, kind, cx);
                 }
@@ -1280,12 +1290,15 @@ impl LanguageServers {
             return;
         }
         self.pass_watching(ServerKind::Php, Watching::Changed(changes.clone()));
-        self.tell_laravel(changes);
+        if self.tell_laravel(changes) {
+            self.retry_laravel_app(cx);
+        }
     }
 
-    fn tell_laravel(&self, changes: &FileChanges) {
+    /// 関係のある変更を Laravel LSP に知らせる。知らせたら `true`。
+    fn tell_laravel(&self, changes: &FileChanges) -> bool {
         let Some(Server::Running(running)) = self.servers.get(&ServerKind::Laravel) else {
-            return;
+            return false;
         };
         let root = self.root_for(ServerKind::Laravel);
         // Laravel LSP はパスしか見ないので、作成・削除を調べて分けることはしない。
@@ -1296,11 +1309,13 @@ impl LanguageServers {
             .filter_map(|path| uri::from_path(path))
             .map(|uri| FileEvent::new(uri, FileChangeType::CHANGED))
             .collect();
-        if !changes.is_empty() {
-            running
-                .server
-                .notify::<DidChangeWatchedFiles>(&DidChangeWatchedFilesParams { changes });
+        if changes.is_empty() {
+            return false;
         }
+        running
+            .server
+            .notify::<DidChangeWatchedFiles>(&DidChangeWatchedFilesParams { changes });
+        true
     }
 
     /// アプリ自身が変えたファイルを、見張り（[`Self::files_changed`]）より先に php-taso-lsp に
@@ -1826,6 +1841,10 @@ impl LanguageServers {
         if kind == ServerKind::RustAnalyzer {
             self.cargo_checks.received(&path);
         }
+        let params = match kind {
+            ServerKind::Laravel => self.laravel_data.trusted(&path, params),
+            _ => params,
+        };
         if !self.set_diagnostics(kind, Origin::Published, &path, &params.diagnostics, cx)
             && let Some(Server::Running(running)) = self.servers.get(&kind)
         {
@@ -2299,7 +2318,7 @@ pub(crate) mod tests {
     const CONFIG_ENV: &str = "TASO_FAKE_LSP_CONFIG";
 
     /// 偽のサーバーがログに残すメソッド。
-    const RECORDED: [&str; 37] = [
+    const RECORDED: [&str; 38] = [
         "initialize",
         "textDocument/didOpen",
         "textDocument/didChange",
@@ -2333,6 +2352,7 @@ pub(crate) mod tests {
         "workspace/didChangeWatchedFiles",
         "workspace/didChangeConfiguration",
         "workspace/symbol",
+        "laravel/data",
         "tsserver/response",
         "$/cancelRequest",
         "shutdown",

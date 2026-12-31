@@ -1604,8 +1604,8 @@ async fn laravel_lsp_is_rooted_at_an_app_in_a_subdirectory(cx: &mut TestAppConte
     assert_eq!(laravel["rootUri"], uri_of(&app));
     assert_eq!(laravel["workspaceFolders"][0]["uri"], uri_of(&app));
     assert_eq!(
-        laravel["initializationOptions"],
-        json!({"pestGenerateDocBlocks": false})
+        laravel["initializationOptions"]["pestGenerateDocBlocks"],
+        json!(false)
     );
     assert_eq!(params(&fixture.php_log)["rootUri"], uri_of(&fixture.root));
 
@@ -1928,4 +1928,125 @@ async fn rust_analyzer_is_told_about_changed_files_and_is_not_restarted(cx: &mut
     let uri = |path: &Path| uri::from_path(path).unwrap().as_str().to_owned();
     assert_eq!(sent, [vec![uri(&main)], vec![uri(&main), uri(&old)]]);
     assert_eq!(logged(&log, "initialize").len(), 1);
+}
+
+/// `code` の付いた診断。
+fn coded(line: u32, code: &str) -> Value {
+    let mut diagnostic = diagnostic(line, code);
+    diagnostic["code"] = code.into();
+    diagnostic
+}
+
+fn unbootable_notices(session: &Session) -> usize {
+    session.count(|seen| {
+        matches!(seen, Seen::Notice(text) if text.starts_with("Laravel のアプリを起動できません"))
+    })
+}
+
+#[gpui_kit::test]
+async fn diagnostics_that_need_the_app_wait_until_laravel_lsp_has_started_it(
+    cx: &mut TestAppContext,
+) {
+    let mut laravel = pushing(&[coded(0, "env"), coded(1, "route")]);
+    laravel["results"]["laravel/data"] = json!([{"key": "base_path", "path": "/app"}]);
+    let fixture = Fixture::laravel(&json!({}), &laravel);
+    // 答えを待たせるファイルは、設定に書いてから置く。
+    let held = fixture.root.join("held");
+    laravel["holdAnswer"]["laravel/data"] = held.to_str().unwrap().into();
+    // 答えを待たせている間は次を読まないので、診断は、尋ねられたときに先に送る。
+    let file = fixture.root.join("routes/web.php");
+    laravel["send"]["laravel/data"] = json!([[{
+        "method": "textDocument/publishDiagnostics",
+        "params": {
+            "uri": uri::from_path(&file).unwrap().as_str(),
+            "diagnostics": [coded(0, "env"), coded(1, "route")]
+        }
+    }]]);
+    laravel.as_object_mut().unwrap().remove("publish");
+    fixture.install_laravel(&laravel);
+    fs::write(&held, "").unwrap();
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    let editor = session.open(cx, window, &file, "<?php\n$a;\n");
+
+    let shows = |cx: &mut TestAppContext, code: &str| {
+        let shown = diagnostics(cx, &editor);
+        shown.iter().any(|(_, message)| message == code)
+    };
+    wait_until(cx, |cx| shows(cx, "env"));
+    assert!(!shows(cx, "route"));
+
+    fs::remove_file(&held).unwrap();
+    wait_until(cx, |cx| shows(cx, "route"));
+    assert!(shows(cx, "env"));
+    assert_eq!(unbootable_notices(&session), 0);
+}
+
+#[gpui_kit::test]
+async fn laravel_lsp_restarts_once_an_app_that_could_not_start_does(cx: &mut TestAppContext) {
+    let mut laravel = pushing(&[coded(0, "env"), coded(1, "route")]);
+    // 2 度目は、まだ起動できない。3 度目に起動できる。
+    laravel["answers"]["laravel/data"] = json!([[], []]);
+    laravel["results"]["laravel/data"] = json!([{"key": "base_path", "path": "/app"}]);
+    let fixture = Fixture::laravel(&json!({}), &laravel);
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    let file = fixture.root.join("routes/web.php");
+    let editor = session.open(cx, window, &file, "<?php\n$a;\n");
+    let has_env =
+        |cx: &mut TestAppContext| diagnostics(cx, &editor).contains(&(0, "env".to_owned()));
+    wait_until(cx, |cx| unbootable_notices(&session) == 1 && has_env(cx));
+    assert!(!diagnostics(cx, &editor).contains(&(1, "route".to_owned())));
+
+    let log = &fixture.laravel_log;
+    let failed = |cx: &mut TestAppContext| {
+        cx.update(|cx| session.servers.read(cx).laravel_data.has_failed())
+    };
+    let retry = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            session
+                .servers
+                .update(cx, LanguageServers::retry_laravel_app);
+        });
+    };
+    retry(cx);
+    wait_until(cx, |cx| {
+        logged(log, "laravel/data").len() == 2 && failed(cx)
+    });
+    // 知らせは繰り返さず、サーバーもそのまま使う。
+    assert_eq!(unbootable_notices(&session), 1);
+    assert_eq!(logged(log, "initialize").len(), 1);
+    let told = logged(log, "workspace/didChangeWatchedFiles");
+    let uri = told[0]["params"]["changes"][0]["uri"].as_str().unwrap();
+    assert!(uri.ends_with("/config/app.php"), "{uri}");
+
+    retry(cx);
+    wait_until(cx, |_| logged(log, "initialize").len() == 2);
+}
+
+#[gpui_kit::test]
+async fn an_app_that_starts_is_not_asked_about_again(cx: &mut TestAppContext) {
+    let mut laravel = pushing(&[coded(1, "route")]);
+    laravel["results"]["laravel/data"] = json!([{"key": "base_path", "path": "/app"}]);
+    let fixture = Fixture::laravel(&json!({}), &laravel);
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    let file = fixture.root.join("routes/web.php");
+    let editor = session.open(cx, window, &file, "<?php\n$a;\n");
+    wait_until(cx, |cx| {
+        diagnostics(cx, &editor).contains(&(1, "route".to_owned()))
+    });
+
+    cx.update(|cx| {
+        session
+            .servers
+            .update(cx, LanguageServers::retry_laravel_app);
+    });
+    session.files_changed(cx, &FileChanges::of([fixture.root.join(".env")]));
+    let log = &fixture.laravel_log;
+    wait_until(cx, |_| {
+        !logged(log, "workspace/didChangeWatchedFiles").is_empty()
+    });
+    assert_eq!(logged(log, "laravel/data").len(), 1);
+    assert_eq!(logged(log, "workspace/didChangeWatchedFiles").len(), 1);
 }
