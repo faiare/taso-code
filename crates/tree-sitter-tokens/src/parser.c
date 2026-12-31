@@ -9,10 +9,10 @@
 #define LANGUAGE_VERSION 15
 #define STATE_COUNT 5
 #define LARGE_STATE_COUNT 4
-#define SYMBOL_COUNT 18
+#define SYMBOL_COUNT 19
 #define ALIAS_COUNT 0
-#define TOKEN_COUNT 16
-#define EXTERNAL_TOKEN_COUNT 15
+#define TOKEN_COUNT 17
+#define EXTERNAL_TOKEN_COUNT 16
 #define FIELD_COUNT 0
 #define MAX_ALIAS_SEQUENCE_LENGTH 2
 #define MAX_RESERVED_WORD_SET_SIZE 0
@@ -32,11 +32,12 @@ enum ts_symbol_identifiers {
   sym_call = 10,
   sym_generic = 11,
   sym_scope = 12,
-  sym_member = 13,
-  sym_method = 14,
-  sym_punctuation = 15,
-  sym_source = 16,
-  aux_sym_source_repeat1 = 17,
+  sym_type = 13,
+  sym_member = 14,
+  sym_method = 15,
+  sym_punctuation = 16,
+  sym_source = 17,
+  aux_sym_source_repeat1 = 18,
 };
 
 static const char * const ts_symbol_names[] = {
@@ -53,6 +54,7 @@ static const char * const ts_symbol_names[] = {
   [sym_call] = "call",
   [sym_generic] = "generic",
   [sym_scope] = "scope",
+  [sym_type] = "type",
   [sym_member] = "member",
   [sym_method] = "method",
   [sym_punctuation] = "punctuation",
@@ -74,6 +76,7 @@ static const TSSymbol ts_symbol_map[] = {
   [sym_call] = sym_call,
   [sym_generic] = sym_generic,
   [sym_scope] = sym_scope,
+  [sym_type] = sym_type,
   [sym_member] = sym_member,
   [sym_method] = sym_method,
   [sym_punctuation] = sym_punctuation,
@@ -131,6 +134,10 @@ static const TSSymbolMetadata ts_symbol_metadata[] = {
     .named = true,
   },
   [sym_scope] = {
+    .visible = true,
+    .named = true,
+  },
+  [sym_type] = {
     .visible = true,
     .named = true,
   },
@@ -211,6 +218,7 @@ static const uint16_t ts_parse_table[LARGE_STATE_COUNT][SYMBOL_COUNT] = {
     [sym_call] = ACTIONS(1),
     [sym_generic] = ACTIONS(1),
     [sym_scope] = ACTIONS(1),
+    [sym_type] = ACTIONS(1),
     [sym_member] = ACTIONS(1),
     [sym_method] = ACTIONS(1),
     [sym_punctuation] = ACTIONS(1),
@@ -231,6 +239,7 @@ static const uint16_t ts_parse_table[LARGE_STATE_COUNT][SYMBOL_COUNT] = {
     [sym_call] = ACTIONS(5),
     [sym_generic] = ACTIONS(5),
     [sym_scope] = ACTIONS(5),
+    [sym_type] = ACTIONS(5),
     [sym_member] = ACTIONS(5),
     [sym_method] = ACTIONS(5),
     [sym_punctuation] = ACTIONS(5),
@@ -250,6 +259,7 @@ static const uint16_t ts_parse_table[LARGE_STATE_COUNT][SYMBOL_COUNT] = {
     [sym_call] = ACTIONS(9),
     [sym_generic] = ACTIONS(9),
     [sym_scope] = ACTIONS(9),
+    [sym_type] = ACTIONS(9),
     [sym_member] = ACTIONS(9),
     [sym_method] = ACTIONS(9),
     [sym_punctuation] = ACTIONS(9),
@@ -269,6 +279,7 @@ static const uint16_t ts_parse_table[LARGE_STATE_COUNT][SYMBOL_COUNT] = {
     [sym_call] = ACTIONS(13),
     [sym_generic] = ACTIONS(13),
     [sym_scope] = ACTIONS(13),
+    [sym_type] = ACTIONS(13),
     [sym_member] = ACTIONS(13),
     [sym_method] = ACTIONS(13),
     [sym_punctuation] = ACTIONS(13),
@@ -310,9 +321,10 @@ enum ts_external_scanner_symbol_identifiers {
   ts_external_token_call = 9,
   ts_external_token_generic = 10,
   ts_external_token_scope = 11,
-  ts_external_token_member = 12,
-  ts_external_token_method = 13,
-  ts_external_token_punctuation = 14,
+  ts_external_token_type = 12,
+  ts_external_token_member = 13,
+  ts_external_token_method = 14,
+  ts_external_token_punctuation = 15,
 };
 
 static const TSSymbol ts_external_scanner_symbol_map[EXTERNAL_TOKEN_COUNT] = {
@@ -328,6 +340,7 @@ static const TSSymbol ts_external_scanner_symbol_map[EXTERNAL_TOKEN_COUNT] = {
   [ts_external_token_call] = sym_call,
   [ts_external_token_generic] = sym_generic,
   [ts_external_token_scope] = sym_scope,
+  [ts_external_token_type] = sym_type,
   [ts_external_token_member] = sym_member,
   [ts_external_token_method] = sym_method,
   [ts_external_token_punctuation] = sym_punctuation,
@@ -347,6 +360,7 @@ static const bool ts_external_scanner_states[2][EXTERNAL_TOKEN_COUNT] = {
     [ts_external_token_call] = true,
     [ts_external_token_generic] = true,
     [ts_external_token_scope] = true,
+    [ts_external_token_type] = true,
     [ts_external_token_member] = true,
     [ts_external_token_method] = true,
     [ts_external_token_punctuation] = true,

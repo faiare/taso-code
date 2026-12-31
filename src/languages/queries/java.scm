@@ -31,12 +31,6 @@
 ] @constant
   (#eq? @constant "null"))
 
-; コンストラクター。
-((leading) @keyword
-  .
-  (call) @type
-  (#eq? @keyword "new"))
-
 ; 引数のある、列挙の値。
 ((call) @constant
   (#match? @constant "^[A-Z][A-Z0-9_]+$"))

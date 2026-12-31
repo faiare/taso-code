@@ -23,6 +23,7 @@ enum TokenType {
   CALL,
   GENERIC,
   SCOPE,
+  TYPE,
   MEMBER,
   METHOD,
   PUNCTUATION,
@@ -44,6 +45,16 @@ enum After {
   AFTER_SCOPE,
   // Swift の `let`・`var` の後。
   AFTER_BINDING,
+  // C++ の `class`・`struct` などの後。名前は型。
+  AFTER_TYPE_KEYWORD,
+  // C#・Java の `new` の後。後ろに `(` の続く名前は型。
+  AFTER_NEW,
+  // C# の `[` の後。後ろに `(` の続く、大文字で始まる名前は属性の型。
+  AFTER_BRACKET,
+  // C# の型に見える語の後。名前はプロパティ。
+  AFTER_TYPE,
+  // C# の `>`・`?`・`]` の後。型の終わりなら、名前はプロパティ。
+  AFTER_TYPE_END,
   // Ruby の値の後。`/` は割り算。Ruby では、`AFTER_NONE` は式の始まる所。
   AFTER_VALUE,
   // Ruby の名前の後。値か、括弧を省いた呼び出し。
@@ -436,12 +447,14 @@ static bool swift_closure(TSLexer *lexer) {
   return false;
 }
 
-// 読み終えた名前の種類を、後ろに続くものから決める。`first` は名前の最初の文字。
+// 読み終えた名前の種類を、前の語と後ろに続くものから決める。`first` は名前の最初の文字。
 static bool classify_name(Dialect dialect, TSLexer *lexer, uint8_t after, int32_t first) {
   lexer->mark_end(lexer);
   bool is_member = after == AFTER_DOT;
-  enum TokenType name = is_member ? MEMBER : NAME;
-  enum TokenType call = is_member ? METHOD : CALL;
+  enum TokenType name = is_member || after == AFTER_TYPE ? MEMBER
+                        : after == AFTER_TYPE_KEYWORD    ? TYPE
+                                                         : NAME;
+  enum TokenType call = is_member ? METHOD : after == AFTER_NEW ? TYPE : CALL;
   if (lexer->lookahead == '(') return finish_marked(lexer, call);
   // SQL の `INSERT INTO users (id)` は、呼び出しではない。
   if (dialect == SQL) return finish_marked(lexer, name);
@@ -462,10 +475,10 @@ static bool classify_name(Dialect dialect, TSLexer *lexer, uint8_t after, int32_
   }
   if (is_member) return finish_marked(lexer, MEMBER);
   if (is_name_start(c)) return finish_marked(lexer, LEADING);
-  if (accept(lexer, ':')) return finish_marked(lexer, lexer->lookahead == ':' ? SCOPE : NAME);
+  if (accept(lexer, ':')) return finish_marked(lexer, lexer->lookahead == ':' ? SCOPE : name);
   // C++ の `std::string` のように、`::` の後の小文字の名前が型か。
   bool is_scoped_type = after == AFTER_SCOPE && is_any(c, "&*>),;{\n");
-  return finish_marked(lexer, is_scoped_type ? SCOPE : NAME);
+  return finish_marked(lexer, is_scoped_type ? SCOPE : name);
 }
 
 // `` ` `` か `"` で囲んだ名前。
@@ -476,14 +489,56 @@ static bool quoted_name(Dialect dialect, TSLexer *lexer, uint8_t after) {
   return classify_name(dialect, lexer, after, quote);
 }
 
-// `let get = 1` の `get` のような、キーワードと同じ名前の変数を、キーワードにしない種類にする。クエリで
-// 隣の語を見ると、見えている範囲の色を求めるたびに、ファイル全体の語をたどることになる。
-static void swift_binding(Scanner *scanner, TSLexer *lexer, uint8_t after, const char *word) {
-  if (lexer->result_symbol == LEADING && (strcmp(word, "let") == 0 || strcmp(word, "var") == 0)) {
-    scanner->state.after = AFTER_BINDING;
-  } else if (lexer->result_symbol == NAME && after == AFTER_BINDING && word[0] >= 'a' &&
-             word[0] <= 'z' && strcmp(word, "self") != 0) {
-    lexer->result_symbol = SCOPE;
+static bool is_one_of(const char *word, const char *const words[], unsigned count) {
+  for (unsigned i = 0; i < count; i++) {
+    if (strcmp(word, words[i]) == 0) return true;
+  }
+  return false;
+}
+
+#define IS_ONE_OF(word, ...)                                                   \
+  is_one_of(word, (const char *const[]){__VA_ARGS__},                          \
+            sizeof((const char *const[]){__VA_ARGS__}) / sizeof(const char *))
+
+// C# の、型に見える綴りか。組み込みの型は、前方一致で見る。
+static bool is_csharp_type(const char *word) {
+  static const char *const types[] = {"bool",   "byte", "char",  "decimal", "double", "dynamic",
+                                      "float",  "int",  "long",  "nint",    "nuint",  "object",
+                                      "sbyte",  "short", "string", "uint",  "ulong",  "ushort"};
+  if (word[0] >= 'A' && word[0] <= 'Z') return true;
+  if (IS_ONE_OF(word, "interface", "internal", "into")) return false;
+  for (unsigned i = 0; i < sizeof(types) / sizeof(*types); i++) {
+    if (strncmp(word, types[i], strlen(types[i])) == 0) return true;
+  }
+  return false;
+}
+
+// 後ろに語の続く名前 `word` から、次の語の読み方を決める。
+//
+// クエリで隣の語を見ると、見えている範囲の色を求めるたびに、ファイル全体の語をたどることになる。
+static void after_leading(Scanner *scanner, const char *word) {
+  uint8_t *after = &scanner->state.after;
+  switch (scanner->dialect) {
+    case SWIFT:
+      if (IS_ONE_OF(word, "let", "var")) *after = AFTER_BINDING;
+      break;
+    case CPP:
+      if (IS_ONE_OF(word, "class", "concept", "enum", "namespace", "struct", "typename", "union")) {
+        *after = AFTER_TYPE_KEYWORD;
+      }
+      break;
+    case JAVA:
+      if (strcmp(word, "new") == 0) *after = AFTER_NEW;
+      break;
+    case CSHARP:
+      if (strcmp(word, "new") == 0) {
+        *after = AFTER_NEW;
+      } else if (is_csharp_type(word)) {
+        *after = AFTER_TYPE;
+      }
+      break;
+    default:
+      break;
   }
 }
 
@@ -493,11 +548,15 @@ static bool name(Scanner *scanner, TSLexer *lexer, uint8_t after) {
   int32_t first = lexer->lookahead;
   // 大文字で始まる名前は、綴りで見分けられる。
   if (after == AFTER_SCOPE && !(first >= 'a' && first <= 'z')) after = AFTER_NONE;
-  // 綴りを比べる語は 4 文字まで。5 文字目は、それより長い語を見分けるために持つ。
-  char start[6] = {0};
+  // 綴りを比べるための、始めの文字。
+  char start[WORD_SIZE] = {0};
   unsigned length = 0;
+  bool has_lower = false;
+  bool is_plain = true;
   while (is_name(lexer->lookahead) || (lexer->lookahead == '$' && dialect != SQL)) {
-    if (length < 5) start[length] = ascii(lexer->lookahead);
+    if (length < WORD_SIZE - 1) start[length] = ascii(lexer->lookahead);
+    has_lower |= lexer->lookahead >= 'a' && lexer->lookahead <= 'z';
+    is_plain &= lexer->lookahead < 0x80 && lexer->lookahead != '$';
     length++;
     advance(lexer);
   }
@@ -516,8 +575,21 @@ static bool name(Scanner *scanner, TSLexer *lexer, uint8_t after) {
     }
     if (dialect == SQL && length == 1 && quote == '\'') return sql_string(lexer);
   }
+  bool is_upper = first >= 'A' && first <= 'Z';
+  if (after == AFTER_BRACKET && is_upper) after = AFTER_NEW;
+  if (after == AFTER_TYPE || after == AFTER_TYPE_END) {
+    // `MAX_SIZE` のような綴りは定数。`a ? T : b` の `T` も、プロパティではない。
+    bool is_property = after == AFTER_TYPE ? is_plain && (has_lower || length == 1) : has_lower;
+    after = is_upper && is_property ? AFTER_TYPE : AFTER_NONE;
+  }
   classify_name(dialect, lexer, after, first);
-  if (dialect == SWIFT) swift_binding(scanner, lexer, after, start);
+  if (lexer->result_symbol == LEADING) {
+    after_leading(scanner, start);
+  } else if (lexer->result_symbol == NAME && after == AFTER_BINDING && first >= 'a' &&
+             first <= 'z' && strcmp(start, "self") != 0) {
+    // `let get = 1` の `get` のような、キーワードと同じ名前の変数を、キーワードにしない種類にする。
+    lexer->result_symbol = SCOPE;
+  }
   return true;
 }
 
@@ -629,6 +701,10 @@ static bool punctuation(Scanner *scanner, TSLexer *lexer) {
   if (c == '-' && dialect == CPP && accept(lexer, '>') && !scanner->after_space) {
     // `auto f() -> int` の、戻り値の型ではない。
     scanner->state.after = AFTER_DOT;
+  }
+  if (dialect == CSHARP) {
+    if (c == '[') scanner->state.after = AFTER_BRACKET;
+    if (is_any(c, ">?]")) scanner->state.after = AFTER_TYPE_END;
   }
   if (c == ':' && accept(lexer, ':')) {
     if (dialect == KOTLIN || dialect == JAVA) scanner->state.after = AFTER_DOT;
@@ -1181,7 +1257,10 @@ bool tree_sitter_tokens_external_scanner_scan(void *payload, TSLexer *lexer, con
   scanner->after_space = false;
   while (is_space(lexer->lookahead)) {
     if (lexer->lookahead == '\n') {
-      state->after = AFTER_NONE;
+      // C# の属性は、前の行にも書く（`[Key]` の次の行の `Name`）。
+      if (state->after != AFTER_BRACKET && state->after != AFTER_TYPE_END) {
+        state->after = AFTER_NONE;
+      }
       state->at_line_start = true;
       // 行をまたげない文字列の中の、書きかけの式。
       while (!is_ruby && (frame = top(state)) != NULL && !is_multiline(frame) && frame->depth <= 1) {
