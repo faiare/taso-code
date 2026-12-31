@@ -13,14 +13,6 @@ pub const INDEX: &str = ".build/index-build";
 /// sourcekit-lsp がビルドの設定を読めるファイル。
 const BUILD_SETTINGS: [&str; 3] = ["Package.swift", "buildServer.json", "compile_commands.json"];
 
-/// `file` は、コンパイラの書き出したモジュールの宣言（`.swiftinterface`）か。
-///
-/// 関数の本体がないので、ソースとしてサーバーに見せると、正しい宣言まで誤りにする。
-pub fn is_interface(file: &Path) -> bool {
-    file.extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("swiftinterface"))
-}
-
 /// `file` から `root` までのどこかに、ビルドの設定があるか。
 ///
 /// Xcode だけのプロジェクト（`.xcodeproj`）は読めず、`UIKit` などの正しい `import` まで誤りにするので、

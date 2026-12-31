@@ -143,6 +143,12 @@ fn is_containerfile(path: &Path) -> bool {
     })
 }
 
+/// コンパイラの書き出した、Swift のモジュールの宣言（`.swiftinterface`）か。
+pub fn is_swift_interface(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("swiftinterface"))
+}
+
 /// `.conf` のうち、nginx の設定か。名前か、置いてあるディレクトリで見分ける。
 fn is_nginx(name: &str, path: &Path) -> bool {
     name == "nginx.conf"

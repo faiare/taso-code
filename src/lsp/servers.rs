@@ -133,7 +133,10 @@ impl ServerKind {
             }
             // Packer や Nomad などの設定で、Terraform の構文ではない。
             Self::Terraform => !has_extension("hcl"),
-            Self::SourceKit => !swift::is_interface(path) && swift::has_build_settings(path, root),
+            // `.swiftinterface` には関数の本体がないので、正しい宣言まで誤りにする。
+            Self::SourceKit => {
+                !languages::is_swift_interface(path) && swift::has_build_settings(path, root)
+            }
             Self::Ruby => ruby::accepts(path),
             _ => true,
         }

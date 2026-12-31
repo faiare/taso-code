@@ -8,6 +8,7 @@ use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::io::{self, Read, Seek as _, Write as _};
 use std::path::Path;
 
+use crate::languages;
 use crate::localization::{tr, tr_format};
 
 /// 開けるファイルの大きさの上限。エディタのメモリは行数に比例し、短い行ばかりだと中身の
@@ -18,11 +19,26 @@ pub const MAX_BYTES: u64 = 20 * 1024 * 1024;
 /// 調べ直し、メモリも中身の数十倍を使う。
 pub const LIGHT_BYTES: usize = 2 * 1024 * 1024;
 
+/// `.swiftinterface` の、[`LIGHT_BYTES`] に代わる上限。
+///
+/// 標準ライブラリのもの（約 2.4 MB）は、`Int` などの定義へ移動すると開く。言語サーバーを使わず、
+/// 字句に分けるだけなので、解析の時間もメモリも、2 MB の JSON の 5 分の 1 ほどで済む。
+const LIGHT_INTERFACE_BYTES: usize = 3 * 1024 * 1024;
+
 /// これを超える行は、エディタが見えている部分だけを組めないと、描くのも編集も重い。
 const LONG_LINE_BYTES: usize = 16 * 1024;
 
 /// バイナリかどうかを判定するために見る、先頭のバイト数。
 const SNIFF_BYTES: usize = 8 * 1024;
+
+/// `path` を `language` として開くとき、これを超えたらハイライトを使わない大きさ。
+pub fn light_bytes(path: &Path, language: &str) -> usize {
+    if language == "swift" && languages::is_swift_interface(path) {
+        LIGHT_INTERFACE_BYTES
+    } else {
+        LIGHT_BYTES
+    }
+}
 
 #[derive(Debug)]
 pub enum LoadError {

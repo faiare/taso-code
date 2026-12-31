@@ -441,7 +441,8 @@ impl OpenFile {
         self.language = language;
         self.tab_size.tab_size = languages::indent_width(language);
         // 言語サーバーと同じく、今の大きさで決め直す。
-        self.light = self.state.read(cx).text().len() > document::LIGHT_BYTES;
+        let limit = document::light_bytes(&self.path, language);
+        self.light = self.state.read(cx).text().len() > limit;
         let highlighted = if self.light { PLAIN_TEXT } else { language };
         let tab_size = self.tab_size;
         self.state.update(cx, |state, cx| {
@@ -960,7 +961,7 @@ impl EditorTabs {
             hard_tabs: document::uses_hard_tabs(&text),
         };
         let on_disk = fingerprint(&text);
-        let light = text.len() > document::LIGHT_BYTES;
+        let light = text.len() > document::light_bytes(&path, language);
         let wrapped = document::needs_wrap(&text);
         let readonly =
             external_files::contains(&path, cx) || open_source_licenses::is_bundled(&path, cx);
@@ -1591,8 +1592,8 @@ impl EditorTabs {
     }
 
     /// 大きいファイルで、使えるはずのハイライトと言語サーバーを使っていないことを知らせる帯。
-    fn render_light_banner(cx: &Context<Self>) -> impl IntoElement {
-        let limit = document::LIGHT_BYTES / 1024 / 1024;
+    fn render_light_banner(file: &OpenFile, cx: &Context<Self>) -> impl IntoElement {
+        let limit = document::light_bytes(&file.path, file.language) / 1024 / 1024;
         div()
             .id("light-file-banner")
             .test_support()
@@ -2147,7 +2148,7 @@ impl EditorTabs {
         let light = active
             .file()
             .filter(|file| file.light && file.shows_editor() && file.language != PLAIN_TEXT)
-            .map(|_| Self::render_light_banner(cx));
+            .map(|file| Self::render_light_banner(file, cx));
         let readonly = active
             .file()
             .filter(|file| file.readonly && file.shows_editor())
@@ -3437,6 +3438,41 @@ pub(crate) mod tests {
         let renamed = dir.path().join("big.json");
         cx.update(|cx| tabs.update(cx, |tabs, cx| tabs.path_renamed(&path, &renamed, cx)));
         render(cx, handle);
+
+        assert_eq!(highlighter(cx, &tabs), "text");
+        assert!(has(cx, handle, LIGHT_BANNER));
+    }
+
+    #[gpui_kit::test]
+    async fn a_large_swift_interface_is_highlighted_until_renamed(cx: &mut TestAppContext) {
+        let (dir, path) = large_file(
+            "Swift.Math.Integers.swiftinterface",
+            "public struct Int {}\n",
+        );
+        let (handle, tabs) = setup(cx).await;
+
+        open_file(cx, handle, &tabs, &path);
+        assert_eq!(highlighter(cx, &tabs), "swift");
+        assert!(!has(cx, handle, LIGHT_BANNER));
+
+        // 普通の Swift のファイルになれば、上限は 2 MB に戻る。
+        let renamed = dir.path().join("Swift.Math.Integers.swift");
+        cx.update(|cx| tabs.update(cx, |tabs, cx| tabs.path_renamed(&path, &renamed, cx)));
+        render(cx, handle);
+
+        assert_eq!(highlighter(cx, &tabs), "text");
+        assert!(has(cx, handle, LIGHT_BANNER));
+    }
+
+    #[gpui_kit::test]
+    async fn a_swift_interface_over_3_mb_opens_without_highlighting(cx: &mut TestAppContext) {
+        const LINE: &str = "public struct Int {}\n";
+        let (_dir, path) = large_file("Huge.swiftinterface", LINE);
+        // `.swiftinterface` の上限（3 MB）も超える大きさに書き直す。
+        fs::write(&path, LINE.repeat(3 * 1024 * 1024 / LINE.len() + 1)).unwrap();
+        let (handle, tabs) = setup(cx).await;
+
+        open_file(cx, handle, &tabs, &path);
 
         assert_eq!(highlighter(cx, &tabs), "text");
         assert!(has(cx, handle, LIGHT_BANNER));
