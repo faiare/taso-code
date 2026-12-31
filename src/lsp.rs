@@ -66,6 +66,9 @@ pub mod servers;
 mod snippet;
 mod swift;
 mod symbols;
+mod typescript_switch;
+#[cfg(test)]
+mod typescript_switch_tests;
 pub mod uri;
 mod vue;
 #[cfg(test)]
@@ -154,6 +157,7 @@ pub use semantic_tokens::NameToken;
 use servers::Located;
 pub use servers::ServerKind;
 pub use symbols::SymbolLocation;
+use typescript_switch::{Decision, TypeScriptSwitch};
 use watched_files::WatchedFiles;
 pub use workspace_edit::{Move, ProjectEdit};
 use xcode::XcodeSetup;
@@ -221,6 +225,7 @@ pub struct LanguageServers {
     announce_laravel: bool,
     /// 変更が落ち着いたら起動し直すサーバー。
     restarts: HashMap<ServerKind, Task<()>>,
+    typescript: TypeScriptSwitch,
     servers: HashMap<ServerKind, Server>,
     /// 起動したサーバー。初期化している間も持つ。除くと止まる。
     processes: HashMap<ServerKind, StopOnDrop>,
@@ -478,6 +483,7 @@ impl LanguageServers {
             ruby_project: None,
             announce_laravel: false,
             restarts: HashMap::new(),
+            typescript: TypeScriptSwitch::default(),
             servers: HashMap::new(),
             processes: HashMap::new(),
             downloads: Vec::new(),
@@ -848,9 +854,14 @@ impl LanguageServers {
         let search_path = self.search_path(cx);
         let servers_dir = self.servers_dir.clone();
         cx.spawn(async move |this, cx| {
-            let located = cx
+            let (decided, located) = cx
                 .background_spawn(async move {
-                    kinds
+                    // 探すより先に調べる。間に入れ替わっても、後の変更の知らせで違いに気づく。
+                    let decided = kinds
+                        .iter()
+                        .find(|(kind, _)| *kind == ServerKind::TypeScript)
+                        .map(|(_, root)| Decision::new(file.clone(), root));
+                    let located = kinds
                         .into_iter()
                         .map(|(kind, root)| {
                             let located = servers::locate(
@@ -862,12 +873,16 @@ impl LanguageServers {
                             );
                             (kind, located)
                         })
-                        .collect::<Vec<_>>()
+                        .collect::<Vec<_>>();
+                    (decided, located)
                 })
                 .await;
             this.update(cx, |this, cx| {
                 if this.generation != generation {
                     return;
+                }
+                if decided.is_some() {
+                    this.typescript.decided = decided;
                 }
                 let kinds: Vec<_> = located.iter().map(|(kind, _)| *kind).collect();
                 let mut downloads = Vec::new();
@@ -1263,11 +1278,12 @@ impl LanguageServers {
 
     /// プロジェクトのファイルが変わった。見張りを引き受けたサーバー
     /// （`ServerKind::registers_watchers`）と Laravel LSP に知らせる。ほかのサーバーは、自分で
-    /// 見張るか、開いているファイルだけで足りる。
+    /// 見張るか、開いているファイルだけで足りる。TypeScript が入れ替わったら、サーバーも切り替える。
     pub fn files_changed(&mut self, changes: &FileChanges, cx: &mut Context<Self>) {
         for path in self.unopened.forget_missing(changes) {
             cx.emit(DiagnosticsChanged(path));
         }
+        self.check_typescript(changes, cx);
         for kind in self.servers.keys() {
             if *kind != ServerKind::Php {
                 self.pass_watching(*kind, Watching::Changed(changes.clone()));
@@ -1330,8 +1346,14 @@ impl LanguageServers {
         if !matches!(self.servers.get(&kind), Some(Server::Running(_))) {
             return;
         }
+        let file = self.file_shown_to(kind);
+        self.relaunch(kind, file, cx);
+    }
+
+    /// `kind` のサーバーを止め、`file` に合うものを起動する。
+    fn relaunch(&mut self, kind: ServerKind, file: Option<PathBuf>, cx: &mut Context<Self>) {
         self.processes.remove(&kind);
-        let Some(file) = self.file_shown_to(kind) else {
+        let Some(file) = file else {
             // 見せているファイルがなければ、次に開いたときに起動する。
             self.servers.remove(&kind);
             self.disconnect(kind, cx);

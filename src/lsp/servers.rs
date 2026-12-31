@@ -648,15 +648,17 @@ fn has_typescript_too_old_for_vue(root: &Path) -> bool {
 /// TypeScript 6 以前の Vue のプロジェクトでは、Vue のファイルと同じ vtsls にまとめる。プロジェクトを
 /// 2 重に読み込まずに済み、Vue のファイルとの間の参照もつながる。
 pub fn typescript_kind(file: &Path, root: &Path) -> ServerKind {
-    let is_legacy = matches!(
-        project_typescript(file, root),
-        Some(ProjectTypeScript::Legacy)
-    );
-    if is_legacy && vue::uses_vue(file, root) {
+    installed_typescript_kind(file, root).unwrap_or(ServerKind::TypeScript)
+}
+
+/// [`typescript_kind`] と同じ。プロジェクトに TypeScript が入っていなければ `None`。
+pub fn installed_typescript_kind(file: &Path, root: &Path) -> Option<ServerKind> {
+    let is_legacy = project_typescript(file, root)? == ProjectTypeScript::Legacy;
+    Some(if is_legacy && vue::uses_vue(file, root) {
         ServerKind::VueTypeScript
     } else {
         ServerKind::TypeScript
-    }
+    })
 }
 
 /// TypeScript に出させるインレイヒント。渡さないと、何も出さない。
@@ -749,7 +751,8 @@ pub(super) fn is_executable(path: &Path) -> bool {
 }
 
 /// プロジェクトに入っている TypeScript。
-enum ProjectTypeScript {
+#[derive(Clone, PartialEq, Eq)]
+pub enum ProjectTypeScript {
     /// 7 以降の、OS ごとのパッケージにあるネイティブの `tsc`。
     Native(PathBuf),
     /// 6 以前（または、7 以降でもネイティブの `tsc` が見つからない）。
@@ -758,7 +761,7 @@ enum ProjectTypeScript {
 
 /// `file` のディレクトリからプロジェクトのルートまでさかのぼり、最初に見つかった
 /// `node_modules/typescript` を調べる。
-fn project_typescript(file: &Path, root: &Path) -> Option<ProjectTypeScript> {
+pub fn project_typescript(file: &Path, root: &Path) -> Option<ProjectTypeScript> {
     let start = file.parent()?;
     start
         .ancestors()

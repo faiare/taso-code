@@ -63,6 +63,7 @@ paths:
 ## TypeScript
 
 - TypeScript は、ファイルから最も近い `node_modules/typescript` で決める。7 以降はそのネイティブの `tsc`、6 以前は vtsls（`vtsls.autoUseWorkspaceTsdk` でプロジェクトの TypeScript を使わせる）、なければダウンロードした TypeScript 7 の `tsc`。
+  - 決めるのは起動するときなので、`node_modules` の TypeScript が変わったら、落ち着いてから決め直し、使うものが変わるときだけ切り替える（`lsp/typescript_switch.rs`）。見つからないときは、インストールの途中かもしれないので、いまのサーバーを使い続ける。Vue のプロジェクトの `.ts` は、サーバーの枠も変わるので見せ直す。
 - TypeScript には `--runExternalCode` を渡さない（プロジェクトのプラグインを動かさない）。
 
 ## Vue
