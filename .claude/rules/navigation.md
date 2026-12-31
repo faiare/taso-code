@@ -25,6 +25,7 @@ paths:
   - 語に重ねて出る説明のカードは、近くの行を覆ってクリックを遮る。⌘ を押したら `Workbench` が閉じる（`EditorTabs::close_hover`）。
   - 準備中のサーバー（`Server::is_preparing`）があれば、空の答えを返さずに待ち、準備が進むたびに尋ね直す（`lsp/definitions.rs`）。読み込み中のサーバーは、実在する定義も「ない」と即座に答えるため。`content modified` のエラーも尋ね直す（rust-analyzer が、読み込み終えた直後に返す）。定義の受け口は、サーバーの起動前からエディタに付ける。
   - 準備の状態（`servers`・`indexing`・`loading`）を変えたら、必ず `readiness_changed` を呼ぶ（呼ばないと、待っている移動が進まず、ステータスバーの表示も残る）。rust-analyzer の読み込みは、進み具合でなく `experimental/serverStatus` の `quiescent` で知る。
+- サーバーの答えたほかのファイルは、必ず `LanguageServers::open_location` を通して開く。大文字と小文字を区別しないディスクでは、実際と違う表記のパスを答えるサーバーがあり（Laravel LSP の Inertia のページなど）、そのまま開くと、ツリーやタブが別のファイルとして扱う。
 - 実装・型定義へ移動（`editor_tabs/places.rs`）も、尋ね方と移り方は定義と同じ経路（`lsp/definitions.rs`）を通す。定義は最初の候補を開き、この 2 つは候補が 2 つ以上なら選ばせる（`src/place_picker.rs`）。
 
 ## 使用箇所

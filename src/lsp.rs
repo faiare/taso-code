@@ -1527,11 +1527,7 @@ impl LanguageServers {
                     let position = params.selection.map_or_default(|range| range.start);
                     let encoding = provider.encoding_of(params);
                     this.update(cx, |_, cx| {
-                        cx.emit(LanguageServersEvent::OpenLocation {
-                            path,
-                            position,
-                            encoding,
-                        });
+                        Self::open_location(path, position, encoding, cx);
                     })
                     .is_ok()
                 },

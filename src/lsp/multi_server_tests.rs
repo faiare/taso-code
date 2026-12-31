@@ -808,6 +808,71 @@ async fn a_definition_answered_by_laravel_lsp_is_opened_with_its_encoding(cx: &m
 }
 
 #[gpui_kit::test]
+async fn a_definition_in_another_letter_case_is_opened_with_the_names_on_disk(
+    cx: &mut TestAppContext,
+) {
+    let fixture = Fixture::empty();
+    make_app(&fixture.root);
+    let real = fixture.root.join("resources/js/Pages/qr/index.tsx");
+    fs::create_dir_all(real.parent().unwrap()).unwrap();
+    fs::write(&real, "export default function Index() {}\n").unwrap();
+    // Laravel LSP は、Inertia のページのディレクトリを小文字に直して答える。
+    let answered = fixture.root.join("resources/js/pages/qr/index.tsx");
+    // 大文字と小文字を区別するディスクでは、別のパスで存在しないので、受け取ったまま開く。
+    let expected = if answered.exists() {
+        real
+    } else {
+        answered.clone()
+    };
+    let location = json!({
+        "uri": uri::from_path(&answered).unwrap().as_str(),
+        "range": {
+            "start": {"line": 0, "character": 0},
+            "end": {"line": 0, "character": 0}
+        }
+    });
+    fixture.add_php_runtime();
+    fixture.install_php_server(&json!({"results": {"textDocument/definition": null}}));
+    let mut laravel = pushing(&[]);
+    laravel["results"]["textDocument/definition"] = location;
+    fixture.install_laravel(&laravel);
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    let editor = session.open(
+        cx,
+        window,
+        &fixture.root.join("routes/web.php"),
+        "<?php\ninertia('qr/index');\n",
+    );
+    wait_until(cx, |_| {
+        !opened(&fixture.laravel_log).is_empty() && !opened(&fixture.php_log).is_empty()
+    });
+    cx.executor().allow_parking();
+    let links = ask_definition(cx, window, &editor, 17).await.unwrap();
+    assert_eq!(links.len(), 1);
+
+    cx.update_window(window, |_, window, cx| {
+        let show = editor.read(cx).lsp().show_document.clone().unwrap();
+        let params = lsp_types::ShowDocumentParams {
+            uri: links[0].target_uri.clone(),
+            external: None,
+            take_focus: None,
+            selection: Some(links[0].target_selection_range),
+        };
+        assert!(show(&params, window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    assert_eq!(
+        session.count(|seen| *seen == Seen::Open(expected.clone(), Encoding::Utf8)),
+        1,
+        "{:?}",
+        session.events.borrow()
+    );
+}
+
+#[gpui_kit::test]
 async fn going_to_a_definition_in_the_same_file_centers_its_line(cx: &mut TestAppContext) {
     let fixture = Fixture::empty();
     let path = fixture.root.join("long.php");

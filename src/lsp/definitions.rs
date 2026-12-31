@@ -11,7 +11,7 @@ use anyhow::{Result, anyhow};
 use futures::channel::oneshot;
 use gpui_kit::component::input::{DefinitionProvider, EditorState, Rope};
 use gpui_kit::{App, AsyncApp, Context, Entity, Task, WeakEntity, Window};
-use lsp_types::{LocationLink, Range, Uri};
+use lsp_types::{LocationLink, Position, Range, Uri};
 
 use super::client::ContentModified;
 use super::combined::first_found;
@@ -253,12 +253,23 @@ impl LanguageServers {
         if is_own {
             Self::move_within(editor.clone(), place.range, cx);
         } else {
-            cx.emit(LanguageServersEvent::OpenLocation {
-                path: place.path,
-                position: place.range.start,
-                encoding: place.encoding,
-            });
+            Self::open_location(place.path, place.range.start, place.encoding, cx);
         }
+    }
+
+    /// サーバーの答えた、ほかのファイルの場所を開くよう知らせる。
+    pub(super) fn open_location(
+        path: PathBuf,
+        position: Position,
+        encoding: Encoding,
+        cx: &mut Context<Self>,
+    ) {
+        cx.emit(LanguageServersEvent::OpenLocation {
+            // Laravel LSP は、Inertia のページのディレクトリを小文字に直したパスも答える。
+            path: uri::with_disk_case(path),
+            position,
+            encoding,
+        });
     }
 }
 
