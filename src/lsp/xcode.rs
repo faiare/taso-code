@@ -238,7 +238,9 @@ impl LanguageServers {
         cx: &mut Context<Self>,
     ) {
         let language = file_types::language_of(Some(&self.root), path, cx);
-        if ServerKind::for_language(language) != Some(ServerKind::SourceKit) {
+        if ServerKind::for_language(language) != Some(ServerKind::SourceKit)
+            || swift::is_interface(path)
+        {
             return;
         }
         let is_shown = swift::has_build_settings(path, &self.root);

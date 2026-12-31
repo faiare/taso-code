@@ -52,10 +52,10 @@ fn icon_for_name(name: &str) -> Option<IconName> {
 fn icon_for_extension(extension: &str) -> Option<IconName> {
     let icon = match extension {
         "rs" | "js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx" | "py" | "rb"
-        | "rake" | "gemspec" | "go" | "java" | "kt" | "kts" | "swift" | "c" | "h" | "cc"
-        | "cpp" | "cxx" | "hpp" | "hh" | "hxx" | "ipp" | "csx" | "m" | "mm" | "cs" | "php"
-        | "vue" | "svelte" | "html" | "htm" | "css" | "scss" | "sass" | "less" | "lua" | "dart"
-        | "scala" | "ex" | "exs" | "zig" | "sql" | "wasm" | "wat" => IconName::FileCode,
+        | "rake" | "gemspec" | "go" | "java" | "kt" | "kts" | "swift" | "swiftinterface" | "c"
+        | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" | "ipp" | "csx" | "m" | "mm" | "cs"
+        | "php" | "vue" | "svelte" | "html" | "htm" | "css" | "scss" | "sass" | "less" | "lua"
+        | "dart" | "scala" | "ex" | "exs" | "zig" | "sql" | "wasm" | "wat" => IconName::FileCode,
         "json" | "jsonc" | "json5" => IconName::FileBraces,
         "toml" | "yaml" | "yml" | "ini" | "cfg" | "conf" | "xml" | "plist" | "properties"
         | "dockerignore" | "containerignore" => IconName::FileCog,
@@ -123,6 +123,7 @@ mod tests {
             ("a.hxx", I::FileCode),
             ("a.csx", I::FileCode),
             ("a.sql", I::FileCode),
+            ("Foundation.swiftinterface", I::FileCode),
             ("style.css", I::FileCode),
             ("data.json", I::FileBraces),
             ("Cargo.toml", I::FileCog),

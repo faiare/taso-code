@@ -78,7 +78,8 @@ fn language_for_extension(extension: &str) -> &'static str {
         "cs" | "csx" => "csharp",
         "java" => "java",
         "kt" | "kts" => "kotlin",
-        "swift" => "swift",
+        // `.swiftinterface` は、コンパイラの書き出すモジュールの宣言。Swift の構文で書かれている。
+        "swift" | "swiftinterface" => "swift",
         "dart" => "dart",
         "sql" => "sql",
         "sh" | "bash" | "zsh" | "command" => "bash",

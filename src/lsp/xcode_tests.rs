@@ -332,6 +332,7 @@ async fn nothing_is_offered_where_it_is_not_needed_or_cannot_be_decided(cx: &mut
         "built/b.swift",
         "no_project.swift",
         "app/c.txt",
+        "app/e.swiftinterface",
     ] {
         session.open(cx, window, &project.path(file), "let a = 1\n");
     }

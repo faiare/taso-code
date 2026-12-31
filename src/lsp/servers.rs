@@ -133,7 +133,7 @@ impl ServerKind {
             }
             // Packer や Nomad などの設定で、Terraform の構文ではない。
             Self::Terraform => !has_extension("hcl"),
-            Self::SourceKit => swift::has_build_settings(path, root),
+            Self::SourceKit => !swift::is_interface(path) && swift::has_build_settings(path, root),
             Self::Ruby => ruby::accepts(path),
             _ => true,
         }
@@ -1388,6 +1388,19 @@ mod tests {
 
             fs::write(root.join(settings), "").unwrap();
             assert!(accepts("other/main.swift"), "{settings}");
+        }
+    }
+
+    #[test]
+    fn swift_interfaces_are_not_shown_to_sourcekit_lsp() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("Package.swift"), "").unwrap();
+        let accepts = |file: &str| ServerKind::SourceKit.accepts(&root.join(file), root);
+        assert!(accepts("main.swift"));
+        // 関数の本体がないので、正しい宣言まで誤りにされる。
+        for file in ["Foundation.swiftinterface", "Foundation.SWIFTINTERFACE"] {
+            assert!(!accepts(file), "{file}");
         }
     }
 
