@@ -4,6 +4,10 @@
 
 A lightweight IDE written in Rust with [GPUI](https://www.gpui.rs/). It is still early in development, and for now it only runs on macOS.
 
+## Installing
+
+You will need a Mac with Apple silicon and macOS 26 or later. Download the zip from the [releases page](https://github.com/faiare/taso-code/releases), unpack it, and move Taso Code to the Applications folder.
+
 ## Building
 
 You will need:

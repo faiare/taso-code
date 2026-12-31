@@ -1,0 +1,5 @@
+"NSAppleEventsUsageDescription" = "A program running in Taso Code wants to control other apps.";
+"NSBluetoothAlwaysUsageDescription" = "A program running in Taso Code wants to use Bluetooth.";
+"NSCameraUsageDescription" = "A program running in Taso Code wants to use the camera.";
+"NSLocalNetworkUsageDescription" = "A program running in Taso Code wants to connect to devices on your local network.";
+"NSMicrophoneUsageDescription" = "A program running in Taso Code wants to use the microphone.";
