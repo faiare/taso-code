@@ -1,6 +1,9 @@
 #!/bin/sh
 # release ビルドから macOS のアプリのバンドル（target/release/Taso Code.app）を組み立てる。
 # アイコンは macos/app-icon.svg から sips・iconutil（macOS 標準）で作る。
+#
+# TASO_SIGN_IDENTITY に証明書（`security find-identity -v -p codesigning` の出すハッシュか名前）を
+# 渡すと、配布と同じ hardened runtime で署名する。なければ ad-hoc で署名する。
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -11,7 +14,7 @@ executable="taso-code"
 identifier="app.taso-code"
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
 
-cargo build --release
+cargo build --release --locked
 
 app="target/release/$name.app"
 rm -rf "$app"
@@ -21,6 +24,9 @@ cp "target/release/$executable" "$app/Contents/MacOS/$executable"
 install -m 755 macos/taso "$app/Contents/Resources/taso"
 # 組み込んだオープンソースのライセンス文。メニューから開く（名前は src/open_source_licenses.rs と揃える）。
 python3 macos/licenses/collect.py > "$app/Contents/Resources/THIRD_PARTY_LICENSES.txt"
+
+# 権限を求めるダイアログの文（元の英語は、下の Info.plist にも書く）。
+cp -R macos/localization/*.lproj "$app/Contents/Resources/"
 
 iconset=$(mktemp -d)/AppIcon.iconset
 mkdir -p "$iconset"
@@ -90,13 +96,31 @@ cat > "$app/Contents/Info.plist" <<PLIST
             </array>
         </dict>
     </array>
+    <key>LSMinimumSystemVersion</key>
+    <string>26.0</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>A program running in Taso Code wants to control other apps.</string>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>A program running in Taso Code wants to use Bluetooth.</string>
+    <key>NSCameraUsageDescription</key>
+    <string>A program running in Taso Code wants to use the camera.</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>A program running in Taso Code wants to connect to devices on your local network.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>A program running in Taso Code wants to use the microphone.</string>
     <key>NSHighResolutionCapable</key>
     <true/>
 </dict>
 </plist>
 PLIST
 
-# 中身を差し替えたので、ad-hoc で署名し直す（Apple Silicon では署名のないものは動かない）。
-codesign --force --sign - "$app"
+# 中身を差し替えたので、署名し直す（Apple Silicon では署名のないものは動かない）。
+if [ -n "${TASO_SIGN_IDENTITY-}" ]; then
+    codesign --force --options runtime --timestamp \
+        --entitlements macos/entitlements.plist --sign "$TASO_SIGN_IDENTITY" "$app"
+else
+    codesign --force --sign - "$app"
+fi
+codesign --verify --strict "$app"
 
 echo "$app"

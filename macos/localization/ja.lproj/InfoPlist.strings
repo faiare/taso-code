@@ -1,0 +1,5 @@
+"NSAppleEventsUsageDescription" = "Taso Code の中で動いているプログラムが、ほかのアプリを操作しようとしています。";
+"NSBluetoothAlwaysUsageDescription" = "Taso Code の中で動いているプログラムが、Bluetooth を使おうとしています。";
+"NSCameraUsageDescription" = "Taso Code の中で動いているプログラムが、カメラを使おうとしています。";
+"NSLocalNetworkUsageDescription" = "Taso Code の中で動いているプログラムが、ローカルネットワークの機器に接続しようとしています。";
+"NSMicrophoneUsageDescription" = "Taso Code の中で動いているプログラムが、マイクを使おうとしています。";
