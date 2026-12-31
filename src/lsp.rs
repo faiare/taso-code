@@ -857,10 +857,11 @@ impl LanguageServers {
             let (decided, located) = cx
                 .background_spawn(async move {
                     // 探すより先に調べる。間に入れ替わっても、後の変更の知らせで違いに気づく。
-                    let decided = kinds
+                    let decided: Vec<_> = kinds
                         .iter()
-                        .find(|(kind, _)| *kind == ServerKind::TypeScript)
-                        .map(|(_, root)| Decision::new(file.clone(), root));
+                        .filter(|(kind, _)| typescript_switch::KINDS.contains(kind))
+                        .map(|(kind, root)| (*kind, Decision::new(file.clone(), root)))
+                        .collect();
                     let located = kinds
                         .into_iter()
                         .map(|(kind, root)| {
@@ -881,9 +882,7 @@ impl LanguageServers {
                 if this.generation != generation {
                     return;
                 }
-                if decided.is_some() {
-                    this.typescript.decided = decided;
-                }
+                this.typescript.decided.extend(decided);
                 let kinds: Vec<_> = located.iter().map(|(kind, _)| *kind).collect();
                 let mut downloads = Vec::new();
                 let mut updates: HashMap<Package, Vec<ServerKind>> = HashMap::new();
@@ -1278,7 +1277,7 @@ impl LanguageServers {
 
     /// プロジェクトのファイルが変わった。見張りを引き受けたサーバー
     /// （`ServerKind::registers_watchers`）と Laravel LSP に知らせる。ほかのサーバーは、自分で
-    /// 見張るか、開いているファイルだけで足りる。TypeScript が入れ替わったら、サーバーも切り替える。
+    /// 見張るか、開いているファイルだけで足りる。TypeScript が入れ替わったら、サーバーも起動し直す。
     pub fn files_changed(&mut self, changes: &FileChanges, cx: &mut Context<Self>) {
         for path in self.unopened.forget_missing(changes) {
             cx.emit(DiagnosticsChanged(path));
