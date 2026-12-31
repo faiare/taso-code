@@ -39,33 +39,6 @@
 ] @constant
   (#eq? @constant "null"))
 
-((leading) @keyword
-  .
-  (call) @type
-  (#eq? @keyword "new"))
-
-; 型の後にある大文字で始まる名前は、プロパティなどの宣言。型の名前は前方一致で見るので、それに当たる
-; キーワードを除く。
-((leading) @type
-  .
-  (name) @property
-  (#not-any-of? @type "interface" "internal" "into")
-  (#match? @type "^([A-Z]|bool|byte|char|decimal|double|dynamic|float|int|long|nint|nuint|object|sbyte|short|string|uint|ulong|ushort)")
-  (#match? @property "^[A-Z]([A-Za-z0-9_]*[a-z][A-Za-z0-9_]*)?$"))
-
-((punctuation) @operator
-  .
-  (name) @property
-  (#any-of? @operator ">" "?" "]")
-  (#match? @property "^[A-Z].*[a-z]"))
-
 ; `URL url` の `URL`。定数ではない。
 ((leading) @type
   (#match? @type "^[A-Z][A-Z0-9]*$"))
-
-; `[Obsolete("...")]`
-((punctuation) @operator
-  .
-  (call) @type
-  (#eq? @operator "[")
-  (#match? @type "^[A-Z]"))

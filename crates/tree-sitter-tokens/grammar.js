@@ -28,6 +28,8 @@ const tokens = [
   'generic',
   // 後ろに `::` の続く名前。Swift では、`let`・`var` で宣言する名前にも使う。
   'scope',
+  // 前か後ろの語から、型と分かる名前（C++ の `struct node`・C# と Java の `new User(` など）。
+  'type',
   // `.` の後の名前と、そのうち `(` の続くもの。
   'member',
   'method',

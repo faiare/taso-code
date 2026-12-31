@@ -18,6 +18,8 @@
 ] @boolean
   (#any-of? @boolean "false" "true"))
 
+(type) @type
+
 (method) @function
 
 ([

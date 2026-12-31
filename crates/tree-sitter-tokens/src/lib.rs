@@ -99,7 +99,7 @@ pub fn read<F: FnMut(TokenKind, Range<u32>)>(source: &str, dialect: Dialect, mut
             4 => TokenKind::Number,
             5 => TokenKind::Annotation,
             6 => TokenKind::Directive,
-            14 => TokenKind::Punctuation,
+            15 => TokenKind::Punctuation,
             _ => TokenKind::Name,
         };
         // SAFETY: `context` は、下で渡した `each`。読み終えるまで、ほかからは触らない。

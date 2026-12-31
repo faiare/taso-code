@@ -59,11 +59,6 @@
 ((leading) @boolean
   (#any-of? @boolean "false" "true"))
 
-((leading) @keyword
-  .
-  (name) @type
-  (#any-of? @keyword "class" "concept" "enum" "namespace" "struct" "typename" "union"))
-
 ; `size_t count` の `size_t`・`vector<int>` の `vector`・`std::` の `std`。
 ((leading) @type
   (#not-match? @type "^_*[A-Z][A-Z0-9]*_[A-Z0-9_]*$"))

@@ -582,16 +582,19 @@ fn repeating_an_unfinished_piece_on_one_line_is_read_in_linear_time() {
 /// 親のない隣り合う節のパターン（`(a) . (b)`）があると、tree-sitter は、見えている範囲の色を求めるたびに
 /// ファイル全体の木をたどり、大きいファイルのスクロールが重くなる。
 #[test]
-fn swift_query_has_no_pattern_that_walks_the_whole_tree() {
-    let source = concat!(
-        include_str!("../queries/swift.scm"),
-        include_str!("../queries/tokens.scm")
-    );
-    let query = tree_sitter::Query::new(&tree_sitter_tokens::SWIFT.into(), source).unwrap();
-    let non_local: Vec<_> = (0..query.pattern_count())
-        .filter(|&ix| query.is_pattern_non_local(ix))
-        .map(|ix| &source[query.start_byte_for_pattern(ix)..query.end_byte_for_pattern(ix)])
-        .collect();
+fn no_query_has_a_pattern_that_walks_the_whole_tree() {
+    let mut non_local = Vec::new();
+    for (name, grammar, source) in crate::languages::grammars::token_languages() {
+        let query = tree_sitter::Query::new(&grammar.into(), &source).unwrap();
+        non_local.extend(
+            (0..query.pattern_count())
+                .filter(|&ix| query.is_pattern_non_local(ix))
+                .map(|ix| {
+                    let pattern = query.start_byte_for_pattern(ix)..query.end_byte_for_pattern(ix);
+                    format!("{name}: {}", &source[pattern])
+                }),
+        );
+    }
     assert!(non_local.is_empty(), "{non_local:#?}");
 }
 
@@ -607,6 +610,51 @@ fn swift_binding_names_are_not_keywords() {
             ("let self", "self", "keyword"),
             ("let URL", "URL", "type"),
             ("= get", "get", "keyword"),
+        ],
+    );
+}
+
+/// C++ の `struct` などの後の名前と、C#・Java の `new` の後の名前。
+#[test]
+fn names_after_a_type_keyword_are_types() {
+    assert_highlights(
+        "cpp",
+        "struct node;\nenum color : int {};\nnode next;\nstruct\nother;\n",
+        &[
+            ("struct node", "node", "type"),
+            ("enum color", "color", "type"),
+            ("node next", "next", "variable"),
+            ("other;", "other", "variable"),
+        ],
+    );
+    for language in ["csharp", "java"] {
+        assert_highlights(
+            language,
+            "a = new user(1);\nb = user(2);\n",
+            &[
+                ("new user(1)", "user", "type"),
+                ("= user(2)", "user", "function"),
+            ],
+        );
+    }
+}
+
+/// C# の、型や属性の後の名前。
+#[test]
+fn csharp_names_after_a_type_are_properties() {
+    assert_highlights(
+        "csharp",
+        "enum Color {\n    [Key]\n    Red,\n}\nList<int> Items;\nint? Count;\nint X;\nint MAX_SIZE;\n\
+         var y = a ? T : b;\n[\nObsolete(1)]\n[lower(2)]\n",
+        &[
+            ("Red,", "Red", "property"),
+            ("> Items", "Items", "property"),
+            ("? Count", "Count", "property"),
+            ("int X", "X", "property"),
+            ("int MAX_SIZE", "MAX_SIZE", "constant"),
+            ("? T", "T", "type"),
+            ("Obsolete(1)", "Obsolete", "type"),
+            ("lower(2)", "lower", "function"),
         ],
     );
 }
