@@ -56,7 +56,7 @@ const FILE_TYPES: [(&str, &str, &[&str]); 37] = [
     ("rust", "Rust", &["rs"]),
     ("bash", "Shell", &["bash", "sh", "zsh"]),
     ("sql", "SQL", &["mysql", "postgresql", "sqlite"]),
-    ("swift", "Swift", &[]),
+    ("swift", "Swift", &["swiftinterface"]),
     ("toml", "TOML", &[]),
     ("tsx", "TSX", &["typescript", "react"]),
     ("typescript", "TypeScript", &["ts"]),

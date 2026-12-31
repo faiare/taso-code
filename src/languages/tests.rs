@@ -217,6 +217,7 @@ fn picks_config_and_code_languages_from_the_added_extensions() {
         ("a.kt", "kotlin"),
         ("build.gradle.kts", "kotlin"),
         ("a.swift", "swift"),
+        ("arm64e-apple-macos.swiftinterface", "swift"),
         ("a.dart", "dart"),
         ("a.sql", "sql"),
         ("a.mk", "make"),

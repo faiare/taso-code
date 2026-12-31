@@ -78,7 +78,8 @@ fn language_for_extension(extension: &str) -> &'static str {
         "cs" | "csx" => "csharp",
         "java" => "java",
         "kt" | "kts" => "kotlin",
-        "swift" => "swift",
+        // `.swiftinterface` は、コンパイラの書き出すモジュールの宣言。Swift の構文で書かれている。
+        "swift" | "swiftinterface" => "swift",
         "dart" => "dart",
         "sql" => "sql",
         "sh" | "bash" | "zsh" | "command" => "bash",
@@ -140,6 +141,12 @@ fn is_containerfile(path: &Path) -> bool {
             _ => false,
         }
     })
+}
+
+/// コンパイラの書き出した、Swift のモジュールの宣言（`.swiftinterface`）か。
+pub fn is_swift_interface(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("swiftinterface"))
 }
 
 /// `.conf` のうち、nginx の設定か。名前か、置いてあるディレクトリで見分ける。

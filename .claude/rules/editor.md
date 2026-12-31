@@ -22,7 +22,7 @@ paths:
 
 - エディタは `src/editor_tabs.rs` の `EditorTabs`（プロジェクトの中央のペインと、単体のファイルのウィンドウ）。gpui-component の `Editor`・`EditorState` を使い、ファイルツリーの `FileTreeEvent::Open` で開く。
   - ファイルの読み書きは `src/document.rs`。上限（`MAX_BYTES`）を超えるもの・バイナリ・UTF-8 でないものはエディタで開かない（一部だけを読んで保存すると壊れるため）。
-    - `LIGHT_BYTES` を超えるファイルは、ハイライトと言語サーバーを使わずに開き、帯で知らせる。言語サーバーの側は `LanguageServers::open_document` が同じ大きさで断る。
+    - `LIGHT_BYTES` を超えるファイルは、ハイライトと言語サーバーを使わずに開き、帯で知らせる。言語サーバーの側は `LanguageServers::open_document` が同じ大きさで断る。言語サーバーを使わない `.swiftinterface` だけは、ハイライトの上限を上げている（`document::light_bytes`）。
     - 折り返しはしないが、タブや日本語を含む長い行があるファイル（`needs_wrap`）だけは折り返す。部品は、折り返さない行を、等幅に並ぶ文字だけでないと毎回すべて組むので、固まる。
   - テキストとして読めないものは、中身で確かめて画像ならタブに出し（`src/image_view.rs`。SVG はテキストとして開き、プレビューで見せる）、ほかは理由とほかの開き方を案内する（`src/unopenable.rs`）。
     - 画像は、展開する前に大きさと画素数の上限を確かめる（`src/image_file.rs`）。描いた画像は GPUI のアトラスにも残るので、替えるとき・閉じるときに `drop_image` で手放す。アニメーションは、描き直しが続かないよう最初の 1 枚だけを出す。

@@ -18,6 +18,7 @@ use super::servers::find_executable;
 use super::{LanguageServers, ServerKind, developer_tools, swift};
 use crate::child_process::ProcessGroup;
 use crate::file_types;
+use crate::languages;
 use crate::localization::tr;
 use crate::notifications::{Notice, NoticeAction};
 
@@ -238,7 +239,9 @@ impl LanguageServers {
         cx: &mut Context<Self>,
     ) {
         let language = file_types::language_of(Some(&self.root), path, cx);
-        if ServerKind::for_language(language) != Some(ServerKind::SourceKit) {
+        if ServerKind::for_language(language) != Some(ServerKind::SourceKit)
+            || languages::is_swift_interface(path)
+        {
             return;
         }
         let is_shown = swift::has_build_settings(path, &self.root);
