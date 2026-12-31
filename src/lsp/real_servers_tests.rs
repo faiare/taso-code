@@ -143,7 +143,7 @@ async fn shell_scripts_are_checked(cx: &mut TestAppContext) {
         cx,
         Case {
             files: &[("a.sh", script)],
-            packages: &[Package::BashServer],
+            packages: &[Package::BashTasoLsp],
             diagnostic: (2, "Double quote"),
             completion: ("\ngre", "greet"),
         },

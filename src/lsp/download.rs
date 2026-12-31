@@ -45,8 +45,8 @@ pub enum Package {
     YamlServer,
     /// dockerfile-language-server-nodejs（Node で動く）。
     DockerfileServer,
-    /// bash-language-server（Node で動く）。
-    BashServer,
+    /// bash-taso-lsp（シェルスクリプトの言語サーバー）。
+    BashTasoLsp,
     /// Python の言語サーバー。
     Ty,
     /// TOML の言語サーバー。
@@ -218,7 +218,7 @@ pub fn artifact(package: Package) -> Option<&'static Artifact> {
         Package::LaravelLsp => laravel_lsp(),
         Package::YamlServer => Some(yaml_server()),
         Package::DockerfileServer => Some(dockerfile_server()),
-        Package::BashServer => Some(bash_server()),
+        Package::BashTasoLsp => bash_taso_lsp(),
         Package::Ty => ty(),
         Package::Tombi => tombi(),
         Package::TerraformLs => terraform_ls(),
@@ -301,32 +301,6 @@ fn dockerfile_server() -> &'static Artifact {
             lockfile: include_str!("packages/dockerfile/package-lock.json"),
         },
         marker: "node_modules/dockerfile-language-server-nodejs/bin/docker-langserver",
-    };
-    &ARTIFACT
-}
-
-fn bash_server() -> &'static Artifact {
-    static ARTIFACT: Artifact = Artifact {
-        name: || "bash-language-server",
-        slug: "bash-language-server",
-        version: "5.8.1",
-        source: Source::Npm {
-            package: "bash-language-server",
-            with_dependencies: true,
-        },
-        megabytes: 18,
-        purpose: || {
-            tr!(
-                "シェルスクリプトの補完・定義へ移動（診断には ShellCheck も必要です）",
-                "Shell script completion, go to definition (diagnostics also need ShellCheck)",
-                "셸 스크립트 자동 완성, 정의로 이동(진단에는 ShellCheck도 필요합니다)"
-            )
-        },
-        fetch: Fetch::Npm {
-            manifest: include_str!("packages/bash/package.json"),
-            lockfile: include_str!("packages/bash/package-lock.json"),
-        },
-        marker: "node_modules/bash-language-server/out/cli.js",
     };
     &ARTIFACT
 }
@@ -520,6 +494,38 @@ macro_rules! tombi_artifact {
                 )
             },
             marker: "tombi",
+        }
+    };
+}
+
+macro_rules! bash_taso_lsp_artifact {
+    ($target:literal, $megabytes:literal, $sha256:literal) => {
+        Artifact {
+            name: || "bash-taso-lsp",
+            slug: "bash-taso-lsp",
+            version: "0.1.0",
+            fetch: Fetch::File {
+                url: concat!(
+                    "https://github.com/faiare/bash-taso-lsp/releases/download/v0.1.0/bash-taso-lsp-0.1.0-",
+                    $target,
+                    ".tar.gz"
+                ),
+                digest: Digest::Sha256($sha256),
+                format: Format::WrappedTarGz,
+            },
+            source: Source::GitHub {
+                repository: "faiare/bash-taso-lsp",
+                file: concat!("bash-taso-lsp-0.1.0-", $target, ".tar.gz"),
+            },
+            megabytes: $megabytes,
+            purpose: || {
+                tr!(
+                    "シェルスクリプトの補完・ホバー・定義へ移動・名前の変更（診断には ShellCheck、整形には shfmt も必要です）",
+                    "Shell script completion, hover, go to definition, rename (diagnostics also need ShellCheck, reformatting needs shfmt)",
+                    "셸 스크립트 자동 완성, 호버, 정의로 이동, 이름 바꾸기(진단에는 ShellCheck, 서식 지정에는 shfmt도 필요합니다)"
+                )
+            },
+            marker: "bash-taso-lsp",
         }
     };
 }
@@ -784,6 +790,30 @@ fn html_class_taso_lsp() -> Option<&'static Artifact> {
         "x86_64-unknown-linux-gnu",
         2,
         "6bc5bbf8e6640c9273d5a565fba0cbdb5bbc6333f03560ad90e6f7c4f422f5c5"
+    );
+    for_this_platform(&AARCH64_MACOS, &X86_64_MACOS, &AARCH64_LINUX, &X86_64_LINUX)
+}
+
+fn bash_taso_lsp() -> Option<&'static Artifact> {
+    static AARCH64_MACOS: Artifact = bash_taso_lsp_artifact!(
+        "aarch64-apple-darwin",
+        1,
+        "11d36da4394cec6a9f9e2643162763b6e5aaf1b7cd786f4f6be265f1abd46028"
+    );
+    static X86_64_MACOS: Artifact = bash_taso_lsp_artifact!(
+        "x86_64-apple-darwin",
+        1,
+        "7e1657c8a820ba6decc0a08a22b0bd1a124d6a6de4a17e9da8f06623a2c854ea"
+    );
+    static AARCH64_LINUX: Artifact = bash_taso_lsp_artifact!(
+        "aarch64-unknown-linux-gnu",
+        1,
+        "e0e32d43879b94945c306faed3a3d579677825dc8e9462cb090867d096083a77"
+    );
+    static X86_64_LINUX: Artifact = bash_taso_lsp_artifact!(
+        "x86_64-unknown-linux-gnu",
+        1,
+        "8475685a9cfee9ae49a9dc05ecf9ff5e0fb3c3df76fa57d315368366cc19fc8c"
     );
     for_this_platform(&AARCH64_MACOS, &X86_64_MACOS, &AARCH64_LINUX, &X86_64_LINUX)
 }
@@ -1308,7 +1338,7 @@ mod tests {
         Package::LaravelLsp,
         Package::YamlServer,
         Package::DockerfileServer,
-        Package::BashServer,
+        Package::BashTasoLsp,
         Package::Ty,
         Package::Tombi,
         Package::TerraformLs,
@@ -1320,6 +1350,7 @@ mod tests {
     fn the_taso_servers_are_taken_from_the_release_of_their_version() {
         for (package, name) in [
             (Package::PhpTasoLsp, "php-taso-lsp"),
+            (Package::BashTasoLsp, "bash-taso-lsp"),
             (Package::GqlTasoLsp, "gql-taso-lsp"),
             (Package::HtmlClassTasoLsp, "html-class-taso-lsp"),
         ] {
