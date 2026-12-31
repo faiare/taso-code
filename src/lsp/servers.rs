@@ -40,7 +40,7 @@ pub enum ServerKind {
     Yaml,
     /// Dockerfile（dockerfile-language-server-nodejs）。
     Dockerfile,
-    /// シェルスクリプト（bash-language-server）。診断は、利用者の `shellcheck` があるときだけ。
+    /// シェルスクリプト（bash-taso-lsp）。診断は、利用者の `shellcheck` があるときだけ。
     Bash,
     /// Python（ty）。
     Ty,
@@ -156,7 +156,7 @@ impl ServerKind {
             Self::Laravel => "Laravel LSP",
             Self::Yaml => "yaml-language-server",
             Self::Dockerfile => "Dockerfile",
-            Self::Bash => "bash-language-server",
+            Self::Bash => "bash-taso-lsp",
             Self::Ty => "ty",
             Self::Tombi => "Tombi",
             Self::Terraform => "terraform-ls",
@@ -192,6 +192,7 @@ impl ServerKind {
                 | Self::Terraform
                 | Self::GraphQl
                 | Self::HtmlClass
+                | Self::Bash
                 | Self::Gopls
                 | Self::SourceKit
                 | Self::Ruby
@@ -200,14 +201,14 @@ impl ServerKind {
 
     /// ほかのファイルの変更などで診断が変わったら、尋ね直すよう頼んでくるか。
     pub fn refreshes_diagnostics(self) -> bool {
-        matches!(self, Self::Php | Self::GraphQl)
+        matches!(self, Self::Php | Self::GraphQl | Self::Bash)
     }
 
     /// 整形への `null` の答えが、整形しないファイル（構文の誤りがあるものなど）を表すか。直す
     /// ところがなければ、空の一覧を返す。ほかのサーバーは、直すところがないときにも `null` を
     /// 返しうる。
     pub fn declines_formatting_with_null(self) -> bool {
-        matches!(self, Self::Php | Self::GraphQl)
+        matches!(self, Self::Php | Self::GraphQl | Self::Bash)
     }
 
     /// プロジェクトの中に索引を残すなら、パッケージなどのディレクトリから見た場所。
@@ -365,7 +366,7 @@ pub fn locate(
         ServerKind::Laravel => Package::LaravelLsp,
         ServerKind::Yaml => Package::YamlServer,
         ServerKind::Dockerfile => Package::DockerfileServer,
-        ServerKind::Bash => Package::BashServer,
+        ServerKind::Bash => Package::BashTasoLsp,
         ServerKind::Ty => {
             if let Some(program) = find_executable("ty", search_path) {
                 return Located::Ready(plain(program, &["server"]));
@@ -427,13 +428,13 @@ fn runtime(package: Package) -> Option<(&'static str, &'static str)> {
         | Package::Tombi
         | Package::TerraformLs
         | Package::GqlTasoLsp
-        | Package::HtmlClassTasoLsp => None,
+        | Package::HtmlClassTasoLsp
+        | Package::BashTasoLsp => None,
         Package::Vtsls
         | Package::VueServers
         | Package::WebServers
         | Package::YamlServer
-        | Package::DockerfileServer
-        | Package::BashServer => Some(("node", "Node.js")),
+        | Package::DockerfileServer => Some(("node", "Node.js")),
         // Laravel LSP の本体は PHP なしで動くが、アプリの情報を集めるのに PHP を使う。
         Package::LaravelLsp => Some(("php", "PHP")),
     }
@@ -523,7 +524,7 @@ pub fn installed_launch(
             "node_modules/dockerfile-language-server-nodejs/bin/docker-langserver",
             &["--stdio"],
         ),
-        Package::BashServer => script("node_modules/bash-language-server/out/cli.js", &["start"]),
+        Package::BashTasoLsp => plain(dir.join("bash-taso-lsp"), &[]),
         Package::Ty => plain(dir.join("ty"), &["server"]),
         Package::Tombi => plain(dir.join("tombi"), &["lsp"]),
         Package::TerraformLs => plain(dir.join("terraform-ls"), &["serve"]),
@@ -1146,6 +1147,45 @@ mod tests {
     }
 
     #[test]
+    fn bash_taso_lsp_is_downloaded_without_node_and_run_directly() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let servers = root.join("servers");
+        let find = || {
+            locate(
+                ServerKind::Bash,
+                &root.join("a.sh"),
+                &root,
+                &[],
+                Some(&servers),
+            )
+        };
+        assert_eq!(find(), Located::Download(Package::BashTasoLsp));
+
+        let program = servers
+            .join("bash-taso-lsp")
+            .join(download::artifact(Package::BashTasoLsp).unwrap().version)
+            .join("bash-taso-lsp");
+        make_executable(&program);
+        let Located::Ready(launch) = find() else {
+            panic!("インストールした bash-taso-lsp を使わない");
+        };
+        assert_eq!(launch.program, program);
+        assert_eq!(launch.args, [] as [String; 0]);
+        assert_eq!(launch.settings, serde_json::Value::Null);
+        assert_eq!(launch.initialization_options, serde_json::Value::Null);
+    }
+
+    #[test]
+    fn bash_taso_lsp_asks_for_watching_and_new_diagnostics() {
+        assert_eq!(ServerKind::Bash.name(), "bash-taso-lsp");
+        assert!(ServerKind::Bash.registers_watchers());
+        assert!(ServerKind::Bash.refreshes_diagnostics());
+        assert!(ServerKind::Bash.declines_formatting_with_null());
+        assert!(!ServerKind::Bash.wants_snippets());
+    }
+
+    #[test]
     fn html_class_taso_lsp_is_downloaded_even_if_the_search_path_has_one() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -1528,11 +1568,10 @@ mod tests {
     }
 
     #[test]
-    fn yaml_dockerfile_and_bash_servers_need_node() {
+    fn yaml_and_dockerfile_servers_need_node() {
         for (kind, package) in [
             (ServerKind::Yaml, Package::YamlServer),
             (ServerKind::Dockerfile, Package::DockerfileServer),
-            (ServerKind::Bash, Package::BashServer),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().canonicalize().unwrap();
