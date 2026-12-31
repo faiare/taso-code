@@ -81,4 +81,4 @@ paths:
 - キーは `EditorTabs > Input` の文脈に割り当てる（部品のキーより優先するため）。この文脈はエディタの中の検索欄にも届くので、エディタ自身にフォーカスがなければ `propagate` する。
   - Tab は、補完の候補が出ているときだけ確定に使い、ほかは `propagate` して部品の字下げに任せる。
   - 補完で `()` まで入れた直後の `(` は、二重にならないよう読み飛ばす（`editor_tabs/completed_call.rs`。`)` は部品が読み飛ばす）。
-- エディタへの反映は `commands::apply` で行う（`begin_undo_group` でまとめ、1 度で取り消せるようにする。読み取り専用の外部ファイルでは何もしない）。
+- エディタへの反映は `commands::apply` で行う（`begin_undo_group` でまとめ、1 度で取り消せるようにする。読み取り専用のファイル〔`editor_tabs/readonly.rs`〕では何もしない）。

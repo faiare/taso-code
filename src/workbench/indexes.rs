@@ -13,12 +13,12 @@ use gpui_kit::{
 };
 
 use super::Workbench;
-use crate::app_data;
 use crate::image_view::file_size;
 use crate::localization::{tr, tr_format};
 use crate::lsp::{self, IndexDir, LanguageServers, Unremoved};
 use crate::notifications::Notice;
 use crate::windows::{self, ClearAllIndexes, ClearProjectIndexes};
+use crate::{app_data, library_files};
 
 impl Workbench {
     pub(super) fn clear_project_indexes(
@@ -54,7 +54,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let servers_dir = app_data::file("servers", cx);
+        let servers_dir = app_data::file(library_files::SERVERS_DIR, cx);
         // 続けて選ばれたら前のものは捨て、ダイアログを重ねない。
         self.index_search = Some(cx.spawn_in(window, async move |this, cx| {
             let found = cx
