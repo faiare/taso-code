@@ -578,3 +578,35 @@ fn repeating_an_unfinished_piece_on_one_line_is_read_in_linear_time() {
     }
     assert!(slow.is_empty(), "{slow:#?}");
 }
+
+/// 親のない隣り合う節のパターン（`(a) . (b)`）があると、tree-sitter は、見えている範囲の色を求めるたびに
+/// ファイル全体の木をたどり、大きいファイルのスクロールが重くなる。
+#[test]
+fn swift_query_has_no_pattern_that_walks_the_whole_tree() {
+    let source = concat!(
+        include_str!("../queries/swift.scm"),
+        include_str!("../queries/tokens.scm")
+    );
+    let query = tree_sitter::Query::new(&tree_sitter_tokens::SWIFT.into(), source).unwrap();
+    let non_local: Vec<_> = (0..query.pattern_count())
+        .filter(|&ix| query.is_pattern_non_local(ix))
+        .map(|ix| &source[query.start_byte_for_pattern(ix)..query.end_byte_for_pattern(ix)])
+        .collect();
+    assert!(non_local.is_empty(), "{non_local:#?}");
+}
+
+/// `let`・`var` の直後の、キーワードと同じ綴りの名前。
+#[test]
+fn swift_binding_names_are_not_keywords() {
+    assert_highlights(
+        "swift",
+        "let get = 1\nvar set: Int\nlet self = this\nlet URL = 1\nvar letter = get\n",
+        &[
+            ("let get", "get", "variable"),
+            ("var set", "set", "variable"),
+            ("let self", "self", "keyword"),
+            ("let URL", "URL", "type"),
+            ("= get", "get", "keyword"),
+        ],
+    );
+}

@@ -1,11 +1,3 @@
-; `let get = 1` のような、キーワードと同じ名前の変数。
-((leading) @keyword
-  .
-  (name) @variable
-  (#any-of? @keyword "let" "var")
-  (#not-any-of? @variable "self")
-  (#match? @variable "^[a-z]"))
-
 ([
   (name)
   (leading)

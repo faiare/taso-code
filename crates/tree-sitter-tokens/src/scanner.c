@@ -42,6 +42,8 @@ enum After {
   AFTER_TITLE,
   // C++ の `::` の後。
   AFTER_SCOPE,
+  // Swift の `let`・`var` の後。
+  AFTER_BINDING,
   // Ruby の値の後。`/` は割り算。Ruby では、`AFTER_NONE` は式の始まる所。
   AFTER_VALUE,
   // Ruby の名前の後。値か、括弧を省いた呼び出し。
@@ -474,16 +476,28 @@ static bool quoted_name(Dialect dialect, TSLexer *lexer, uint8_t after) {
   return classify_name(dialect, lexer, after, quote);
 }
 
+// `let get = 1` の `get` のような、キーワードと同じ名前の変数を、キーワードにしない種類にする。クエリで
+// 隣の語を見ると、見えている範囲の色を求めるたびに、ファイル全体の語をたどることになる。
+static void swift_binding(Scanner *scanner, TSLexer *lexer, uint8_t after, const char *word) {
+  if (lexer->result_symbol == LEADING && (strcmp(word, "let") == 0 || strcmp(word, "var") == 0)) {
+    scanner->state.after = AFTER_BINDING;
+  } else if (lexer->result_symbol == NAME && after == AFTER_BINDING && word[0] >= 'a' &&
+             word[0] <= 'z' && strcmp(word, "self") != 0) {
+    lexer->result_symbol = SCOPE;
+  }
+}
+
 // 名前か、名前に見える記号の付いた文字列（`u8"..."`・`r'...'`）。
 static bool name(Scanner *scanner, TSLexer *lexer, uint8_t after) {
   Dialect dialect = scanner->dialect;
   int32_t first = lexer->lookahead;
   // 大文字で始まる名前は、綴りで見分けられる。
   if (after == AFTER_SCOPE && !(first >= 'a' && first <= 'z')) after = AFTER_NONE;
-  char start[3] = {0};
+  // 綴りを比べる語は 4 文字まで。5 文字目は、それより長い語を見分けるために持つ。
+  char start[6] = {0};
   unsigned length = 0;
   while (is_name(lexer->lookahead) || (lexer->lookahead == '$' && dialect != SQL)) {
-    if (length < 3) start[length] = ascii(lexer->lookahead);
+    if (length < 5) start[length] = ascii(lexer->lookahead);
     length++;
     advance(lexer);
   }
@@ -502,7 +516,9 @@ static bool name(Scanner *scanner, TSLexer *lexer, uint8_t after) {
     }
     if (dialect == SQL && length == 1 && quote == '\'') return sql_string(lexer);
   }
-  return classify_name(dialect, lexer, after, first);
+  classify_name(dialect, lexer, after, first);
+  if (dialect == SWIFT) swift_binding(scanner, lexer, after, start);
+  return true;
 }
 
 // Swift の `#` で始まるものと、C#・C++ の行の始まりの `#`。
