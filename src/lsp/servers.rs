@@ -354,10 +354,11 @@ pub fn locate(
             return ruby::locate(root, &ruby::search_path(search_path, home_dir().as_deref()));
         }
         ServerKind::TypeScript => match project_typescript(file, root) {
-            Some(ProjectTypeScript::Native(program)) => {
-                return Located::Ready(native_typescript(program));
-            }
-            Some(ProjectTypeScript::Legacy) => Package::Vtsls,
+            Some(ProjectTypeScript {
+                native: Some(program),
+                ..
+            }) => return Located::Ready(native_typescript(program)),
+            Some(_) => Package::Vtsls,
             None => Package::Tsc,
         },
         ServerKind::Vue | ServerKind::VueTypeScript => Package::VueServers,
@@ -653,7 +654,7 @@ pub fn typescript_kind(file: &Path, root: &Path) -> ServerKind {
 
 /// [`typescript_kind`] と同じ。プロジェクトに TypeScript が入っていなければ `None`。
 pub fn installed_typescript_kind(file: &Path, root: &Path) -> Option<ServerKind> {
-    let is_legacy = project_typescript(file, root)? == ProjectTypeScript::Legacy;
+    let is_legacy = project_typescript(file, root)?.native.is_none();
     Some(if is_legacy && vue::uses_vue(file, root) {
         ServerKind::VueTypeScript
     } else {
@@ -752,11 +753,10 @@ pub(super) fn is_executable(path: &Path) -> bool {
 
 /// プロジェクトに入っている TypeScript。
 #[derive(Clone, PartialEq, Eq)]
-pub enum ProjectTypeScript {
-    /// 7 以降の、OS ごとのパッケージにあるネイティブの `tsc`。
-    Native(PathBuf),
-    /// 6 以前（または、7 以降でもネイティブの `tsc` が見つからない）。
-    Legacy,
+pub struct ProjectTypeScript {
+    version: String,
+    /// 7 以降の、OS ごとのパッケージにあるネイティブの `tsc`。6 以前か、見つからなければ `None`。
+    native: Option<PathBuf>,
 }
 
 /// `file` のディレクトリからプロジェクトのルートまでさかのぼり、最初に見つかった
@@ -772,13 +772,13 @@ pub fn project_typescript(file: &Path, root: &Path) -> Option<ProjectTypeScript>
 fn installed_typescript(node_modules: &Path) -> Option<ProjectTypeScript> {
     let typescript = node_modules.join("typescript");
     let manifest = std::fs::read_to_string(typescript.join("package.json")).ok()?;
-    if typescript_version(&manifest)?.0 < 7 {
-        return Some(ProjectTypeScript::Legacy);
-    }
-    Some(
-        native_tsc(node_modules, &typescript)
-            .map_or(ProjectTypeScript::Legacy, ProjectTypeScript::Native),
-    )
+    let (major, _) = typescript_version(&manifest)?;
+    Some(ProjectTypeScript {
+        version: manifest_version(&manifest)?,
+        native: (major >= 7)
+            .then(|| native_tsc(node_modules, &typescript))
+            .flatten(),
+    })
 }
 
 fn native_tsc(node_modules: &Path, typescript: &Path) -> Option<PathBuf> {
@@ -801,10 +801,16 @@ fn native_tsc(node_modules: &Path, typescript: &Path) -> Option<PathBuf> {
         .find(|path| is_executable(path))
 }
 
+/// `package.json` の `version`。
+fn manifest_version(manifest: &str) -> Option<String> {
+    let manifest: serde_json::Value = serde_json::from_str(manifest).ok()?;
+    Some(manifest.get("version")?.as_str()?.to_owned())
+}
+
 /// `package.json` の `version` の、メジャーとマイナーの番号。
 fn typescript_version(manifest: &str) -> Option<(u64, u64)> {
-    let manifest: serde_json::Value = serde_json::from_str(manifest).ok()?;
-    let mut numbers = manifest.get("version")?.as_str()?.split('.');
+    let version = manifest_version(manifest)?;
+    let mut numbers = version.split('.');
     let major = numbers.next()?.parse().ok()?;
     let minor = numbers.next().and_then(|minor| minor.parse().ok());
     Some((major, minor.unwrap_or(0)))

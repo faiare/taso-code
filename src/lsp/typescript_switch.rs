@@ -1,8 +1,10 @@
-//! プロジェクトの TypeScript が入れ替わったら、それに合うサーバーに切り替える。
+//! プロジェクトの TypeScript の版が変わったら、それに合うサーバーを起動し直す。
 //!
 //! TypeScript 7 以降はその `tsc`、6 以前は vtsls を使う（`servers.rs`）ので、`npm install` などで
-//! 版が変わると、使うサーバーも変わる。
+//! 版が変わると、使うサーバーも変わる。同じサーバーでも、動いているものは前の版を読み込んだまま
+//! なので、起動し直す。
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -12,13 +14,13 @@ use super::servers::{self, ProjectTypeScript};
 use super::{EditorState, LanguageServers, RESTART_DELAY, Server, ServerKind};
 use crate::file_watcher::FileChanges;
 
-/// TypeScript・JavaScript のファイルを見せるサーバー。
-const KINDS: [ServerKind; 2] = [ServerKind::TypeScript, ServerKind::VueTypeScript];
+/// プロジェクトの TypeScript を使うサーバー。
+pub const KINDS: [ServerKind; 2] = [ServerKind::TypeScript, ServerKind::VueTypeScript];
 
 #[derive(Default)]
 pub struct TypeScriptSwitch {
-    /// `ServerKind::TypeScript` のサーバーを、最後に決めたときのもの。
-    pub decided: Option<Decision>,
+    /// それぞれのサーバーを、最後に起動したときのもの。
+    pub decided: HashMap<ServerKind, Decision>,
     /// 変更が落ち着くのを待って、調べ直している。
     check: Option<Task<()>>,
 }
@@ -84,10 +86,11 @@ impl LanguageServers {
                             .iter()
                             .map(|path| servers::installed_typescript_kind(path, &root))
                             .collect();
-                        (
-                            kinds,
-                            decided.map(|decided| Decision::new(decided.file, &root)),
-                        )
+                        let found: Vec<_> = decided
+                            .into_iter()
+                            .map(|(kind, decided)| (kind, Decision::new(decided.file, &root)))
+                            .collect();
+                        (kinds, found)
                     }
                 })
                 .await;
@@ -103,10 +106,10 @@ impl LanguageServers {
                     .map(|(shown, _)| shown)
                     .collect();
                 this.show_again(moved, cx);
-                if let Some(found) = found
-                    && this.typescript.decided == decided
-                {
-                    this.switch_typescript(found, cx);
+                for (kind, found) in found {
+                    if this.typescript.decided.get(&kind) == decided.get(&kind) {
+                        this.switch_typescript(kind, found, cx);
+                    }
                 }
             })
             .ok();
@@ -158,12 +161,11 @@ impl LanguageServers {
         }
     }
 
-    /// 使う TypeScript が `found` に変わっていたら、サーバーを起動し直す。
-    fn switch_typescript(&mut self, found: Decision, cx: &mut Context<Self>) {
-        let kind = ServerKind::TypeScript;
+    /// `kind` のサーバーの使う TypeScript が `found` に変わっていたら、起動し直す。
+    fn switch_typescript(&mut self, kind: ServerKind, found: Decision, cx: &mut Context<Self>) {
         // 見つからないのは、インストールの途中で一時的に消えているだけのことがある。
         if found.typescript.is_none()
-            || self.typescript.decided.as_ref() == Some(&found)
+            || self.typescript.decided.get(&kind) == Some(&found)
             || self.servers.get(&kind).is_none_or(Server::is_preparing)
         {
             return;

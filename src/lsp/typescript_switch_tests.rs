@@ -1,5 +1,5 @@
-//! プロジェクトを開いたまま `node_modules/typescript` が入れ替わったときの切り替えを、偽の
-//! サーバーを通して確かめるテスト。
+//! プロジェクトを開いたまま `node_modules/typescript` が入れ替わったときの、サーバーの切り替えと
+//! 起動し直しを、偽のサーバーを通して確かめるテスト。
 //!
 //! vtsls と Vue のサーバーは、`PATH` の代わりのディレクトリに置いた偽の `node` で、インストール先の
 //! 偽のサーバーを動かす。TypeScript 7 の `tsc` は、プロジェクトの `node_modules` に偽のサーバーを置く。
@@ -21,7 +21,6 @@ use super::{LanguageServers, Package, RESTART_DELAY, ServerKind};
 use crate::file_watcher::FileChanges;
 
 const CHANGE: &str = "textDocument/didChange";
-const CLOSE: &str = "textDocument/didClose";
 
 const LEGACY: &str = "5.9.3";
 const NATIVE: &str = "7.1.2";
@@ -128,7 +127,11 @@ impl Project {
         let tsc = self.path(&format!(
             "node_modules/@typescript/typescript-{platform}-{arch}/lib/tsc"
         ));
-        script(&tsc, &self.tsc_log, &json!({}));
+        // 版を上げても中身は同じなので、書き直さない。起動し直すときに実行するファイルを、
+        // 書き込みで開かないようにする。
+        if !tsc.exists() {
+            script(&tsc, &self.tsc_log, &json!({}));
+        }
     }
 
     /// TypeScript を入れ替えた後に、見張りが届ける知らせ。
@@ -197,15 +200,21 @@ fn assert_still_served(
     assert_eq!(logged(log, "exit"), [] as [Value; 0]);
 }
 
-/// `log` のサーバーが `method` で受け取ったファイルの名前。
-fn names(log: &Path, method: &str) -> Vec<String> {
-    logged(log, method)
-        .iter()
-        .map(|message| {
-            let uri = message["params"]["textDocument"]["uri"].as_str().unwrap();
-            uri.rsplit('/').next().unwrap().to_owned()
-        })
-        .collect()
+/// `log` のサーバーの起動し直しが 1 回だけかを確かめる。さらに時計を進め、同じ版のままの
+/// 知らせをもう一度届けても、起動し直さない。
+fn assert_restarted_only_once(
+    cx: &mut TestAppContext,
+    project: &Project,
+    session: &Session,
+    log: &Path,
+) {
+    wait_until(cx, |_| !logged(log, "exit").is_empty());
+    settle(cx);
+    session.files_changed(cx, &project.typescript_changes());
+    settle(cx);
+    assert_eq!(preparing(cx, session), [] as [&str; 0]);
+    assert_eq!(logged(log, "initialize").len(), 2);
+    assert_eq!(logged(log, "exit").len(), 1);
 }
 
 #[gpui_kit::test]
@@ -293,17 +302,59 @@ async fn the_server_is_switched_only_after_the_last_change_has_settled(cx: &mut 
 }
 
 #[gpui_kit::test]
-async fn a_change_that_keeps_the_same_server_does_not_restart_it(cx: &mut TestAppContext) {
+async fn reinstalling_the_same_version_does_not_restart_the_server(cx: &mut TestAppContext) {
     only_typescript(cx);
     let project = Project::legacy(&json!({}));
     let window = open_window(cx).await;
     let session = project.fixture.start(cx);
     let editor = project.open_and_wait(cx, window, &session, "src/main.ts", &project.vtsls_log);
 
-    project.replace_typescript(cx, &session, "5.9.4");
+    project.replace_typescript(cx, &session, LEGACY);
 
     assert_eq!(preparing(cx, &session), [] as [&str; 0]);
     assert_still_served(cx, window, &editor, &project.vtsls_log);
+}
+
+#[gpui_kit::test]
+async fn updating_typescript_before_7_restarts_vtsls_once_with_the_unsaved_text(
+    cx: &mut TestAppContext,
+) {
+    only_typescript(cx);
+    let project = Project::legacy(&json!({}));
+    let window = open_window(cx).await;
+    let session = project.fixture.start(cx);
+    let editor = project.open_and_wait(cx, window, &session, "src/main.ts", &project.vtsls_log);
+    insert(cx, window, &editor, "// unsaved\n");
+    let text = cx.update(|cx| editor.read(cx).text().to_string());
+    assert_ne!(text, SOURCE);
+
+    project.replace_typescript(cx, &session, "5.9.4");
+
+    wait_until(cx, |_| opened(&project.vtsls_log).len() == 2);
+    let shown = logged(&project.vtsls_log, OPEN);
+    assert_eq!(shown[1]["params"]["textDocument"]["text"], text);
+    assert_restarted_only_once(cx, &project, &session, &project.vtsls_log);
+}
+
+#[gpui_kit::test]
+async fn updating_typescript_7_restarts_tsc_even_though_its_path_is_the_same(
+    cx: &mut TestAppContext,
+) {
+    only_typescript(cx);
+    let project = Project::empty();
+    project.install_typescript(NATIVE);
+    let window = open_window(cx).await;
+    let session = project.fixture.start(cx);
+    let editor = project.open_and_wait(cx, window, &session, "src/main.ts", &project.tsc_log);
+    insert(cx, window, &editor, "// unsaved\n");
+    let text = cx.update(|cx| editor.read(cx).text().to_string());
+
+    project.replace_typescript(cx, &session, "7.2.0");
+
+    wait_until(cx, |_| opened(&project.tsc_log).len() == 2);
+    let shown = logged(&project.tsc_log, OPEN);
+    assert_eq!(shown[1]["params"]["textDocument"]["text"], text);
+    assert_restarted_only_once(cx, &project, &session, &project.tsc_log);
 }
 
 #[gpui_kit::test]
@@ -393,9 +444,12 @@ async fn an_upgrade_while_the_vtsls_download_is_offered_starts_tsc(cx: &mut Test
 }
 
 #[gpui_kit::test]
-async fn upgrading_a_vue_project_moves_only_typescript_files_to_tsc(cx: &mut TestAppContext) {
+async fn upgrading_a_vue_project_moves_typescript_files_to_tsc_and_restarts_vtsls_for_vue_files(
+    cx: &mut TestAppContext,
+) {
     only_typescript(cx);
     let project = Project::legacy_vue();
+    let vue_log = project.path("vue.log");
     let window = open_window(cx).await;
     let session = project.fixture.start(cx);
     let component = project.open_and_wait(cx, window, &session, "a.vue", &project.vtsls_log);
@@ -404,10 +458,40 @@ async fn upgrading_a_vue_project_moves_only_typescript_files_to_tsc(cx: &mut Tes
     project.replace_typescript(cx, &session, NATIVE);
 
     wait_until(cx, |_| {
-        opened(&project.tsc_log) == ["main.ts"] && !logged(&project.vtsls_log, CLOSE).is_empty()
+        opened(&project.tsc_log) == ["main.ts"] && opened(&project.vtsls_log).len() == 3
     });
-    assert_eq!(names(&project.vtsls_log, CLOSE), ["main.ts"]);
-    assert_still_served(cx, window, &component, &project.vtsls_log);
+    assert_restarted_only_once(cx, &project, &session, &project.vtsls_log);
+    // 起動し直した vtsls には、`.vue` だけを見せる。
+    assert_eq!(opened(&project.vtsls_log)[2..], ["a.vue"]);
+    assert_eq!(opened(&project.tsc_log), ["main.ts"]);
+    assert_eq!(logged(&vue_log, "initialize").len(), 1);
+    assert_eq!(logged(&vue_log, "exit"), [] as [Value; 0]);
+    let changes = logged(&project.vtsls_log, CHANGE).len();
+    insert(cx, window, &component, "// ");
+    wait_until(cx, |_| logged(&project.vtsls_log, CHANGE).len() > changes);
+}
+
+#[gpui_kit::test]
+async fn updating_typescript_in_a_vue_project_restarts_only_vtsls_once_and_shows_it_both_files(
+    cx: &mut TestAppContext,
+) {
+    only_typescript(cx);
+    let project = Project::legacy_vue();
+    let vue_log = project.path("vue.log");
+    let window = open_window(cx).await;
+    let session = project.fixture.start(cx);
+    project.open_and_wait(cx, window, &session, "a.vue", &project.vtsls_log);
+    project.open_and_wait(cx, window, &session, "src/main.ts", &project.vtsls_log);
+
+    project.replace_typescript(cx, &session, "5.9.4");
+
+    wait_until(cx, |_| opened(&project.vtsls_log).len() == 4);
+    assert_restarted_only_once(cx, &project, &session, &project.vtsls_log);
+    let mut shown = opened(&project.vtsls_log).split_off(2);
+    shown.sort();
+    assert_eq!(shown, ["a.vue", "main.ts"]);
+    assert_eq!(logged(&vue_log, "initialize").len(), 1);
+    assert_eq!(logged(&vue_log, "exit"), [] as [Value; 0]);
 }
 
 #[gpui_kit::test]
