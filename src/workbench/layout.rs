@@ -1,4 +1,4 @@
-//! ツールウィンドウをどの辺に置き、どれを開いているかを表す状態。
+//! ツールウィンドウをどの辺に置き、どれを開き、どのアイコンを隠しているかを表す状態。
 //!
 //! `JetBrains` 系 IDE と同じく、1 つの辺に開けるツールウィンドウは 1 つだけ。
 
@@ -37,10 +37,19 @@ impl DockSide {
     }
 }
 
+/// 1 つのツールウィンドウの置き場所。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Placement {
+    pub tool: ToolWindow,
+    pub side: DockSide,
+    /// アイコンを列に出さない。隠していても、キーやほかの機能からは `side` に開ける。
+    pub hidden: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToolWindowLayout {
-    /// アイコンを並べる順。辺ごとの並びはこの順を辺で絞り込んだもの。
-    entries: Vec<(ToolWindow, DockSide)>,
+    /// アイコンを並べる順。辺ごとの並びはこの順を辺で絞り込んだもの。隠したものも元の位置に残す。
+    entries: Vec<Placement>,
     /// 辺ごとに開いているツールウィンドウ。添字は `DockSide::index`。
     open: [Option<ToolWindow>; 3],
 }
@@ -49,51 +58,69 @@ impl ToolWindowLayout {
     /// `entries` の順にアイコンを並べ、どれも閉じた状態で作る。
     pub fn new(entries: impl IntoIterator<Item = (ToolWindow, DockSide)>) -> Self {
         Self {
-            entries: entries.into_iter().collect(),
+            entries: entries
+                .into_iter()
+                .map(|(tool, side)| Placement {
+                    tool,
+                    side,
+                    hidden: false,
+                })
+                .collect(),
             open: [None; 3],
         }
     }
 
-    /// 覚えておいた「ツールウィンドウ・置き場所・開いているか」の並びから作る。
+    /// 覚えておいた「置き場所・開いているか」の並びから作る。
     ///
     /// 重複は先のものを残し、並びにないツールウィンドウは既定の辺の末尾に閉じて置く。
     /// 1 つの辺で 2 つ以上が開いていれば、最初のものだけを開く。
-    pub fn restore(saved: impl IntoIterator<Item = (ToolWindow, DockSide, bool)>) -> Self {
+    pub fn restore(saved: impl IntoIterator<Item = (Placement, bool)>) -> Self {
         let mut layout = Self::new([]);
-        for (tool, side, open) in saved {
-            if layout.side_of(tool).is_some() {
+        for (placement, open) in saved {
+            if layout.side_of(placement.tool).is_some() {
                 continue;
             }
-            layout.entries.push((tool, side));
+            layout.entries.push(placement);
             if open {
-                layout.open[side.index()].get_or_insert(tool);
+                layout.open[placement.side.index()].get_or_insert(placement.tool);
             }
         }
         for (tool, side) in ToolWindow::DEFAULT_PLACEMENT {
             if layout.side_of(tool).is_none() {
-                layout.entries.push((tool, side));
+                layout.entries.push(Placement {
+                    tool,
+                    side,
+                    hidden: false,
+                });
             }
         }
         layout
     }
 
     /// すべてのツールウィンドウと置き場所。アイコンを並べる順。
-    pub fn entries(&self) -> impl Iterator<Item = (ToolWindow, DockSide)> + '_ {
+    pub fn entries(&self) -> impl Iterator<Item = Placement> + '_ {
         self.entries.iter().copied()
     }
 
+    /// `side` にアイコンを出すツールウィンドウ。
     pub fn tools(&self, side: DockSide) -> impl Iterator<Item = ToolWindow> + '_ {
-        self.entries
-            .iter()
-            .filter(move |(_, s)| *s == side)
-            .map(|(tool, _)| *tool)
+        self.entries()
+            .filter(move |entry| entry.side == side && !entry.hidden)
+            .map(|entry| entry.tool)
+    }
+
+    /// アイコンを隠しているツールウィンドウ。
+    pub fn hidden_tools(&self) -> impl Iterator<Item = ToolWindow> + '_ {
+        self.entries()
+            .filter(|entry| entry.hidden)
+            .map(|entry| entry.tool)
     }
 
     pub fn side_of(&self, tool: ToolWindow) -> Option<DockSide> {
         self.entries
             .iter()
-            .find(|(t, _)| *t == tool)
-            .map(|(_, side)| *side)
+            .find(|entry| entry.tool == tool)
+            .map(|entry| entry.side)
     }
 
     pub fn open_tool(&self, side: DockSide) -> Option<ToolWindow> {
@@ -119,6 +146,25 @@ impl ToolWindowLayout {
         };
     }
 
+    /// `tool` のアイコンを隠し、開いていれば閉じる。
+    pub fn hide(&mut self, tool: ToolWindow) {
+        self.set_hidden(tool, true);
+        for open in &mut self.open {
+            open.take_if(|open| *open == tool);
+        }
+    }
+
+    /// 隠した `tool` のアイコンを元の位置に戻す。開閉は変えない。
+    pub fn unhide(&mut self, tool: ToolWindow) {
+        self.set_hidden(tool, false);
+    }
+
+    fn set_hidden(&mut self, tool: ToolWindow, hidden: bool) {
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.tool == tool) {
+            entry.hidden = hidden;
+        }
+    }
+
     /// `tool` を `side` へ移し、`before` の直前に並べる（`None` なら末尾）。
     ///
     /// 開いていたツールウィンドウは移した先でも開いたままにし、
@@ -127,15 +173,20 @@ impl ToolWindowLayout {
         if before == Some(tool) {
             return;
         }
-        let Some(from) = self.entries.iter().position(|(t, _)| *t == tool) else {
+        let Some(from) = self.entries.iter().position(|entry| entry.tool == tool) else {
             return;
         };
-        let (_, old_side) = self.entries.remove(from);
+        let moved = self.entries.remove(from);
+        let old_side = moved.side;
 
         let to = before
-            .and_then(|b| self.entries.iter().position(|(t, s)| *t == b && *s == side))
+            .and_then(|before| {
+                self.entries
+                    .iter()
+                    .position(|entry| entry.tool == before && entry.side == side)
+            })
             .unwrap_or_else(|| self.insert_end(side));
-        self.entries.insert(to, (tool, side));
+        self.entries.insert(to, Placement { side, ..moved });
 
         if old_side != side && self.open[old_side.index()] == Some(tool) {
             self.open[old_side.index()] = None;
@@ -147,7 +198,7 @@ impl ToolWindowLayout {
     fn insert_end(&self, side: DockSide) -> usize {
         self.entries
             .iter()
-            .rposition(|(_, s)| *s == side)
+            .rposition(|entry| entry.side == side)
             .map_or(self.entries.len(), |last| last + 1)
     }
 }
@@ -188,17 +239,25 @@ mod tests {
 
         let saved: Vec<_> = layout
             .entries()
-            .map(|(tool, side)| (tool, side, layout.is_open(tool)))
+            .map(|entry| (entry, layout.is_open(entry.tool)))
             .collect();
         assert_eq!(ToolWindowLayout::restore(saved), layout);
     }
 
     #[test]
     fn restore_repairs_duplicates_missing_tools_and_two_open_on_a_side() {
+        let open = |tool, side| {
+            let placement = Placement {
+                tool,
+                side,
+                hidden: false,
+            };
+            (placement, true)
+        };
         let layout = ToolWindowLayout::restore([
-            (Terminal, DockSide::Bottom, true),
-            (Problems, DockSide::Bottom, true),
-            (Terminal, DockSide::Left, true),
+            open(Terminal, DockSide::Bottom),
+            open(Problems, DockSide::Bottom),
+            open(Terminal, DockSide::Left),
         ]);
         assert_eq!(layout.open_tool(DockSide::Bottom), Some(Terminal));
         assert_eq!(layout.open_tool(DockSide::Left), None);
@@ -333,5 +392,59 @@ mod tests {
         layout.toggle(Problems);
         layout.move_tool(Problems, DockSide::Bottom, Some(Terminal));
         assert_eq!(layout.open_tool(DockSide::Bottom), Some(Problems));
+    }
+
+    #[test]
+    fn hiding_closes_the_tool_and_unhiding_puts_the_icon_back_in_place() {
+        let mut layout = layout();
+        layout.toggle(Project);
+        layout.toggle(Terminal);
+        assert_eq!(layout.hidden_tools().next(), None);
+
+        layout.hide(Terminal);
+        assert!(!layout.is_open(Terminal));
+        assert_eq!(layout.open_tool(DockSide::Left), Some(Project));
+        assert_eq!(tools(&layout, DockSide::Bottom), [Problems]);
+        assert_eq!(layout.side_of(Terminal), Some(DockSide::Bottom));
+        assert_eq!(layout.hidden_tools().collect::<Vec<_>>(), [Terminal]);
+
+        // 元の位置（`Problems` の前）に戻り、閉じたまま。
+        layout.unhide(Terminal);
+        assert_eq!(tools(&layout, DockSide::Bottom), [Terminal, Problems]);
+        assert_eq!(layout.hidden_tools().next(), None);
+        assert!(!layout.is_open(Terminal));
+    }
+
+    #[test]
+    fn a_hidden_tool_can_be_toggled_and_moved_without_showing_its_icon() {
+        let mut layout = layout();
+        layout.hide(Terminal);
+
+        layout.toggle(Terminal);
+        assert_eq!(layout.open_tool(DockSide::Bottom), Some(Terminal));
+        assert_eq!(tools(&layout, DockSide::Bottom), [Problems]);
+
+        layout.move_tool(Terminal, DockSide::Right, None);
+        assert_eq!(layout.open_tool(DockSide::Right), Some(Terminal));
+        assert_eq!(tools(&layout, DockSide::Right), [Notifications]);
+        assert_eq!(layout.hidden_tools().collect::<Vec<_>>(), [Terminal]);
+
+        layout.unhide(Terminal);
+        assert_eq!(tools(&layout, DockSide::Right), [Notifications, Terminal]);
+        assert!(layout.is_open(Terminal));
+    }
+
+    #[test]
+    fn restore_keeps_hidden_tools_whether_open_or_not() {
+        let mut layout = ToolWindowLayout::new(ToolWindow::DEFAULT_PLACEMENT);
+        layout.hide(Problems);
+        layout.hide(Project);
+        layout.toggle(Project);
+
+        let saved: Vec<_> = layout
+            .entries()
+            .map(|entry| (entry, layout.is_open(entry.tool)))
+            .collect();
+        assert_eq!(ToolWindowLayout::restore(saved), layout);
     }
 }

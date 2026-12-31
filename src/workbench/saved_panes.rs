@@ -3,7 +3,7 @@
 use gpui_kit::{Pixels, px};
 
 use super::dock_sizes::DockSizes;
-use super::layout::{DockSide, ToolWindowLayout};
+use super::layout::{DockSide, Placement, ToolWindowLayout};
 use super::tool_window::ToolWindow;
 use crate::git_log::LogPaneSizes;
 use crate::project_states::{ProjectState, ProjectStateStore};
@@ -21,9 +21,13 @@ pub struct SavedPanes {
 /// 開いているツールウィンドウに付ける印。
 const OPEN: &str = "open";
 
+/// アイコンを隠しているツールウィンドウに付ける印。
+const HIDDEN: &str = "hidden";
+
 /// 欄は「ツールウィンドウ・左の幅・右の幅・下の高さ・Git のブランチの幅・Git の詳細の幅」。
 ///
-/// ツールウィンドウは `名前:辺` か `名前:辺:open` を、アイコンの並び順にカンマで区切る。
+/// ツールウィンドウは `名前:辺` に、当てはまれば `:open` と `:hidden` をこの順に付け、アイコンの並び順に
+/// カンマで区切る。
 impl ProjectState for SavedPanes {
     const FILE_NAME: &'static str = "pane-states";
     const WHAT: &'static str = "ペインの状態";
@@ -33,13 +37,15 @@ impl ProjectState for SavedPanes {
         let tools: Vec<String> = self
             .layout
             .entries()
-            .map(|(tool, side)| {
-                let open = if self.layout.is_open(tool) {
-                    format!(":{OPEN}")
-                } else {
-                    String::new()
-                };
-                format!("{}:{}{open}", tool.key(), side.key())
+            .map(|Placement { tool, side, hidden }| {
+                let mut parts = vec![tool.key(), side.key()];
+                if self.layout.is_open(tool) {
+                    parts.push(OPEN);
+                }
+                if hidden {
+                    parts.push(HIDDEN);
+                }
+                parts.join(":")
             })
             .collect();
         format!(
@@ -73,11 +79,14 @@ impl ProjectState for SavedPanes {
     }
 }
 
-fn parse_tool(text: &str) -> Option<(ToolWindow, DockSide, bool)> {
+/// 置き場所と、開いているか。
+fn parse_tool(text: &str) -> Option<(Placement, bool)> {
     let mut parts = text.split(':');
     let tool = ToolWindow::from_key(parts.next()?)?;
     let side = DockSide::from_key(parts.next()?)?;
-    Some((tool, side, parts.next() == Some(OPEN)))
+    let marks: Vec<_> = parts.collect();
+    let hidden = marks.contains(&HIDDEN);
+    Some((Placement { tool, side, hidden }, marks.contains(&OPEN)))
 }
 
 fn parse_size(text: &str) -> Option<Pixels> {
@@ -145,5 +154,28 @@ mod tests {
         assert_eq!(parse("project:left\t0\t200\t400\t150\t350"), None);
         assert_eq!(parse("project:left\t300\tNaN\t400\t150\t350"), None);
         assert_eq!(parse("project:left\t300\t200\t400\t150\t"), None);
+    }
+
+    #[test]
+    fn hidden_tools_are_saved_with_their_mark_after_the_open_one() {
+        let mut layout = ToolWindowLayout::new(ToolWindow::DEFAULT_PLACEMENT);
+        layout.hide(ToolWindow::Commit);
+        layout.hide(ToolWindow::Terminal);
+        layout.toggle(ToolWindow::Terminal);
+        let saved = SavedPanes {
+            layout,
+            sizes: DockSizes::from_saved(px(300.), px(200.), px(400.)),
+            log_panes: LogPaneSizes {
+                branches: px(150.),
+                details: px(350.),
+            },
+        };
+
+        let text = saved.serialize();
+        let tools: Vec<_> = text.split('\t').next().unwrap().split(',').collect();
+        assert!(tools.contains(&"commit:left:hidden"), "{text}");
+        assert!(tools.contains(&"terminal:bottom:open:hidden"), "{text}");
+        assert!(tools.contains(&"project:left"), "{text}");
+        assert_eq!(parse(&text), Some(saved));
     }
 }

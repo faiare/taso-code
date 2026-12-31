@@ -55,6 +55,7 @@ mod tab_actions;
 mod testing;
 mod testing_in_containers;
 mod todos;
+mod tool_windows;
 mod tools;
 mod unsaved;
 mod vim;
