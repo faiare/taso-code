@@ -487,6 +487,7 @@ fn touched_by(operation: &Operation) -> Touched {
         | Operation::DeleteBranch { .. }
         | Operation::DeleteRemoteBranch { .. }
         | Operation::Push { .. }
+        | Operation::UpdateBranch { .. }
         | Operation::Fetch
         | Operation::CreateTag { .. }
         | Operation::Reset { .. }

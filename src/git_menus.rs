@@ -246,15 +246,55 @@ pub fn push_after_commit(snapshot: &Snapshot) -> Option<Operation> {
     })
 }
 
+/// ブランチの上流の、リモートの名前とリモートでのブランチの名前。上流がなければ `None`。
+fn remote_upstream<'a>(branch: &'a Ref, snapshot: &'a Snapshot) -> Option<(&'a str, &'a str)> {
+    let upstream = branch.upstream()?;
+    snapshot.remotes().iter().find_map(|remote| {
+        let name = upstream.strip_prefix(remote.as_str())?.strip_prefix('/')?;
+        Some((remote.as_str(), name))
+    })
+}
+
+/// 上流より遅れているローカルブランチを更新する操作。遅れていなければ `None`。
+///
+/// 今のブランチにはプルする。ほかのブランチはチェックアウトせずに早送りするので、できないときは
+/// `Err` で、理由を添えた項目の名前を返す。
+fn update_operation(r: &Ref, snapshot: &Snapshot) -> Option<Result<Operation, &'static str>> {
+    if r.kind() != RefKind::LocalBranch || r.behind() == 0 {
+        return None;
+    }
+    if snapshot.head().branch() == Some(r.name()) {
+        return Some(Ok(Operation::Pull));
+    }
+    if r.checked_out() {
+        return Some(Err(tr!(
+            "更新（別のワークツリーで使用中）",
+            "Update (in use by another worktree)",
+            "업데이트(다른 워크트리에서 사용 중)"
+        )));
+    }
+    if r.ahead() > 0 {
+        return Some(Err(tr!(
+            "更新（上流と分岐しているため、チェックアウトしてプル）",
+            "Update (diverged from upstream; check out and pull)",
+            "업데이트(업스트림과 갈라져 체크아웃 후 풀 필요)"
+        )));
+    }
+    let (remote, upstream) = remote_upstream(r, snapshot).or_else(|| {
+        // 上流には、ローカルのブランチも選べる。
+        let local = snapshot.local_branch(r.upstream()?)?;
+        Some((".", local.name()))
+    })?;
+    Some(Ok(Operation::UpdateBranch {
+        branch: r.name().to_owned(),
+        remote: remote.to_owned(),
+        upstream: upstream.to_owned(),
+    }))
+}
+
 /// ローカルブランチをプッシュする操作。上流があればそのリモートへ、なければ既定のリモートへ送って上流にする。
 fn push_operation(branch: &Ref, snapshot: &Snapshot) -> Option<Operation> {
-    let upstream_remote = branch.upstream().and_then(|upstream| {
-        snapshot
-            .remotes()
-            .iter()
-            .find(|remote| upstream.starts_with(&format!("{remote}/")))
-            .cloned()
-    });
+    let upstream_remote = remote_upstream(branch, snapshot).map(|(remote, _)| remote.to_owned());
     let set_upstream = upstream_remote.is_none();
     let remote = upstream_remote.or_else(|| snapshot.default_remote().map(str::to_owned))?;
     Some(Operation::Push {
@@ -355,6 +395,11 @@ fn ref_actions(menu: PopupMenu, target: &Target, r: &Ref, snapshot: &Snapshot) -
     if let Some(operation) = checkout_operation(r, snapshot) {
         menu = menu.item(target.run(tr!("チェックアウト", "Check out", "체크아웃"), operation));
     }
+    menu = match update_operation(r, snapshot) {
+        Some(Ok(operation)) => menu.item(target.run(tr!("更新", "Update", "업데이트"), operation)),
+        Some(Err(label)) => menu.item(PopupMenuItem::new(label).disabled(true)),
+        None => menu,
+    };
     menu = menu.item({
         let start = name.clone();
         target.open(
@@ -951,7 +996,7 @@ mod tests {
 
     use super::{
         checkout_operation, commit_checkout_operation, deletable_local_branch, file_items,
-        push_operation, toggle_staged_operation,
+        push_operation, ref_menu, toggle_staged_operation, update_operation,
     };
     use crate::git::test_repo::{commit, git, init};
     use crate::git::{Comparison, Operation, Ref, RefKind, Repository, Revisions, Stage};
@@ -1061,15 +1106,18 @@ mod tests {
             .iter()
             .map(|path| ((*path).to_owned(), false))
             .collect();
-        let view_state = state.clone();
+        let view = FileMenu {
+            state: state.clone(),
+            paths,
+        };
+        (open_context_menu(cx, view).await, state)
+    }
+
+    /// `view` を開いて右クリックし、メニューを出したウィンドウ。
+    async fn open_context_menu(cx: &mut TestAppContext, view: impl Render) -> AnyWindowHandle {
         let (handle, _view) = cx
             .update(|cx| {
-                gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
-                    cx.new(|_| FileMenu {
-                        state: view_state,
-                        paths,
-                    })
-                })
+                gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| cx.new(|_| view))
             })
             .await
             .expect("open test window");
@@ -1082,7 +1130,7 @@ mod tests {
         })
         .unwrap();
         cx.run_until_parked();
-        (handle, state)
+        handle
     }
 
     fn labels(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Vec<String> {
@@ -1480,6 +1528,137 @@ mod tests {
         repository.run_operation(&operation).unwrap();
 
         assert_eq!(rev(dir.path(), "HEAD"), tagged);
+    }
+
+    /// ローカルブランチ `branch` の `ref_menu` を右クリックで出すだけのビュー。
+    struct BranchMenu {
+        state: Entity<GitState>,
+        branch: &'static str,
+    }
+
+    impl Render for BranchMenu {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let state = self.state.clone();
+            let branch = self.branch;
+            div()
+                .id("target")
+                .size_full()
+                .child("target")
+                .context_menu(move |menu, _, cx| {
+                    let loaded = state.read(cx).loaded().clone();
+                    let r = find(&loaded, RefKind::LocalBranch, branch);
+                    ref_menu(menu, &state, r, cx)
+                })
+        }
+    }
+
+    /// `name` の上流を `upstream` にする。
+    fn track(dir: &Path, name: &str, upstream: &str) {
+        let upstream = format!("--set-upstream-to={upstream}");
+        git(dir, &["branch", "-q", &upstream, name]);
+    }
+
+    fn update(branch: &str, remote: &str, upstream: &str) -> Operation {
+        Operation::UpdateBranch {
+            branch: branch.into(),
+            remote: remote.into(),
+            upstream: upstream.into(),
+        }
+    }
+
+    #[gpui_kit::test]
+    fn updating_is_offered_only_for_local_branches_behind_their_upstream(cx: &mut TestAppContext) {
+        let dir = init();
+        let path = dir.path();
+        let work = tempfile::tempdir().unwrap();
+        let work = work.path().join("work");
+        git(path, &["remote", "add", "origin", "."]);
+        git(path, &["switch", "-q", "-c", "next"]);
+        commit(path, "a.txt", "Next");
+        git(path, &["switch", "-q", "main"]);
+        for name in ["other", "diverged", "in-use", "renamed", "on-local"] {
+            git(path, &["branch", name]);
+        }
+        git(path, &["branch", "even", "next"]);
+        git(path, &["switch", "-q", "diverged"]);
+        commit(path, "b.txt", "Only here");
+        git(path, &["switch", "-q", "main"]);
+        for (name, upstream) in [
+            ("main", "main"),
+            ("other", "other"),
+            ("diverged", "diverged"),
+            ("in-use", "in-use"),
+            ("even", "even"),
+            ("renamed", "feature/elsewhere"),
+        ] {
+            remote_branch(path, &format!("origin/{upstream}"), "next");
+            track(path, name, &format!("origin/{upstream}"));
+        }
+        track(path, "on-local", "next");
+        git(
+            path,
+            &["worktree", "add", "-q", work.to_str().unwrap(), "in-use"],
+        );
+        let loaded = loaded(cx, path);
+        let operation = |kind, name| update_operation(find(&loaded, kind, name), loaded.snapshot());
+        let local = |name| operation(RefKind::LocalBranch, name);
+
+        assert_eq!(local("main"), Some(Ok(Operation::Pull)));
+        assert_eq!(local("other"), Some(Ok(update("other", "origin", "other"))));
+        assert_eq!(
+            local("renamed"),
+            Some(Ok(update("renamed", "origin", "feature/elsewhere")))
+        );
+        assert_eq!(local("on-local"), Some(Ok(update("on-local", ".", "next"))));
+        assert_eq!(
+            local("diverged"),
+            Some(Err(
+                "更新（上流と分岐しているため、チェックアウトしてプル）"
+            ))
+        );
+        assert_eq!(
+            local("in-use"),
+            Some(Err("更新（別のワークツリーで使用中）"))
+        );
+        assert_eq!(local("even"), None);
+        assert_eq!(local("next"), None);
+        assert_eq!(operation(RefKind::RemoteBranch, "origin/other"), None);
+    }
+
+    #[gpui_kit::test]
+    async fn choosing_update_in_the_menu_advances_the_branch_to_its_upstream(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = init();
+        let path = dir.path();
+        git(path, &["branch", "topic"]);
+        commit(path, "a.txt", "Second");
+        track(path, "topic", "main");
+        cx.update(gpui_kit::init);
+        let repository = Repository::discover(path).unwrap();
+        let state = cx.new(|cx| GitState::new(repository, cx));
+        cx.run_until_parked();
+        let menu = |branch| BranchMenu {
+            state: state.clone(),
+            branch,
+        };
+
+        // 遅れのないブランチには出ない。
+        let handle = open_context_menu(cx, menu("main")).await;
+        let items = labels(cx, handle);
+        assert!(
+            items.iter().any(|label| label.contains("新しいブランチ")),
+            "{items:?}"
+        );
+        assert!(
+            !items.iter().any(|label| label.starts_with("更新")),
+            "{items:?}"
+        );
+
+        let handle = open_context_menu(cx, menu("topic")).await;
+        click_label(cx, handle, "更新");
+
+        assert_eq!(rev(path, "topic"), rev(path, "main"));
     }
 
     /// 同じ見出しの下の比較。
