@@ -2,8 +2,13 @@
 //!
 //! アイコンは、エディタでの入力やスクロールのたびに `Workbench` と一緒に描き直すと重い。別の
 //! ビューにして、配置が変わらない間は前のフレームの描画を使い回す。
+//!
+//! アイコンは、右クリックのメニューで隠したり、ほかの辺へ移したりできる。隠したものは、どの辺のものも
+//! 左の列の「…」に入り、選ぶと元の位置に戻る。
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Placement, Selectable as _, v_flex};
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
@@ -14,6 +19,7 @@ use gpui_kit::{
 use super::Workbench;
 use super::layout::{DockSide, ToolWindowLayout};
 use super::tool_window::ToolWindow;
+use crate::localization::tr;
 
 pub struct ToolStrip {
     id: &'static str,
@@ -84,6 +90,9 @@ impl ToolStrip {
                     .tools(side)
                     .map(|tool| self.render_button(tool, side, cx)),
             )
+            .when(side == DockSide::Left, |zone| {
+                zone.children(self.render_hidden_tools(cx))
+            })
             .into_any_element()
     }
 
@@ -130,7 +139,45 @@ impl ToolStrip {
                             .ok();
                     })),
             )
+            .context_menu({
+                let this = cx.entity().downgrade();
+                move |menu, _, _| tool_menu(menu, &this, tool, side)
+            })
             .into_any_element()
+    }
+
+    /// 隠したツールウィンドウを入れる「…」。隠したものがなければ出さない。
+    fn render_hidden_tools(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let tools: Vec<_> = self.layout.hidden_tools().collect();
+        if tools.is_empty() {
+            return None;
+        }
+        let this = cx.entity().downgrade();
+        Some(
+            Button::new("hidden-tools")
+                .ghost()
+                .icon(IconName::Ellipsis)
+                .tooltip(tr!(
+                    "非表示のツールウィンドウ",
+                    "Hidden tool windows",
+                    "숨긴 도구 창"
+                ))
+                .tooltip_placement(Placement::Right)
+                .dropdown_menu(move |menu, _, _| {
+                    tools.iter().fold(menu, |menu, &tool| {
+                        let this = this.clone();
+                        menu.item(PopupMenuItem::new(tool.title()).icon(tool.icon()).on_click(
+                            move |_, _, cx| {
+                                this.update(cx, |this, cx| {
+                                    this.change_layout(cx, |layout| layout.unhide(tool));
+                                })
+                                .ok();
+                            },
+                        ))
+                    })
+                })
+                .into_any_element(),
+        )
     }
 
     /// `tool` を `side` の `before` の前（なければ末尾）に移す。
@@ -141,13 +188,65 @@ impl ToolStrip {
         before: Option<ToolWindow>,
         cx: &mut Context<Self>,
     ) {
+        self.change_layout(cx, |layout| layout.move_tool(tool, side, before));
+    }
+
+    fn change_layout(&self, cx: &mut Context<Self>, change: impl FnOnce(&mut ToolWindowLayout)) {
         self.workbench
             .update(cx, |workbench, cx| {
-                workbench.layout.move_tool(tool, side, before);
+                change(&mut workbench.layout);
                 cx.notify();
             })
             .ok();
     }
+}
+
+/// `side` にある `tool` のアイコンの、右クリックのメニュー。
+fn tool_menu(
+    menu: PopupMenu,
+    strip: &WeakEntity<ToolStrip>,
+    tool: ToolWindow,
+    side: DockSide,
+) -> PopupMenu {
+    let hide = {
+        let strip = strip.clone();
+        PopupMenuItem::new(tr!("非表示", "Hide", "숨기기")).on_click(move |_, _, cx| {
+            strip
+                .update(cx, |strip, cx| {
+                    strip.change_layout(cx, |layout| layout.hide(tool));
+                })
+                .ok();
+        })
+    };
+    DockSide::ALL
+        .into_iter()
+        .fold(menu.item(hide).separator(), |menu, to| {
+            let (label, icon) = match to {
+                DockSide::Left => (
+                    tr!("左へ移動", "Move to left", "왼쪽으로 이동"),
+                    IconName::PanelLeft,
+                ),
+                DockSide::Right => (
+                    tr!("右へ移動", "Move to right", "오른쪽으로 이동"),
+                    IconName::PanelRight,
+                ),
+                DockSide::Bottom => (
+                    tr!("下へ移動", "Move to bottom", "아래로 이동"),
+                    IconName::PanelBottom,
+                ),
+            };
+            let strip = strip.clone();
+            menu.item(
+                PopupMenuItem::new(label)
+                    .icon(icon)
+                    .disabled(to == side)
+                    .on_click(move |_, _, cx| {
+                        strip
+                            .update(cx, |strip, cx| strip.move_tool(tool, to, None, cx))
+                            .ok();
+                    }),
+            )
+        })
 }
 
 impl Render for ToolStrip {
