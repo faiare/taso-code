@@ -40,7 +40,6 @@ impl EditorTabs {
     pub(super) fn watch_panes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.tabs.is_split() {
             self.pane_focus.clear();
-            self.pressed_pane = None;
             return;
         }
         let tabs = &self.tabs;
@@ -100,7 +99,12 @@ impl EditorTabs {
     }
 
     /// 最後に使った分割を分け、前面のタブを新しいほうに移す（タブが 1 つなら、新しいほうは空にする）。
-    fn split(&mut self, direction: Direction, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn split(
+        &mut self,
+        direction: Direction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.keep_active(cx);
         if self.tabs.split(direction) {
             self.show_active(true, window, cx);
@@ -123,7 +127,7 @@ impl EditorTabs {
         }
     }
 
-    fn move_tab(
+    pub(super) fn move_tab(
         &mut self,
         from: TabAt,
         to: PaneId,
@@ -134,36 +138,6 @@ impl EditorTabs {
         self.keep_at(from, cx);
         if self.tabs.move_tab(from, to, ix) {
             self.show_active(true, window, cx);
-        }
-    }
-
-    /// タブの列 `pane` にタブを落とした。`from` と `to` は、部品の [`TabBar::on_reorder`] の答え。
-    ///
-    /// 部品は、ほかの列から落とされても、元の列での番号だけを、同じ列の中の並べ替えとして知らせる。
-    /// ドラッグは押した所から始まるので、最後に押した分割から来たものとして扱う。
-    ///
-    /// [`TabBar::on_reorder`]: gpui_kit::component::tab::TabBar::on_reorder
-    pub(super) fn drop_tab(
-        &mut self,
-        pane: PaneId,
-        from: usize,
-        to: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let source = self.pressed_pane.filter(|source| *source != pane);
-        if let Some(source) = source {
-            let from = TabAt {
-                pane: source,
-                ix: from,
-            };
-            // `to` は、`from` を抜いて詰めた後の位置で届く。ほかの列では詰まらないので戻す。
-            let ix = if to > from.ix { to + 1 } else { to };
-            self.move_tab(from, pane, Some(ix), window, cx);
-        } else {
-            self.keep_at(TabAt { pane, ix: from }, cx);
-            self.tabs.reorder(pane, from, to);
-            cx.notify();
         }
     }
 
@@ -277,7 +251,6 @@ impl EditorTabs {
             // フォーカスの知らせは次に描いた後に届く。押した所での操作（定義へ移動など）が、前の
             // 分割に効かないよう、先に替える。
             .capture_any_mouse_down(cx.listener(move |this, _, _, cx| {
-                this.pressed_pane = Some(pane);
                 this.use_pane(pane, cx);
             }));
         self.render_pane(element, pane, cx).into_any_element()

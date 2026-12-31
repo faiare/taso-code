@@ -14,7 +14,7 @@ use crate::windows::{self, CloseProject};
 
 const FILES: &[(&str, &str)] = &[("a.txt", "aaa\n"), ("b.txt", "bbb\n"), ("c.txt", "ccc\n")];
 
-fn act(cx: &mut TestAppContext, window: Win, action: impl Action) {
+pub(super) fn act(cx: &mut TestAppContext, window: Win, action: impl Action) {
     window.frame(cx, |window, cx| {
         window.dispatch_action(Box::new(action), cx);
     });
@@ -23,14 +23,14 @@ fn act(cx: &mut TestAppContext, window: Win, action: impl Action) {
 
 /// `name` のタブの、閉じるボタンの場所。
 #[track_caller]
-fn tab(cx: &mut TestAppContext, window: Win, dir: &Dir, name: &str) -> Bounds<Pixels> {
+pub(super) fn tab(cx: &mut TestAppContext, window: Win, dir: &Dir, name: &str) -> Bounds<Pixels> {
     let id = dir.tab(name);
     window.wait(cx, &id);
     window.frame(cx, |window, _| window.find(element_id(&id)).bounds())
 }
 
 /// `from` で押し、`to` まで動かして離す。
-fn drag(cx: &mut TestAppContext, window: Win, from: Point<Pixels>, to: Point<Pixels>) {
+pub(super) fn drag(cx: &mut TestAppContext, window: Win, from: Point<Pixels>, to: Point<Pixels>) {
     window.frame(cx, |window, cx| {
         window.pointer_down(from, MouseButton::Left, cx);
     });

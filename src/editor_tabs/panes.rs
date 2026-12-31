@@ -56,6 +56,29 @@ impl Direction {
     }
 }
 
+/// 分割の中の、新しい分割を作る側。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Side {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+impl Side {
+    fn direction(self) -> Direction {
+        match self {
+            Self::Left | Self::Right => Direction::Right,
+            Self::Up | Self::Down => Direction::Down,
+        }
+    }
+
+    /// 新しい分割が、元の分割より前（左か上）に来るか。
+    fn is_before(self) -> bool {
+        matches!(self, Self::Left | Self::Up)
+    }
+}
+
 /// 分割の形。
 pub(super) enum Shape {
     Pane(PaneId),
@@ -416,25 +439,62 @@ impl<T> Panes<T> {
         let Some(from) = self.active() else {
             return false;
         };
-        let Some(at) = self.pane_ids().position(|id| id == from.pane) else {
+        let side = match direction {
+            Direction::Right => Side::Right,
+            Direction::Down => Side::Down,
+        };
+        let is_alone = self.pane(from.pane).is_some_and(|tabs| tabs.len() == 1);
+        let Some(new) = self.add_pane(from.pane, side) else {
             return false;
         };
-        let (new, id) = (PaneId(self.next()), SplitId(self.next()));
-        self.shape.replace(from.pane, |old| {
-            Shape::Split(Box::new(Split {
-                id,
-                direction,
-                ratio: 0.5,
-                first: Shape::Pane(old),
-                second: Shape::Pane(new),
-            }))
-        });
-        self.leaves.insert(at + 1, (new, Tabs::new()));
-        if self.leaves[at].1.len() > 1 {
+        if !is_alone {
             self.move_tab(from, new, None);
         }
         self.active = new;
         true
+    }
+
+    /// `pane` の `side` に新しい分割を作り、`from` のタブを移して、そちらを使う。
+    ///
+    /// `pane` のただ 1 つのタブを、その隣に分けても変わらないので、分けずに `false`。
+    pub fn split_off(&mut self, from: TabAt, pane: PaneId, side: Side) -> bool {
+        if !self.can_split_off(from, pane) {
+            return false;
+        }
+        let Some(new) = self.add_pane(pane, side) else {
+            return false;
+        };
+        self.move_tab(from, new, None)
+    }
+
+    /// [`Self::split_off`] で分けられるか。
+    pub fn can_split_off(&self, from: TabAt, pane: PaneId) -> bool {
+        self.get(from).is_some()
+            && self.has_pane(pane)
+            && (from.pane != pane || self.pane(pane).is_some_and(|tabs| tabs.len() > 1))
+    }
+
+    /// `pane` を 2 つに分け、`side` に空の分割を作る。
+    fn add_pane(&mut self, pane: PaneId, side: Side) -> Option<PaneId> {
+        let at = self.pane_ids().position(|id| id == pane)?;
+        let (new, id) = (PaneId(self.next()), SplitId(self.next()));
+        self.shape.replace(pane, |old| {
+            let (first, second) = if side.is_before() {
+                (new, old)
+            } else {
+                (old, new)
+            };
+            Shape::Split(Box::new(Split {
+                id,
+                direction: side.direction(),
+                ratio: 0.5,
+                first: Shape::Pane(first),
+                second: Shape::Pane(second),
+            }))
+        });
+        let at = if side.is_before() { at } else { at + 1 };
+        self.leaves.insert(at, (new, Tabs::new()));
+        Some(new)
     }
 
     /// 長さ `length` の `id` の境界を、割合 `ratio` のところに動かす。どちらの側も、並んだ分割の
@@ -621,7 +681,7 @@ impl<T> Panes<T> {
 mod tests {
     use std::path::Path;
 
-    use super::{Direction, PaneId, Panes, SavedPanes, Shape, TabAt};
+    use super::{Direction, PaneId, Panes, SavedPanes, Shape, Side, TabAt};
 
     type Names = Panes<&'static str>;
 
@@ -739,6 +799,41 @@ mod tests {
         // 閉じた分割には移せず、タブも失わない。
         assert!(!it.move_tab(at(&it, "a"), left, None));
         assert_eq!(it.len(), 3);
+    }
+
+    #[test]
+    fn a_tab_is_split_off_to_every_side_of_any_split() {
+        for (side, expected, is_row) in [
+            (Side::Left, [">b*", "a c*"], true),
+            (Side::Right, ["a c*", ">b*"], true),
+            (Side::Up, [">b*", "a c*"], false),
+            (Side::Down, ["a c*", ">b*"], false),
+        ] {
+            let mut it = panes(&["a", "b", "c"]);
+            assert!(it.split_off(at(&it, "b"), it.active_pane(), side));
+            assert_eq!(shown(&it), expected, "{side:?}");
+            assert_consistent(&it);
+            let Shape::Split(split) = it.shape() else {
+                panic!("分かれていません");
+            };
+            assert_eq!(split.direction == Direction::Right, is_row, "{side:?}");
+        }
+
+        // ほかの分割の隣に落とす。最後のタブを出した分割は閉じる。
+        let mut it = panes(&["a", "b"]);
+        it.split(Direction::Right);
+        let left = at(&it, "a").pane;
+        assert!(it.split_off(at(&it, "b"), left, Side::Up));
+        assert_eq!(shown(&it), [">b*", "a*"]);
+        assert_consistent(&it);
+    }
+
+    #[test]
+    fn the_only_tab_of_a_split_is_not_split_off_beside_itself() {
+        let mut it = panes(&["a"]);
+        assert!(!it.split_off(at(&it, "a"), it.active_pane(), Side::Left));
+        assert_eq!(shown(&it), [">a*"]);
+        assert!(!it.is_split());
     }
 
     #[test]

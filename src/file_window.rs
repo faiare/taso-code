@@ -16,7 +16,7 @@ use gpui_kit::{
 use crate::app_data::home_dir;
 use crate::editor_tabs::{
     self, CloseTab, EditorTabs, EditorTabsEvent, GoBack, GoForward, GoToImplementation, GoToLine,
-    GoToTypeDefinition, ShowStructure, SymbolServers,
+    GoToTypeDefinition, NextTab, PreviousTab, ShowStructure, SymbolServers,
 };
 use crate::file_ops::display_name;
 use crate::file_watcher::{FileChanges, FileWatcher};
@@ -135,6 +135,14 @@ impl Render for FileWindow {
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::close_tab))
+            .on_action(cx.listener(|this, _: &NextTab, window, cx| {
+                this.editor
+                    .update(cx, |editor, cx| editor.cycle(1, window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &PreviousTab, window, cx| {
+                this.editor
+                    .update(cx, |editor, cx| editor.cycle(-1, window, cx));
+            }))
             .on_action(cx.listener(|this, _: &CloseWindow, window, cx| {
                 window_closing::close_window(&this.editor, window, cx);
             }))

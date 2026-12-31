@@ -1132,55 +1132,79 @@ fn git() -> Vec<Operation> {
 
 /// タブを切り替える操作。どのタブの並びでも、同じキーを使う。
 fn switch_tabs() -> [Operation; 2] {
-    let next = os(&["cmd-shift-]"], &["ctrl-pagedown"]);
-    let previous = os(&["cmd-shift-["], &["ctrl-pageup"]);
-    [
-        operation(
-            "nextTab",
-            tr!("次のタブ", "Next tab", "다음 탭"),
-            [
-                on(
-                    EDITOR_TABS,
-                    editor_tabs::NextTab,
-                    next,
-                    os(&["cmd-shift-]", "cmd-alt-right"], &["ctrl-pagedown"]),
-                ),
-                on(terminal_tabs::CONTEXT, terminal_tabs::NextTab, next, next),
-                on(run_tabs::CONTEXT, terminal_tabs::NextTab, next, next),
-                on(debug_panel::CONTEXT, terminal_tabs::NextTab, next, next),
-            ],
-        ),
-        operation(
-            "previousTab",
-            tr!("前のタブ", "Previous tab", "이전 탭"),
-            [
-                on(
-                    EDITOR_TABS,
-                    editor_tabs::PreviousTab,
-                    previous,
-                    os(&["cmd-shift-[", "cmd-alt-left"], &["ctrl-pageup"]),
-                ),
-                on(
-                    terminal_tabs::CONTEXT,
-                    terminal_tabs::PreviousTab,
-                    previous,
-                    previous,
-                ),
-                on(
-                    run_tabs::CONTEXT,
-                    terminal_tabs::PreviousTab,
-                    previous,
-                    previous,
-                ),
-                on(
-                    debug_panel::CONTEXT,
-                    terminal_tabs::PreviousTab,
-                    previous,
-                    previous,
-                ),
-            ],
-        ),
-    ]
+    [next_tab(), previous_tab()]
+}
+
+fn next_tab() -> Operation {
+    // Ctrl+Tab は、ターミナルと実行ではシェルに譲る。VS Code では、最近のファイルに使う。
+    let editor = os(&["cmd-shift-]", "ctrl-tab"], &["ctrl-pagedown", "ctrl-tab"]);
+    let vscode = os(&["cmd-shift-]", "cmd-alt-right"], &["ctrl-pagedown"]);
+    let terminal = os(&["cmd-shift-]"], &["ctrl-pagedown"]);
+    operation(
+        "nextTab",
+        tr!("次のタブ", "Next tab", "다음 탭"),
+        [
+            on(EDITOR_TABS, editor_tabs::NextTab, editor, vscode),
+            // ツリーなどにフォーカスがあるときも、エディタのタブを切り替える。
+            on(OUTSIDE_TERMINALS, editor_tabs::NextTab, editor, vscode),
+            on(FILE_WINDOW, editor_tabs::NextTab, editor, vscode),
+            on(
+                terminal_tabs::CONTEXT,
+                terminal_tabs::NextTab,
+                terminal,
+                terminal,
+            ),
+            on(
+                run_tabs::CONTEXT,
+                terminal_tabs::NextTab,
+                terminal,
+                terminal,
+            ),
+            on(
+                debug_panel::CONTEXT,
+                terminal_tabs::NextTab,
+                editor,
+                terminal,
+            ),
+        ],
+    )
+}
+
+fn previous_tab() -> Operation {
+    let editor = os(
+        &["cmd-shift-[", "ctrl-shift-tab"],
+        &["ctrl-pageup", "ctrl-shift-tab"],
+    );
+    let vscode = os(&["cmd-shift-[", "cmd-alt-left"], &["ctrl-pageup"]);
+    let terminal = os(&["cmd-shift-["], &["ctrl-pageup"]);
+    operation(
+        "previousTab",
+        tr!("前のタブ", "Previous tab", "이전 탭"),
+        [
+            on(EDITOR_TABS, editor_tabs::PreviousTab, editor, vscode),
+            // ツリーなどにフォーカスがあるときも、エディタのタブを切り替える。
+            on(OUTSIDE_TERMINALS, editor_tabs::PreviousTab, editor, vscode),
+            on(FILE_WINDOW, editor_tabs::PreviousTab, editor, vscode),
+            on(
+                terminal_tabs::CONTEXT,
+                terminal_tabs::PreviousTab,
+                terminal,
+                terminal,
+            ),
+            on(
+                run_tabs::CONTEXT,
+                terminal_tabs::PreviousTab,
+                terminal,
+                terminal,
+            ),
+            on(
+                debug_panel::CONTEXT,
+                terminal_tabs::PreviousTab,
+                editor,
+                terminal,
+            ),
+        ],
+    )
 }
 
 /// エディタの分割の操作。
