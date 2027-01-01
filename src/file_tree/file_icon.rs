@@ -38,9 +38,9 @@ fn icon_for_name(name: &str) -> Option<IconName> {
         "package-lock.json" | "pnpm-lock.yaml" | "bun.lockb" | "npm-shrinkwrap.json" => {
             IconName::FileLock
         }
-        "makefile" | "justfile" | "procfile" | ".gitignore" | ".gitattributes" | ".gitmodules"
-        | ".editorconfig" | ".npmrc" | ".nvmrc" | ".prettierrc" | ".eslintrc" | ".dockerignore"
-        | ".env" => IconName::FileCog,
+        "makefile" | "cmakelists.txt" | "justfile" | "procfile" | ".gitignore"
+        | ".gitattributes" | ".gitmodules" | ".editorconfig" | ".npmrc" | ".nvmrc"
+        | ".prettierrc" | ".eslintrc" | ".dockerignore" | ".env" => IconName::FileCog,
         "license" | "licence" | "readme" | "changelog" | "authors" | "notice" => IconName::FileText,
         _ if name.starts_with(".env.") => IconName::FileCog,
         _ => return None,
@@ -55,12 +55,11 @@ fn icon_for_extension(extension: &str) -> Option<IconName> {
         | "rake" | "gemspec" | "go" | "java" | "kt" | "kts" | "swift" | "swiftinterface" | "c"
         | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" | "ipp" | "csx" | "m" | "mm" | "cs"
         | "php" | "vue" | "astro" | "svelte" | "html" | "htm" | "css" | "scss" | "sass"
-        | "less" | "lua" | "dart" | "scala" | "ex" | "exs" | "zig" | "sql" | "wasm" | "wat" => {
-            IconName::FileCode
-        }
+        | "less" | "lua" | "dart" | "scala" | "ex" | "exs" | "erb" | "ejs" | "proto" | "zig"
+        | "sql" | "wasm" | "wat" => IconName::FileCode,
         "json" | "jsonc" | "json5" => IconName::FileBraces,
         "toml" | "yaml" | "yml" | "ini" | "cfg" | "conf" | "xml" | "plist" | "properties"
-        | "dockerignore" | "containerignore" => IconName::FileCog,
+        | "dockerignore" | "containerignore" | "cmake" => IconName::FileCog,
         "lock" => IconName::FileLock,
         "sh" | "bash" | "zsh" | "fish" | "ps1" | "bat" | "cmd" => IconName::FileTerminal,
         "md" | "mdx" | "markdown" | "txt" | "rst" | "adoc" | "org" | "pdf" => IconName::FileText,
@@ -146,6 +145,18 @@ mod tests {
         ];
         for (name, expected) in cases {
             assert_eq!(path(file_icon(name)), path(expected), "{name}");
+        }
+    }
+
+    #[test]
+    fn file_icon_maps_the_build_schema_and_template_files() {
+        use gpui_kit::assets::IconName;
+
+        for name in ["a.erb", "a.ejs", "a.proto", "a.lua"] {
+            assert_eq!(path(file_icon(name)), path(IconName::FileCode), "{name}");
+        }
+        for name in ["a.cmake", "CMakeLists.txt"] {
+            assert_eq!(path(file_icon(name)), path(IconName::FileCog), "{name}");
         }
     }
 

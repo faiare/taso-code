@@ -25,7 +25,7 @@ const NO_PROJECT: &str = "/";
 const LIMIT: usize = 200;
 
 /// 選べる種類の、言語の名前・画面での名前・検索で探せるほかの名前。
-const FILE_TYPES: [(&str, &str, &[&str]); 39] = [
+const FILE_TYPES: [(&str, &str, &[&str]); 44] = [
     ("dotenv", ".env", &["dotenv"]),
     ("gitattributes", ".gitattributes", &["codeowners"]),
     ("gitignore", ".gitignore", &["dockerignore"]),
@@ -34,10 +34,13 @@ const FILE_TYPES: [(&str, &str, &[&str]); 39] = [
     ("c", "C", &["h", "header"]),
     ("csharp", "C#", &["cs", "csharp"]),
     ("cpp", "C++", &["cpp", "cc", "hpp"]),
+    ("cmake", "CMake", &[]),
     ("css", "CSS / SCSS / Less", &[]),
     ("dart", "Dart", &["flutter"]),
     ("diff", "Diff", &["patch"]),
     ("containerfile", "Dockerfile", &["containerfile"]),
+    ("ejs", "EJS", &["javascript"]),
+    ("erb", "ERB", &["ruby", "rails"]),
     ("go", "Go", &["golang"]),
     ("graphql", "GraphQL", &["gql"]),
     ("hcl", "HCL / Terraform", &["tf"]),
@@ -47,11 +50,13 @@ const FILE_TYPES: [(&str, &str, &[&str]); 39] = [
     ("javascript", "JavaScript", &["js", "jsx"]),
     ("json", "JSON", &["jsonc"]),
     ("kotlin", "Kotlin", &["kt", "kts"]),
+    ("lua", "Lua", &[]),
     ("make", "Makefile", &["mk"]),
     ("markdown", "Markdown", &["md"]),
     ("nginx", "nginx", &["conf"]),
     ("php", "PHP", &[]),
     ("properties", "Properties", &["conf"]),
+    ("proto", "Protocol Buffers", &["protobuf"]),
     ("python", "Python", &["py"]),
     ("ruby", "Ruby", &["rb", "rails"]),
     ("rust", "Rust", &["rs"]),

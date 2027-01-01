@@ -27,5 +27,6 @@ paths:
     - `Frame` と `State` は語ごとに直列化されるので、大きくしない（言語ごとの項目は `union` で重ねる）。
     - `languages/tests/samples/` に、言語ごとの見本と、書きかけの壊れたコードと、その色を置いている。色を変えたら書き直して、差分を確かめる（`languages/tests/tokens.rs`）。
   - Astro と Svelte のクエリは、付属のもののように式をすべてつないで（`injection.combined`）読まない。離れた式の書きかけが、ほかの式の色を壊す。つなぐのは、Astro の、間に要素を挟む 1 つの式の中だけ。
+  - ERB と EJS は、同じ文法（`<% %>` で分けるだけ）を使う。HTML の部分はつないで 1 つの文書として、コードはタグごとに分けて読む。部品の既定は、ERB のコードも JavaScript として読むので置き換えている。部品は injection を入れ子にしないので、`<script>` と `<style>` の中身には色が付かない。
   - Svelte の文法は `{@attach …}` を読めず、そのタグの残りの色が崩れる。
   - Blade の文法は自作（`crates/tree-sitter-blade`。公開されている文法は約 3 MB ある）。要素を入れ子にせずに平らに読み、PHP の式は語に分けるだけにして小さく保つ（キーワードの見分けなどはクエリで行う）。部品は injection を入れ子にしないので、`<script>`・`<style>` は Blade の文法が直接読む。`grammar.js` を変えたら `parser.c` を生成し直す（手順は `src/lib.rs`）。

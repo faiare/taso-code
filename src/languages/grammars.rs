@@ -51,6 +51,21 @@ pub fn init() {
             registry.register(name, &config);
         }
     }
+    // 部品の ERB は、中のコードを JavaScript として読む。
+    for (name, code, injections) in [
+        ("erb", "ruby", include_str!("queries/erb_injections.scm")),
+        (
+            "ejs",
+            "javascript",
+            include_str!("queries/ejs_injections.scm"),
+        ),
+    ] {
+        if let Some(mut config) = registry.language(name) {
+            config.injections = injections.into();
+            config.injection_languages = vec!["html".into(), code.into()];
+            registry.register(name, &config);
+        }
+    }
     if let Some(mut make) = registry.language("make") {
         make.highlights = include_str!("queries/make.scm").into();
         make.injections = include_str!("queries/make_injections.scm").into();
@@ -63,10 +78,11 @@ pub fn init() {
 ///
 /// 付属のクエリは、後に書いたものが勝つ前提のもの・空のもの・テーマに色のない名前を使うものなので、
 /// 変数・型・モジュールなどの名前に色が付かない。
-fn replaced_highlights() -> [(&'static str, String); 14] {
+fn replaced_highlights() -> [(&'static str, String); 19] {
     let javascript = include_str!("queries/javascript.scm");
     let typescript = include_str!("queries/typescript.scm");
     let jsx = include_str!("queries/jsx.scm");
+    let template = include_str!("queries/embedded_template.scm");
     // TypeScript の文法では、名前の違う節。
     let field = "(field_definition property: (property_identifier) @function \
                  value: [(function_expression) (arrow_function)])\n";
@@ -85,6 +101,11 @@ fn replaced_highlights() -> [(&'static str, String); 14] {
         ("graphql", include_str!("queries/graphql.scm").into()),
         ("astro", include_str!("queries/astro.scm").into()),
         ("svelte", include_str!("queries/svelte.scm").into()),
+        ("lua", include_str!("queries/lua.scm").into()),
+        ("proto", include_str!("queries/proto.scm").into()),
+        ("cmake", include_str!("queries/cmake.scm").into()),
+        ("erb", template.into()),
+        ("ejs", template.into()),
     ]
 }
 

@@ -853,3 +853,43 @@ async fn external_schemas_are_not_told_to_other_servers(cx: &mut TestAppContext)
         [] as [Value; 0]
     );
 }
+
+#[gpui_kit::test]
+async fn symbols_are_not_searched_with_protols_even_if_it_declares_them(cx: &mut TestAppContext) {
+    let fixture = Fixture::empty();
+    // どちらのサーバーも、`workspace/symbol` に答えると宣言する。
+    let config = json!({
+        "capabilities": {"textDocumentSync": 2, "workspaceSymbolProvider": true},
+        "results": {"workspace/symbol": []}
+    });
+    let proto = fixture.root.join("protols.log");
+    let lua = fixture.root.join("emmylua.log");
+    script(&fixture.bin.join("protols"), &proto, &config);
+    script(&fixture.bin.join("emmylua_ls"), &lua, &config);
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    session.open(cx, window, &fixture.root.join("a.proto"), "message A {}\n");
+    session.open(cx, window, &fixture.root.join("a.lua"), "local a = 1\n");
+    // 開いたと知らせが届けば、どちらも能力を受け取った後。
+    wait_until(cx, |_| {
+        !opened(&proto).is_empty() && !opened(&lua).is_empty()
+    });
+
+    let search = cx.update(|cx| {
+        session
+            .servers
+            .update(cx, |servers, cx| servers.find_symbols("A", cx))
+    });
+    let done = std::rc::Rc::new(std::cell::Cell::new(false));
+    let finished = done.clone();
+    cx.foreground_executor()
+        .spawn(async move {
+            search.await;
+            finished.set(true);
+        })
+        .detach();
+    wait_until(cx, |_| done.get());
+
+    assert_eq!(logged(&lua, "workspace/symbol").len(), 1);
+    assert_eq!(logged(&proto, "workspace/symbol").len(), 0);
+}

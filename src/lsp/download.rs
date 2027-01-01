@@ -56,6 +56,10 @@ pub enum Package {
     GqlTasoLsp,
     /// html-class-taso-lsp（CSS と Tailwind のクラス名の言語サーバー）。
     HtmlClassTasoLsp,
+    /// EmmyLua（Lua の言語サーバー）。
+    EmmyLua,
+    /// protols（Protocol Buffers の言語サーバー）。
+    Protols,
 }
 
 /// 画面の文。言語が変わっても残らないよう、出すたびに作る。
@@ -148,7 +152,7 @@ pub enum Digest {
 pub enum Format {
     /// gzip で圧縮した 1 つの実行ファイル。
     Gzip,
-    /// tar.gz（npm のパッケージ）。
+    /// tar.gz。中身をそのまま置く。
     TarGz,
     /// 中身を 1 つのディレクトリに包んだ tar.gz。ディレクトリの名前は OS・CPU で変わるので除く。
     WrappedTarGz,
@@ -223,6 +227,8 @@ pub fn artifact(package: Package) -> Option<&'static Artifact> {
         Package::TerraformLs => terraform_ls(),
         Package::GqlTasoLsp => gql_taso_lsp(),
         Package::HtmlClassTasoLsp => html_class_taso_lsp(),
+        Package::EmmyLua => emmylua(),
+        Package::Protols => protols(),
     }
 }
 
@@ -497,6 +503,70 @@ macro_rules! tombi_artifact {
     };
 }
 
+macro_rules! emmylua_artifact {
+    ($target:literal, $megabytes:literal, $sha256:literal) => {
+        Artifact {
+            name: || "EmmyLua",
+            slug: "emmylua",
+            version: "0.25.1",
+            fetch: Fetch::File {
+                url: concat!(
+                    "https://github.com/EmmyLuaLs/emmylua-analyzer-rust/releases/download/0.25.1/emmylua_ls-",
+                    $target,
+                    ".tar.gz"
+                ),
+                digest: Digest::Sha256($sha256),
+                format: Format::TarGz,
+            },
+            source: Source::GitHub {
+                repository: "EmmyLuaLs/emmylua-analyzer-rust",
+                file: concat!("emmylua_ls-", $target, ".tar.gz"),
+            },
+            megabytes: $megabytes,
+            purpose: || {
+                tr!(
+                    "Lua の補完・診断・定義へ移動・名前の変更・整形",
+                    "Lua completion, diagnostics, go to definition, rename, reformatting",
+                    "Lua 자동 완성, 진단, 정의로 이동, 이름 바꾸기, 서식 지정"
+                )
+            },
+            marker: "emmylua_ls",
+        }
+    };
+}
+
+macro_rules! protols_artifact {
+    ($target:literal, $megabytes:literal, $sha256:literal) => {
+        Artifact {
+            name: || "protols",
+            slug: "protols",
+            version: "0.14.1",
+            fetch: Fetch::File {
+                url: concat!(
+                    "https://github.com/coder3101/protols/releases/download/0.14.1/protols-",
+                    $target,
+                    ".tar.gz"
+                ),
+                digest: Digest::Sha256($sha256),
+                format: Format::TarGz,
+            },
+            source: Source::GitHub {
+                repository: "coder3101/protols",
+                file: concat!("protols-", $target, ".tar.gz"),
+            },
+            megabytes: $megabytes,
+            purpose: || {
+                tr!(
+                    "Protocol Buffers の補完・診断・定義へ移動・名前の変更（詳しい診断には protoc、整形には clang-format も必要です）",
+                    "Protocol Buffers completion, diagnostics, go to definition, rename (detailed diagnostics also need protoc, reformatting needs clang-format)",
+                    "Protocol Buffers 자동 완성, 진단, 정의로 이동, 이름 바꾸기(자세한 진단에는 protoc, 서식 지정에는 clang-format도 필요합니다)"
+                )
+            },
+            marker: "protols",
+        }
+    };
+}
+
 macro_rules! bash_taso_lsp_artifact {
     ($target:literal, $megabytes:literal, $sha256:literal) => {
         Artifact {
@@ -765,6 +835,54 @@ fn tombi() -> Option<&'static Artifact> {
         "x86_64-unknown-linux-musl",
         22,
         "5290a3849fdc877c1fc403ed424f2b065d3ff43fa34a40fa7d6df5432114c72d"
+    );
+    for_this_platform(&AARCH64_MACOS, &X86_64_MACOS, &AARCH64_LINUX, &X86_64_LINUX)
+}
+
+fn emmylua() -> Option<&'static Artifact> {
+    static AARCH64_MACOS: Artifact = emmylua_artifact!(
+        "darwin-arm64",
+        19,
+        "335023043cbc9ad683a13b24eb79f709a370215daf53673276b9a9663df96504"
+    );
+    static X86_64_MACOS: Artifact = emmylua_artifact!(
+        "darwin-x64",
+        20,
+        "abc9cbe2e8d28624e0d441fa55055b1196f73251b034356d717b0e58b562f182"
+    );
+    static AARCH64_LINUX: Artifact = emmylua_artifact!(
+        "linux-aarch64-glibc.2.17",
+        18,
+        "210535be13c31ceefcdd0f8451eb4c0d3d430887fc2c382eaf82484a9187220d"
+    );
+    static X86_64_LINUX: Artifact = emmylua_artifact!(
+        "linux-x64-glibc.2.17",
+        20,
+        "9731ec340b1b40916555dcb31c1c539beee9fa184997962c9af250c42b316950"
+    );
+    for_this_platform(&AARCH64_MACOS, &X86_64_MACOS, &AARCH64_LINUX, &X86_64_LINUX)
+}
+
+fn protols() -> Option<&'static Artifact> {
+    static AARCH64_MACOS: Artifact = protols_artifact!(
+        "aarch64-apple-darwin",
+        4,
+        "1d1345864055fac1cbdfc1f38bc60b417d925649f710fb5c628e93168f8bde81"
+    );
+    static X86_64_MACOS: Artifact = protols_artifact!(
+        "x86_64-apple-darwin",
+        4,
+        "b568d90b8cad304ca82d9a50ae23b3834f4ef5d742d71aee8fc8149a31aa8589"
+    );
+    static AARCH64_LINUX: Artifact = protols_artifact!(
+        "aarch64-unknown-linux-gnu",
+        4,
+        "0e9ce291a05d5d89286689e9013111a4ce91f5f20b694e96e3862abf9f4669dd"
+    );
+    static X86_64_LINUX: Artifact = protols_artifact!(
+        "x86_64-unknown-linux-gnu",
+        5,
+        "722f844f46a3b07b1d6d8b75c25a04475cab9022f5d933b3fb646c5a69f8cc5d"
     );
     for_this_platform(&AARCH64_MACOS, &X86_64_MACOS, &AARCH64_LINUX, &X86_64_LINUX)
 }
@@ -1221,7 +1339,7 @@ mod tests {
         Digest, Fetch, Format, Package, Progress, artifact, hash_file, install, unpack, verify,
     };
 
-    const PACKAGES: [Package; 15] = [
+    const PACKAGES: [Package; 17] = [
         Package::RustAnalyzer,
         Package::Tsc,
         Package::Vtsls,
@@ -1237,6 +1355,8 @@ mod tests {
         Package::TerraformLs,
         Package::GqlTasoLsp,
         Package::HtmlClassTasoLsp,
+        Package::EmmyLua,
+        Package::Protols,
     ];
 
     #[test]
@@ -1273,6 +1393,43 @@ mod tests {
         }
         if let Some(artifact) = artifact(Package::GqlTasoLsp) {
             assert_eq!(artifact.version, "0.1.1");
+        }
+    }
+
+    #[test]
+    fn emmylua_and_protols_are_taken_from_the_release_of_their_version() {
+        for (package, repository, name, marker) in [
+            (
+                Package::EmmyLua,
+                "EmmyLuaLs/emmylua-analyzer-rust",
+                "emmylua",
+                "emmylua_ls",
+            ),
+            (Package::Protols, "coder3101/protols", "protols", "protols"),
+        ] {
+            let Some(artifact) = artifact(package) else {
+                return;
+            };
+            let version = artifact.version;
+            let Fetch::File {
+                url,
+                digest,
+                format,
+            } = &artifact.fetch
+            else {
+                panic!("リリースのファイルを取っていない");
+            };
+            let release = format!("https://github.com/{repository}/releases/download/{version}/");
+            let file = url.strip_prefix(&release).expect(url);
+            assert!(file.starts_with(&format!("{marker}-")), "{url}");
+            assert!(file.ends_with(".tar.gz"), "{url}");
+            let source = artifact.source.label();
+            assert!(source.contains(file), "{source}");
+            assert!(matches!(digest, Digest::Sha256(_)));
+            // 実行ファイルは、ディレクトリに包まれていない。
+            assert!(matches!(format, Format::TarGz));
+            assert_eq!(artifact.slug, name);
+            assert_eq!(artifact.marker, marker);
         }
     }
 

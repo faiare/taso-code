@@ -263,3 +263,55 @@ fn svelte_markup_is_commented_as_html_and_its_script_as_typescript() {
     // `---` は、フロントマターではない。
     assert_eq!(language_at("svelte", "---\na\n---\n", 4), "svelte");
 }
+
+#[test]
+fn lua_proto_and_cmake_use_their_own_comments() {
+    for (language, line, block_comment) in [
+        ("lua", "-- a|", "a |--[[b]]| c"),
+        ("proto", "// a|", "a |/* b */| c"),
+        ("cmake", "# a|", "a |#[[b]]| c"),
+    ] {
+        assert_eq!(lines(language, "a|").as_deref(), Some(line), "{language}");
+        assert_eq!(lines(language, line).as_deref(), Some("a|"), "{language}");
+        // 記号の内側の空白は問わない。
+        let wrapped = block(language, "a |b| c").unwrap();
+        assert_eq!(
+            wrapped.replace(' ', ""),
+            block_comment.replace(' ', ""),
+            "{language}"
+        );
+        assert_eq!(
+            block(language, &wrapped).as_deref(),
+            Some("a |b| c"),
+            "{language}"
+        );
+    }
+}
+
+#[test]
+fn erb_and_ejs_are_commented_as_html() {
+    for language in ["erb", "ejs"] {
+        assert_eq!(
+            lines(language, "<p>a|</p>").as_deref(),
+            Some("<!-- <p>a|</p> -->"),
+            "{language}"
+        );
+        assert_eq!(
+            block(language, "|<p></p>|").as_deref(),
+            Some("|<!-- <p></p> -->|"),
+            "{language}"
+        );
+    }
+}
+
+#[test]
+fn script_and_style_blocks_of_templates_use_the_comments_of_their_language() {
+    let text = "<p></p>\n<script>\n  a();\n</script>\n<style>\n  b {}\n</style>\n<p></p>";
+    for language in ["erb", "ejs"] {
+        for (needle, expected) in [("a();", "typescript"), ("b {}", "css"), ("<p>", language)] {
+            let offset = text.find(needle).unwrap();
+            assert_eq!(language_at(language, text, offset), expected, "{needle}");
+        }
+        assert_eq!(language_at(language, text, text.len()), language);
+    }
+}

@@ -2036,10 +2036,11 @@ fn running(
             .document_range_formatting_provider
             .as_ref()
             .is_some_and(|provider| !matches!(provider, OneOf::Left(false))),
-        finds_symbols: capabilities
-            .workspace_symbol_provider
-            .as_ref()
-            .is_some_and(|provider| !matches!(provider, OneOf::Left(false))),
+        finds_symbols: kind.finds_symbols()
+            && capabilities
+                .workspace_symbol_provider
+                .as_ref()
+                .is_some_and(|provider| !matches!(provider, OneOf::Left(false))),
         finds_references: capabilities
             .references_provider
             .as_ref()
