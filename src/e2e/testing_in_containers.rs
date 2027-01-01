@@ -31,6 +31,7 @@ class CalcTest extends TestCase
 const COMPOSE: &str = "services:\n  app:\n    volumes: ['.:/srv/app']\n";
 
 /// 結果を、コンテナの中のパスで書く。手元で動かしたら、`test_adds` だけを書く。
+/// `slow` があれば、止められるまで待つ（`sleep` だけが先に止まっても、続きを書かない）。
 const PHPUNIT: &str = r###"#!/bin/sh
 case "$2" in php://fd/3) in=1; exec 5>&3 ;; *) in=; exec 5>>"$2" ;; esac
 hint="locationHint='php_qn:///srv/app/tests/CalcTest.php::\\CalcTest::"
@@ -39,7 +40,7 @@ printf '%s\n' "##teamcity[testFinished name='test_adds' duration='12']" >&5
 echo .
 [ -n "$in" ] || exit 0
 if [ -e slow ]; then
-  echo $$ > tmp; mv tmp pids; sleep 60; true
+  echo $$ > tmp; mv tmp pids; while :; do sleep 60; done
 fi
 printf '%s\n' "##teamcity[testStarted name='test_fails' ${hint}test_fails']" >&5
 printf '%s\n' "##teamcity[testFailed name='test_fails' message='1 is not 2' details='/srv/app/tests/CalcTest.php:7|n']" >&5
