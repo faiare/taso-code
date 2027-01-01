@@ -14,7 +14,7 @@ use lsp_types::{
 
 use super::refactoring::ask;
 use super::workspace_edit::apply_edits;
-use super::{LanguageServers, Server, ServerKind, embedded_graphql, position};
+use super::{LanguageServers, Server, ServerKind, content_mappers, embedded_graphql, position};
 use crate::file_types;
 use crate::formatter::part_unsupported;
 use crate::localization::tr;
@@ -44,8 +44,9 @@ impl LanguageServers {
                 ServerKind::GraphQl => !is_host,
                 // 整形できると宣言するが、Vue のファイルには何もしない。
                 ServerKind::VueTypeScript => language != "vue",
-                // 同じく宣言するが、マークアップの行に要らない字下げを足す。
-                ServerKind::TypeScript => language != "astro",
+                // 同じく宣言するが、Astro ではマークアップの行に要らない字下げを足し、Svelte では
+                // 何もしない。
+                ServerKind::TypeScript => !content_mappers::is_mapped(language),
                 _ => true,
             })
             .find_map(|kind| match self.servers.get(&kind) {

@@ -922,8 +922,8 @@ fn use_installed_programs(cx: &mut TestAppContext, session: &Session) {
     });
 }
 
-/// `root` に `files` を置き、TypeScript・content mapper・Astro を npm で入れる。
-fn install_astro(root: &Path, files: &[(&str, &str)]) {
+/// `root` に `files` を置き、`packages` を npm で入れる。
+fn install_npm(root: &Path, files: &[(&str, &str)], packages: &[&str]) {
     for (name, text) in [("package.json", "{\"private\": true}\n")]
         .iter()
         .chain(files)
@@ -934,55 +934,66 @@ fn install_astro(root: &Path, files: &[(&str, &str)]) {
     }
     let installed = Command::new("npm")
         .args(["install", "--ignore-scripts", "--no-audit", "--no-fund"])
-        .args([
-            "typescript@7.1.2",
-            "@astrojs/ts-content-mapper@0.2.1",
-            "astro@7.5.8",
-        ])
+        .args(packages)
         .current_dir(root)
         .status()
         .unwrap();
     assert!(installed.success());
 }
 
-/// 公式の content mapper を通して、`.astro` を本物の `tsc` に読ませる。インストールに時間が
-/// かかるので、1 つのテストで確かめる。
-#[gpui_kit::test]
-#[ignore = "ネットワークと Node.js を使う"]
-async fn astro_is_read_by_typescript_through_its_content_mapper(cx: &mut TestAppContext) {
-    const UTIL: &str = "export const greeting = \"hello\";\n";
-    const CARD: &str = "---\nimport { greeting } from \"./util\";\n\
-        const count: number = \"one\";\n---\n<p>{greeting.toUpperCase()} {count}</p>\n";
-    const OTHER: &str = "---\nexport interface Props {\n  size: number;\n}\n---\n<p></p>\n";
-    const MAIN: &str = "import { greeting } from \"./util\";\n\
-        import type { Props } from \"./Other.astro\";\n\
-        export const props: Props = { size: 1 };\n\
-        export const message = greeting;\n";
-    const CONFIG: &str = r#"{
-  "extends": "astro/tsconfigs/strict",
-  "contentMappers": [{ "package": "@astrojs/ts-content-mapper", "extensions": [".astro"] }],
-  "include": ["src"],
+/// content mapper で読む言語の、プロジェクトの中身。
+struct Mapped<'a> {
+    extension: &'a str,
+    /// `tsconfig.json`。
+    config: &'a str,
+    /// `greeting` を使い、3 行目に型の誤りがあるファイル。
+    card: &'a str,
+    /// 型 `Props` を公開するファイル。
+    other: &'a str,
+    packages: &'a [&'a str],
 }
-"#;
+
+/// 公式の content mapper を通して、本物の `tsc` に読ませる。インストールに時間がかかるので、
+/// 言語ごとに 1 つのテストで確かめる。
+async fn assert_read_through_content_mapper(cx: &mut TestAppContext, mapped: &Mapped<'_>) {
+    const UTIL: &str = "export const greeting = \"hello\";\n";
+    let Mapped {
+        extension,
+        config,
+        card: card_text,
+        other,
+        packages,
+    } = *mapped;
+    let (card_name, other_name) = (
+        format!("src/Card.{extension}"),
+        format!("src/Other.{extension}"),
+    );
+    let main_text = format!(
+        "import {{ greeting }} from \"./util\";\n\
+         import type {{ Props }} from \"./Other.{extension}\";\n\
+         export const props: Props = {{ size: 1 }};\n\
+         export const message = greeting;\n"
+    );
     cx.update(|cx| cx.set_global(OnlyServers(&[ServerKind::TypeScript])));
     let fixture = Fixture::empty();
     let path = |name: &str| fixture.root.join(name);
-    install_astro(
+    install_npm(
         &fixture.root,
         &[
-            ("tsconfig.json", CONFIG),
+            ("tsconfig.json", config),
             ("src/util.ts", UTIL),
-            ("src/Card.astro", CARD),
-            ("src/Other.astro", OTHER),
-            ("src/main.ts", MAIN),
+            (&card_name, card_text),
+            (&other_name, other),
+            ("src/main.ts", &main_text),
         ],
+        packages,
     );
 
     let window = open_window(cx).await;
     let session = fixture.start(cx);
     use_installed_programs(cx, &session);
-    let card = session.open(cx, window, &path("src/Card.astro"), CARD);
-    let main = session.open(cx, window, &path("src/main.ts"), MAIN);
+    let card = session.open(cx, window, &path(&card_name), card_text);
+    let main = session.open(cx, window, &path("src/main.ts"), &main_text);
     let util = session.open(cx, window, &path("src/util.ts"), UTIL);
 
     // 型の診断。
@@ -994,7 +1005,7 @@ async fn astro_is_read_by_typescript_through_its_content_mapper(cx: &mut TestApp
     assert_eq!(diagnostics(cx, &main), []);
 
     // 補完。
-    let offset = put_cursor_after(cx, &card, CARD, "{greeting.");
+    let offset = put_cursor_after(cx, &card, card_text, "{greeting.");
     let labels = completed_labels(cx, window, &card, offset);
     assert!(
         labels.iter().any(|label| label == "toUpperCase"),
@@ -1002,11 +1013,11 @@ async fn astro_is_read_by_typescript_through_its_content_mapper(cx: &mut TestApp
     );
 
     // ホバー。
-    let offset = CARD.find("{count}").unwrap() + 2;
+    let offset = card_text.find("{count}").unwrap() + 2;
     hover_shows(cx, window, &card, offset, "const count: number").await;
 
     // 定義へ移動。
-    put_cursor_after(cx, &card, CARD, "{gree");
+    put_cursor_after(cx, &card, card_text, "{gree");
     let task = cx.update(|cx| {
         session.servers.update(cx, |servers, cx| {
             servers.find_places(Goto::Definition, &card, cx)
@@ -1018,13 +1029,13 @@ async fn astro_is_read_by_typescript_through_its_content_mapper(cx: &mut TestApp
         "{places:?}"
     );
 
-    // `.astro` だけがディスクで変わると、開いている `.ts` の診断が変わる。
-    fs::write(path("src/Other.astro"), OTHER.replace("number", "string")).unwrap();
+    // 変換されるファイル だけがディスクで変わると、開いている `.ts` の診断が変わる。
+    fs::write(path(&other_name), other.replace("number", "string")).unwrap();
     wait_until(cx, |cx| {
         diagnostics(cx, &main).iter().any(|(line, _)| *line == 2)
     });
 
-    // `.ts` から `.astro` への使用箇所。
+    // `.ts` から 変換されるファイル への使用箇所。
     put_cursor_after(cx, &util, UTIL, "const gree");
     let task = cx.update(|cx| {
         let symbol = session.servers.read(cx).symbol_to_find(&util, cx);
@@ -1037,7 +1048,7 @@ async fn astro_is_read_by_typescript_through_its_content_mapper(cx: &mut TestApp
     assert!(
         references
             .iter()
-            .any(|reference| reference.path == path("src/Card.astro")),
+            .any(|reference| reference.path == path(&card_name)),
         "{references:?}"
     );
 
@@ -1052,13 +1063,80 @@ async fn astro_is_read_by_typescript_through_its_content_mapper(cx: &mut TestApp
     let operations = finish(cx, task).unwrap().into_operations();
     let (_, failed) = run_all(operations.unwrap());
     assert!(failed.is_empty(), "{failed:?}");
-    let renamed = fs::read_to_string(path("src/Card.astro")).unwrap();
+    let renamed = fs::read_to_string(path(&card_name)).unwrap();
     assert!(renamed.contains("{salutation.toUpperCase()}"), "{renamed}");
     assert!(renamed.contains("\"one\""), "{renamed}");
 
     // 知らせ（設定の案内を含む）は出ない。
     assert_eq!(*session.shown.borrow(), [] as [String; 0]);
     assert_mappers_stop(cx, &fixture.root, &session);
+}
+
+/// 設定に `extensions` を書く。
+#[gpui_kit::test]
+#[ignore = "ネットワークと Node.js を使う"]
+async fn astro_is_read_by_typescript_through_its_content_mapper(cx: &mut TestAppContext) {
+    const CARD: &str = "---\nimport { greeting } from \"./util\";\n\
+        const count: number = \"one\";\n---\n<p>{greeting.toUpperCase()} {count}</p>\n";
+    const OTHER: &str = "---\nexport interface Props {\n  size: number;\n}\n---\n<p></p>\n";
+    const CONFIG: &str = r#"{
+  "extends": "astro/tsconfigs/strict",
+  "contentMappers": [{ "package": "@astrojs/ts-content-mapper", "extensions": [".astro"] }],
+  "include": ["src"],
+}
+"#;
+    assert_read_through_content_mapper(
+        cx,
+        &Mapped {
+            extension: "astro",
+            config: CONFIG,
+            card: CARD,
+            other: OTHER,
+            packages: &[
+                "typescript@7.1.2",
+                "@astrojs/ts-content-mapper@0.2.1",
+                "astro@7.5.8",
+            ],
+        },
+    )
+    .await;
+}
+
+/// 設定は、`extensions` を省いた公式の書き方。
+#[gpui_kit::test]
+#[ignore = "ネットワークと Node.js を使う"]
+async fn svelte_is_read_by_typescript_through_its_content_mapper(cx: &mut TestAppContext) {
+    const CARD: &str = "<script lang=\"ts\">\n  import { greeting } from \"./util\";\n  \
+        const count: number = \"one\";\n</script>\n<p>{greeting.toUpperCase()} {count}</p>\n";
+    const OTHER: &str = "<script lang=\"ts\" module>\n  export interface Props {\n    \
+        size: number;\n  }\n</script>\n<p></p>\n";
+    const CONFIG: &str = r#"{
+  "compilerOptions": {
+    "target": "esnext",
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "noEmit": true,
+  },
+  "contentMappers": [{ "package": "@sveltejs/ts-content-mapper" }],
+  "include": ["src"],
+}
+"#;
+    assert_read_through_content_mapper(
+        cx,
+        &Mapped {
+            extension: "svelte",
+            config: CONFIG,
+            card: CARD,
+            other: OTHER,
+            packages: &[
+                "typescript@7.1.2",
+                "@sveltejs/ts-content-mapper@0.2.2",
+                "svelte@5.64.0",
+            ],
+        },
+    )
+    .await;
 }
 
 /// サーバーを止めると、content mapper も残らないことを確かめる。

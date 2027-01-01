@@ -1,10 +1,10 @@
-//! Astro のファイルを TypeScript のサーバーに読ませるための、設定の案内。
+//! Astro と Svelte のファイルを TypeScript のサーバーに読ませるための、設定の案内。
 //!
-//! TypeScript 7.1 以降の `tsc` は、`tsconfig.json` の `contentMappers` に書かれたプログラムを起動して、
-//! `.astro` を TypeScript に変換させる。公式の `@astrojs/ts-content-mapper` は、プロジェクトに入れて使う。
-//! 足りないものがあれば案内するだけで、プロジェクトのファイルは書き換えない。
+//! TypeScript 7.1 以降の `tsc` は、`tsconfig.json` の `contentMappers` に書かれたプログラム（content
+//! mapper）を起動して、`.astro` や `.svelte` を TypeScript に変換させる。公式のものは npm のパッケージで、
+//! プロジェクトに入れて使う。足りないものがあれば案内するだけで、プロジェクトのファイルは書き換えない。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -18,14 +18,55 @@ use crate::file_watcher::FileChanges;
 use crate::localization::{tr, tr_format};
 use crate::notifications::{Notice, NoticeAction};
 
-const PACKAGE: &str = "@astrojs/ts-content-mapper";
-const SETTING: &str =
-    r#""contentMappers": [{ "package": "@astrojs/ts-content-mapper", "extensions": [".astro"] }],"#;
+/// content mapper で読む言語。
+#[derive(Debug)]
+struct Mapped {
+    /// ハイライトの言語の名前（`languages::language_for`）。
+    language: &'static str,
+    /// 画面での名前。
+    name: &'static str,
+    extension: &'static str,
+    /// 公式のパッケージ。
+    package: &'static str,
+    /// 公式のパッケージが、変換する拡張子を自分で宣言しているか。していれば、設定では省ける。
+    declares_extension: bool,
+    /// `tsconfig.json` に足す設定。
+    setting: &'static str,
+}
+
+const ASTRO: Mapped = Mapped {
+    language: "astro",
+    name: "Astro",
+    extension: ".astro",
+    package: "@astrojs/ts-content-mapper",
+    declares_extension: false,
+    setting: r#""contentMappers": [{ "package": "@astrojs/ts-content-mapper", "extensions": [".astro"] }],"#,
+};
+
+const SVELTE: Mapped = Mapped {
+    language: "svelte",
+    name: "Svelte",
+    extension: ".svelte",
+    package: "@sveltejs/ts-content-mapper",
+    declares_extension: true,
+    setting: r#""contentMappers": [{ "package": "@sveltejs/ts-content-mapper" }],"#,
+};
+
+fn mapped(language: &str) -> Option<&'static Mapped> {
+    [&ASTRO, &SVELTE]
+        .into_iter()
+        .find(|mapped| mapped.language == language)
+}
+
+/// `language` が、`tsc` が content mapper で読むものか。
+pub fn is_mapped(language: &str) -> bool {
+    mapped(language).is_some()
+}
 
 /// `extends` をたどる深さの上限。互いを指す設定で終わらなくなるのを防ぐ。
 const EXTENDS_LIMIT: usize = 16;
 
-/// `.astro` を読むのに足りないもの。
+/// ファイルを読むのに足りないもの。
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Lack {
     /// `tsconfig.json` の設定。
@@ -38,22 +79,22 @@ enum Lack {
 
 /// 1 つのプロジェクトの、案内と確かめ直しの状態。
 #[derive(Default)]
-pub(super) struct AstroSetup {
+pub(super) struct MapperSetup {
     /// 案内したこと。同じことは、ウィンドウを開いている間に 1 度だけ案内する。
-    reported: HashSet<(PathBuf, Lack)>,
-    /// 足りないもののあるファイル。
-    lacking: HashSet<PathBuf>,
+    reported: HashSet<(PathBuf, &'static str, Lack)>,
+    /// 足りないもののあるファイルと、その言語。
+    lacking: HashMap<PathBuf, &'static Mapped>,
     /// 変更が落ち着くのを待って、確かめ直している。
     check: Option<Task<()>>,
 }
 
 impl LanguageServers {
-    /// 開いた `path` が Astro のファイルなら、読むのに要るものが揃っているかを確かめ、足りなければ
-    /// 案内する。
-    pub(super) fn check_astro_setup(&mut self, path: &Path, cx: &mut Context<Self>) {
-        if file_types::language_of(Some(&self.root), path, cx) != "astro" {
+    /// 開いた `path` が content mapper で読むファイルなら、要るものが揃っているかを確かめ、
+    /// 足りなければ案内する。
+    pub(super) fn check_mapper_setup(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let Some(mapped) = mapped(file_types::language_of(Some(&self.root), path, cx)) else {
             return;
-        }
+        };
         let path = path.to_path_buf();
         let root = self.root.clone();
         let search_path = self.search_path(cx);
@@ -61,7 +102,7 @@ impl LanguageServers {
             let (path, dir, lack) = cx
                 .background_spawn(async move {
                     let config = config_for(&path, &root);
-                    let lack = lack(&path, config.as_deref(), &search_path);
+                    let lack = lack(mapped, &path, config.as_deref(), &search_path);
                     let dir = config.and_then(|config| config.parent().map(Path::to_path_buf));
                     (path, dir.unwrap_or(root), lack)
                 })
@@ -72,11 +113,12 @@ impl LanguageServers {
                     return;
                 }
                 let Some(lack) = lack else {
-                    return this.astro_ready(&path, cx);
+                    return this.mapper_ready(&path, cx);
                 };
-                this.astro.lacking.insert(path);
-                if this.astro.reported.insert((dir, lack.clone())) {
-                    cx.emit(notice(&lack));
+                this.mappers.lacking.insert(path, mapped);
+                let report = (dir, mapped.language, lack.clone());
+                if this.mappers.reported.insert(report) {
+                    cx.emit(notice(mapped, &lack));
                 }
             })
             .ok();
@@ -85,37 +127,44 @@ impl LanguageServers {
     }
 
     /// `changes` で、足りなかったものが揃ったかもしれなければ、落ち着いてから確かめ直す。
-    pub(super) fn recheck_astro_setup(&mut self, changes: &FileChanges, cx: &mut Context<Self>) {
-        if self.astro.lacking.is_empty() || !may_complete(changes) {
+    pub(super) fn recheck_mapper_setup(&mut self, changes: &FileChanges, cx: &mut Context<Self>) {
+        if self.mappers.lacking.is_empty() || !may_complete(changes) {
             return;
         }
-        self.astro.check = Some(cx.spawn(async move |this, cx| {
+        self.mappers.check = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(RESTART_DELAY).await;
             let Ok((lacking, search_path, root)) = this.update(cx, |this, cx| {
-                let lacking = this.astro.lacking.clone();
+                let lacking = this.mappers.lacking.clone();
                 (lacking, this.search_path(cx), this.root.clone())
             }) else {
                 return;
             };
             let ready = cx
                 .background_spawn(async move {
-                    lacking.into_iter().find(|path| {
-                        lack(path, config_for(path, &root).as_deref(), &search_path).is_none()
+                    lacking.into_iter().find_map(|(path, mapped)| {
+                        let config = config_for(&path, &root);
+                        lack(mapped, &path, config.as_deref(), &search_path)
+                            .is_none()
+                            .then_some(path)
                     })
                 })
                 .await;
             if let Some(path) = ready {
-                this.update(cx, |this, cx| this.astro_ready(&path, cx)).ok();
+                this.update(cx, |this, cx| this.mapper_ready(&path, cx))
+                    .ok();
             }
         }));
     }
 
     /// `path` を読むのに要るものが揃っている。足りないまま動いていたサーバーは、後から入った
     /// パッケージに気づかないので、起動し直す。
-    fn astro_ready(&mut self, path: &Path, cx: &mut Context<Self>) {
-        if self.astro.lacking.remove(path) {
-            // 残りのファイルも、起動し直したサーバーが読む。まだ足りなければ、次に開いたときに分かる。
-            self.astro.lacking.clear();
+    fn mapper_ready(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if let Some(mapped) = self.mappers.lacking.remove(path) {
+            // 同じ言語の残りのファイルも、起動し直したサーバーが読む。まだ足りなければ、次に開いたときに
+            // 分かる。
+            self.mappers
+                .lacking
+                .retain(|_, lacking| lacking.language != mapped.language);
             self.restart(ServerKind::TypeScript, cx);
         }
     }
@@ -141,21 +190,26 @@ fn config_for(file: &Path, root: &Path) -> Option<PathBuf> {
 }
 
 /// 設定が `config` の `file` を読むのに足りないもの。ディスクを読むので、バックグラウンドで呼ぶ。
-fn lack(file: &Path, config: Option<&Path>, search_path: &[PathBuf]) -> Option<Lack> {
-    let Some(mapper) = config.and_then(|config| mapper(config, EXTENDS_LIMIT)) else {
+fn lack(
+    mapped: &Mapped,
+    file: &Path,
+    config: Option<&Path>,
+    search_path: &[PathBuf],
+) -> Option<Lack> {
+    let Some(found) = config.and_then(|config| mapper(mapped, config, EXTENDS_LIMIT)) else {
         return Some(Lack::Setting {
-            has_package: is_installed(file.parent()?, PACKAGE),
+            has_package: is_installed(file.parent()?, mapped.package),
         });
     };
-    if !is_installed(&mapper.dir, &mapper.package) {
-        return Some(Lack::Package(mapper.package));
+    if !is_installed(&found.dir, &found.package) {
+        return Some(Lack::Package(found.package));
     }
     find_executable("node", search_path)
         .is_none()
         .then_some(Lack::Node)
 }
 
-/// `.astro` を変換するパッケージ。
+/// ファイルを変換するパッケージ。
 #[derive(Debug, PartialEq)]
 struct Mapper {
     package: String,
@@ -163,21 +217,17 @@ struct Mapper {
     dir: PathBuf,
 }
 
-/// `config` か、その `extends` の先に書かれた、`.astro` を変換するもの。
-fn mapper(config: &Path, limit: usize) -> Option<Mapper> {
+/// `config` か、その `extends` の先に書かれた、`mapped` のファイルを変換するもの。
+fn mapper(mapped: &Mapped, config: &Path, limit: usize) -> Option<Mapper> {
     let dir = config.parent()?;
     let settings = parse(&fs::read_to_string(config).ok()?)?;
     if let Some(mappers) = settings["contentMappers"].as_array() {
         // 書けば、`extends` の先のものは使われない。
         return mappers
             .iter()
-            .find(|mapper| {
-                mapper["extensions"]
-                    .as_array()
-                    .is_some_and(|extensions| extensions.iter().any(|it| it == ".astro"))
-            })
-            .and_then(|mapper| mapper["package"].as_str())
-            .map(|package| Mapper {
+            .filter_map(|mapper| Some((mapper["package"].as_str()?, &mapper["extensions"])))
+            .find(|(package, extensions)| converts(mapped, dir, package, extensions))
+            .map(|(package, _)| Mapper {
                 package: package.to_owned(),
                 dir: dir.to_path_buf(),
             });
@@ -193,7 +243,30 @@ fn mapper(config: &Path, limit: usize) -> Option<Mapper> {
         .into_iter()
         .rev()
         .filter_map(|name| extended(dir, name))
-        .find_map(|config| mapper(&config, limit))
+        .find_map(|config| mapper(mapped, &config, limit))
+}
+
+/// `dir` の設定に書かれた `package` が、`mapped` のファイルを変換するか。`extensions` は設定に書かれた
+/// 拡張子で、省かれていれば、パッケージの宣言したものになる。
+fn converts(mapped: &Mapped, dir: &Path, package: &str, extensions: &Value) -> bool {
+    let has_extension = |extensions: &Value| {
+        extensions
+            .as_array()
+            .is_some_and(|extensions| extensions.iter().any(|it| it == mapped.extension))
+    };
+    if !extensions.is_null() {
+        return has_extension(extensions);
+    }
+    match installed_manifest(dir, package) {
+        Some(manifest) => fs::read_to_string(manifest)
+            .ok()
+            .and_then(|text| parse(&text))
+            .is_some_and(|manifest| {
+                has_extension(&manifest["typescript"]["contentMapper"]["extensions"])
+            }),
+        // まだ入っていなければ、名前で決める。
+        None => mapped.declares_extension && package == mapped.package,
+    }
 }
 
 /// `dir` の設定の `extends` に書かれた `name` のファイル。
@@ -223,12 +296,20 @@ fn is_installed(dir: &Path, name: &str) -> bool {
     if is_path(name) {
         return dir.join(name).exists();
     }
-    dir.ancestors().any(|dir| {
-        dir.join("node_modules")
-            .join(name)
-            .join("package.json")
-            .is_file()
-    })
+    installed_manifest(dir, name).is_some()
+}
+
+/// `dir` から見つかるパッケージ `name` の `package.json`。
+fn installed_manifest(dir: &Path, name: &str) -> Option<PathBuf> {
+    let manifest = |package: PathBuf| {
+        let manifest = package.join("package.json");
+        manifest.is_file().then_some(manifest)
+    };
+    if is_path(name) {
+        return manifest(dir.join(name));
+    }
+    dir.ancestors()
+        .find_map(|dir| manifest(dir.join("node_modules").join(name)))
 }
 
 /// パッケージの名前でなく、パスで書かれているか。
@@ -275,9 +356,20 @@ fn string_length(text: &str) -> usize {
     text.len()
 }
 
-fn notice(lack: &Lack) -> Notice {
+fn notice(mapped: &Mapped, lack: &Lack) -> Notice {
+    let Mapped {
+        name,
+        package: official,
+        setting,
+        ..
+    } = *mapped;
+    let title = tr_format!(
+        "{name} の診断や補完などを使うには、設定が要ります",
+        "{name} needs setup for problems, completion, and more",
+        "{name}의 문제 진단과 자동 완성 등을 사용하려면 설정이 필요합니다"
+    );
     let message = match lack {
-        Lack::Node => return runtime_notice("Astro", "Node.js"),
+        Lack::Node => return runtime_notice(name, "Node.js"),
         Lack::Package(package) => {
             return Notice::info(tr_format!(
                 "tsconfig.json に書かれた {package} が見つかりません。\
@@ -287,36 +379,26 @@ fn notice(lack: &Lack) -> Notice {
                 "tsconfig.json에 적힌 {package}을(를) 찾을 수 없습니다. \
                  프로젝트의 종속성을 설치하세요."
             ))
-            .title(title());
+            .title(title);
         }
         Lack::Setting { has_package: true } => tr_format!(
-            "tsconfig.json の一番外側に、次の設定を足してください: {SETTING}",
-            "Add this setting at the top level of tsconfig.json: {SETTING}",
-            "tsconfig.json의 최상위에 다음 설정을 추가하세요: {SETTING}"
+            "tsconfig.json の一番外側に、次の設定を足してください: {setting}",
+            "Add this setting at the top level of tsconfig.json: {setting}",
+            "tsconfig.json의 최상위에 다음 설정을 추가하세요: {setting}"
         ),
         Lack::Setting { has_package: false } => tr_format!(
-            "{PACKAGE} をプロジェクトに入れ（npm install -D {PACKAGE} など）、\
-             tsconfig.json の一番外側に、次の設定を足してください: {SETTING}",
-            "Install {PACKAGE} in the project (for example, npm install -D {PACKAGE}), \
-             then add this setting at the top level of tsconfig.json: {SETTING}",
-            "프로젝트에 {PACKAGE}을(를) 설치하고(예: npm install -D {PACKAGE}), \
-             tsconfig.json의 최상위에 다음 설정을 추가하세요: {SETTING}"
+            "{official} をプロジェクトに入れ（npm install -D {official} など）、\
+             tsconfig.json の一番外側に、次の設定を足してください: {setting}",
+            "Install {official} in the project (for example, npm install -D {official}), \
+             then add this setting at the top level of tsconfig.json: {setting}",
+            "프로젝트에 {official}을(를) 설치하고(예: npm install -D {official}), \
+             tsconfig.json의 최상위에 다음 설정을 추가하세요: {setting}"
         ),
     };
-    Notice::info(message)
-        .title(title())
-        .action(NoticeAction::new(
-            tr!("設定をコピー", "Copy setting", "설정 복사"),
-            |cx| cx.write_to_clipboard(ClipboardItem::new_string(SETTING.to_owned())),
-        ))
-}
-
-fn title() -> &'static str {
-    tr!(
-        "Astro の診断や補完などを使うには、設定が要ります",
-        "Astro needs setup for problems, completion, and more",
-        "Astro의 문제 진단과 자동 완성 등을 사용하려면 설정이 필요합니다"
-    )
+    Notice::info(message).title(title).action(NoticeAction::new(
+        tr!("設定をコピー", "Copy setting", "설정 복사"),
+        move |cx| cx.write_to_clipboard(ClipboardItem::new_string(setting.to_owned())),
+    ))
 }
 
 #[cfg(test)]
@@ -327,10 +409,10 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{Lack, config_for, lack, may_complete, parse};
+    use super::{ASTRO, Lack, Mapped, SVELTE, config_for, is_mapped, lack, may_complete, parse};
     use crate::file_watcher::FileChanges;
 
-    const PACKAGE: &str = super::PACKAGE;
+    const PACKAGE: &str = ASTRO.package;
 
     /// `.astro` を変換するものに `package` を書いた設定。
     fn mapping(package: &str) -> String {
@@ -377,11 +459,24 @@ mod tests {
             self.write(&format!("{dir}node_modules/{name}/package.json"), "{}");
         }
 
-        /// `file` を読むのに足りないもの。
+        /// `.astro` の `file` を読むのに足りないもの。
         fn lack(&self, file: &str) -> Option<Lack> {
+            self.lack_of(&ASTRO, file)
+        }
+
+        fn lack_of(&self, mapped: &Mapped, file: &str) -> Option<Lack> {
             let file = self.root.join(file);
             let config = config_for(&file, &self.root);
-            lack(&file, config.as_deref(), &[self.base.join("bin")])
+            lack(mapped, &file, config.as_deref(), &[self.base.join("bin")])
+        }
+
+        /// `dir` の `node_modules` に、拡張子 `extensions` を宣言するパッケージ `name` を置く。
+        fn install_declaring(&self, dir: &str, name: &str, extensions: &[&str]) {
+            let manifest = json!({"typescript": {"contentMapper": {"extensions": extensions}}});
+            self.write(
+                &format!("{dir}node_modules/{name}/package.json"),
+                &manifest.to_string(),
+            );
         }
     }
 
@@ -589,5 +684,158 @@ mod tests {
         }
         let many = FileChanges::of((0..2_100).map(|n| PathBuf::from(format!("/p/dist/{n}.js"))));
         assert!(may_complete(&many));
+    }
+
+    /// 公式の Svelte の書き方で、`extensions` を省いて `package` を書いた設定。
+    fn declared(package: &str) -> String {
+        json!({"contentMappers": [{"package": package}]}).to_string()
+    }
+
+    #[test]
+    fn only_astro_and_svelte_are_read_through_content_mappers() {
+        for language in ["astro", "svelte"] {
+            assert!(is_mapped(language), "{language}");
+        }
+        for language in ["vue", "html", "typescript", "tsx", "text", ""] {
+            assert!(!is_mapped(language), "{language}");
+        }
+    }
+
+    #[test]
+    fn without_the_setting_whether_the_svelte_package_is_installed_is_told() {
+        let project = Project::new();
+        assert_eq!(project.lack_of(&SVELTE, "a.svelte"), NO_SETTING);
+        // ほかの言語のパッケージは数えない。
+        project.install("", PACKAGE);
+        assert_eq!(project.lack_of(&SVELTE, "a.svelte"), NO_SETTING);
+
+        project.install_declaring("", SVELTE.package, &[".svelte"]);
+        assert_eq!(
+            project.lack_of(&SVELTE, "a.svelte"),
+            Some(Lack::Setting { has_package: true })
+        );
+    }
+
+    #[test]
+    fn the_official_svelte_package_without_extensions_is_the_setting() {
+        let project = Project::new();
+        project.write("tsconfig.json", &declared(SVELTE.package));
+        // まだ入っていなければ、名前で決める。
+        assert_eq!(
+            project.lack_of(&SVELTE, "a.svelte"),
+            Some(missing(SVELTE.package))
+        );
+
+        project.install_declaring("", SVELTE.package, &[".svelte"]);
+        assert_eq!(project.lack_of(&SVELTE, "a.svelte"), None);
+    }
+
+    #[test]
+    fn an_installed_package_without_extensions_converts_what_it_declares() {
+        // 入っていれば、名前が公式でなくても、公式でも、宣言で決まる。
+        for (package, extensions, expected) in [
+            ("my-mapper", &[".svelte"][..], None),
+            ("my-mapper", &[".vue"][..], NO_SETTING),
+            (
+                SVELTE.package,
+                &[".vue"][..],
+                Some(Lack::Setting { has_package: true }),
+            ),
+        ] {
+            let project = Project::new();
+            project.write("tsconfig.json", &declared(package));
+            project.install_declaring("", package, extensions);
+            assert_eq!(
+                project.lack_of(&SVELTE, "a.svelte"),
+                expected,
+                "{package} {extensions:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unofficial_package_without_extensions_that_is_not_installed_is_not_guessed() {
+        let project = Project::new();
+        project.write("tsconfig.json", &declared("my-mapper"));
+        assert_eq!(project.lack_of(&SVELTE, "a.svelte"), NO_SETTING);
+    }
+
+    #[test]
+    fn the_extensions_of_the_setting_come_before_those_of_the_package() {
+        let project = Project::new();
+        project.install_declaring("", SVELTE.package, &[".svelte"]);
+        project.write(
+            "tsconfig.json",
+            &json!({"contentMappers": [{"package": SVELTE.package, "extensions": [".vue"]}]})
+                .to_string(),
+        );
+        assert_eq!(
+            project.lack_of(&SVELTE, "a.svelte"),
+            Some(Lack::Setting { has_package: true })
+        );
+    }
+
+    #[test]
+    fn a_mapper_path_without_extensions_converts_what_its_package_declares() {
+        let project = Project::new();
+        project.write("tsconfig.json", &declared("./tools/mapper"));
+        project.write(
+            "tools/mapper/package.json",
+            r#"{"typescript": {"contentMapper": {"extensions": [".svelte"]}}}"#,
+        );
+        assert_eq!(project.lack_of(&SVELTE, "a.svelte"), None);
+        assert_eq!(project.lack("a.astro"), NO_SETTING);
+    }
+
+    #[test]
+    fn a_svelte_mapper_of_extends_is_read_from_the_package_seen_from_there() {
+        let project = Project::new();
+        project.write("app/tsconfig.json", r#"{"extends": "../config/base.json"}"#);
+        project.write("config/base.json", &declared("my-mapper"));
+        project.install_declaring("config/", "my-mapper", &[".svelte"]);
+        assert_eq!(project.lack_of(&SVELTE, "app/a.svelte"), None);
+    }
+
+    #[test]
+    fn the_official_astro_setting_needs_its_extensions() {
+        // Astro の公式のパッケージは、拡張子を宣言していない。
+        let project = Project::new();
+        project.write("tsconfig.json", &declared(PACKAGE));
+        project.install("", PACKAGE);
+        assert_eq!(
+            project.lack("a.astro"),
+            Some(Lack::Setting { has_package: true })
+        );
+    }
+
+    #[test]
+    fn the_official_astro_package_without_extensions_is_not_the_setting_before_it_is_installed() {
+        // 入れても設定が足りないままなので、入れる前から、設定の書き方を案内する。
+        let project = Project::new();
+        project.write("tsconfig.json", &declared(PACKAGE));
+        assert_eq!(project.lack("a.astro"), NO_SETTING);
+    }
+
+    #[test]
+    fn each_language_gets_its_own_mapper_from_one_setting() {
+        let astro = json!({"package": PACKAGE, "extensions": [".astro"]});
+        let svelte = json!({"package": SVELTE.package});
+        for mappers in [[&astro, &svelte], [&svelte, &astro]] {
+            let project = Project::new();
+            project.write(
+                "tsconfig.json",
+                &json!({"contentMappers": mappers}).to_string(),
+            );
+            assert_eq!(project.lack("a.astro"), Some(missing(PACKAGE)));
+            assert_eq!(
+                project.lack_of(&SVELTE, "a.svelte"),
+                Some(missing(SVELTE.package))
+            );
+
+            project.install("", PACKAGE);
+            project.install_declaring("", SVELTE.package, &[".svelte"]);
+            assert_eq!(project.lack("a.astro"), None, "{mappers:?}");
+            assert_eq!(project.lack_of(&SVELTE, "a.svelte"), None, "{mappers:?}");
+        }
     }
 }

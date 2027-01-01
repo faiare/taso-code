@@ -67,6 +67,7 @@ fn language_for_extension(extension: &str) -> &'static str {
         "js" | "mjs" | "cjs" | "jsx" => "javascript",
         "vue" => "vue",
         "astro" => "astro",
+        "svelte" => "svelte",
         "html" | "htm" | "xhtml" => "html",
         "css" | "scss" | "less" => "css",
         "php" | "phtml" => "php",
@@ -116,9 +117,10 @@ fn is_containerfile(path: &Path) -> bool {
         "yaml", "yml", "toml", "xml", "csv", "log", "diff", "patch", "sh", "png", "svg", "zip",
         "gz",
     ];
-    const CODE: [&str; 25] = [
-        "rs", "ts", "mts", "cts", "tsx", "js", "mjs", "cjs", "jsx", "vue", "astro", "php", "py",
-        "pyi", "go", "c", "h", "cpp", "rb", "java", "kt", "cs", "swift", "dart", "sql",
+    const CODE: [&str; 26] = [
+        "rs", "ts", "mts", "cts", "tsx", "js", "mjs", "cjs", "jsx", "vue", "astro", "svelte",
+        "php", "py", "pyi", "go", "c", "h", "cpp", "rb", "java", "kt", "cs", "swift", "dart",
+        "sql",
     ];
     let Some(name) = path.file_name().and_then(OsStr::to_str) else {
         return false;

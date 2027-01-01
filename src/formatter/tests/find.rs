@@ -651,3 +651,59 @@ fn prettier_is_given_the_astro_file_name_and_no_plugin_at_first() {
     let formatter = project.find("a.ts", "typescript").unwrap();
     assert_eq!(formatter.plugin, None);
 }
+
+const SVELTE_PLUGIN: &str = "node_modules/prettier-plugin-svelte/package.json";
+
+#[test]
+fn svelte_prefers_oxfmt_then_prettier_then_biome() {
+    let project = Project::new(&[
+        "node_modules/.bin/oxfmt",
+        "node_modules/.bin/biome",
+        "node_modules/.bin/prettier",
+        "biome.json",
+        SVELTE_PLUGIN,
+    ]);
+    assert_eq!(
+        project.find("src/a.svelte", "svelte").unwrap().name,
+        "Prettier"
+    );
+    write(&project.root(), ".oxfmtrc.json", "{}");
+    assert_eq!(
+        project.find("src/a.svelte", "svelte").unwrap().name,
+        "oxfmt"
+    );
+}
+
+#[test]
+fn svelte_without_its_prettier_plugin_uses_only_a_configured_biome() {
+    // Astro のプラグインでは足りない。
+    let project = Project::new(&[
+        "node_modules/.bin/biome",
+        "node_modules/.bin/prettier",
+        ASTRO_PLUGIN,
+    ]);
+    assert_eq!(project.find("a.svelte", "svelte"), None);
+    assert_eq!(
+        chosen_name(&project, "a.svelte", "svelte", Tool::Prettier),
+        None
+    );
+    assert_eq!(
+        chosen_name(&project, "a.svelte", "svelte", Tool::Biome),
+        Some("Biome")
+    );
+    write(&project.root(), "biome.json", "{}");
+    assert_eq!(project.find("a.svelte", "svelte").unwrap().name, "Biome");
+}
+
+#[test]
+fn prettier_is_given_the_svelte_file_name_and_its_plugin_to_retry_with() {
+    let project = Project::new(&["node_modules/.bin/prettier", SVELTE_PLUGIN]);
+    for (file, name) in [("a.svelte", "a.svelte"), ("a.html", "a.html.svelte")] {
+        let formatter = project.find(file, "svelte").unwrap();
+        let args: [OsString; 2] = ["--stdin-filepath".into(), project.path(name).into()];
+        assert_eq!(formatter.args, args);
+        assert_eq!(formatter.plugin, Some("prettier-plugin-svelte"));
+        assert_eq!(formatter.part, PartOption::NotForLanguage);
+        assert_eq!(formatter.input, Input::Stdin);
+    }
+}

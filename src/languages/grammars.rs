@@ -42,9 +42,14 @@ pub fn init() {
         c.injection_languages = vec!["c".into()];
         registry.register("c", &c);
     }
-    if let Some(mut astro) = registry.language("astro") {
-        astro.injections = include_str!("queries/astro_injections.scm").into();
-        registry.register("astro", &astro);
+    for (name, injections) in [
+        ("astro", include_str!("queries/astro_injections.scm")),
+        ("svelte", include_str!("queries/svelte_injections.scm")),
+    ] {
+        if let Some(mut config) = registry.language(name) {
+            config.injections = injections.into();
+            registry.register(name, &config);
+        }
     }
     if let Some(mut make) = registry.language("make") {
         make.highlights = include_str!("queries/make.scm").into();
@@ -58,7 +63,7 @@ pub fn init() {
 ///
 /// 付属のクエリは、後に書いたものが勝つ前提のもの・空のもの・テーマに色のない名前を使うものなので、
 /// 変数・型・モジュールなどの名前に色が付かない。
-fn replaced_highlights() -> [(&'static str, String); 13] {
+fn replaced_highlights() -> [(&'static str, String); 14] {
     let javascript = include_str!("queries/javascript.scm");
     let typescript = include_str!("queries/typescript.scm");
     let jsx = include_str!("queries/jsx.scm");
@@ -79,6 +84,7 @@ fn replaced_highlights() -> [(&'static str, String); 13] {
         ("c", include_str!("queries/c.scm").into()),
         ("graphql", include_str!("queries/graphql.scm").into()),
         ("astro", include_str!("queries/astro.scm").into()),
+        ("svelte", include_str!("queries/svelte.scm").into()),
     ]
 }
 

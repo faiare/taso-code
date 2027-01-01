@@ -33,6 +33,7 @@ use super::client::{LanguageServer, Requester};
 use super::completion_items::{
     arrange, in_server_order, is_word, with_edit, without_snippet, word_before,
 };
+use super::content_mappers;
 use super::definitions::Goto;
 use super::position::{self, Encoding};
 use crate::languages::comments::language_at;
@@ -197,13 +198,16 @@ impl DocumentProvider {
             partial_result_params: PartialResultParams::default(),
             context: Some(context),
         });
-        // Vue では、`<script>` の中だけが TypeScript。Astro では、ほかの部分の式も TSX と同じに書く。
+        // Vue では、`<script>` の中だけが TypeScript。Astro と Svelte では、ほかの部分の
+        // 式も TSX と同じに書く。
         let language = match self.language {
             "vue" => language_at("vue", &text.to_string(), offset),
-            "astro" => match language_at("astro", &text.to_string(), offset) {
-                "astro" => "tsx",
-                embedded => embedded,
-            },
+            mapped if content_mappers::is_mapped(mapped) => {
+                match language_at(mapped, &text.to_string(), offset) {
+                    embedded if embedded == mapped => "tsx",
+                    embedded => embedded,
+                }
+            }
             language => language,
         };
         let site = CallSite::new(text, offset, language);

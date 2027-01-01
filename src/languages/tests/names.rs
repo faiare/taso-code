@@ -695,6 +695,163 @@ fn astro_expressions_are_read_apart_from_each_other() {
     );
 }
 
+/// Svelte 5 の書き方。`{@attach …}` は文法が読めないので、入れない。
+const SVELTE: &str = r#"<script lang="ts" module>
+  export const version: number = 1;
+</script>
+<script lang="ts">
+  import Child from "./Child.svelte";
+  let { title, items, ...rest }: Props = $props();
+  let count = $state(0);
+  function label(item: Item): string { return item.name; }
+</script>
+<!-- note -->
+<Child {title} {...rest} bind:value={count}>
+  <ul class="list {title} end" style:color={title}>
+    {#if count > 1}
+      <li onclick={() => count++}>{title}</li>
+    {:else if count}
+      <li on:click|once={reset}>{label(items[0])}</li>
+    {:else}
+      <li>{count}</li>
+    {/if}
+    {#each items as { id }, index (id)}
+      <li data-index={index}>{id}</li>
+    {/each}
+    {#await load() then ready}{/await}
+    {#await pending}
+      <p>wait</p>
+    {:then result}
+      <p>{result.size}</p>
+    {:catch error}
+      <p>{error.message}</p>
+    {/await}
+    {#key count}<p>{count}</p>{/key}
+    {#snippet row(amount: number)}
+      <li>{amount}</li>
+    {/snippet}
+    {@render row(count)}
+    {#each items as item}
+      {@const total = item.price * 2}
+      <li>{@html item.markup} {total}</li>
+    {/each}
+  </ul>
+</Child>
+<style>
+  .list { color: red; }
+</style>
+"#;
+
+#[test]
+fn svelte() {
+    // `lang="ts"` などの属性の値は文字列、本文の `wait` は色を付けない文。
+    assert_every_name_is_colored("svelte", SVELTE, &["wait"]);
+    assert_highlights(
+        "svelte",
+        SVELTE,
+        &[
+            // <script>。
+            ("export const version", "const", "keyword"),
+            ("version: number", "number", "type"),
+            ("import Child", "import", "keyword"),
+            ("\"./Child", "./Child", "string"),
+            ("title, items", "title", "variable"),
+            ("$props()", "$props", "function"),
+            ("$state(0)", "$state", "function"),
+            ("function label", "label", "function"),
+            // マークアップ。
+            ("<!-- note -->", "<!-- note -->", "comment"),
+            ("<Child {title}", "Child", "tag"),
+            ("</Child>", "Child", "tag"),
+            ("<ul", "ul", "tag"),
+            ("{title} {...rest}", "title", "variable"),
+            ("{...rest}", "rest", "variable"),
+            ("bind:value", "bind:value", "attribute"),
+            ("={count}>", "count", "variable"),
+            ("class=\"list", "class", "attribute"),
+            ("\"list {", "list", "string"),
+            ("{title} end", "title", "variable"),
+            (" end\"", "end", "string"),
+            ("style:color", "style:color", "attribute"),
+            ("color={title}", "title", "variable"),
+            ("onclick=", "onclick", "attribute"),
+            ("count++", "count", "variable"),
+            ("on:click|once", "on:click|once", "attribute"),
+            ("={reset}", "reset", "variable"),
+            ("{label(items", "label", "function"),
+            ("items[0]", "items", "variable"),
+            // ブロック。
+            ("#if", "#if", "keyword"),
+            ("count > 1", "count", "variable"),
+            (":else if", ":else", "keyword"),
+            ("{/if}", "/if", "keyword"),
+            ("#each items", "#each", "keyword"),
+            ("#each items", "items", "variable"),
+            (" as { id }", "as", "keyword"),
+            ("{ id }", "id", "variable"),
+            ("(id)}", "id", "variable"),
+            ("{/each}", "/each", "keyword"),
+            ("#await load", "#await", "keyword"),
+            (":then result", ":then", "keyword"),
+            ("result.size", "size", "property"),
+            (":catch error", ":catch", "keyword"),
+            ("{/await}", "/await", "keyword"),
+            ("#key", "#key", "keyword"),
+            ("{/key}", "/key", "keyword"),
+            ("#snippet", "#snippet", "keyword"),
+            ("row(amount", "row", "function"),
+            ("{amount}", "amount", "variable"),
+            ("{/snippet}", "/snippet", "keyword"),
+            ("@render", "@render", "keyword"),
+            ("row(count)", "row", "function"),
+            ("row(count)", "count", "variable"),
+            ("@const", "@const", "keyword"),
+            ("item.price", "price", "property"),
+            ("@html", "@html", "keyword"),
+            ("item.markup", "markup", "property"),
+            // <style>。
+            ("<style", "style", "tag"),
+            ("color: red", "color", "property"),
+            ("color: red", "red", "constant"),
+        ],
+    );
+}
+
+#[test]
+fn svelte_expressions_are_read_apart_from_each_other() {
+    // 書きかけの式があっても、`<script>` とほかの式の色は変わらない。
+    let code = "<script lang=\"ts\">\nconst total: number = 1;\n</script>\n\
+                <p>{items.map((}</p>\n\
+                <p title=\"a {total}\">{format(total)}</p>\n\
+                <p data-x={open(}>{other.size}</p>\n\
+                <style>\n.a { color: red; }\n</style>\n";
+    assert_highlights(
+        "svelte",
+        code,
+        &[
+            ("const total", "const", "keyword"),
+            ("total: number", "total", "variable"),
+            ("number =", "number", "type"),
+            ("{total}", "total", "variable"),
+            ("format(total)", "format", "function"),
+            ("format(total)", "total", "variable"),
+            ("other.size", "other", "variable"),
+            ("other.size", "size", "property"),
+            ("color: red", "color", "property"),
+        ],
+    );
+    // 式を閉じる `}` がなくても、後ろの式は読める。
+    let code = "<p>{items.map((\n<p>{run(value)}</p>\n";
+    assert_highlights(
+        "svelte",
+        code,
+        &[
+            ("run(value)", "run", "function"),
+            ("run(value)", "value", "variable"),
+        ],
+    );
+}
+
 /// ほかの言語に埋め込んだコードでも、同じ。
 #[test]
 fn embedded_code() {

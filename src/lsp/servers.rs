@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::download::{self, Package};
 use super::position::Encoding;
-use super::{clangd, dart, developer_tools, laravel, ruby, swift, vue};
+use super::{clangd, content_mappers, dart, developer_tools, laravel, ruby, swift, vue};
 use crate::app_data::home_dir;
 use crate::languages;
 
@@ -22,7 +22,7 @@ pub enum ServerKind {
     Clangd,
     /// TypeScript・JavaScript。プロジェクトの TypeScript が 7 以降なら、その `tsc --lsp`。
     /// 6 以前なら vtsls。入っていなければ、ダウンロードした TypeScript 7 の `tsc --lsp`。
-    /// 7.1 以降の `tsc` には、Astro のファイルも見せる（`astro.rs`）。
+    /// 7.1 以降の `tsc` には、Astro と Svelte のファイルも見せる（`content_mappers.rs`）。
     TypeScript,
     /// Vue（`@vue/language-server`）。型のことは [`Self::VueTypeScript`] に尋ねさせる（`vue.rs`）。
     Vue,
@@ -670,7 +670,9 @@ pub fn installed_typescript_kind(file: &Path, root: &Path) -> Option<ServerKind>
 /// `language` として開く `file` の言語のサーバー。
 pub fn language_server(language: &str, file: &Path, root: &Path) -> Option<ServerKind> {
     match language {
-        "astro" => reads_content_mappers(file, root).then_some(ServerKind::TypeScript),
+        _ if content_mappers::is_mapped(language) => {
+            reads_content_mappers(file, root).then_some(ServerKind::TypeScript)
+        }
         _ => ServerKind::for_language(language),
     }
 }
@@ -954,20 +956,26 @@ mod tests {
     }
 
     #[test]
-    fn astro_has_a_server_only_with_typescript_7_1_or_later_or_without_typescript() {
-        let find = |version: Option<&str>| {
+    fn astro_and_svelte_have_a_server_only_with_typescript_7_1_or_later_or_without_typescript() {
+        let find = |language: &str, version: Option<&str>| {
             let project = tempfile::tempdir().unwrap();
             let root = project.path().canonicalize().unwrap();
             if let Some(version) = version {
                 install_typescript(&root, version);
             }
-            language_server("astro", &root.join("src/a.astro"), &root)
+            language_server(language, &root.join(format!("src/a.{language}")), &root)
         };
-        for version in [None, Some("7.1.0"), Some("7.1.2"), Some("8.0.0")] {
-            assert_eq!(find(version), Some(ServerKind::TypeScript), "{version:?}");
-        }
-        for version in ["7.0.2", "6.0.2", "5.9.3"] {
-            assert_eq!(find(Some(version)), None, "{version}");
+        for language in ["astro", "svelte"] {
+            for version in [None, Some("7.1.0"), Some("7.1.2"), Some("8.0.0")] {
+                assert_eq!(
+                    find(language, version),
+                    Some(ServerKind::TypeScript),
+                    "{language} {version:?}"
+                );
+            }
+            for version in ["7.0.2", "6.0.2", "5.9.3"] {
+                assert_eq!(find(language, Some(version)), None, "{language} {version}");
+            }
         }
     }
 
