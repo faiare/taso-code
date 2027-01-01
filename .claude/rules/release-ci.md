@@ -19,7 +19,7 @@ paths:
   - リリースノートは `macos/release-notes/<版>.md`。Bundle ID・タグ（`v<版>`）・dmg の名前（`Taso-Code-<版>-aarch64.dmg`）は変えない。
   - 公証の結果は、dmg と中のアプリの両方に付ける（アプリだけを取り出しても、通信せずに確かめられるように）。
   - hardened runtime の例外（`macos/entitlements.plist`）は、ターミナルなどで動かすプログラムのためのもの。足すときは、利用目的の文を Info.plist（英語）と `macos/localization/` の 3 言語にも足す。
-  - `LSMinimumSystemVersion` は、CI でテストしている macOS に合わせる。変えたらリリースノートも直す。
+  - `LSMinimumSystemVersion` は、CI でテストしている macOS に合わせる。変えたら README とリリースノートも直す。
 - CI は、共通の手順（`.github/workflows/check.yml`。fmt・clippy・`cargo test`）を 2 つの workflow から呼ぶ。
   - `ci.yml`（Linux）は、PR と main へのプッシュで動く。`macos.yml`（macOS）は、main へのプッシュ、`macos` ラベルの付いた PR、手動の実行（`gh workflow run macos.yml --ref <ブランチ>`）で動く。
   - `cargo perf` は、上限が手元の実測値でウィンドウも要るので、CI では動かさない。Zig の版を上げるときは、workflow の版と OS ごとのハッシュも揃える。Action はコミットの SHA で固定する。
