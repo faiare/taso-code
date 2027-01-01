@@ -108,10 +108,10 @@ impl Xcode {
 
 /// 知らせに付いていたボタン（出た順）。
 #[derive(Clone, Default)]
-struct Buttons(Rc<RefCell<Vec<NoticeAction>>>);
+pub(super) struct Buttons(pub(super) Rc<RefCell<Vec<NoticeAction>>>);
 
 impl Buttons {
-    fn press_last(&self, cx: &mut TestAppContext) {
+    pub(super) fn press_last(&self, cx: &mut TestAppContext) {
         let button = self.0.borrow().last().cloned().expect("ボタンがない");
         cx.update(|cx| button.run(cx));
         cx.run_until_parked();

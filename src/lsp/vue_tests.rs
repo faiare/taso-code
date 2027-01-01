@@ -57,7 +57,7 @@ fn add_node(fixture: &Fixture) {
     write_program(&fixture.bin.join("node"), "#!/bin/sh\nexec \"$@\"\n");
 }
 
-fn write(path: &Path, text: &str) {
+pub(super) fn write(path: &Path, text: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, text).unwrap();
 }
@@ -76,7 +76,7 @@ fn capabilities() -> Value {
 }
 
 /// [`capabilities`] を宣言して、何を尋ねられても空の答えを返すサーバー。
-fn server() -> Value {
+pub(super) fn server() -> Value {
     json!({
         "capabilities": capabilities(),
         "results": {
@@ -91,7 +91,7 @@ fn server() -> Value {
 }
 
 /// [`server`] の `method` への答えを `result` にする。
-fn answering(method: &str, result: Value) -> Value {
+pub(super) fn answering(method: &str, result: Value) -> Value {
     let mut config = server();
     config["results"][method] = result;
     config
@@ -195,7 +195,7 @@ fn params(log: &Path, method: &str) -> Vec<Value> {
 }
 
 /// 答えが届くまで待つ。`await` すると、サーバーが答える前に時計だけが進んで打ち切られる。
-fn finish<T: 'static>(cx: &mut TestAppContext, task: Task<T>) -> T {
+pub(super) fn finish<T: 'static>(cx: &mut TestAppContext, task: Task<T>) -> T {
     wait_until(cx, |_| task.is_ready());
     cx.foreground_executor().block_on(task)
 }
@@ -518,7 +518,7 @@ async fn typescript_7_of_a_vue_project_stays_with_tsc(cx: &mut TestAppContext) {
     assert!(!session.uses(cx, ServerKind::Vue));
 }
 
-fn format(
+pub(super) fn format(
     cx: &mut TestAppContext,
     session: &Session,
     editor: &Entity<EditorState>,
@@ -679,7 +679,7 @@ async fn usages_in_the_style_block_come_from_the_vue_server(cx: &mut TestAppCont
 }
 
 /// `offset` で補完したときに、候補 `run` が入れる文字。
-fn completed(
+pub(super) fn completed(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
     editor: &Entity<EditorState>,
@@ -736,7 +736,7 @@ async fn functions_get_parentheses_in_the_script_block_only(cx: &mut TestAppCont
     assert!(completed(cx, window, &editor, style).ends_with("run"));
 }
 
-fn plan(cx: &mut TestAppContext, session: &Session, moves: &[(&Path, &Path)]) {
+pub(super) fn plan(cx: &mut TestAppContext, session: &Session, moves: &[(&Path, &Path)]) {
     let moves: Vec<Move> = moves
         .iter()
         .map(|(from, to)| Move {

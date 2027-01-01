@@ -28,12 +28,12 @@ const NATIVE: &str = "7.1.2";
 const SOURCE: &str = "let a = 1;\n";
 
 /// TypeScript を入れ替えるプロジェクト。
-struct Project {
-    fixture: Fixture,
+pub(super) struct Project {
+    pub(super) fixture: Fixture,
     /// `vue` に依存しないプロジェクトで使う vtsls のログ。Vue のプロジェクトでは、Vue 用 vtsls の
     /// ログ。
-    vtsls_log: PathBuf,
-    tsc_log: PathBuf,
+    pub(super) vtsls_log: PathBuf,
+    pub(super) tsc_log: PathBuf,
 }
 
 /// 実行できるファイルを置く。
@@ -60,7 +60,7 @@ fn only_typescript(cx: &mut TestAppContext) {
 
 impl Project {
     /// TypeScript も vtsls もない、`node` だけがあるプロジェクト。
-    fn empty() -> Self {
+    pub(super) fn empty() -> Self {
         let fixture = Fixture::empty();
         write_program(&fixture.bin.join("node"), "#!/bin/sh\nexec \"$@\"\n");
         let vtsls_log = fixture.root.join("vtsls.log");
@@ -93,11 +93,11 @@ impl Project {
         project
     }
 
-    fn path(&self, name: &str) -> PathBuf {
+    pub(super) fn path(&self, name: &str) -> PathBuf {
         self.fixture.root.join(name)
     }
 
-    fn install_vtsls(&self, config: &Value) {
+    pub(super) fn install_vtsls(&self, config: &Value) {
         let program = self.fixture.installed_file(
             Package::Vtsls,
             "vtsls",
@@ -108,7 +108,7 @@ impl Project {
 
     /// `npm install` のように、`node_modules` の TypeScript を `version` にする。7 以降は、
     /// OS ごとのパッケージの `tsc` として偽のサーバーも置く。
-    fn install_typescript(&self, version: &str) {
+    pub(super) fn install_typescript(&self, version: &str) {
         write(
             &self.path("node_modules/typescript/package.json"),
             &format!(r#"{{"name":"typescript","version":"{version}"}}"#),
@@ -116,6 +116,16 @@ impl Project {
         if !version.starts_with("7.") {
             return;
         }
+        let tsc = self.tsc();
+        // 版を上げても中身は同じなので、書き直さない。起動し直すときに実行するファイルを、
+        // 書き込みで開かないようにする。
+        if !tsc.exists() {
+            script(&tsc, &self.tsc_log, &json!({}));
+        }
+    }
+
+    /// `node_modules` に置く `tsc`。
+    pub(super) fn tsc(&self) -> PathBuf {
         let platform = match std::env::consts::OS {
             "macos" => "darwin",
             _ => "linux",
@@ -124,14 +134,9 @@ impl Project {
             "aarch64" => "arm64",
             _ => "x64",
         };
-        let tsc = self.path(&format!(
+        self.path(&format!(
             "node_modules/@typescript/typescript-{platform}-{arch}/lib/tsc"
-        ));
-        // 版を上げても中身は同じなので、書き直さない。起動し直すときに実行するファイルを、
-        // 書き込みで開かないようにする。
-        if !tsc.exists() {
-            script(&tsc, &self.tsc_log, &json!({}));
-        }
+        ))
     }
 
     /// TypeScript を入れ替えた後に、見張りが届ける知らせ。
@@ -140,7 +145,12 @@ impl Project {
     }
 
     /// TypeScript を `version` に入れ替えて知らせ、変更が落ち着くまで時計を進める。
-    fn replace_typescript(&self, cx: &mut TestAppContext, session: &Session, version: &str) {
+    pub(super) fn replace_typescript(
+        &self,
+        cx: &mut TestAppContext,
+        session: &Session,
+        version: &str,
+    ) {
         self.install_typescript(version);
         session.files_changed(cx, &self.typescript_changes());
         settle(cx);
@@ -163,17 +173,17 @@ impl Project {
     }
 }
 
-fn advance(cx: &mut TestAppContext, duration: Duration) {
+pub(super) fn advance(cx: &mut TestAppContext, duration: Duration) {
     cx.executor().advance_clock(duration);
     cx.run_until_parked();
 }
 
 /// 変更が落ち着いて、調べ直し終わるまで時計を進める。
-fn settle(cx: &mut TestAppContext) {
+pub(super) fn settle(cx: &mut TestAppContext) {
     advance(cx, RESTART_DELAY + Duration::from_millis(100));
 }
 
-fn insert(
+pub(super) fn insert(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
     editor: &Entity<EditorState>,

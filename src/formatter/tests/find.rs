@@ -571,3 +571,83 @@ fn another_formatter_is_not_used_when_the_chosen_one_is_missing() {
         None
     );
 }
+
+const ASTRO_PLUGIN: &str = "node_modules/prettier-plugin-astro/package.json";
+
+#[test]
+fn astro_prefers_oxfmt_then_prettier_then_biome() {
+    let files = [
+        "node_modules/.bin/oxfmt",
+        "node_modules/.bin/biome",
+        "node_modules/.bin/prettier",
+        "biome.json",
+        ASTRO_PLUGIN,
+    ];
+    let project = Project::new(&files);
+    assert_eq!(
+        project.find("src/a.astro", "astro").unwrap().name,
+        "Prettier"
+    );
+    // ほかの言語は、Biome が先のまま。
+    assert_eq!(project.find("a.ts", "typescript").unwrap().name, "Biome");
+    write(&project.root(), ".oxfmtrc.json", "{}");
+    assert_eq!(project.find("src/a.astro", "astro").unwrap().name, "oxfmt");
+}
+
+#[test]
+fn astro_without_the_prettier_plugin_uses_only_a_configured_biome() {
+    let files = ["node_modules/.bin/biome", "node_modules/.bin/prettier"];
+    let project = Project::new(&files);
+    assert_eq!(project.find("a.astro", "astro"), None);
+    assert_eq!(
+        chosen_name(&project, "a.astro", "astro", Tool::Prettier),
+        None
+    );
+    assert_eq!(
+        chosen_name(&project, "a.astro", "astro", Tool::Biome),
+        Some("Biome")
+    );
+    write(&project.root(), "biome.json", "{}");
+    assert_eq!(project.find("a.astro", "astro").unwrap().name, "Biome");
+}
+
+#[test]
+fn the_astro_plugin_is_looked_for_from_the_file_up_to_the_root() {
+    // ファイルより上の、どの `node_modules` にあってもよい。
+    for (program, plugin) in [
+        ("node_modules/.bin/prettier", "packages/a"),
+        ("packages/a/node_modules/.bin/prettier", ""),
+    ] {
+        let project = Project::new(&[program]);
+        let dir = project
+            .root()
+            .join(plugin)
+            .join("node_modules/prettier-plugin-astro");
+        std::fs::create_dir_all(dir).unwrap();
+        let formatter = project.find("packages/a/src/x.astro", "astro").unwrap();
+        assert_eq!(formatter.program, project.path(program));
+    }
+    // ほかのパッケージ・ルートの外のものと、ディレクトリでないものは使わない。
+    let project = Project::new(&[
+        "node_modules/.bin/prettier",
+        "packages/b/node_modules/prettier-plugin-astro/package.json",
+        "packages/a/node_modules/prettier-plugin-astro",
+    ]);
+    write(project.temp.path(), ASTRO_PLUGIN, "");
+    assert_eq!(project.find("packages/a/x.astro", "astro"), None);
+}
+
+#[test]
+fn prettier_is_given_the_astro_file_name_and_no_plugin_at_first() {
+    let project = Project::new(&["node_modules/.bin/prettier", ASTRO_PLUGIN]);
+    for (file, name) in [("a.astro", "a.astro"), ("a.html", "a.html.astro")] {
+        let formatter = project.find(file, "astro").unwrap();
+        let args: [OsString; 2] = ["--stdin-filepath".into(), project.path(name).into()];
+        assert_eq!(formatter.args, args);
+        assert_eq!(formatter.plugin, Some("prettier-plugin-astro"));
+        assert_eq!(formatter.part, PartOption::NotForLanguage);
+        assert_eq!(formatter.input, Input::Stdin);
+    }
+    let formatter = project.find("a.ts", "typescript").unwrap();
+    assert_eq!(formatter.plugin, None);
+}

@@ -197,9 +197,13 @@ impl DocumentProvider {
             partial_result_params: PartialResultParams::default(),
             context: Some(context),
         });
-        // Vue では、`<script>` の中だけが TypeScript。
+        // Vue では、`<script>` の中だけが TypeScript。Astro では、ほかの部分の式も TSX と同じに書く。
         let language = match self.language {
             "vue" => language_at("vue", &text.to_string(), offset),
+            "astro" => match language_at("astro", &text.to_string(), offset) {
+                "astro" => "tsx",
+                embedded => embedded,
+            },
             language => language,
         };
         let site = CallSite::new(text, offset, language);

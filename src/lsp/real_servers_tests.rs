@@ -5,15 +5,16 @@
 //! `cargo test real_servers -- --ignored` で実行する。
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use gpui_kit::component::input::EditorState;
-use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
+use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, Task, TestAppContext};
 use lsp_types::{CompletionContext, CompletionResponse, CompletionTriggerKind};
 
 use super::multi_server_tests::{Fixture, Seen, Session, diagnostics, preparing};
-use super::tests::{open_window, wait_until};
-use super::{Package, servers};
+use super::tests::{OnlyServers, open_window, wait_until};
+use super::{Goto, LanguageServers, Package, ServerKind, servers};
 use crate::file_ops::run_all;
 
 /// 開くファイルと、出るはずのもの。
@@ -820,4 +821,252 @@ async fn fixes_of_rustc_are_offered_only_for_the_checked_text(cx: &mut TestAppCo
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     panic!("cargo check が終わっても、修正が出ない");
+}
+
+/// 自分の起動した `tsc` のプロセスグループにいる、content mapper（`node dist/server.js`）の
+/// 番号と、`tsc` の子かどうか。`tsc` がいなければ空。
+fn content_mappers(root: &Path) -> Vec<(u32, bool)> {
+    let output = Command::new("ps")
+        .args(["-A", "-ww", "-o", "pid=,ppid=,pgid=,command="])
+        .output()
+        .unwrap();
+    let list = String::from_utf8_lossy(&output.stdout);
+    let processes: Vec<_> = list
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let mut number = || fields.next()?.parse::<u32>().ok();
+            let (pid, parent, group) = (number()?, number()?, number()?);
+            Some((pid, parent, group, fields.collect::<Vec<_>>().join(" ")))
+        })
+        .collect();
+    // 一時ディレクトリの中の `tsc` は、このテストが起動したものだけ。
+    let tsc = processes.iter().find(|(.., command)| {
+        command.contains(root.to_str().unwrap()) && command.contains("/lib/tsc --lsp")
+    });
+    let Some(&(tsc, _, group, _)) = tsc else {
+        return Vec::new();
+    };
+    processes
+        .iter()
+        .filter(|(_, _, its_group, command)| {
+            *its_group == group && command.contains("dist/server.js")
+        })
+        .map(|(pid, parent, ..)| (*pid, *parent == tsc))
+        .collect()
+}
+
+/// `pid` のプロセスが残っているか。
+fn is_running(pid: u32) -> bool {
+    Command::new("ps")
+        .args(["-p", &pid.to_string()])
+        .stdout(Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+/// `text` の中で、`before` の後の位置にカーソルを置く。
+fn put_cursor_after(
+    cx: &mut TestAppContext,
+    editor: &Entity<EditorState>,
+    text: &str,
+    before: &str,
+) -> usize {
+    let offset = text.find(before).unwrap() + before.len();
+    cx.update(|cx| {
+        editor.update(cx, |state, cx| state.set_selected_range(offset..offset, cx));
+    });
+    offset
+}
+
+fn finish<T: 'static>(cx: &mut TestAppContext, task: Task<T>) -> T {
+    wait_until(cx, |_| task.is_ready());
+    cx.foreground_executor().block_on(task)
+}
+
+/// `offset` の補完の候補の名前。
+fn completed_labels(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    editor: &Entity<EditorState>,
+    offset: usize,
+) -> Vec<String> {
+    let task = cx
+        .update_window(window, |_, window, cx| {
+            let editor = editor.read(cx);
+            let text = editor.text().clone();
+            let provider = editor.lsp().completion_provider.clone().unwrap();
+            let context = CompletionContext {
+                trigger_kind: CompletionTriggerKind::INVOKED,
+                trigger_character: None,
+            };
+            provider.completions(&text, offset, context, window, cx)
+        })
+        .unwrap();
+    let Ok(CompletionResponse::Array(items)) = finish(cx, task) else {
+        panic!("補完の候補がない");
+    };
+    items.into_iter().map(|item| item.label).collect()
+}
+
+/// 利用者の `PATH` にある Node.js を使わせる。
+fn use_installed_programs(cx: &mut TestAppContext, session: &Session) {
+    cx.update(|cx| {
+        session.servers.update(cx, |servers, _| {
+            servers.base_search_path = servers::search_path(
+                std::env::var_os("PATH").as_deref(),
+                crate::app_data::home_dir().as_deref(),
+            );
+        });
+    });
+}
+
+/// `root` に `files` を置き、TypeScript・content mapper・Astro を npm で入れる。
+fn install_astro(root: &Path, files: &[(&str, &str)]) {
+    for (name, text) in [("package.json", "{\"private\": true}\n")]
+        .iter()
+        .chain(files)
+    {
+        let path = root.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    let installed = Command::new("npm")
+        .args(["install", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .args([
+            "typescript@7.1.2",
+            "@astrojs/ts-content-mapper@0.2.1",
+            "astro@7.5.8",
+        ])
+        .current_dir(root)
+        .status()
+        .unwrap();
+    assert!(installed.success());
+}
+
+/// 公式の content mapper を通して、`.astro` を本物の `tsc` に読ませる。インストールに時間が
+/// かかるので、1 つのテストで確かめる。
+#[gpui_kit::test]
+#[ignore = "ネットワークと Node.js を使う"]
+async fn astro_is_read_by_typescript_through_its_content_mapper(cx: &mut TestAppContext) {
+    const UTIL: &str = "export const greeting = \"hello\";\n";
+    const CARD: &str = "---\nimport { greeting } from \"./util\";\n\
+        const count: number = \"one\";\n---\n<p>{greeting.toUpperCase()} {count}</p>\n";
+    const OTHER: &str = "---\nexport interface Props {\n  size: number;\n}\n---\n<p></p>\n";
+    const MAIN: &str = "import { greeting } from \"./util\";\n\
+        import type { Props } from \"./Other.astro\";\n\
+        export const props: Props = { size: 1 };\n\
+        export const message = greeting;\n";
+    const CONFIG: &str = r#"{
+  "extends": "astro/tsconfigs/strict",
+  "contentMappers": [{ "package": "@astrojs/ts-content-mapper", "extensions": [".astro"] }],
+  "include": ["src"],
+}
+"#;
+    cx.update(|cx| cx.set_global(OnlyServers(&[ServerKind::TypeScript])));
+    let fixture = Fixture::empty();
+    let path = |name: &str| fixture.root.join(name);
+    install_astro(
+        &fixture.root,
+        &[
+            ("tsconfig.json", CONFIG),
+            ("src/util.ts", UTIL),
+            ("src/Card.astro", CARD),
+            ("src/Other.astro", OTHER),
+            ("src/main.ts", MAIN),
+        ],
+    );
+
+    let window = open_window(cx).await;
+    let session = fixture.start(cx);
+    use_installed_programs(cx, &session);
+    let card = session.open(cx, window, &path("src/Card.astro"), CARD);
+    let main = session.open(cx, window, &path("src/main.ts"), MAIN);
+    let util = session.open(cx, window, &path("src/util.ts"), UTIL);
+
+    // 型の診断。
+    wait_until(cx, |cx| {
+        diagnostics(cx, &card)
+            .iter()
+            .any(|(line, text)| *line == 2 && text.contains("number"))
+    });
+    assert_eq!(diagnostics(cx, &main), []);
+
+    // 補完。
+    let offset = put_cursor_after(cx, &card, CARD, "{greeting.");
+    let labels = completed_labels(cx, window, &card, offset);
+    assert!(
+        labels.iter().any(|label| label == "toUpperCase"),
+        "{labels:?}"
+    );
+
+    // ホバー。
+    let offset = CARD.find("{count}").unwrap() + 2;
+    hover_shows(cx, window, &card, offset, "const count: number").await;
+
+    // 定義へ移動。
+    put_cursor_after(cx, &card, CARD, "{gree");
+    let task = cx.update(|cx| {
+        session.servers.update(cx, |servers, cx| {
+            servers.find_places(Goto::Definition, &card, cx)
+        })
+    });
+    let places = finish(cx, task).unwrap();
+    assert!(
+        places.iter().any(|place| place.path == path("src/util.ts")),
+        "{places:?}"
+    );
+
+    // `.astro` だけがディスクで変わると、開いている `.ts` の診断が変わる。
+    fs::write(path("src/Other.astro"), OTHER.replace("number", "string")).unwrap();
+    wait_until(cx, |cx| {
+        diagnostics(cx, &main).iter().any(|(line, _)| *line == 2)
+    });
+
+    // `.ts` から `.astro` への使用箇所。
+    put_cursor_after(cx, &util, UTIL, "const gree");
+    let task = cx.update(|cx| {
+        let symbol = session.servers.read(cx).symbol_to_find(&util, cx);
+        let symbol = symbol.unwrap().expect("名前がある");
+        session
+            .servers
+            .update(cx, |_, cx| LanguageServers::find_references(symbol, cx))
+    });
+    let references = finish(cx, task).unwrap();
+    assert!(
+        references
+            .iter()
+            .any(|reference| reference.path == path("src/Card.astro")),
+        "{references:?}"
+    );
+
+    // `.ts` からの名前の変更。
+    let task = cx.update(|cx| {
+        let symbol = session.servers.read(cx).symbol_at_cursor(&util, cx);
+        let symbol = symbol.expect("名前がある");
+        session.servers.update(cx, |_, cx| {
+            LanguageServers::rename_symbol(symbol, "salutation", cx)
+        })
+    });
+    let operations = finish(cx, task).unwrap().into_operations();
+    let (_, failed) = run_all(operations.unwrap());
+    assert!(failed.is_empty(), "{failed:?}");
+    let renamed = fs::read_to_string(path("src/Card.astro")).unwrap();
+    assert!(renamed.contains("{salutation.toUpperCase()}"), "{renamed}");
+    assert!(renamed.contains("\"one\""), "{renamed}");
+
+    // 知らせ（設定の案内を含む）は出ない。
+    assert_eq!(*session.shown.borrow(), [] as [String; 0]);
+    assert_mappers_stop(cx, &fixture.root, &session);
+}
+
+/// サーバーを止めると、content mapper も残らないことを確かめる。
+fn assert_mappers_stop(cx: &mut TestAppContext, root: &Path, session: &Session) {
+    let mappers = content_mappers(root);
+    // `tsc` の子。`node` が版の管理ツールの取り次ぎなら、本体はさらにその子になる。
+    assert!(mappers.iter().any(|(_, is_child)| *is_child), "{mappers:?}");
+    let stopped = cx.update(|cx| session.servers.update(cx, LanguageServers::pause));
+    cx.foreground_executor().spawn(stopped).detach();
+    wait_until(cx, |_| mappers.iter().all(|(pid, _)| !is_running(*pid)));
 }

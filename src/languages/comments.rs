@@ -20,7 +20,7 @@ pub fn comment_syntax(language: &str) -> CommentSyntax {
         "sql" => (Some("--"), C_BLOCK),
         // SCSS・Less の行のコメントは、素の CSS では使えない。
         "css" => (None, C_BLOCK),
-        "html" | "vue" | "xml" | "markdown" => (None, MARKUP),
+        "html" | "vue" | "astro" | "xml" | "markdown" => (None, MARKUP),
         "blade" => (None, Some(("{{--", "--}}"))),
         "hcl" => (Some("#"), C_BLOCK),
         "ini" => (Some(";"), None),
@@ -31,7 +31,8 @@ pub fn comment_syntax(language: &str) -> CommentSyntax {
     CommentSyntax { line, block }
 }
 
-/// `offset` の位置の言語。HTML・Vue・Blade の `<script>` と `<style>` の中なら、その言語。
+/// `offset` の位置の言語。HTML・Vue・Astro・Blade の `<script>` と `<style>`、Astro のフロントマターの
+/// 中なら、その言語。
 pub fn language_at(language: &'static str, text: &str, offset: usize) -> &'static str {
     embedded_at(language, text, offset).map_or(language, |embedded| embedded.language)
 }
@@ -46,28 +47,59 @@ pub fn region_at(
         return (language, 0..text.len());
     };
     let end = text[offset..]
-        .find(&format!("</{}", embedded.tag))
+        .find(&embedded.close)
         .map_or(text.len(), |ix| offset + ix);
     (embedded.language, embedded.start..end)
 }
 
-/// `<script>` か `<style>` の中身。
+/// Astro のフロントマターを囲む行。終わりの印には、前の改行も含める。
+const FENCE: &str = "\n---";
+
+/// Astro のフロントマターの中身。始まりの `---` の直後から、終わりの `---` の前の行の終わりまで。
+/// 閉じていなければ、終わりまで。
+fn frontmatter(text: &str) -> Option<Range<usize>> {
+    let start = text.len() - text.trim_start().strip_prefix("---")?.len();
+    let end = text[start..]
+        .find(FENCE)
+        .map_or(text.len(), |ix| start + ix);
+    Some(start..end + 1)
+}
+
+/// `<script>` か `<style>` か、フロントマターの中身。
 struct Embedded {
-    tag: &'static str,
+    /// 中身の終わりの印。
+    close: String,
     language: &'static str,
     start: usize,
 }
 
 fn embedded_at(language: &str, text: &str, offset: usize) -> Option<Embedded> {
-    if !matches!(language, "html" | "vue" | "blade") {
+    if !matches!(language, "html" | "vue" | "astro" | "blade") {
         return None;
+    }
+    let mut body = 0;
+    if language == "astro"
+        && let Some(frontmatter) = frontmatter(text)
+    {
+        if frontmatter.contains(&offset) {
+            return Some(Embedded {
+                close: FENCE.to_owned(),
+                language: "typescript",
+                start: frontmatter.start,
+            });
+        }
+        // フロントマターの文字列にある `<script>` などを数えない。始まりの `---` より前には、空白しかない。
+        if offset >= frontmatter.end {
+            body = frontmatter.end;
+        }
     }
     let before = &text[..offset];
     let inside = |tag: &'static str, language: &'static str| {
-        let open = before.rfind(&format!("<{tag}"))?;
+        let open = body + before[body..].rfind(&format!("<{tag}"))?;
         let start = open + before[open..].find('>')? + 1;
-        (!before[start..].contains(&format!("</{tag}"))).then_some(Embedded {
-            tag,
+        let close = format!("</{tag}");
+        (!before[start..].contains(&close)).then_some(Embedded {
+            close,
             language,
             start,
         })

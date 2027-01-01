@@ -37,6 +37,7 @@ fn fake(input: Input, body: &str) -> (TempDir, Formatter) {
         dir: temp.path().to_path_buf(),
         input,
         part: PartOption::None,
+        plugin: None,
     };
     (temp, formatter)
 }
@@ -112,6 +113,80 @@ fn an_empty_output_does_not_erase_the_text() {
     assert_eq!(run(&formatter, "a = 1 ").unwrap(), "a = 1 ");
     // 空白だけのファイルは、空にしてよい。
     assert_eq!(run(&formatter, " \n").unwrap(), "");
+}
+
+/// 呼ばれるたびに引数を `ran` に残し、`--plugin` がなければ `message` で失敗する偽の Prettier。
+fn needs_plugin(message: &str) -> (TempDir, Formatter) {
+    let (temp, mut formatter) = fake(
+        Input::Stdin,
+        &format!(
+            "echo \"$*\" >> ran\ncase \"$*\" in *--plugin=*) exec tr a-z A-Z ;; esac\n\
+             cat >&2 <<'END'\n{message}\nEND\nexit 2"
+        ),
+    );
+    formatter.args = vec!["--stdin".into()];
+    formatter.plugin = Some("prettier-plugin-astro");
+    (temp, formatter)
+}
+
+fn calls(temp: &TempDir) -> Vec<String> {
+    let ran = std::fs::read_to_string(temp.path().join("ran")).unwrap();
+    ran.lines().map(str::to_owned).collect()
+}
+
+#[test]
+fn the_plugin_is_added_only_when_the_parser_is_unknown() {
+    for message in [
+        "[error] No parser could be inferred for file \"/p/a.astro\".",
+        "[error] Couldn't resolve parser \"astro\".",
+    ] {
+        let (temp, formatter) = needs_plugin(message);
+        assert_eq!(run(&formatter, "abc\n").unwrap(), "ABC\n", "{message}");
+        assert_eq!(
+            calls(&temp),
+            ["--stdin", "--stdin --plugin=prettier-plugin-astro"],
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn the_plugin_is_not_passed_when_the_first_run_succeeds() {
+    let (temp, mut formatter) = fake(Input::Stdin, "echo \"$*\" >> ran\ncat");
+    formatter.plugin = Some("prettier-plugin-astro");
+    assert_eq!(run(&formatter, "abc\n").unwrap(), "abc\n");
+    assert_eq!(calls(&temp), [""]);
+}
+
+#[test]
+fn another_failure_is_reported_without_a_retry() {
+    let (temp, formatter) = needs_plugin("[error] SyntaxError: Unexpected token");
+    let error = run(&formatter, "abc").unwrap_err().to_string();
+    assert!(error.contains("SyntaxError"), "{error}");
+    assert_eq!(calls(&temp), ["--stdin"]);
+}
+
+#[test]
+fn an_unknown_parser_is_not_retried_without_a_plugin() {
+    let (temp, mut formatter) = needs_plugin("[error] No parser could be inferred");
+    formatter.plugin = None;
+    let error = run(&formatter, "abc").unwrap_err().to_string();
+    assert!(error.contains("No parser could be inferred"), "{error}");
+    assert_eq!(calls(&temp), ["--stdin"]);
+}
+
+#[test]
+fn the_plugin_is_tried_only_once_and_its_failure_is_reported() {
+    let (temp, mut formatter) = fake(
+        Input::Stdin,
+        "echo \"$*\" >> ran\ncase \"$*\" in\n\
+         *--plugin=*) echo \"Couldn't resolve parser again\" >&2 ;;\n\
+         *) echo 'No parser could be inferred' >&2 ;;\nesac\nexit 2",
+    );
+    formatter.plugin = Some("prettier-plugin-astro");
+    let error = run(&formatter, "abc").unwrap_err().to_string();
+    assert_eq!(error, "fake: Couldn't resolve parser again");
+    assert_eq!(calls(&temp).len(), 2);
 }
 
 /// 本物の gofmt で整形する。CI の Linux などにはないので、なければ確かめない。

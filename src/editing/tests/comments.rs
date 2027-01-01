@@ -2,7 +2,7 @@
 
 use super::{apply, edited, parse};
 use crate::editing::comments::{toggle_block, toggle_lines};
-use crate::languages::comments::{comment_syntax, language_at};
+use crate::languages::comments::{comment_syntax, language_at, region_at};
 
 fn lines(language: &str, marked: &str) -> Option<String> {
     let (text, selection) = parse(marked);
@@ -145,7 +145,7 @@ fn a_block_comment_without_a_selection_wraps_the_content_of_the_line() {
 #[test]
 fn script_and_style_blocks_use_the_comments_of_their_language() {
     let text = "<p></p>\n<script>\n  a();\n</script>\n<style>\n  b {}\n</style>\n<p></p>";
-    for language in ["html", "vue", "blade"] {
+    for language in ["html", "vue", "astro", "blade"] {
         let syntax_at = |needle: &str| {
             let offset = text.find(needle).unwrap();
             comment_syntax(language_at(language, text, offset))
@@ -169,6 +169,63 @@ fn script_tags_with_attributes_are_recognized() {
 }
 
 #[test]
+fn astro_frontmatter_is_typescript() {
+    for head in ["", "\n  \n"] {
+        let text = format!("{head}---\nconst a = 1;\n---\n<p>b</p>\n");
+        let start = head.len() + "---".len();
+        let end = text.find("\n---\n<p>").unwrap();
+        for offset in [start, text.find("const").unwrap(), end] {
+            assert_eq!(language_at("astro", &text, offset), "typescript");
+            assert_eq!(
+                region_at("astro", &text, offset),
+                ("typescript", start..end),
+                "{text:?}: {offset}"
+            );
+        }
+        for offset in [0, end + 1, text.find("<p>").unwrap(), text.len()] {
+            assert_eq!(language_at("astro", &text, offset), "astro", "{offset}");
+        }
+    }
+}
+
+#[test]
+fn an_unclosed_astro_frontmatter_lasts_to_the_end() {
+    let text = "---\nconst a = 1;\n<p>b</p>\n";
+    for offset in [text.find("<p>").unwrap(), text.len()] {
+        assert_eq!(
+            region_at("astro", text, offset),
+            ("typescript", 3..text.len())
+        );
+    }
+}
+
+#[test]
+fn dashes_inside_the_body_are_not_a_frontmatter() {
+    for text in ["<p>a</p>\n---\nb\n---\n", "a ---\nb\n"] {
+        let offset = text.find('b').unwrap();
+        assert_eq!(
+            region_at("astro", text, offset),
+            ("astro", 0..text.len()),
+            "{text:?}"
+        );
+    }
+    // フロントマターの後の `---` は、本文。
+    let text = "---\na\n---\n<p></p>\n---\nb\n";
+    assert_eq!(language_at("astro", text, text.find('b').unwrap()), "astro");
+    // ほかの言語には、フロントマターがない。
+    assert_eq!(language_at("html", "---\na\n---\n", 4), "html");
+}
+
+#[test]
+fn an_astro_script_after_the_frontmatter_is_typescript() {
+    let text = "---\nconst a = 1;\n---\n<script>\n  b();\n</script>\n";
+    let start = text.find("<script>").unwrap() + "<script>".len();
+    let end = text.find("</script>").unwrap();
+    let offset = text.find("b()").unwrap();
+    assert_eq!(region_at("astro", text, offset), ("typescript", start..end));
+}
+
+#[test]
 fn other_languages_ignore_tags_in_their_text() {
     let text = "let s = \"<script>\";\n";
     assert_eq!(language_at("rust", text, text.len()), "rust");
@@ -182,4 +239,11 @@ fn wrapping_the_last_line_keeps_the_cursor_on_its_character() {
 #[test]
 fn unwrapping_the_last_line_keeps_the_cursor_on_its_character() {
     assert_eq!(lines("css", "/* a|b */").as_deref(), Some("a|b"));
+}
+
+#[test]
+fn tags_in_a_string_of_an_astro_frontmatter_do_not_open_a_block() {
+    let text = "---\nconst a = \"<script>\" + \"<style>\";\n---\n<p>x</p>\n";
+    let offset = text.find("x</p>").unwrap();
+    assert_eq!(language_at("astro", text, offset), "astro");
 }

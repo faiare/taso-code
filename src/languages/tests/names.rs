@@ -570,6 +570,131 @@ fn blade() {
     );
 }
 
+const ASTRO: &str = r#"---
+import Layout from "../layouts/Layout.astro";
+interface Props { title: string; items: Item[]; }
+const { title, items, ...rest } = Astro.props;
+function label(item: Item): string { return item.name; }
+const cond = items.length > 0;
+---
+<!-- note -->
+<Layout title={title}>
+  <ul class="list" class:list={["box", { active: cond }]}>
+    {items.map((item) => <li data-x={`t ${title}`}>{item.name}</li>)}
+    {items.map((group) => (
+      <ol>{group.children.map((child) => <li>{label(child)}</li>)}</ol>
+    ))}
+    {cond && (<p/>)}
+    {cond ? <b>{title}</b> : <i>{rest.other}</i>}
+  </ul>
+  <Counter client:load {...rest} {title} />
+</Layout>
+<script>
+  const button = document.querySelector("button");
+  button?.addEventListener("click", () => count(1));
+</script>
+<style lang="scss" define:vars={{ title }}>
+  .list { color: red; }
+</style>
+"#;
+
+#[test]
+fn astro() {
+    assert_every_name_is_colored("astro", ASTRO, &[]);
+    assert_highlights(
+        "astro",
+        ASTRO,
+        &[
+            // フロントマター。
+            ("import Layout", "import", "keyword"),
+            ("\"../layouts", "../layouts", "string"),
+            ("interface Props", "Props", "type"),
+            ("title: string", "title", "property"),
+            ("const { title", "title", "variable"),
+            ("function label", "label", "function"),
+            ("const cond", "const", "keyword"),
+            // テンプレート。
+            ("<!-- note -->", "<!-- note -->", "comment"),
+            ("<Layout title", "Layout", "tag"),
+            ("</Layout>", "Layout", "tag"),
+            ("<ul", "ul", "tag"),
+            ("title={title}", "title", "attribute"),
+            ("class=\"list\"", "class", "attribute"),
+            ("class=\"list\"", "list", "string"),
+            ("class:list=", "class:list", "attribute"),
+            ("client:load", "client:load", "attribute"),
+            ("data-x=", "data-x", "attribute"),
+            // 属性の式。
+            ("={title}>", "title", "variable"),
+            ("[\"box\"", "box", "string"),
+            ("active: cond", "active", "property"),
+            ("active: cond", "cond", "variable"),
+            ("`t ${", "`t ", "string"),
+            ("${title}`", "title", "variable"),
+            ("{...rest}", "rest", "variable"),
+            ("{title} />", "title", "variable"),
+            // 要素を挟む式。
+            ("items.map((item)", "items", "variable"),
+            ("(item) =>", "item", "variable"),
+            ("<li data-x", "li", "tag"),
+            ("{item.name}</li>", "name", "property"),
+            ("group.children", "children", "property"),
+            ("{label(child)}", "label", "function"),
+            ("{label(child)}", "child", "variable"),
+            ("cond && (", "cond", "variable"),
+            ("cond ? <b>", "cond", "variable"),
+            ("<b>{title}", "title", "variable"),
+            ("{rest.other}", "other", "property"),
+            // <script> と <style>。
+            ("const button", "const", "keyword"),
+            ("document.querySelector", "querySelector", "function"),
+            ("\"button\"", "button", "string"),
+            ("<style", "style", "tag"),
+            ("lang=\"scss\"", "lang", "attribute"),
+            ("lang=\"scss\"", "scss", "string"),
+            ("define:vars", "define:vars", "attribute"),
+            ("{{ title }}", "title", "variable"),
+            ("color: red", "color", "property"),
+            ("color: red", "red", "constant"),
+        ],
+    );
+}
+
+#[test]
+fn astro_expressions_are_read_apart_from_each_other() {
+    // 書きかけの式があっても、フロントマターとほかの式の色は変わらない。
+    let code = "---\nconst total: number = 1;\n---\n<p>{items.map((}</p>\n\
+                <p title={`a ${total}`}>{format(total)}</p>\n\
+                <p data-x={open(}>{other.size}</p>\n\
+                <script>\nconst after = 2;\n</script>\n";
+    assert_highlights(
+        "astro",
+        code,
+        &[
+            ("const total", "const", "keyword"),
+            ("total: number", "total", "variable"),
+            ("number =", "number", "type"),
+            ("`a ${", "`a ", "string"),
+            ("${total}", "total", "variable"),
+            ("format(total)", "format", "function"),
+            ("format(total)", "total", "variable"),
+            ("other.size", "other", "variable"),
+            ("other.size", "size", "property"),
+            ("const after", "const", "keyword"),
+        ],
+    );
+    // 式を閉じる `}` がなくても、後ろの式は読める。
+    let code = "<p>{items.map((\n<p>{run(value)}</p>\n";
+    assert_highlights(
+        "astro",
+        code,
+        &[
+            ("run(value)", "run", "function"),
+            ("run(value)", "value", "variable"),
+        ],
+    );
+}
+
 /// ほかの言語に埋め込んだコードでも、同じ。
 #[test]
 fn embedded_code() {
