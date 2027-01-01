@@ -756,6 +756,8 @@ async fn tsc_is_restarted_only_once_when_both_packages_are_installed_together(
     changed(cx, &site, &session, &manifest_of(&SVELTE));
     settle(cx);
 
+    // 起動し直しがログに出るのは遅れるので、起動の途中のものがないことも確かめる。
+    assert_eq!(preparing(cx, &session), [] as [&str; 0]);
     assert_eq!(logged(site.tsc_log(), "initialize").len(), 2);
     assert_eq!(logged(site.tsc_log(), "exit").len(), 1);
 }
