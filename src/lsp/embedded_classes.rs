@@ -19,7 +19,7 @@ static OPENING: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid pattern")
 });
 
-/// クラス名を書いたファイルだけを見せる言語か。HTML・Vue・Astro・Blade とスタイルシートは、いつも見せる。
+/// クラス名を書いたファイルだけを見せる言語か。HTML・Vue・Astro・Svelte・Blade とスタイルシートは、いつも見せる。
 pub fn is_host(language: &str) -> bool {
     matches!(language, "typescript" | "tsx" | "javascript" | "php")
 }
@@ -40,7 +40,7 @@ mod tests {
         }
         // HTML などは、中身を調べずにいつも見せる。
         for language in [
-            "html", "css", "vue", "astro", "blade", "json", "rust", "markdown", "",
+            "html", "css", "vue", "astro", "svelte", "blade", "json", "rust", "markdown", "",
         ] {
             assert!(!is_host(language), "{language}");
         }

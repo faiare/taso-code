@@ -20,7 +20,7 @@ pub fn comment_syntax(language: &str) -> CommentSyntax {
         "sql" => (Some("--"), C_BLOCK),
         // SCSS・Less の行のコメントは、素の CSS では使えない。
         "css" => (None, C_BLOCK),
-        "html" | "vue" | "astro" | "xml" | "markdown" => (None, MARKUP),
+        "html" | "vue" | "astro" | "svelte" | "xml" | "markdown" => (None, MARKUP),
         "blade" => (None, Some(("{{--", "--}}"))),
         "hcl" => (Some("#"), C_BLOCK),
         "ini" => (Some(";"), None),
@@ -31,7 +31,7 @@ pub fn comment_syntax(language: &str) -> CommentSyntax {
     CommentSyntax { line, block }
 }
 
-/// `offset` の位置の言語。HTML・Vue・Astro・Blade の `<script>` と `<style>`、Astro のフロントマターの
+/// `offset` の位置の言語。HTML・Vue・Astro・Svelte・Blade の `<script>` と `<style>`、Astro のフロントマターの
 /// 中なら、その言語。
 pub fn language_at(language: &'static str, text: &str, offset: usize) -> &'static str {
     embedded_at(language, text, offset).map_or(language, |embedded| embedded.language)
@@ -74,7 +74,7 @@ struct Embedded {
 }
 
 fn embedded_at(language: &str, text: &str, offset: usize) -> Option<Embedded> {
-    if !matches!(language, "html" | "vue" | "astro" | "blade") {
+    if !matches!(language, "html" | "vue" | "astro" | "svelte" | "blade") {
         return None;
     }
     let mut body = 0;

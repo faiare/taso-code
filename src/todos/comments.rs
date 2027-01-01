@@ -109,7 +109,7 @@ fn starts_as_comment(language: &str, before: &str) -> bool {
 /// `text` の `range` の、`language` のコメントの範囲。始まりの順。
 fn comments_in(language: &str, text: &str, range: Range<usize>) -> Vec<Range<usize>> {
     match language {
-        "html" | "vue" | "astro" | "xml" => blocks_in(text, range, MARKUP),
+        "html" | "vue" | "astro" | "svelte" | "xml" => blocks_in(text, range, MARKUP),
         "blade" => {
             let blade = comment_syntax(language).block.unwrap_or(MARKUP);
             let mut found = blocks_in(text, range.clone(), blade);
@@ -302,6 +302,19 @@ mod tests {
         );
         // 本文の `//` は、コメントではない。
         assert_eq!(kept("astro", "<p>http://TODO</p>"), []);
+    }
+
+    #[test]
+    fn svelte_keeps_comments_of_the_script_the_markup_and_the_style() {
+        let svelte = "<script lang=\"ts\">\nlet a = 'TODO'; // TODO a\n/* FIXME b */\n</script>\n\
+                      <!-- TODO c -->\n<p>TODO d</p>\n<p title=\"TODO\">{x}</p> <!-- HACK -->\n\
+                      <style>\np { content: 'TODO'; } /* FIXME e */\n</style>";
+        assert_eq!(
+            kept("svelte", svelte),
+            [(2, 19), (3, 3), (5, 5), (7, 29), (9, 26)]
+        );
+        // 本文の `//` は、コメントではない。
+        assert_eq!(kept("svelte", "<p>http://TODO</p>"), []);
     }
 
     #[test]

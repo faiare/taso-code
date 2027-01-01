@@ -145,7 +145,7 @@ fn a_block_comment_without_a_selection_wraps_the_content_of_the_line() {
 #[test]
 fn script_and_style_blocks_use_the_comments_of_their_language() {
     let text = "<p></p>\n<script>\n  a();\n</script>\n<style>\n  b {}\n</style>\n<p></p>";
-    for language in ["html", "vue", "astro", "blade"] {
+    for language in ["html", "vue", "astro", "svelte", "blade"] {
         let syntax_at = |needle: &str| {
             let offset = text.find(needle).unwrap();
             comment_syntax(language_at(language, text, offset))
@@ -246,4 +246,20 @@ fn tags_in_a_string_of_an_astro_frontmatter_do_not_open_a_block() {
     let text = "---\nconst a = \"<script>\" + \"<style>\";\n---\n<p>x</p>\n";
     let offset = text.find("x</p>").unwrap();
     assert_eq!(language_at("astro", text, offset), "astro");
+}
+
+#[test]
+fn svelte_markup_is_commented_as_html_and_its_script_as_typescript() {
+    let text =
+        "<script lang=\"ts\" module>\n  a();\n</script>\n<p>{b}</p>\n<style>\n  c {}\n</style>\n";
+    for (needle, language) in [("a();", "typescript"), ("{b}", "svelte"), ("c {}", "css")] {
+        let offset = text.find(needle).unwrap();
+        assert_eq!(language_at("svelte", text, offset), language, "{needle}");
+    }
+    assert_eq!(
+        lines("svelte", "<p>a|</p>").as_deref(),
+        Some("<!-- <p>a|</p> -->")
+    );
+    // `---` は、フロントマターではない。
+    assert_eq!(language_at("svelte", "---\na\n---\n", 4), "svelte");
 }

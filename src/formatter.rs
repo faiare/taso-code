@@ -97,13 +97,21 @@ impl Tool {
                     | "html"
                     | "vue"
                     | "astro"
+                    | "svelte"
                     | "yaml"
                     | "markdown"
                     | "toml"
             ),
             Self::Biome => matches!(
                 language,
-                "typescript" | "tsx" | "javascript" | "json" | "css" | "graphql" | "astro"
+                "typescript"
+                    | "tsx"
+                    | "javascript"
+                    | "json"
+                    | "css"
+                    | "graphql"
+                    | "astro"
+                    | "svelte"
             ),
             Self::Prettier => matches!(
                 language,
@@ -115,8 +123,9 @@ impl Tool {
                     | "graphql"
                     | "html"
                     | "vue"
-                    // プラグインがあるときだけ（`prettier`）。
+                    // プラグインがあるときだけ（`prettier_plugin`）。
                     | "astro"
+                    | "svelte"
                     | "yaml"
                     | "markdown"
             ),
@@ -297,9 +306,9 @@ impl Formatter {
                     Some(Tool::Oxfmt) => oxfmt(false),
                     Some(Tool::Biome) => biome(false),
                     Some(Tool::Prettier) => prettier(),
-                    // Biome は、既定では Astro のフロントマターしか整形しない。Prettier のプラグインが
-                    // 入っていれば、そちらで整形するプロジェクトとみなす。
-                    _ if language == "astro" => {
+                    // Biome は、既定では Astro のフロントマターと Svelte の `<script>` しか整形しない。
+                    // Prettier のプラグインが入っていれば、そちらで整形するプロジェクトとみなす。
+                    _ if prettier_plugin(language).is_some() => {
                         oxfmt(true).or_else(prettier).or_else(|| biome(true))
                     }
                     // oxfmt は整形しかしないが、Biome の設定は lint だけのこともある。
@@ -684,9 +693,18 @@ fn biome(
     })
 }
 
+/// Prettier が `language` を整形するのに要るプラグイン。
+fn prettier_plugin(language: &str) -> Option<&'static str> {
+    match language {
+        "astro" => Some("prettier-plugin-astro"),
+        "svelte" => Some("prettier-plugin-svelte"),
+        _ => None,
+    }
+}
+
 fn prettier(path: &Path, root: &Path, dir: &Path, bin: &Path, language: &str) -> Option<Formatter> {
     let program = bin.join("prettier");
-    let plugin = (language == "astro").then_some("prettier-plugin-astro");
+    let plugin = prettier_plugin(language);
     let has_plugin = plugin.is_none_or(|plugin| {
         path.ancestors()
             .skip(1)

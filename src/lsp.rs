@@ -3,9 +3,6 @@
 //! プロジェクトを信頼したときだけ使う。サーバーは言語ごとに、その言語のファイルを
 //! 初めて開いたときに起動し、プロジェクトのウィンドウを閉じると止める。
 
-mod astro;
-#[cfg(test)]
-mod astro_tests;
 mod call_hierarchy;
 pub mod calls;
 mod cargo_checks;
@@ -18,6 +15,9 @@ mod code_actions;
 mod code_actions_tests;
 mod combined;
 pub mod completion_items;
+mod content_mappers;
+#[cfg(test)]
+mod content_mappers_tests;
 mod dart;
 mod definitions;
 #[cfg(test)]
@@ -137,13 +137,13 @@ use crate::notifications::Notice;
 use crate::settings::Settings;
 use crate::shutdown;
 use crate::{document, file_types};
-use astro::AstroSetup;
 pub use call_hierarchy::{Call, CallDirection, Callable};
 use cargo_checks::CargoChecks;
 use client::{LanguageServer, ServerMessage, StopOnDrop};
 pub use code_actions::OfferedAction;
 use code_actions::{ActionSource, ActionSupport, Offers};
 use combined::CombinedProvider;
+use content_mappers::MapperSetup;
 use definitions::DefinitionSource;
 pub use definitions::{Goto, Place};
 pub use download::{Package, Progress as DownloadProgress, Source as DownloadSource, Text};
@@ -249,7 +249,7 @@ pub struct LanguageServers {
     /// 利用者の取り込んだ、GraphQL のスキーマ。
     external_schemas: Vec<PathBuf>,
     xcode: XcodeSetup,
-    astro: AstroSetup,
+    mappers: MapperSetup,
     /// `pause` で止めている数。0 でなければ、サーバーを起動しない。
     pauses: usize,
     /// `pause` のたびに増やす。前の世代で始めた起動は、続きをしない。
@@ -502,7 +502,7 @@ impl LanguageServers {
             debugger: None,
             external_schemas: Vec::new(),
             xcode: XcodeSetup::default(),
-            astro: AstroSetup::default(),
+            mappers: MapperSetup::default(),
             pauses: 0,
             generation: 0,
         }
@@ -561,7 +561,7 @@ impl LanguageServers {
         kinds.extend(self.embedded_kinds(&path, &editor, cx));
         self.offer_xcode_setup(&path, &editor, cx);
         if kinds.contains(&ServerKind::TypeScript) {
-            self.check_astro_setup(&path, cx);
+            self.check_mapper_setup(&path, cx);
         }
         self.show_to(&kinds, path, editor, cx);
         if kinds.contains(&ServerKind::Laravel) {
@@ -659,8 +659,10 @@ impl LanguageServers {
             }
             _ => {}
         }
-        if matches!(language, "html" | "css" | "vue" | "astro" | "blade")
-            && Self::is_allowed(ServerKind::HtmlClass, cx)
+        if matches!(
+            language,
+            "html" | "css" | "vue" | "astro" | "svelte" | "blade"
+        ) && Self::is_allowed(ServerKind::HtmlClass, cx)
         {
             kinds.push(ServerKind::HtmlClass);
         }
@@ -832,7 +834,7 @@ impl LanguageServers {
             });
         }
         self.xcode = XcodeSetup::default();
-        self.astro = AstroSetup::default();
+        self.mappers = MapperSetup::default();
         self.unopened.clear();
         self.servers.clear();
         self.processes.clear();
@@ -1288,7 +1290,7 @@ impl LanguageServers {
             cx.emit(DiagnosticsChanged(path));
         }
         self.check_typescript(changes, cx);
-        self.recheck_astro_setup(changes, cx);
+        self.recheck_mapper_setup(changes, cx);
         for kind in self.servers.keys() {
             if *kind != ServerKind::Php {
                 self.pass_watching(*kind, Watching::Changed(changes.clone()));

@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use gpui_kit::{App, AppContext as _, Context, Entity, Task};
 
+use super::content_mappers;
 use super::servers::{self, ProjectTypeScript};
 use super::{EditorState, LanguageServers, RESTART_DELAY, Server, ServerKind};
 use crate::file_types;
@@ -41,12 +42,13 @@ impl Decision {
     }
 }
 
-/// 開いている TypeScript・JavaScript・Astro のファイル。
+/// 開いている TypeScript・JavaScript・Astro・Svelte のファイル。
 struct Shown {
     editor: Entity<EditorState>,
     path: PathBuf,
-    is_astro: bool,
-    /// Astro のファイルは、TypeScript の版によっては、どのサーバーにも見せない。
+    /// content mapper で読む言語（`content_mappers.rs`）なら、その名前。
+    mapped: Option<&'static str>,
+    /// content mapper で読むファイルは、TypeScript の版によっては、どのサーバーにも見せない。
     kind: Option<ServerKind>,
 }
 
@@ -55,7 +57,10 @@ impl LanguageServers {
     pub(super) fn check_typescript(&mut self, changes: &FileChanges, cx: &mut Context<Self>) {
         if !may_replace(changes)
             || !(KINDS.iter().any(|kind| self.servers.contains_key(kind))
-                || self.shown_typescript(cx).iter().any(|shown| shown.is_astro))
+                || self
+                    .shown_typescript(cx)
+                    .iter()
+                    .any(|shown| shown.mapped.is_some()))
         {
             return;
         }
@@ -85,7 +90,7 @@ impl LanguageServers {
             };
             let paths: Vec<_> = shown
                 .iter()
-                .map(|shown| (shown.path.clone(), shown.is_astro))
+                .map(|shown| (shown.path.clone(), shown.mapped))
                 .collect();
             let (kinds, found) = cx
                 .background_spawn({
@@ -93,12 +98,13 @@ impl LanguageServers {
                     async move {
                         let kinds: Vec<_> = paths
                             .iter()
-                            .map(|(path, is_astro)| {
+                            .map(|(path, mapped)| {
                                 let installed = servers::installed_typescript_kind(path, &root)?;
-                                Some(if *is_astro {
-                                    servers::language_server("astro", path, &root)
-                                } else {
-                                    Some(installed)
+                                Some(match mapped {
+                                    Some(language) => {
+                                        servers::language_server(language, path, &root)
+                                    }
+                                    None => Some(installed),
                                 })
                             })
                             .collect();
@@ -145,12 +151,12 @@ impl LanguageServers {
             .filter(|document| !document.is_shown_to(ServerKind::Vue))
             .filter_map(|document| {
                 let kind = KINDS.into_iter().find(|kind| document.is_shown_to(*kind));
-                let is_astro =
-                    file_types::language_of(Some(&self.root), &document.path, cx) == "astro";
-                (kind.is_some() || is_astro).then(|| Shown {
+                let language = file_types::language_of(Some(&self.root), &document.path, cx);
+                let mapped = content_mappers::is_mapped(language).then_some(language);
+                (kind.is_some() || mapped.is_some()).then(|| Shown {
                     editor: document.editor.clone(),
                     path: document.path.clone(),
-                    is_astro,
+                    mapped,
                     kind,
                 })
             })

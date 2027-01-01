@@ -23,6 +23,8 @@ fn a_file_of_a_chosen_type_is_named_after_that_type() {
         ("/p/a.html", "vue", "/p/a.html.vue"),
         ("/p/a.astro", "astro", "/p/a.astro"),
         ("/p/a.html", "astro", "/p/a.html.astro"),
+        ("/p/a.svelte", "svelte", "/p/a.svelte"),
+        ("/p/a.html", "svelte", "/p/a.html.svelte"),
         ("/p/script", "python", "/p/script.py"),
         ("/p/artisan", "php", "/p/artisan"),
     ] {
