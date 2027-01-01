@@ -247,6 +247,11 @@ impl TerminalView {
         self.exit
     }
 
+    /// シェルが、前面でコマンドを動かしているか。
+    pub fn has_foreground_job(&self) -> bool {
+        self.exit.is_none() && self.pty.has_foreground_job()
+    }
+
     /// プログラムを止める。止め終わると、返した受け手が終わる。出力は残る。
     pub fn stop(&self) -> oneshot::Receiver<()> {
         self.pty.stop()

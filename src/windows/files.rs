@@ -9,7 +9,7 @@ use gpui_kit::{App, AppContext as _, Task, WindowId, px, size};
 use super::placement::{self, WindowSizes};
 use super::{
     APP_NAME, EditorWindow, Windows, active_display, displays, handle, open_editor_windows,
-    registry, remember_window, replace_welcome, tell_settings_problem, window_options,
+    registry, remember_window, replace_welcome, tell_settings_problem, tell_update, window_options,
 };
 use crate::appearance;
 use crate::file_window::FileWindow;
@@ -104,6 +104,7 @@ fn open_window(path: PathBuf, cx: &mut App) -> Task<anyhow::Result<()>> {
         cx.global_mut::<Windows>()
             .views
             .insert(id, EditorWindow::Files(view.downgrade()));
+        cx.defer(tell_update);
         remember_window(&view, SavedFileWindow::record, window, cx);
         view
     });

@@ -84,6 +84,13 @@ impl TerminalTabs {
         }
     }
 
+    /// どれかのシェルが、コマンドを動かしているか。
+    pub fn has_foreground_job(&self, cx: &App) -> bool {
+        self.tabs
+            .iter()
+            .any(|open| open.view.read(cx).has_foreground_job())
+    }
+
     /// フォーカスがこの中（ターミナルの中を含む）にあるか。
     pub fn contains_focus(&self, window: &Window, cx: &App) -> bool {
         self.focus_handle.contains_focused(window, cx)

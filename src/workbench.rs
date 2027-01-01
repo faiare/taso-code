@@ -1156,6 +1156,37 @@ impl Workbench {
         &self.editor
     }
 
+    /// プロジェクトのディレクトリ。
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// アプリを終えると止まる、動いているものの名前。
+    pub fn running_work(&self, cx: &App) -> Vec<&'static str> {
+        let debugger = self.debugging.debugger.read(cx);
+        [
+            (
+                self.terminal.read(cx).has_foreground_job(cx),
+                tr!("ターミナル", "Terminal", "터미널"),
+            ),
+            (
+                self.run.read(cx).is_any_running(cx),
+                tr!("実行", "Run", "실행"),
+            ),
+            (
+                debugger.runs().iter().any(|run| run.is_live(cx)),
+                tr!("デバッグ", "Debug", "디버그"),
+            ),
+            (
+                self.testing.runs.read(cx).is_running(),
+                tr!("テスト", "Tests", "테스트"),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(running, name)| running.then_some(name))
+        .collect()
+    }
+
     fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window_closing::close_window(&self.editor, window, cx);
     }

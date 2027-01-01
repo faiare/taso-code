@@ -8,14 +8,15 @@ use std::path::{Path, PathBuf};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{ActiveTheme as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, Context, ElementId, FocusHandle, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
-    TestSupportExt as _, Window, div, prelude::FluentBuilder as _, rems,
+    Subscription, TestSupportExt as _, Window, div, prelude::FluentBuilder as _, rems,
 };
 
 use crate::app_data::home_dir;
+use crate::app_update;
 use crate::localization::tr;
 use crate::recent_projects::RecentProjectsStore;
 use crate::windows::{self, CloseWindow};
@@ -28,6 +29,8 @@ pub struct Welcome {
     /// 直前に開けなかったプロジェクトの知らせ。
     error: Option<SharedString>,
     home: Option<PathBuf>,
+    /// アップデートの状態に合わせて描き直す。
+    _updates: Option<Subscription>,
 }
 
 impl Welcome {
@@ -41,6 +44,8 @@ impl Welcome {
             focus_handle,
             error,
             home: home_dir(),
+            _updates: app_update::updater(cx)
+                .map(|updater| cx.observe(&updater, |_, _, cx| cx.notify())),
         }
     }
 
@@ -52,6 +57,31 @@ impl Welcome {
     pub fn show_error(&mut self, error: SharedString, cx: &mut Context<Self>) {
         self.error = Some(error);
         cx.notify();
+    }
+
+    /// アップデートについて知らせることがあれば、その文と、ダイアログを開くボタン。
+    fn render_update(cx: &Context<Self>) -> Option<impl IntoElement> {
+        let message = app_update::updater(cx)?.read(cx).summary()?;
+        Some(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .text_sm()
+                .child(
+                    div()
+                        .id("update-available")
+                        .role(Role::Status)
+                        .test_support()
+                        .aria_label(message.clone())
+                        .child(message),
+                )
+                .child(
+                    Button::new("show-update")
+                        .small()
+                        .label(tr!("詳細…", "Details…", "자세히…"))
+                        .on_click(|_, _, cx| cx.defer(windows::show_update)),
+                ),
+        )
     }
 
     fn render_recent(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -158,6 +188,7 @@ impl Render for Welcome {
                             .on_click(|_, window, cx| clone::open(window, cx)),
                     ),
             )
+            .children(Self::render_update(cx))
             .child(
                 v_flex()
                     .w_full()

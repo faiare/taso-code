@@ -35,11 +35,7 @@ impl Setup {
     fn script(&self) -> Result<PathBuf, Unavailable> {
         let script =
             app_bundle::resource(&self.executable, "taso").ok_or(Unavailable::NotBundled)?;
-        // ダウンロードしたまま開いたアプリは、起動のたびに変わる一時的な場所で動く。
-        if script
-            .components()
-            .any(|component| component.as_os_str() == "AppTranslocation")
-        {
+        if app_bundle::is_translocated(&script) {
             return Err(Unavailable::Translocated);
         }
         Ok(script)
