@@ -113,7 +113,10 @@ impl LanguageServers {
                     return;
                 }
                 let Some(lack) = lack else {
-                    return this.mapper_ready(&path, cx);
+                    if this.mappers.lacking.contains_key(&path) {
+                        this.mappers_ready(&[mapped.language], cx);
+                    }
+                    return;
                 };
                 this.mappers.lacking.insert(path, mapped);
                 let report = (dir, mapped.language, lack.clone());
@@ -141,32 +144,32 @@ impl LanguageServers {
             };
             let ready = cx
                 .background_spawn(async move {
-                    lacking.into_iter().find_map(|(path, mapped)| {
-                        let config = config_for(&path, &root);
-                        lack(mapped, &path, config.as_deref(), &search_path)
-                            .is_none()
-                            .then_some(path)
-                    })
+                    lacking
+                        .into_iter()
+                        .filter(|(path, mapped)| {
+                            let config = config_for(path, &root);
+                            lack(mapped, path, config.as_deref(), &search_path).is_none()
+                        })
+                        .map(|(_, mapped)| mapped.language)
+                        .collect::<Vec<_>>()
                 })
                 .await;
-            if let Some(path) = ready {
-                this.update(cx, |this, cx| this.mapper_ready(&path, cx))
+            if !ready.is_empty() {
+                this.update(cx, |this, cx| this.mappers_ready(&ready, cx))
                     .ok();
             }
         }));
     }
 
-    /// `path` を読むのに要るものが揃っている。足りないまま動いていたサーバーは、後から入った
-    /// パッケージに気づかないので、起動し直す。
-    fn mapper_ready(&mut self, path: &Path, cx: &mut Context<Self>) {
-        if let Some(mapped) = self.mappers.lacking.remove(path) {
-            // 同じ言語の残りのファイルも、起動し直したサーバーが読む。まだ足りなければ、次に開いたときに
-            // 分かる。
-            self.mappers
-                .lacking
-                .retain(|_, lacking| lacking.language != mapped.language);
-            self.restart(ServerKind::TypeScript, cx);
-        }
+    /// 足りなかった `languages` を読むのに要るものが揃った。足りないまま動いていたサーバーは、後から
+    /// 入ったパッケージに気づかないので、起動し直す。
+    fn mappers_ready(&mut self, languages: &[&str], cx: &mut Context<Self>) {
+        // 同じ言語の残りのファイルも、起動し直したサーバーが読む。まだ足りなければ、次に開いたときに
+        // 分かる。
+        self.mappers
+            .lacking
+            .retain(|_, lacking| !languages.contains(&lacking.language));
+        self.restart(ServerKind::TypeScript, cx);
     }
 }
 

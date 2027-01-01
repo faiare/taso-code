@@ -222,7 +222,8 @@ fn assert_restarted_only_once(
     settle(cx);
     session.files_changed(cx, &project.typescript_changes());
     settle(cx);
-    assert_eq!(preparing(cx, session), [] as [&str; 0]);
+    // 一緒に使うほかのサーバー（Vue など）は、まだ最初の起動の途中のことがある。
+    wait_until(cx, |cx| preparing(cx, session).is_empty());
     assert_eq!(logged(log, "initialize").len(), 2);
     assert_eq!(logged(log, "exit").len(), 1);
 }
