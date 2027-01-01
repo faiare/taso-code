@@ -237,6 +237,27 @@ fn picks_config_and_code_languages_from_the_added_extensions() {
 }
 
 #[test]
+fn picks_script_schema_build_and_template_languages() {
+    assert_languages(&[
+        ("a.lua", "lua"),
+        ("a-1.0-1.rockspec", "lua"),
+        (".luacheckrc", "lua"),
+        ("proto/a.proto", "proto"),
+        ("cmake/a.cmake", "cmake"),
+        ("CMakeLists.txt", "cmake"),
+        ("src/cmakelists.txt", "cmake"),
+        ("CMAKELISTS.TXT", "cmake"),
+        ("a.erb", "erb"),
+        ("app/views/index.html.erb", "erb"),
+        ("a.rhtml", "erb"),
+        ("views/a.ejs", "ejs"),
+        // ほかの `.txt` は、そのまま。
+        ("CMakeCache.txt", "text"),
+        ("MyCMakeLists.txt", "text"),
+    ]);
+}
+
+#[test]
 fn picks_the_language_of_dotfiles_from_the_name() {
     assert_languages(&[
         (".env", "dotenv"),
@@ -412,6 +433,11 @@ fn indents_by_four_or_two_depending_on_the_language() {
         "dart",
         "sql",
         "ruby",
+        "lua",
+        "proto",
+        "cmake",
+        "erb",
+        "ejs",
         "text",
     ] {
         assert_eq!(indent_width(language), 2, "{language}");
@@ -460,6 +486,11 @@ fn every_language_has_a_grammar_that_colors_something() {
         ("dart", "class A {}\n"),
         ("sql", "select 1;\n"),
         ("ruby", "class A\nend\n"),
+        ("lua", "local a = 1\n"),
+        ("proto", "message A {}\n"),
+        ("cmake", "set(A b)\n"),
+        ("erb", "<% if a %><% end %>\n"),
+        ("ejs", "<% if (a) { %><% } %>\n"),
     ];
     grammars::init();
     // 部品の登録は何度呼んでもよい。

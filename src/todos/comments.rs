@@ -104,6 +104,7 @@ fn starts_as_comment(language: &str, before: &str) -> bool {
         // 範囲のコメントの、途中の行。
         || block.is_some_and(|(open, _)| open == "/*") && before.starts_with("* ")
         || matches!(language, "php" | "blade") && before.starts_with(MARKUP.0)
+        || matches!(language, "erb" | "ejs") && before.starts_with("<%#")
 }
 
 /// `text` の `range` の、`language` のコメントの範囲。始まりの順。
@@ -113,6 +114,11 @@ fn comments_in(language: &str, text: &str, range: Range<usize>) -> Vec<Range<usi
         "blade" => {
             let blade = comment_syntax(language).block.unwrap_or(MARKUP);
             let mut found = blocks_in(text, range.clone(), blade);
+            found.extend(blocks_in(text, range, MARKUP));
+            found
+        }
+        "erb" | "ejs" => {
+            let mut found = blocks_in(text, range.clone(), ("<%#", "%>"));
             found.extend(blocks_in(text, range, MARKUP));
             found
         }
@@ -315,6 +321,29 @@ mod tests {
         );
         // 本文の `//` は、コメントではない。
         assert_eq!(kept("svelte", "<p>http://TODO</p>"), []);
+    }
+
+    #[test]
+    fn lua_proto_and_cmake_keep_their_own_comments() {
+        let lua = "-- TODO a\nlocal s = 'TODO'\n--[[\nFIXME b\n]]\nlocal TODO = 1 -- HACK";
+        assert_eq!(kept("lua", lua), [(1, 3), (4, 0), (6, 18)]);
+        let proto = "// TODO a\nstring s = 1 [default = \"TODO\"];\n/*\nFIXME b */";
+        assert_eq!(kept("proto", proto), [(1, 3), (4, 0)]);
+        let cmake = "# TODO a\nmessage(\"TODO\")\n#[[\nFIXME b\n]]\nset(TODO 1) # HACK";
+        assert_eq!(kept("cmake", cmake), [(1, 2), (4, 0), (6, 14)]);
+    }
+
+    #[test]
+    fn templates_keep_only_the_template_and_markup_comments() {
+        let text = "<%# TODO a %>\n<p>TODO b</p>\n<!-- TODO c -->\n<% x = 'TODO' %>\n\
+                    <%#\n  FIXME d\n%>\n<b>x</b> <%# HACK %>";
+        for language in ["erb", "ejs"] {
+            assert_eq!(
+                kept(language, text),
+                [(1, 4), (3, 5), (6, 2), (8, 13)],
+                "{language}"
+            );
+        }
     }
 
     #[test]

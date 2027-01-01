@@ -16,11 +16,14 @@ pub fn comment_syntax(language: &str) -> CommentSyntax {
     let (line, block) = match language {
         // `tsconfig.json` などは、コメントを書ける JSON。
         "rust" | "c" | "cpp" | "csharp" | "java" | "kotlin" | "swift" | "dart" | "typescript"
-        | "tsx" | "javascript" | "go" | "php" | "json" => (Some("//"), C_BLOCK),
+        | "tsx" | "javascript" | "go" | "php" | "json" | "proto" => (Some("//"), C_BLOCK),
         "sql" => (Some("--"), C_BLOCK),
+        "lua" => (Some("--"), Some(("--[[", "]]"))),
+        "cmake" => (Some("#"), Some(("#[[", "]]"))),
         // SCSS・Less の行のコメントは、素の CSS では使えない。
         "css" => (None, C_BLOCK),
-        "html" | "vue" | "astro" | "svelte" | "xml" | "markdown" => (None, MARKUP),
+        // ERB と EJS の `<%# %>` は、中に `%>` のある行を囲めない。
+        "html" | "vue" | "astro" | "svelte" | "xml" | "markdown" | "erb" | "ejs" => (None, MARKUP),
         "blade" => (None, Some(("{{--", "--}}"))),
         "hcl" => (Some("#"), C_BLOCK),
         "ini" => (Some(";"), None),
@@ -31,7 +34,7 @@ pub fn comment_syntax(language: &str) -> CommentSyntax {
     CommentSyntax { line, block }
 }
 
-/// `offset` の位置の言語。HTML・Vue・Astro・Svelte・Blade の `<script>` と `<style>`、Astro のフロントマターの
+/// `offset` の位置の言語。HTML・Vue・Astro・Svelte・Blade・ERB・EJS の `<script>` と `<style>`、Astro のフロントマターの
 /// 中なら、その言語。
 pub fn language_at(language: &'static str, text: &str, offset: usize) -> &'static str {
     embedded_at(language, text, offset).map_or(language, |embedded| embedded.language)
@@ -74,7 +77,10 @@ struct Embedded {
 }
 
 fn embedded_at(language: &str, text: &str, offset: usize) -> Option<Embedded> {
-    if !matches!(language, "html" | "vue" | "astro" | "svelte" | "blade") {
+    if !matches!(
+        language,
+        "html" | "vue" | "astro" | "svelte" | "blade" | "erb" | "ejs"
+    ) {
         return None;
     }
     let mut body = 0;

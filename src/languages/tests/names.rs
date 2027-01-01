@@ -888,3 +888,283 @@ fn embedded_code() {
         &[("echo \"$TOTAL\"", "$TOTAL", "variable")],
     );
 }
+
+#[test]
+fn lua() {
+    let code = r#"-- note
+local Greeter = {}
+local MAX_COUNT <const> = 10
+
+function Greeter.greet(name)
+    local text = "hello\n" .. name
+    print(text, self, true, nil)
+    return text
+end
+
+function Greeter:run(items)
+    for index, item in ipairs(items) do
+        if index > MAX_COUNT then goto done end
+        self.total = item.size
+        Greeter.greet(item)
+        self:run(items)
+    end
+    ::done::
+    return { limit = 2 }
+end
+"#;
+    assert_every_name_is_colored("lua", code, &[]);
+    assert_highlights(
+        "lua",
+        code,
+        &[
+            ("-- note", "-- note", "comment"),
+            ("local Greeter", "local", "keyword"),
+            ("local Greeter", "Greeter", "variable"),
+            ("local MAX_COUNT", "MAX_COUNT", "constant"),
+            ("<const>", "const", "attribute"),
+            ("= 10", "10", "number"),
+            ("function Greeter.greet", "function", "keyword"),
+            ("Greeter.greet(name)", "greet", "function"),
+            ("greet(name)", "name", "variable"),
+            ("\"hello", "hello", "string"),
+            ("\\n", "\\n", "string.escape"),
+            ("print(text", "print", "function"),
+            ("print(text", "text", "variable"),
+            ("text, self", "self", "keyword"),
+            ("true, nil", "true", "boolean"),
+            ("true, nil", "nil", "constant"),
+            ("return text", "return", "keyword"),
+            ("\nend", "end", "keyword"),
+            ("Greeter:run", "run", "function"),
+            ("for index", "for", "keyword"),
+            (" in ipairs", "in", "keyword"),
+            ("ipairs(items)", "ipairs", "function"),
+            ("goto done", "goto", "keyword"),
+            ("goto done", "done", "attribute"),
+            ("::done::", "done", "attribute"),
+            ("self.total", "self", "keyword"),
+            ("self.total", "total", "property"),
+            ("item.size", "size", "property"),
+            ("Greeter.greet(item)", "greet", "function"),
+            ("self:run", "run", "function"),
+            ("limit = 2", "limit", "property"),
+        ],
+    );
+}
+
+#[test]
+fn proto() {
+    let code = r#"// note
+syntax = "proto3";
+package shop.v1;
+import "google/protobuf/timestamp.proto";
+option go_package = "shop/v1";
+
+/* block */
+message Item {
+  reserved "old_name";
+  int32 count = 1;
+  google.protobuf.Timestamp created_at = 2;
+  repeated Status history = 3 [deprecated = true];
+  map<string, Item> children = 4;
+}
+
+enum Status {
+  STATUS_UNKNOWN = 0;
+}
+
+service Shop {
+  rpc GetItem (Item) returns (stream Item);
+}
+"#;
+    assert_every_name_is_colored("proto", code, &[]);
+    assert_highlights(
+        "proto",
+        code,
+        &[
+            ("// note", "// note", "comment"),
+            ("/* block */", "block", "comment"),
+            ("syntax =", "syntax", "keyword"),
+            ("\"proto3\"", "proto3", "string"),
+            ("package shop", "package", "keyword"),
+            ("shop.v1;", "shop", "type"),
+            ("shop.v1;", "v1", "type"),
+            ("import \"", "import", "keyword"),
+            ("timestamp.proto", "timestamp", "string"),
+            ("option go_package", "option", "keyword"),
+            ("go_package =", "go_package", "attribute"),
+            ("message Item", "message", "keyword"),
+            ("message Item", "Item", "type"),
+            ("reserved \"", "reserved", "keyword"),
+            ("\"old_name\"", "old_name", "string"),
+            ("int32 count", "int32", "type"),
+            ("int32 count", "count", "property"),
+            ("= 1;", "1", "number"),
+            ("google.protobuf.Timestamp", "google", "type"),
+            ("protobuf.Timestamp", "protobuf", "type"),
+            ("Timestamp created_at", "Timestamp", "type"),
+            ("created_at", "created_at", "property"),
+            ("repeated Status", "repeated", "keyword"),
+            ("repeated Status", "Status", "type"),
+            ("Status history", "history", "property"),
+            ("[deprecated", "deprecated", "attribute"),
+            ("= true", "true", "boolean"),
+            ("map<string, Item>", "map", "keyword"),
+            ("map<string, Item>", "string", "type"),
+            ("map<string, Item>", "Item", "type"),
+            ("enum Status", "enum", "keyword"),
+            ("enum Status", "Status", "type"),
+            ("STATUS_UNKNOWN", "STATUS_UNKNOWN", "constant"),
+            ("service Shop", "service", "keyword"),
+            ("service Shop", "Shop", "type"),
+            ("rpc GetItem", "rpc", "keyword"),
+            ("rpc GetItem", "GetItem", "function"),
+            ("(Item)", "Item", "type"),
+            ("returns (", "returns", "keyword"),
+            ("stream Item", "stream", "keyword"),
+            ("stream Item", "Item", "type"),
+        ],
+    );
+    assert_uncolored(
+        "proto",
+        code,
+        &[
+            ("shop.v1;", "."),
+            ("google.protobuf", "."),
+            ("protobuf.Timestamp", "."),
+        ],
+    );
+}
+
+#[test]
+fn cmake() {
+    let code = r#"# note
+#[[ block ]]
+cmake_minimum_required(VERSION 3.19)
+project(demo LANGUAGES CXX)
+set(SOURCES main.cpp "util.cpp")
+option(WITH_TESTS "tests" ON)
+
+function(add_demo name)
+  if(NOT name STREQUAL "x" AND WITH_TESTS)
+    add_executable(${name} ${SOURCES})
+  elseif(name OR WITH_TESTS)
+  else()
+  endif()
+endfunction()
+
+foreach(item IN LISTS SOURCES)
+  target_link_libraries(demo PRIVATE ${item})
+endforeach()
+"#;
+    assert_highlights(
+        "cmake",
+        code,
+        &[
+            ("# note", "# note", "comment"),
+            ("#[[ block ]]", "block", "comment"),
+            (
+                "cmake_minimum_required",
+                "cmake_minimum_required",
+                "function",
+            ),
+            ("VERSION 3.19", "VERSION", "constant"),
+            ("VERSION 3.19", "3.19", "number"),
+            ("project(demo", "project", "function"),
+            ("project(demo", "demo", "string"),
+            ("set(SOURCES", "set", "function"),
+            ("set(SOURCES", "SOURCES", "variable"),
+            ("main.cpp", "main.cpp", "string"),
+            ("\"util.cpp\"", "util.cpp", "string"),
+            ("\"tests\" ON", "ON", "boolean"),
+            ("function(add_demo", "function", "keyword"),
+            ("if(NOT", "if", "keyword"),
+            ("if(NOT", "NOT", "keyword"),
+            ("name STREQUAL", "STREQUAL", "keyword"),
+            ("AND WITH_TESTS", "AND", "keyword"),
+            ("add_executable(", "add_executable", "function"),
+            ("${name}", "name", "variable"),
+            ("${SOURCES}", "SOURCES", "variable"),
+            ("elseif(", "elseif", "keyword"),
+            ("name OR", "OR", "keyword"),
+            ("else()", "else", "keyword"),
+            ("endif()", "endif", "keyword"),
+            ("endfunction()", "endfunction", "keyword"),
+            ("foreach(item", "foreach", "keyword"),
+            ("demo PRIVATE", "PRIVATE", "constant"),
+            ("${item}", "item", "variable"),
+            ("endforeach()", "endforeach", "keyword"),
+        ],
+    );
+}
+
+#[test]
+fn erb() {
+    // `do |item|`・`end`・`unless` は Ruby だけの書き方で、JavaScript として読むと色が変わる。
+    let code = r#"<ul class="list">
+  <%# note %>
+  <% @items.each do |item| %>
+    <li data-id="<%= item.id %>"><%= item.name %></li>
+  <% end %>
+  <% unless @empty %>
+    <p>none</p>
+  <% end -%>
+</ul>
+"#;
+    assert_highlights(
+        "erb",
+        code,
+        &[
+            ("<% @items", "<%", "keyword"),
+            ("| %>", "%>", "keyword"),
+            ("<%= item.id", "<%=", "keyword"),
+            ("<%# note", "note", "comment"),
+            (" do |item|", "do", "keyword"),
+            ("<% end %>", "end", "keyword"),
+            ("unless @empty", "unless", "keyword"),
+            ("<% end -%>", "-%>", "keyword"),
+            ("<ul", "ul", "tag"),
+            ("class=", "class", "attribute"),
+            ("\"list\"", "list", "string"),
+            ("<li", "li", "tag"),
+            ("data-id", "data-id", "attribute"),
+            // 閉じるタグは、間にコードを挟んでも色が付く。
+            ("</li>", "li", "tag"),
+            ("<p>", "p", "tag"),
+            ("</ul>", "ul", "tag"),
+        ],
+    );
+}
+
+#[test]
+fn ejs() {
+    let code = r#"<ul class="list">
+  <%# note %>
+  <% if (user) { %>
+    <li data-id="<%- user.id %>"><%= user.name %></li>
+  <% } else { %>
+    <% const total = count(items); %>
+  <% } %>
+</ul>
+"#;
+    assert_highlights(
+        "ejs",
+        code,
+        &[
+            ("<% if", "<%", "keyword"),
+            ("{ %>", "%>", "keyword"),
+            ("<%# note", "note", "comment"),
+            ("if (user)", "if", "keyword"),
+            ("} else {", "else", "keyword"),
+            ("const total", "const", "keyword"),
+            ("const total", "total", "variable"),
+            ("count(items)", "count", "function"),
+            ("user.name", "name", "property"),
+            ("<ul", "ul", "tag"),
+            ("class=", "class", "attribute"),
+            ("\"list\"", "list", "string"),
+            ("</li>", "li", "tag"),
+            ("</ul>", "ul", "tag"),
+        ],
+    );
+}

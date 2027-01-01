@@ -42,6 +42,8 @@ fn language_for_name(name: &str) -> Option<&'static str> {
         ".editorconfig" | ".gitconfig" | ".gitmodules" | ".npmrc" => "ini",
         ".htaccess" => "properties",
         "makefile" | "gnumakefile" => "make",
+        "cmakelists.txt" => "cmake",
+        ".luacheckrc" => "lua",
         "cargo.lock" | "poetry.lock" | "uv.lock" | "pipfile" => "toml",
         "gemfile" | "rakefile" | "guardfile" | "capfile" | "vagrantfile" | "podfile"
         | "fastfile" | "appfile" | "brewfile" | "dangerfile" | ".irbrc" | ".pryrc" => "ruby",
@@ -73,6 +75,11 @@ fn language_for_extension(extension: &str) -> &'static str {
         "php" | "phtml" => "php",
         "py" | "pyi" => "python",
         "rb" | "rake" | "gemspec" | "podspec" | "ru" | "rbi" | "jbuilder" => "ruby",
+        "erb" | "rhtml" => "erb",
+        "ejs" => "ejs",
+        "lua" | "rockspec" => "lua",
+        "proto" => "proto",
+        "cmake" => "cmake",
         "go" => "go",
         // `.h` は C のヘッダーとして読む。
         "c" | "h" => "c",
