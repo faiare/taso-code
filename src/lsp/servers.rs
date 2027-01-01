@@ -62,6 +62,10 @@ pub enum ServerKind {
     Dart,
     /// Ruby。プロジェクトの Ruby に入っている ruby-lsp だけを使う。
     Ruby,
+    /// Lua（EmmyLua）。
+    EmmyLua,
+    /// Protocol Buffers（protols）。
+    Protols,
 }
 
 /// サーバーを起動するコマンド。
@@ -115,6 +119,8 @@ impl ServerKind {
             "swift" => Some(Self::SourceKit),
             "dart" => Some(Self::Dart),
             "ruby" => Some(Self::Ruby),
+            "lua" => Some(Self::EmmyLua),
+            "proto" => Some(Self::Protols),
             _ => None,
         }
     }
@@ -168,6 +174,8 @@ impl ServerKind {
             Self::SourceKit => "sourcekit-lsp",
             Self::Dart => "Dart",
             Self::Ruby => "ruby-lsp",
+            Self::EmmyLua => "EmmyLua",
+            Self::Protols => "protols",
         }
     }
 
@@ -198,6 +206,7 @@ impl ServerKind {
                 | Self::Gopls
                 | Self::SourceKit
                 | Self::Ruby
+                | Self::EmmyLua
         )
     }
 
@@ -236,6 +245,7 @@ impl ServerKind {
         match self {
             Self::Bash => Some("shfmt"),
             Self::Terraform => Some("terraform"),
+            Self::Protols => Some("clang-format"),
             _ => None,
         }
     }
@@ -252,6 +262,13 @@ impl ServerKind {
     pub fn formats_ranges(self) -> bool {
         // ruby-lsp は、いつも宣言するが、RuboCop では何もしない。
         self != Self::Ruby
+    }
+
+    /// プロジェクトの中のシンボルを、名前で探すのに使うか。
+    pub fn finds_symbols(self) -> bool {
+        // protols は、最初に尋ねられたときにプロジェクトのすべてのファイルを読み、その間はほかの
+        // 要求に答えない（7,500 ファイルで 30 秒）。
+        self != Self::Protols
     }
 
     /// 補完の候補を、スニペットで求めるか。求めると、rust-analyzer・clangd・gopls・Dart は
@@ -391,6 +408,18 @@ pub fn locate(
             }
             Package::TerraformLs
         }
+        ServerKind::EmmyLua => {
+            if let Some(program) = find_executable("emmylua_ls", search_path) {
+                return Located::Ready(plain(program, &[]));
+            }
+            Package::EmmyLua
+        }
+        ServerKind::Protols => {
+            if let Some(program) = find_executable("protols", search_path) {
+                return Located::Ready(plain(program, &[]));
+            }
+            Package::Protols
+        }
         ServerKind::GraphQl => Package::GqlTasoLsp,
         ServerKind::HtmlClass => Package::HtmlClassTasoLsp,
     };
@@ -435,7 +464,9 @@ fn runtime(package: Package) -> Option<(&'static str, &'static str)> {
         | Package::TerraformLs
         | Package::GqlTasoLsp
         | Package::HtmlClassTasoLsp
-        | Package::BashTasoLsp => None,
+        | Package::BashTasoLsp
+        | Package::EmmyLua
+        | Package::Protols => None,
         Package::Vtsls
         | Package::VueServers
         | Package::WebServers
@@ -536,6 +567,8 @@ pub fn installed_launch(
         Package::TerraformLs => plain(dir.join("terraform-ls"), &["serve"]),
         Package::GqlTasoLsp => plain(dir.join("gql-taso-lsp"), &[]),
         Package::HtmlClassTasoLsp => plain(dir.join("html-class-taso-lsp"), &[]),
+        Package::EmmyLua => plain(dir.join("emmylua_ls"), &[]),
+        Package::Protols => plain(dir.join("protols"), &[]),
     }
 }
 
@@ -1730,6 +1763,94 @@ mod tests {
         let dirs = search_path(None, Some(Path::new("/home/u")));
         for dir in ["/home/u/go/bin", "/usr/local/go/bin"] {
             assert!(dirs.contains(&PathBuf::from(dir)), "{dir}");
+        }
+    }
+
+    #[test]
+    fn lua_and_proto_files_are_shown_to_their_servers() {
+        for (language, kind, path, name) in [
+            ("lua", ServerKind::EmmyLua, "a.lua", "EmmyLua"),
+            ("proto", ServerKind::Protols, "a.proto", "protols"),
+        ] {
+            assert_eq!(ServerKind::for_language(language), Some(kind));
+            assert_eq!(id(Path::new(path)), language);
+            assert_eq!(language_id(Path::new("a.txt"), language), language);
+            assert_eq!(kind.name(), name);
+        }
+        assert_eq!(id(Path::new("a-1.0-1.rockspec")), "lua");
+    }
+
+    #[test]
+    fn the_users_emmylua_and_protols_are_used_before_downloading() {
+        for (kind, package, name) in [
+            (ServerKind::EmmyLua, Package::EmmyLua, "emmylua_ls"),
+            (ServerKind::Protols, Package::Protols, "protols"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            assert_eq!(
+                located_with(kind, &root, &[]),
+                Located::Download(package),
+                "{name}"
+            );
+            let Located::Ready(launch) = located_with(kind, &root, &[name]) else {
+                panic!("利用者の {name} を使わない");
+            };
+            assert_eq!(launch.program, root.join("bin").join(name));
+            assert_eq!(launch.args, [] as [String; 0]);
+        }
+    }
+
+    #[test]
+    fn installed_emmylua_and_protols_are_run_directly_without_arguments() {
+        for (kind, package, slug, program) in [
+            (
+                ServerKind::EmmyLua,
+                Package::EmmyLua,
+                "emmylua",
+                "emmylua_ls",
+            ),
+            (ServerKind::Protols, Package::Protols, "protols", "protols"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let servers = root.join("servers");
+            let installed = servers
+                .join(slug)
+                .join(download::artifact(package).unwrap().version)
+                .join(program);
+            make_executable(&installed);
+            let Located::Ready(launch) =
+                locate(kind, &root.join("file"), &root, &[], Some(&servers))
+            else {
+                panic!("インストールした {program} を使わない");
+            };
+            assert_eq!(launch.program, installed);
+            assert_eq!(launch.args, [] as [String; 0]);
+        }
+    }
+
+    #[test]
+    fn emmylua_watches_through_the_app_and_protols_formats_only_with_clang_format() {
+        assert!(ServerKind::EmmyLua.registers_watchers());
+        assert!(!ServerKind::Protols.registers_watchers());
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let search_path = std::slice::from_ref(&bin);
+        assert!(ServerKind::EmmyLua.can_format(&[]));
+        assert!(!ServerKind::Protols.can_format(search_path));
+        make_executable(&bin.join("clang-format"));
+        assert!(ServerKind::Protols.can_format(search_path));
+
+        assert!(!ServerKind::Protols.finds_symbols());
+        for kind in [
+            ServerKind::EmmyLua,
+            ServerKind::RustAnalyzer,
+            ServerKind::Clangd,
+            ServerKind::TypeScript,
+        ] {
+            assert!(kind.finds_symbols(), "{kind:?}");
         }
     }
 

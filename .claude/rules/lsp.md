@@ -13,7 +13,7 @@ paths:
   - サーバーは、その言語のファイルを最初に開いたときに、言語の枠（`ServerKind`）ごとに 1 つ起動する。探す順は、プロジェクト・設定で足したディレクトリ・`PATH`（GUI から起動すると入らない `~/.cargo/bin`・`~/.volta/bin`・Homebrew も足す）→ ダウンロード済み → 利用者に確かめてからダウンロード（`lsp/servers.rs`・`lsp/download.rs`）。前にダウンロードしたものと版が違うだけなら、確かめずに入れ替える。断られたら、そのウィンドウでは尋ね直さない。一緒に使うサーバーは `start` にまとめて渡し、確認を 1 つのダイアログにする。
   - サーバーは、見張り（`child_process.rs` の `ProcessGroup`）をリーダーにしたプロセスグループで起動する。止めるときは `shutdown`・`exit` を送り、少し待ってからグループごと止める。`Rc<LanguageServer>` はエディタの受け口なども持つので、止めるのは `LanguageServers` の `processes` から除いたとき（すべての参照がなくなるのを待たない）。標準入力が閉じても終わらないサーバーや孫のプロセスがあり、残ると macOS が「バックグラウンドで実行中」と出す。アプリが強制終了されても、見張りがパイプの切断に気づいて止める。
   - 1 つのファイルを複数のサーバーに見せられる。送った内容・診断はサーバーごとに持ち（`ServerView`）、エディタの受け口は 1 つずつなので `lsp/combined.rs` でまとめる（補完は合わせて、前のサーバーと同じ名前の候補を後のものから除き、ホバーと定義は先に届いた中身のある答え）。診断は位置の順に並べてからエディタに渡す。依存の脆弱性の警告と版の補完（`dependencies.md`）、デバッグ中の変数の値（`debugger.md`）もここでまとめ、サーバーがなくても出す。
-  - rust-analyzer・php-taso-lsp・Vue・ty・terraform-ls・gql-taso-lsp・html-class-taso-lsp・bash-taso-lsp・gopls・sourcekit-lsp・ruby-lsp には、見張りを `client/registerCapability` で登録させ（`ServerKind::registers_watchers`）、合う変更を `files_changed` で知らせる（`lsp/watched_files.rs`。glob は `lsp/watch_registrations.rs`）。rust-analyzer に自分で見張らせると、ディレクトリの数に応じて準備が数十秒延びる。yaml-language-server には登録させない（作業フォルダーの対応を宣言せずに引き受けると、初期化の途中で止まる）。
+  - rust-analyzer・php-taso-lsp・Vue・ty・terraform-ls・gql-taso-lsp・html-class-taso-lsp・bash-taso-lsp・gopls・sourcekit-lsp・ruby-lsp・EmmyLua には、見張りを `client/registerCapability` で登録させ（`ServerKind::registers_watchers`）、合う変更を `files_changed` で知らせる（`lsp/watched_files.rs`。glob は `lsp/watch_registrations.rs`）。rust-analyzer に自分で見張らせると、ディレクトリの数に応じて準備が数十秒延びる。yaml-language-server には登録させない（作業フォルダーの対応を宣言せずに引き受けると、初期化の途中で止まる）。
     - 変更・登録は 1 つの列（`report_files`）に順に渡し、ディスクはバックグラウンドで読む。後から尋ねる要求が変更を追い越さないよう、`connect` は `changes_told` を待つ。
     - 登録したサーバーには、登録だけに従う。除くのは、`.git` の中（Git を使うたびに変わる）とプロジェクトの外だけ。登録してくるまでは、rust-analyzer と php-taso-lsp にだけ、決めたものを知らせる。
     - サーバーはファイルごとに頼んでくるので、移したディレクトリは中のファイルに直す。このとき、隠しディレクトリ・`node_modules`・cargo の出力先の中は調べない。
@@ -31,7 +31,7 @@ paths:
 ## 診断と問題のツールウィンドウ
 
 - 診断は `LanguageServers` だけが持つ。見せているファイルのものは `ServerView`、見せていないファイルにサーバーが送ってきたものは `lsp/problems.rs` の `Unopened` に置き、開くと前者へ移す（rust-analyzer は、変わらない診断を開いたときに送り直さない）。閉じたら捨てる（閉じても残る分は、rust-analyzer が送り直してくる）。
-  - 開いていないファイルに送ってくるのは、rust-analyzer（`cargo check` の結果）・TypeScript 7（`tsconfig.json` だけ）・Dart（パッケージの全ファイル）。ほかのサーバーは、開いているファイルだけ。こちらから全ファイルを尋ねて回らない。
+  - 開いていないファイルに送ってくるのは、rust-analyzer（`cargo check` の結果）・TypeScript 7（`tsconfig.json` だけ）・Dart（パッケージの全ファイル）・EmmyLua（プロジェクトの全ファイル）。ほかのサーバーは、開いているファイルだけ。こちらから全ファイルを尋ねて回らない。
   - 送られてきた診断と、尋ねた答えの診断は、`ServerView` で分けて持ち、互いに上書きしない（rust-analyzer は `cargo check` の結果を送り、独自の解析は答えで返す）。
   - 診断が変わったら `DiagnosticsChanged` を発行する（`notify` は、準備とダウンロードの状態だけに使う）。消えたファイルと止まったサーバーの診断を捨てるときも発行する。
 - 問題のツールウィンドウ（`src/problems.rs`）は、行を描くときに作り、診断が変わったら捨てるだけにする（閉じている間は作らない）。
@@ -52,7 +52,11 @@ paths:
 - ダウンロードは、取得先・バージョン・ハッシュをアプリに組み込んで固定する。1 つのファイルは利用者の `curl`（https のみ）で取り（進み具合は `--progress-bar` の出力から読む。npm は割合を出さない）、ハッシュを確かめてから `gunzip`・`tar`・`unzip` で展開する。npm のパッケージは、依存まで固定した `lsp/packages/<名前>/package-lock.json` を組み込み、`npm ci --ignore-scripts` で入れる（ハッシュは npm が確かめる。`resolved` は registry.npmjs.org だけで、テストで確かめている）。置き場所はアプリのデータディレクトリの `servers/<名前>/<バージョン>/`。インストールが済んだら、同じ名前のほかのバージョンを消す（失敗したら残すが、起動には使わない）。途中でアプリが終わって残った作りかけは、次のインストールで消す。サーバーを上げるときは、全 OS・CPU 分の URL とハッシュ、または lockfile を差し替え、`cargo test -- --ignored` で実際に入れて確かめる（診断と補完が出るかは `lsp/real_servers_tests.rs`。gopls・ruby-lsp なども要る）。テストは `LanguageServers::new` に `None` を渡し、ダウンロードを使わない。
 - サーバーに渡す設定（`workspace/configuration` への答え）は `servers::installed_launch` で決める（GraphQL だけは、動いている間に変わる外部スキーマを `lsp/external_schemas.rs` が渡す）。HTML/CSS/JSON は、検証を有効にする設定を渡さないと診断を出さず、`provideFormatter` を渡さないと整形できることを宣言しない。YAML は、CloudFormation などの独自のタグも渡さないと誤りにする。
 - YAML と TOML のサーバーは、スキーマを外（schemastore.org など）から取る。どちらも、信頼したプロジェクトだけで動く。yaml-language-server は、途中に隠しディレクトリのあるファイルのスキーマを見つけない。
-- 整形できると宣言していても使わないものがある（`ServerKind::can_format`）。Tombi は `Cargo.toml` などの表とキーの順番まで変え、シェルは `shfmt`、Terraform は `terraform` がないと整形できない。
+- 整形できると宣言していても使わないものがある（`ServerKind::can_format`）。Tombi は `Cargo.toml` などの表とキーの順番まで変え、シェルは `shfmt`、Terraform は `terraform`、protols は `clang-format` がないと整形できない。
+- protols には、シンボルを名前で探させない（`ServerKind::finds_symbols`）。最初に尋ねたときにプロジェクトのすべてのファイルを読み、その間はほかの要求に答えない（googleapis の約 7,500 ファイルで 30 秒）。使用箇所と名前の変更も、初回は同じ所を読む（同じ規模で 2〜3 秒）。
+  - ファイルの見張りを受けないので、開いていないファイルをアプリの外で変えると、起動し直すまで古い内容で答えることがある。
+  - 型の誤りなどは、利用者の `protoc` があるときだけ診断する。
+- EmmyLua の標準ライブラリの定義とログは、`~/.local/share/emmylua_ls` に置かれる（サーバーの既定）。プロジェクトのシンボルの検索には、いつも空の一覧を返す。
 - GraphQL のスキーマは、gql-taso-lsp がプロジェクトのファイルと設定（`.graphqlrc` など）と、利用者の足した外部ファイル（`external-files.md`）から集める。サーバーはネットワークを使わないので、URL だけで指定されたスキーマは、利用者が取得した外部ファイルで補う（この場合、サーバーは補完などに使うが、未知の名前は知らせない）。
   - TypeScript・JavaScript・Vue に埋め込んだ GraphQL（`` gql`…` `` など）は、開いたときと保存したときに本文を調べ（`lsp/embedded_graphql.rs`）、あるファイルだけを gql-taso-lsp にも見せる（ないプロジェクトで、ダウンロードを尋ねないため）。見つける書き方は、サーバーに合わせる。
   - 埋め込んだファイルでは、名前の変更と使用箇所を、カーソルが GraphQL の中なら gql-taso-lsp だけに、外ならそれ以外に尋ねる（`LanguageServers::kinds_at_cursor`）。整形には gql-taso-lsp を使わない。

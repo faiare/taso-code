@@ -636,7 +636,9 @@ fn renames_symbols(kind: ServerKind) -> bool {
         | ServerKind::Gopls
         | ServerKind::SourceKit
         | ServerKind::Dart
-        | ServerKind::Ruby => true,
+        | ServerKind::Ruby
+        | ServerKind::EmmyLua
+        | ServerKind::Protols => true,
         ServerKind::Json
         | ServerKind::Laravel
         | ServerKind::HtmlClass

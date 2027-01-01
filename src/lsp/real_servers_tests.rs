@@ -154,6 +154,41 @@ async fn shell_scripts_are_checked(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 #[ignore = "ネットワークを使う"]
+async fn lua_is_checked(cx: &mut TestAppContext) {
+    let source =
+        "local function add(a, b)\n  return a + b\nend\n\nmissing_function(add(1, 2))\nad\n";
+    check(
+        cx,
+        Case {
+            files: &[("a.lua", source)],
+            packages: &[Package::EmmyLua],
+            diagnostic: (4, "undefined"),
+            completion: ("\nad", "add"),
+        },
+    )
+    .await;
+}
+
+#[gpui_kit::test]
+#[ignore = "ネットワークを使う"]
+async fn proto_is_checked(cx: &mut TestAppContext) {
+    // 最後の行が、構文の誤り。
+    let source = "syntax = \"proto3\";\npackage shop;\n\nmessage Item {\n  int32 id = 1;\n}\n\n\
+                  message Order {\n  It item = 1;\n}\n\nmessage Broken {\n  int32 = ;\n}\n";
+    check(
+        cx,
+        Case {
+            files: &[("a.proto", source)],
+            packages: &[Package::Protols],
+            diagnostic: (12, "Syntax error"),
+            completion: ("\n  It", "Item"),
+        },
+    )
+    .await;
+}
+
+#[gpui_kit::test]
+#[ignore = "ネットワークを使う"]
 async fn python_types_are_checked(cx: &mut TestAppContext) {
     let source = "def greet(name: str) -> str:\n    return name\n\n\nx: int = greet(\"a\")\ngre\n";
     check(
