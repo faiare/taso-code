@@ -25,10 +25,11 @@ const NO_PROJECT: &str = "/";
 const LIMIT: usize = 200;
 
 /// 選べる種類の、言語の名前・画面での名前・検索で探せるほかの名前。
-const FILE_TYPES: [(&str, &str, &[&str]); 37] = [
+const FILE_TYPES: [(&str, &str, &[&str]); 38] = [
     ("dotenv", ".env", &["dotenv"]),
     ("gitattributes", ".gitattributes", &["codeowners"]),
     ("gitignore", ".gitignore", &["dockerignore"]),
+    ("astro", "Astro", &[]),
     ("blade", "Blade", &["php", "laravel"]),
     ("c", "C", &["h", "header"]),
     ("csharp", "C#", &["cs", "csharp"]),

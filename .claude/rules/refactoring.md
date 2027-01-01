@@ -43,7 +43,7 @@ paths:
 
 ## サーバーごとの違い
 
-- TypeScript は移す前に尋ねる。移すものごとに独立に答えるので、`moved_imports.rs` でまとめる。開いているファイルのプロジェクトしか調べないので、移すファイルを一時的に `didOpen` で見せる。vtsls は `willRenameFiles` に答えないので、`typescript.tsserverRequest` で尋ねる（位置は 1 から数える）。`.vue` を含むものと、Vue のプラグインを入れた vtsls が動いているときは、`.vue` の中の参照も調べられるそちらに尋ねる（`by_script_server`）。
+- TypeScript は移す前に尋ねる。移すものごとに独立に答えるので、`moved_imports.rs` でまとめる。開いているファイルのプロジェクトしか調べないので、移すファイルを一時的に `didOpen` で見せる。vtsls は `willRenameFiles` に答えないので、`typescript.tsserverRequest` で尋ねる（位置は 1 から数える）。`.vue` を含むものと、Vue のプラグインを入れた vtsls が動いているときは、`.vue` の中の参照も調べられるそちらに尋ねる（`by_script_server`）。`.astro` も、`tsc` に見せるプロジェクトでは同じに尋ねる。
 - rust-analyzer は移す前に尋ねる。別のディレクトリへの移動には答えないので、尋ねずに知らせる。`foo.rs` の名前を変えるときは `foo/` も変える。
 - php-taso-lsp は移す前に、移すものすべてを 1 度に尋ねる（分けて尋ねると、一緒に移すファイルの間の参照が食い違う）。移した先の名前は `composer.json` の `psr-4` から決め、決められないファイルや書き換えない参照は、サーバーが `window/showMessage` で知らせてくる。
 - 準備の終わっていないサーバーの答えは揃っていないので、`connect` で待つ（起動した直後は `Running::unreported`）。

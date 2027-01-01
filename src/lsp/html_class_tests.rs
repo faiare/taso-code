@@ -21,7 +21,7 @@ const DID_SAVE: &str = "textDocument/didSave";
 const TSX: &str = "const a = <p className=\"a\" />;\n";
 
 /// 偽の html-class-taso-lsp を、インストール先に置く。返すのはそのログ。
-fn install_html_class(fixture: &Fixture, config: &Value) -> PathBuf {
+pub(super) fn install_html_class(fixture: &Fixture, config: &Value) -> PathBuf {
     let log = fixture.root.join("html-class.log");
     let program = fixture.installed_file(
         Package::HtmlClassTasoLsp,

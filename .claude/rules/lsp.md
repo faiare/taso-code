@@ -48,7 +48,7 @@ paths:
   - Ruby は `PATH` → rbenv・asdf・mise の取り次ぎ → Homebrew の順に探す。macOS の `/usr/bin` の Ruby は古いので使わず、サーバーの `PATH` でも最後に回す（サーバーは自分で `bundle` を呼び直す）。
   - `Gemfile.lock` に入っていれば `bundle exec` で動かす。入っていなければ、サーバーがプロジェクトに `.ruby-lsp/`（自分で Git から除く）を作って `bundle install` を動かすので、起動に時間がかかり、ネットワークを使う。
 - ハイライトの言語が同じでも扱えないファイル（zsh・Terraform でない HCL・`Podfile` など）は、`ServerKind::accepts` で除く。
-- Node.js（vtsls・Vue・HTML/CSS/JSON・YAML・Dockerfile）と PHP（Laravel LSP）は利用者のものを使う。見つからなければ、ダウンロードを尋ねずに知らせる。
+- Node.js（vtsls・Vue・HTML/CSS/JSON・YAML・Dockerfile・Astro の content mapper）と PHP（Laravel LSP）は利用者のものを使う。見つからなければ、ダウンロードを尋ねずに知らせる。
 - ダウンロードは、取得先・バージョン・ハッシュをアプリに組み込んで固定する。1 つのファイルは利用者の `curl`（https のみ）で取り（進み具合は `--progress-bar` の出力から読む。npm は割合を出さない）、ハッシュを確かめてから `gunzip`・`tar`・`unzip` で展開する。npm のパッケージは、依存まで固定した `lsp/packages/<名前>/package-lock.json` を組み込み、`npm ci --ignore-scripts` で入れる（ハッシュは npm が確かめる。`resolved` は registry.npmjs.org だけで、テストで確かめている）。置き場所はアプリのデータディレクトリの `servers/<名前>/<バージョン>/`。インストールが済んだら、同じ名前のほかのバージョンを消す（失敗したら残すが、起動には使わない）。途中でアプリが終わって残った作りかけは、次のインストールで消す。サーバーを上げるときは、全 OS・CPU 分の URL とハッシュ、または lockfile を差し替え、`cargo test -- --ignored` で実際に入れて確かめる（診断と補完が出るかは `lsp/real_servers_tests.rs`。gopls・ruby-lsp なども要る）。テストは `LanguageServers::new` に `None` を渡し、ダウンロードを使わない。
 - サーバーに渡す設定（`workspace/configuration` への答え）は `servers::installed_launch` で決める（GraphQL だけは、動いている間に変わる外部スキーマを `lsp/external_schemas.rs` が渡す）。HTML/CSS/JSON は、検証を有効にする設定を渡さないと診断を出さず、`provideFormatter` を渡さないと整形できることを宣言しない。YAML は、CloudFormation などの独自のタグも渡さないと誤りにする。
 - YAML と TOML のサーバーは、スキーマを外（schemastore.org など）から取る。どちらも、信頼したプロジェクトだけで動く。yaml-language-server は、途中に隠しディレクトリのあるファイルのスキーマを見つけない。
@@ -57,14 +57,24 @@ paths:
   - TypeScript・JavaScript・Vue に埋め込んだ GraphQL（`` gql`…` `` など）は、開いたときと保存したときに本文を調べ（`lsp/embedded_graphql.rs`）、あるファイルだけを gql-taso-lsp にも見せる（ないプロジェクトで、ダウンロードを尋ねないため）。見つける書き方は、サーバーに合わせる。
   - 埋め込んだファイルでは、名前の変更と使用箇所を、カーソルが GraphQL の中なら gql-taso-lsp だけに、外ならそれ以外に尋ねる（`LanguageServers::kinds_at_cursor`）。整形には gql-taso-lsp を使わない。
 - CSS と Tailwind のクラス名は、html-class-taso-lsp が補完し、ホバーで CSS を見せる（Node.js は要らない。公式の Tailwind のサーバーは、数百 MB を使い続けるので使わない）。Tailwind の一覧とホバーの CSS は、プロジェクトの Tailwind と設定を、書き込みもネットワークも使えない別のプロセスで動かして作るので、信頼が前提。
-  - HTML・スタイルシート・Vue・Blade は、いつも見せる。TypeScript・JavaScript・PHP は、クラス名を書く所のあるファイルだけを、埋め込んだ GraphQL と同じく、開いたときと保存したときに調べて見せる（`lsp/embedded_classes.rs`。見つける書き方は、サーバーに合わせる）。
+  - HTML・スタイルシート・Vue・Astro・Blade は、いつも見せる。TypeScript・JavaScript・PHP は、クラス名を書く所のあるファイルだけを、埋め込んだ GraphQL と同じく、開いたときと保存したときに調べて見せる（`lsp/embedded_classes.rs`。見つける書き方は、サーバーに合わせる）。
   - `p-4` のように数の続く名前があるので、数字で始まる語でも、このサーバーにだけは補完を尋ねる（`ServerKind::completes_numbers`）。
 
 ## TypeScript
 
 - TypeScript は、ファイルから最も近い `node_modules/typescript` で決める。7 以降はそのネイティブの `tsc`、6 以前は vtsls（`vtsls.autoUseWorkspaceTsdk` でプロジェクトの TypeScript を使わせる）、なければダウンロードした TypeScript 7 の `tsc`。
   - 決めるのは起動するときなので、`node_modules` の TypeScript が変わったら、落ち着いてから決め直し、版か使うものが変わったときだけ起動し直す（`lsp/typescript_switch.rs`。`.vue` に使う vtsls も。動いているサーバーは、前の版を読み込んだまま）。見つからないときは、インストールの途中かもしれないので、いまのサーバーを使い続ける。Vue のプロジェクトの `.ts` は、サーバーの枠も変わるので見せ直す。
-- TypeScript には `--runExternalCode` を渡さない（プロジェクトのプラグインを動かさない）。
+- `tsc` には `runExternalCode` を `initializationOptions` で渡し、`tsconfig.json` の `contentMappers` に書かれたプログラム（`node_modules` のもの）を動かすことを許す。信頼したプロジェクトでだけ言語サーバーを起動するので、許してよい。content mapper は `tsc` の子プロセスで、同じプロセスグループに入るので、`tsc` と一緒に止まる。
+- ファイルは `tsc` が自分で見張る。変わった診断を尋ね直すよう頼んでくるのは、`refreshSupport` を宣言したときだけ（`ServerKind::refreshes_diagnostics`）。
+
+## Astro
+
+- `.astro` は、7.1 以降の `tsc` に見せる（`servers::language_server`）。公式の `@astrojs/ts-content-mapper`（Node.js で動く）が TypeScript に変換する。プロジェクトの TypeScript が 7.0 以前なら、`tsc` にも vtsls にも見せない。
+  - `contentMappers` の設定・パッケージ・Node.js のどれかが足りなければ、知らせで案内する（`lsp/astro.rs`）。プロジェクトのファイルは書き換えない。設定は `extends` の先も読む（`tsc --showConfig` は `contentMappers` を出さない）。
+  - `tsc` は、設定の変更には気づくが、後から入ったパッケージには気づかない。足りなかったものが揃ったら起動し直す。
+  - 設定は、クライアントから登録する方法（`custom/setContentMapperContributions`）では補わない。`paths` の別名が誤ってエラーになる。
+- `tsc` は `.astro` も整形できると宣言するが、マークアップの行に要らない字下げを足すので使わない。
+- `<style>` の中の CSS は、クラス名のほかは補完しない。
 
 ## Vue
 

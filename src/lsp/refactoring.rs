@@ -245,10 +245,13 @@ impl LanguageServers {
         let root = self.root.clone();
         cx.spawn(async move |this, cx| {
             let (moves, survey) = cx
-                .background_spawn(async move {
-                    let moves = with_module_dirs(moves);
-                    let survey = survey(&moves);
-                    (moves, survey)
+                .background_spawn({
+                    let root = root.clone();
+                    async move {
+                        let moves = with_module_dirs(moves);
+                        let survey = survey(&moves, &root);
+                        (moves, survey)
+                    }
                 })
                 .await;
             let mut plan = MovePlan {
@@ -805,7 +808,7 @@ async fn ask_tsserver(server: &LanguageServer, step: &Move, cx: &AsyncApp) -> Re
 }
 
 /// `moves` の中のファイルを、言語ごとに分ける。ディスクを読むので、バックグラウンドで呼ぶ。
-fn survey(moves: &[Move]) -> Survey {
+fn survey(moves: &[Move], root: &Path) -> Survey {
     let mut survey = Survey::default();
     let mut left = SURVEY_LIMIT;
     for (ix, step) in moves.iter().enumerate() {
@@ -834,7 +837,7 @@ fn survey(moves: &[Move]) -> Survey {
             }
             let has =
                 |files: &[(usize, PathBuf)]| files.last().is_some_and(|(last, _)| *last == ix);
-            match ServerKind::for_language(languages::language_for(&path)) {
+            match servers::language_server(languages::language_for(&path), &path, root) {
                 Some(ServerKind::Vue) if !has(&survey.vue) => survey.vue.push((ix, path)),
                 Some(ServerKind::TypeScript) if !has(&survey.typescript) => {
                     survey.typescript.push((ix, path));

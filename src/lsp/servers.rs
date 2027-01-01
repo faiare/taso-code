@@ -22,6 +22,7 @@ pub enum ServerKind {
     Clangd,
     /// TypeScript・JavaScript。プロジェクトの TypeScript が 7 以降なら、その `tsc --lsp`。
     /// 6 以前なら vtsls。入っていなければ、ダウンロードした TypeScript 7 の `tsc --lsp`。
+    /// 7.1 以降の `tsc` には、Astro のファイルも見せる（`astro.rs`）。
     TypeScript,
     /// Vue（`@vue/language-server`）。型のことは [`Self::VueTypeScript`] に尋ねさせる（`vue.rs`）。
     Vue,
@@ -91,7 +92,8 @@ pub enum Located {
 }
 
 impl ServerKind {
-    /// ハイライトの言語の名前（`languages::language_for`）から決める。
+    /// ハイライトの言語の名前（`languages::language_for`）から決める。Astro のように、プロジェクトに
+    /// よってサーバーの有無が変わるものは [`language_server`] で決める。
     pub fn for_language(language: &str) -> Option<Self> {
         match language {
             "rust" => Some(Self::RustAnalyzer),
@@ -201,7 +203,10 @@ impl ServerKind {
 
     /// ほかのファイルの変更などで診断が変わったら、尋ね直すよう頼んでくるか。
     pub fn refreshes_diagnostics(self) -> bool {
-        matches!(self, Self::Php | Self::GraphQl | Self::Bash)
+        matches!(
+            self,
+            Self::Php | Self::GraphQl | Self::Bash | Self::TypeScript
+        )
     }
 
     /// 整形への `null` の答えが、整形しないファイル（構文の誤りがあるものなど）を表すか。直す
@@ -662,6 +667,23 @@ pub fn installed_typescript_kind(file: &Path, root: &Path) -> Option<ServerKind>
     })
 }
 
+/// `language` として開く `file` の言語のサーバー。
+pub fn language_server(language: &str, file: &Path, root: &Path) -> Option<ServerKind> {
+    match language {
+        "astro" => reads_content_mappers(file, root).then_some(ServerKind::TypeScript),
+        _ => ServerKind::for_language(language),
+    }
+}
+
+/// `file` に使う TypeScript が、`.astro` などをほかのプログラムに変換させて読める 7.1 以降か。
+/// プロジェクトに入っていなければ、ダウンロードするものを使うので `true`。
+fn reads_content_mappers(file: &Path, root: &Path) -> bool {
+    project_typescript(file, root).is_none_or(|typescript| {
+        typescript.native.is_some()
+            && version_numbers(&typescript.version).is_some_and(|version| version >= (7, 1))
+    })
+}
+
 /// TypeScript に出させるインレイヒント。渡さないと、何も出さない。
 ///
 /// 出すかどうかの設定は、尋ねるかどうかで効かせる（サーバーの設定は、起動した後に変えない）。
@@ -692,6 +714,8 @@ fn native_typescript(program: PathBuf) -> Launch {
     });
     Launch {
         settings: json!({"typescript": preferences, "javascript": preferences}),
+        // `tsconfig.json` の `contentMappers` に書かれたプログラムを動かす（`.astro` などを読む）。
+        initialization_options: json!({"runExternalCode": true}),
         ..plain(program, &["--lsp", "--stdio"])
     }
 }
@@ -809,7 +833,11 @@ fn manifest_version(manifest: &str) -> Option<String> {
 
 /// `package.json` の `version` の、メジャーとマイナーの番号。
 fn typescript_version(manifest: &str) -> Option<(u64, u64)> {
-    let version = manifest_version(manifest)?;
+    version_numbers(&manifest_version(manifest)?)
+}
+
+/// `version` の、メジャーとマイナーの番号。
+fn version_numbers(version: &str) -> Option<(u64, u64)> {
     let mut numbers = version.split('.');
     let major = numbers.next()?.parse().ok()?;
     let minor = numbers.next().and_then(|minor| minor.parse().ok());
@@ -843,8 +871,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        Located, ServerKind, find_executable, installed_launch, language_id, locate, node_arch,
-        node_platform, search_path, typescript_kind, typescript_version,
+        Located, ServerKind, find_executable, installed_launch, language_id, language_server,
+        locate, node_arch, node_platform, search_path, typescript_kind, typescript_version,
     };
     use crate::lsp::download::{self, Package};
     use crate::lsp::position::Encoding;
@@ -926,6 +954,24 @@ mod tests {
     }
 
     #[test]
+    fn astro_has_a_server_only_with_typescript_7_1_or_later_or_without_typescript() {
+        let find = |version: Option<&str>| {
+            let project = tempfile::tempdir().unwrap();
+            let root = project.path().canonicalize().unwrap();
+            if let Some(version) = version {
+                install_typescript(&root, version);
+            }
+            language_server("astro", &root.join("src/a.astro"), &root)
+        };
+        for version in [None, Some("7.1.0"), Some("7.1.2"), Some("8.0.0")] {
+            assert_eq!(find(version), Some(ServerKind::TypeScript), "{version:?}");
+        }
+        for version in ["7.0.2", "6.0.2", "5.9.3"] {
+            assert_eq!(find(Some(version)), None, "{version}");
+        }
+    }
+
+    #[test]
     fn finds_typescript_7_in_the_nearest_node_modules() {
         let project = tempfile::tempdir().unwrap();
         let root = project.path().canonicalize().unwrap();
@@ -936,6 +982,10 @@ mod tests {
         };
         assert_eq!(launch.program, tsc);
         assert_eq!(launch.args, ["--lsp", "--stdio"]);
+        assert_eq!(
+            launch.initialization_options,
+            json!({"runExternalCode": true})
+        );
     }
 
     #[test]
@@ -1294,6 +1344,10 @@ mod tests {
 
         let launch = installed_launch(ServerKind::TypeScript, Package::Tsc, &root, None, &root);
         assert_eq!(launch.args, ["--lsp", "--stdio"]);
+        assert_eq!(
+            launch.initialization_options,
+            json!({"runExternalCode": true})
+        );
         for language in ["typescript", "javascript"] {
             let preferences = &launch.settings[language]["preferences"];
             assert_eq!(preferences["jsxAttributeCompletionStyle"], "auto");

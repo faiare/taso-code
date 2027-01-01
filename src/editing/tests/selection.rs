@@ -294,6 +294,22 @@ fn embedded_code_is_read_in_its_own_language() {
 }
 
 #[test]
+fn an_astro_frontmatter_is_read_as_typescript() {
+    check(
+        "astro",
+        "---\nf(a|); // it's\ng();\n---\n<p>don't</p>\n",
+        &[
+            "a",
+            "(a)",
+            "f(a)",
+            "f(a);",
+            "f(a); // it's",
+            "f(a); // it's\ng();",
+        ],
+    );
+}
+
+#[test]
 fn a_place_without_a_word_still_grows() {
     check(
         "rust",

@@ -73,6 +73,7 @@ pub(super) fn find(
         } else {
             PartOption::Ruff
         },
+        plugin: None,
     })
 }
 

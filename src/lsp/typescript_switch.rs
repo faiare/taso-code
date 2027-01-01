@@ -8,10 +8,11 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-use gpui_kit::{AppContext as _, Context, Entity, Task};
+use gpui_kit::{App, AppContext as _, Context, Entity, Task};
 
 use super::servers::{self, ProjectTypeScript};
 use super::{EditorState, LanguageServers, RESTART_DELAY, Server, ServerKind};
+use crate::file_types;
 use crate::file_watcher::FileChanges;
 
 /// プロジェクトの TypeScript を使うサーバー。
@@ -40,17 +41,22 @@ impl Decision {
     }
 }
 
-/// 開いている TypeScript・JavaScript のファイル。
+/// 開いている TypeScript・JavaScript・Astro のファイル。
 struct Shown {
     editor: Entity<EditorState>,
     path: PathBuf,
-    kind: ServerKind,
+    is_astro: bool,
+    /// Astro のファイルは、TypeScript の版によっては、どのサーバーにも見せない。
+    kind: Option<ServerKind>,
 }
 
 impl LanguageServers {
     /// `changes` で TypeScript が入れ替わったかもしれなければ、落ち着いてから調べ直す。
     pub(super) fn check_typescript(&mut self, changes: &FileChanges, cx: &mut Context<Self>) {
-        if !KINDS.iter().any(|kind| self.servers.contains_key(kind)) || !may_replace(changes) {
+        if !may_replace(changes)
+            || !(KINDS.iter().any(|kind| self.servers.contains_key(kind))
+                || self.shown_typescript(cx).iter().any(|shown| shown.is_astro))
+        {
             return;
         }
         self.typescript.check = Some(cx.spawn(async move |this, cx| {
@@ -68,23 +74,33 @@ impl LanguageServers {
                 };
                 preparing.await.ok();
             }
-            let Ok((root, decided, shown)) = this.update(cx, |this, _| {
+            let Ok((root, decided, shown)) = this.update(cx, |this, cx| {
                 (
                     this.root.clone(),
                     this.typescript.decided.clone(),
-                    this.shown_typescript(),
+                    this.shown_typescript(cx),
                 )
             }) else {
                 return;
             };
-            let paths: Vec<_> = shown.iter().map(|shown| shown.path.clone()).collect();
+            let paths: Vec<_> = shown
+                .iter()
+                .map(|shown| (shown.path.clone(), shown.is_astro))
+                .collect();
             let (kinds, found) = cx
                 .background_spawn({
                     let decided = decided.clone();
                     async move {
                         let kinds: Vec<_> = paths
                             .iter()
-                            .map(|path| servers::installed_typescript_kind(path, &root))
+                            .map(|(path, is_astro)| {
+                                let installed = servers::installed_typescript_kind(path, &root)?;
+                                Some(if *is_astro {
+                                    servers::language_server("astro", path, &root)
+                                } else {
+                                    Some(installed)
+                                })
+                            })
                             .collect();
                         let found: Vec<_> = decided
                             .into_iter()
@@ -123,15 +139,18 @@ impl LanguageServers {
     }
 
     /// `.vue` のファイルは、TypeScript の版によらず同じサーバーに見せるので含めない。
-    fn shown_typescript(&self) -> Vec<Shown> {
+    fn shown_typescript(&self, cx: &App) -> Vec<Shown> {
         self.documents
             .iter()
             .filter(|document| !document.is_shown_to(ServerKind::Vue))
             .filter_map(|document| {
-                let kind = KINDS.into_iter().find(|kind| document.is_shown_to(*kind))?;
-                Some(Shown {
+                let kind = KINDS.into_iter().find(|kind| document.is_shown_to(*kind));
+                let is_astro =
+                    file_types::language_of(Some(&self.root), &document.path, cx) == "astro";
+                (kind.is_some() || is_astro).then(|| Shown {
                     editor: document.editor.clone(),
                     path: document.path.clone(),
+                    is_astro,
                     kind,
                 })
             })
@@ -142,15 +161,22 @@ impl LanguageServers {
     /// なくなったサーバーは止める。
     fn show_again(&mut self, moved: Vec<Shown>, cx: &mut Context<Self>) {
         let mut left = Vec::new();
-        for Shown { editor, path, kind } in moved {
+        for Shown {
+            editor, path, kind, ..
+        } in moved
+        {
             // 調べている間に閉じたか、名前を変えたもの。
             if !self.documents.iter().any(|document| {
-                document.editor == editor && document.path == path && document.is_shown_to(kind)
+                document.editor == editor
+                    && document.path == path
+                    && kind.is_none_or(|kind| document.is_shown_to(kind))
             }) {
                 continue;
             }
             self.rename_document(path, &editor, cx);
-            if !left.contains(&kind) {
+            if let Some(kind) = kind
+                && !left.contains(&kind)
+            {
                 left.push(kind);
             }
         }

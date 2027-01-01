@@ -109,7 +109,7 @@ fn starts_as_comment(language: &str, before: &str) -> bool {
 /// `text` の `range` の、`language` のコメントの範囲。始まりの順。
 fn comments_in(language: &str, text: &str, range: Range<usize>) -> Vec<Range<usize>> {
     match language {
-        "html" | "vue" | "xml" => blocks_in(text, range, MARKUP),
+        "html" | "vue" | "astro" | "xml" => blocks_in(text, range, MARKUP),
         "blade" => {
             let blade = comment_syntax(language).block.unwrap_or(MARKUP);
             let mut found = blocks_in(text, range.clone(), blade);
@@ -288,6 +288,20 @@ mod tests {
         let php = "<p>don't TODO</p>\n<?php\n$a = 1; # TODO ?><b>TODO</b>\n<i/> <!-- TODO -->\n\
                    <?php $x = 'FIXME'; // FIXME";
         assert_eq!(kept("php", php), [(3, 10), (4, 10), (5, 23)]);
+    }
+
+    #[test]
+    fn astro_keeps_comments_of_the_frontmatter_the_markup_and_the_style() {
+        let astro = "---\nconst a = 'TODO'; // TODO a\nconst b = `TODO`; /* FIXME b */\n---\n\
+                     <!-- TODO c -->\n<p>TODO d</p>\n<p title=\"TODO\">x</p> <!-- HACK -->\n\
+                     <script>\nlet e = 'TODO'; // TODO e\n</script>\n\
+                     <style>\np { content: 'TODO'; } /* FIXME f */\n</style>";
+        assert_eq!(
+            kept("astro", astro),
+            [(2, 21), (3, 21), (5, 5), (7, 27), (9, 19), (12, 26)]
+        );
+        // 本文の `//` は、コメントではない。
+        assert_eq!(kept("astro", "<p>http://TODO</p>"), []);
     }
 
     #[test]

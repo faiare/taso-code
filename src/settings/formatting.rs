@@ -35,7 +35,8 @@ impl Method {
 
 /// 言語ごとに変えられる言語の、ファイルでの名前と画面での名前。フォーマッタか言語サーバーを
 /// 使えるものだけを並べる。
-pub const LANGUAGES: [(&str, &str); 23] = [
+pub const LANGUAGES: [(&str, &str); 24] = [
+    ("astro", "Astro"),
     ("blade", "Blade"),
     ("c", "C"),
     ("cpp", "C++"),

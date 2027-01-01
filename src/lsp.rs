@@ -3,6 +3,9 @@
 //! プロジェクトを信頼したときだけ使う。サーバーは言語ごとに、その言語のファイルを
 //! 初めて開いたときに起動し、プロジェクトのウィンドウを閉じると止める。
 
+mod astro;
+#[cfg(test)]
+mod astro_tests;
 mod call_hierarchy;
 pub mod calls;
 mod cargo_checks;
@@ -134,6 +137,7 @@ use crate::notifications::Notice;
 use crate::settings::Settings;
 use crate::shutdown;
 use crate::{document, file_types};
+use astro::AstroSetup;
 pub use call_hierarchy::{Call, CallDirection, Callable};
 use cargo_checks::CargoChecks;
 use client::{LanguageServer, ServerMessage, StopOnDrop};
@@ -245,6 +249,7 @@ pub struct LanguageServers {
     /// 利用者の取り込んだ、GraphQL のスキーマ。
     external_schemas: Vec<PathBuf>,
     xcode: XcodeSetup,
+    astro: AstroSetup,
     /// `pause` で止めている数。0 でなければ、サーバーを起動しない。
     pauses: usize,
     /// `pause` のたびに増やす。前の世代で始めた起動は、続きをしない。
@@ -497,6 +502,7 @@ impl LanguageServers {
             debugger: None,
             external_schemas: Vec::new(),
             xcode: XcodeSetup::default(),
+            astro: AstroSetup::default(),
             pauses: 0,
             generation: 0,
         }
@@ -554,6 +560,9 @@ impl LanguageServers {
         let mut kinds = self.kinds_for(&path, cx);
         kinds.extend(self.embedded_kinds(&path, &editor, cx));
         self.offer_xcode_setup(&path, &editor, cx);
+        if kinds.contains(&ServerKind::TypeScript) {
+            self.check_astro_setup(&path, cx);
+        }
         self.show_to(&kinds, path, editor, cx);
         if kinds.contains(&ServerKind::Laravel) {
             self.retry_laravel_app(cx);
@@ -626,36 +635,31 @@ impl LanguageServers {
     /// `path` を見せるサーバー。
     fn kinds_for(&mut self, path: &Path, cx: &App) -> Vec<ServerKind> {
         let language = file_types::language_of(Some(&self.root), path, cx);
-        let Some(kind) = ServerKind::for_language(language)
+        let kind = servers::language_server(language, path, &self.root)
             .filter(|kind| kind.accepts(path, &self.root))
             .map(|kind| match kind {
                 ServerKind::TypeScript => servers::typescript_kind(path, &self.root),
                 _ => kind,
             })
-        else {
-            return Vec::new();
-        };
-        if !Self::is_allowed(kind, cx) {
-            return Vec::new();
-        }
-        let mut kinds = vec![kind];
+            .filter(|kind| Self::is_allowed(*kind, cx));
+        let mut kinds = Vec::from_iter(kind);
         match kind {
             // 型のことは vtsls が先に答える。Vue のサーバーは、そこに尋ねながら答える。
-            ServerKind::Vue => kinds.insert(0, ServerKind::VueTypeScript),
-            ServerKind::Php => {
+            Some(ServerKind::Vue) => kinds.insert(0, ServerKind::VueTypeScript),
+            Some(ServerKind::Php) => {
                 if let Some(app) = laravel::app_dir(path, &self.root)
                     && *self.laravel_app.get_or_insert_with(|| app.clone()) == app
                 {
                     kinds.push(ServerKind::Laravel);
                 }
             }
-            ServerKind::Ruby => {
+            Some(ServerKind::Ruby) => {
                 self.ruby_project
                     .get_or_insert_with(|| ruby::project_dir(path, &self.root));
             }
             _ => {}
         }
-        if matches!(language, "html" | "css" | "vue" | "blade")
+        if matches!(language, "html" | "css" | "vue" | "astro" | "blade")
             && Self::is_allowed(ServerKind::HtmlClass, cx)
         {
             kinds.push(ServerKind::HtmlClass);
@@ -828,6 +832,7 @@ impl LanguageServers {
             });
         }
         self.xcode = XcodeSetup::default();
+        self.astro = AstroSetup::default();
         self.unopened.clear();
         self.servers.clear();
         self.processes.clear();
@@ -894,7 +899,7 @@ impl LanguageServers {
                         Located::NeedsRuntime(runtime) => {
                             this.unavailable(kind, None, cx);
                             if is_reported_with(kind, &kinds) {
-                                cx.emit(runtime_notice(kind, runtime));
+                                cx.emit(runtime_notice(kind.name(), runtime));
                             }
                         }
                         Located::NotInstalled => {
@@ -1283,6 +1288,7 @@ impl LanguageServers {
             cx.emit(DiagnosticsChanged(path));
         }
         self.check_typescript(changes, cx);
+        self.recheck_astro_setup(changes, cx);
         for kind in self.servers.keys() {
             if *kind != ServerKind::Php {
                 self.pass_watching(*kind, Watching::Changed(changes.clone()));
@@ -2131,8 +2137,8 @@ fn not_installed_notice(kind: ServerKind) -> Notice {
 }
 
 /// 動かすのに要るもの（`runtime`）が見つからず、`kind` のサーバーを使えないという知らせ。
-fn runtime_notice(kind: ServerKind, runtime: &str) -> Notice {
-    let name = kind.name();
+/// `name` を使うのに要る `runtime` が見つからないことの知らせ。
+fn runtime_notice(name: &str, runtime: &str) -> Notice {
     Notice::warning(tr_format!(
         "{runtime} が見つかりません（PATH を探しました）。{name} を使うには {runtime} を入れてください。\
          ほかの場所に入れてあれば、「設定…」の「ツールの場所」に足せます",

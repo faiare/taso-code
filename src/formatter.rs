@@ -41,6 +41,8 @@ pub struct Formatter {
     dir: PathBuf,
     input: Input,
     part: PartOption,
+    /// 設定に書かれていなくて、ファイルの種類が分からないと断られたら足す、Prettier のプラグイン。
+    plugin: Option<&'static str>,
 }
 
 /// 対応しているフォーマッタ。
@@ -94,13 +96,14 @@ impl Tool {
                     | "graphql"
                     | "html"
                     | "vue"
+                    | "astro"
                     | "yaml"
                     | "markdown"
                     | "toml"
             ),
             Self::Biome => matches!(
                 language,
-                "typescript" | "tsx" | "javascript" | "json" | "css" | "graphql"
+                "typescript" | "tsx" | "javascript" | "json" | "css" | "graphql" | "astro"
             ),
             Self::Prettier => matches!(
                 language,
@@ -112,6 +115,8 @@ impl Tool {
                     | "graphql"
                     | "html"
                     | "vue"
+                    // プラグインがあるときだけ（`prettier`）。
+                    | "astro"
                     | "yaml"
                     | "markdown"
             ),
@@ -201,6 +206,13 @@ fn rejects_option(output: &str, option: &str) -> bool {
     })
 }
 
+/// 失敗の理由 `reason` が、Prettier がファイルの種類か、設定に書かれたパーサーを知らないというものか。
+fn lacks_parser(reason: &str) -> bool {
+    ["No parser could be inferred", "Couldn't resolve parser"]
+        .iter()
+        .any(|message| reason.contains(message))
+}
+
 /// 選択範囲だけの整形を、`name` ができないこと。
 pub fn part_unsupported(name: &str) -> anyhow::Error {
     anyhow!(tr_format!(
@@ -257,6 +269,7 @@ impl Formatter {
                     dir: dir.to_path_buf(),
                     input: Input::Stdin,
                     part: PartOption::Rustfmt,
+                    plugin: None,
                 })
             }
             // 設定を持たないので、Go のファイルならいつでも使う。
@@ -267,6 +280,7 @@ impl Formatter {
                 dir: path.parent()?.to_path_buf(),
                 input: Input::Stdin,
                 part: PartOption::None,
+                plugin: None,
             }),
             "python" => python::find(path, &dirs().collect::<Vec<_>>(), search_path, chosen),
             "php" => dirs().find_map(|dir| match chosen {
@@ -278,11 +292,16 @@ impl Formatter {
                 let bin = dir.join("node_modules/.bin");
                 let biome = |needs_config| biome(path, root, dir, &bin, language, needs_config);
                 let oxfmt = |needs_config| oxfmt(path, root, dir, &bin, language, needs_config);
-                let prettier = || prettier(path, dir, &bin, language);
+                let prettier = || prettier(path, root, dir, &bin, language);
                 match chosen {
                     Some(Tool::Oxfmt) => oxfmt(false),
                     Some(Tool::Biome) => biome(false),
                     Some(Tool::Prettier) => prettier(),
+                    // Biome は、既定では Astro のフロントマターしか整形しない。Prettier のプラグインが
+                    // 入っていれば、そちらで整形するプロジェクトとみなす。
+                    _ if language == "astro" => {
+                        oxfmt(true).or_else(prettier).or_else(|| biome(true))
+                    }
                     // oxfmt は整形しかしないが、Biome の設定は lint だけのこともある。
                     _ => oxfmt(true).or_else(|| biome(true)).or_else(prettier),
                 }
@@ -334,11 +353,30 @@ impl Formatter {
         search_path: &[PathBuf],
         part: Option<(Vec<String>, &str)>,
     ) -> Result<String> {
+        let result = self.run_once(path, text, search_path, part.clone(), None);
+        // 引数で渡すと、設定に書かれたプラグインが外れるので、初めからは渡さない。
+        match (&result, self.plugin) {
+            (Err(error), Some(_)) if lacks_parser(&error.to_string()) => {
+                self.run_once(path, text, search_path, part, self.plugin)
+            }
+            _ => result,
+        }
+    }
+
+    fn run_once(
+        &self,
+        path: &Path,
+        text: &str,
+        search_path: &[PathBuf],
+        part: Option<(Vec<String>, &str)>,
+        plugin: Option<&str>,
+    ) -> Result<String> {
         let (part_args, part_option) = part.unzip();
         let mut command = Command::new(&self.program);
         command
             .args(&self.args)
             .args(part_args.unwrap_or_default())
+            .args(plugin.map(|plugin| format!("--plugin={plugin}")))
             .current_dir(&self.dir)
             .env("PATH", std::env::join_paths(search_path)?)
             // TypeScript の設定を読むときなどの Node.js の警告が、失敗の理由より先に出る。
@@ -523,6 +561,7 @@ fn php_formatter(tool: Tool, dir: &Path, program: PathBuf, args: Vec<OsString>) 
         dir: dir.to_path_buf(),
         input: Input::File,
         part: PartOption::None,
+        plugin: None,
     }
 }
 
@@ -613,6 +652,7 @@ fn oxfmt(
         dir: dir.to_path_buf(),
         input: Input::Stdin,
         part: PartOption::None,
+        plugin: None,
     })
 }
 
@@ -640,19 +680,27 @@ fn biome(
         dir: dir.to_path_buf(),
         input: Input::Stdin,
         part: PartOption::None,
+        plugin: None,
     })
 }
 
-fn prettier(path: &Path, dir: &Path, bin: &Path, language: &str) -> Option<Formatter> {
+fn prettier(path: &Path, root: &Path, dir: &Path, bin: &Path, language: &str) -> Option<Formatter> {
     let program = bin.join("prettier");
-    (Tool::Prettier.supports(language) && program.is_file()).then(|| Formatter {
+    let plugin = (language == "astro").then_some("prettier-plugin-astro");
+    let has_plugin = plugin.is_none_or(|plugin| {
+        path.ancestors()
+            .skip(1)
+            .take_while(|dir| dir.starts_with(root))
+            .any(|dir| dir.join("node_modules").join(plugin).is_dir())
+    });
+    (Tool::Prettier.supports(language) && has_plugin && program.is_file()).then(|| Formatter {
         name: Tool::Prettier.name(),
         program,
         args: vec!["--stdin-filepath".into(), named_as(path, language).into()],
         // `.prettierignore` は、作業ディレクトリから探される。
         dir: dir.to_path_buf(),
         input: Input::Stdin,
-        // ほかの言語では、範囲を無視して何もしないか（CSS など）、全体を整形する（Vue）。
+        // ほかの言語では、範囲を無視して何もしないか（CSS・Astro など）、全体を整形する（Vue）。
         part: if matches!(
             language,
             "typescript" | "tsx" | "javascript" | "json" | "graphql"
@@ -661,6 +709,7 @@ fn prettier(path: &Path, dir: &Path, bin: &Path, language: &str) -> Option<Forma
         } else {
             PartOption::NotForLanguage
         },
+        plugin,
     })
 }
 

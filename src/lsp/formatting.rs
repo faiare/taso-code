@@ -44,6 +44,8 @@ impl LanguageServers {
                 ServerKind::GraphQl => !is_host,
                 // 整形できると宣言するが、Vue のファイルには何もしない。
                 ServerKind::VueTypeScript => language != "vue",
+                // 同じく宣言するが、マークアップの行に要らない字下げを足す。
+                ServerKind::TypeScript => language != "astro",
                 _ => true,
             })
             .find_map(|kind| match self.servers.get(&kind) {
