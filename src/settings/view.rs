@@ -281,6 +281,26 @@ impl SettingsView {
         Self::row(Item::Language, control, cx)
     }
 
+    fn render_update_check(cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let control = Switch::new("update-check")
+            .small()
+            .checked(Settings::checks_for_updates(cx))
+            .accessibility_label(title(Item::UpdateCheck))
+            .on_click(|checks, _, cx| Settings::set_checks_for_updates(*checks, cx));
+        v_flex()
+            .gap_2()
+            .child(Self::row(Item::UpdateCheck, control, cx))
+            .child(div().text_sm().text_color(muted).child(tr!(
+                "起動したときに、新しい版があるかを GitHub に尋ねて知らせます。ダウンロードと\
+                 再起動は、選んだときだけ行います。",
+                "Asks GitHub for a new version when the app starts and tells you if there is one. \
+                 It is downloaded and installed only when you choose to.",
+                "앱을 시작할 때 GitHub에 새 버전이 있는지 확인해 알립니다. 다운로드와 다시 시작은 \
+                 선택했을 때만 합니다."
+            )))
+    }
+
     fn render_inlay_hints(cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let control = Switch::new("inlay-hints")
@@ -856,6 +876,7 @@ impl SettingsView {
             Category::General => v_flex()
                 .gap_6()
                 .child(Self::render_display_language(cx))
+                .child(Self::render_update_check(cx))
                 .child(Self::render_preview_tabs(cx))
                 .child(Self::render_inlay_hints(cx))
                 .child(Self::render_dependency_versions(cx))

@@ -2,15 +2,27 @@
 
 use std::path::{Path, PathBuf};
 
-/// 実行ファイルが `executable` のアプリに同梱した `name`。アプリから動いていない（`cargo run`
-/// など）か、同梱していなければ `None`。
-pub fn resource(executable: &Path, name: &str) -> Option<PathBuf> {
+/// 実行ファイルが `executable` のアプリ（`.app` のディレクトリ）。アプリから動いていない
+/// （`cargo run` など）なら `None`。
+pub fn app(executable: &Path) -> Option<&Path> {
     executable
         .parent()
-        .filter(|dir| dir.ends_with("Contents/MacOS"))
-        .and_then(Path::parent)
-        .map(|contents| contents.join("Resources").join(name))
-        .filter(|file| file.is_file())
+        .filter(|dir| dir.ends_with("Contents/MacOS"))?
+        .parent()?
+        .parent()
+}
+
+/// 実行ファイルが `executable` のアプリに同梱した `name`。アプリから動いていないか、同梱して
+/// いなければ `None`。
+pub fn resource(executable: &Path, name: &str) -> Option<PathBuf> {
+    Some(app(executable)?.join("Contents/Resources").join(name)).filter(|file| file.is_file())
+}
+
+/// `path` が、起動のたびに変わる一時的な場所にあるか。ダウンロードしたまま開いたアプリは、
+/// macOS がそこから動かす。
+pub fn is_translocated(path: &Path) -> bool {
+    path.components()
+        .any(|component| component.as_os_str() == "AppTranslocation")
 }
 
 #[cfg(test)]

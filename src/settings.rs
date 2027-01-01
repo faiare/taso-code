@@ -31,6 +31,8 @@ pub const MAX_FONT_SIZE: f32 = 72.;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Item {
     Language,
+    /// 起動したときに、アプリの新しい版を確かめるか。
+    UpdateCheck,
     /// 依存の版を出すか。
     DependencyVersions,
     /// 眺めるだけのファイルを、1 つの仮のタブで開くか。
@@ -58,8 +60,9 @@ pub enum Item {
 }
 
 impl Item {
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 18] = [
         Self::Language,
+        Self::UpdateCheck,
         Self::DependencyVersions,
         Self::PreviewTabs,
         Self::InlayHints,
@@ -82,6 +85,7 @@ impl Item {
     fn key(self) -> &'static str {
         match self {
             Self::Language => "language",
+            Self::UpdateCheck => "checkForUpdates",
             Self::DependencyVersions => "dependencyVersions",
             Self::PreviewTabs => "previewTabs",
             Self::InlayHints => "inlayHints",
@@ -244,6 +248,13 @@ impl Settings {
             .and_then(Language::parse)
     }
 
+    /// 起動したときに、アプリの新しい版があるかを GitHub に尋ねるか。
+    pub fn checks_for_updates(cx: &App) -> bool {
+        Self::value(Item::UpdateCheck, cx)
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+    }
+
     /// `package.json` と `composer.json` に、依存の版を出すか（レジストリに尋ねるか）。
     pub fn shows_dependency_versions(cx: &App) -> bool {
         Self::value(Item::DependencyVersions, cx)
@@ -381,6 +392,11 @@ impl Settings {
     pub fn set_language(language: Option<Language>, cx: &mut App) {
         let value = language.map(|language| language.code().into());
         Self::set(Item::Language, value, cx);
+    }
+
+    pub fn set_checks_for_updates(checks: bool, cx: &mut App) {
+        let value = (!checks).then_some(Value::Bool(false));
+        Self::set(Item::UpdateCheck, value, cx);
     }
 
     pub fn set_shows_dependency_versions(shows: bool, cx: &mut App) {

@@ -6,6 +6,7 @@
 //! バックグラウンドの処理はテストの実行器が進めるが、ファイルの見張り・シェル・言語サーバーは
 //! 別のスレッドやプロセスから届くので、固定の時間は待たず、[`wait_for`] で条件を待つ。
 
+mod app_update;
 mod bookmarks;
 mod breadcrumbs;
 mod call_hierarchy;
@@ -105,6 +106,16 @@ fn start(cx: &mut TestAppContext, data_dir: &Path) {
 
 /// [`start`] と同じ。シェルには、環境変数 `env` も渡す。
 fn start_with(cx: &mut TestAppContext, data_dir: &Path, env: Vec<(String, String)>) {
+    start_using(cx, data_dir, env, app::init);
+}
+
+/// [`start_with`] と同じ。アプリは `init` で用意する。
+fn start_using(
+    cx: &mut TestAppContext,
+    data_dir: &Path,
+    env: Vec<(String, String)>,
+    init: impl FnOnce(Option<PathBuf>, Program, &mut App),
+) {
     // 見張り・シェル・言語サーバーは、GPUI の外のスレッドから起こされる。
     cx.executor().allow_parking();
     let data_dir = data_dir.to_path_buf();
@@ -116,7 +127,7 @@ fn start_with(cx: &mut TestAppContext, data_dir: &Path, env: Vec<(String, String
         env,
     };
     cx.update(|cx| {
-        app::init(Some(data_dir), shell, cx);
+        init(Some(data_dir), shell, cx);
         // 偽のサーバーを使うものだけ。
         cx.set_global(OnlyServers(&[
             ServerKind::Php,

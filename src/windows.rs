@@ -27,6 +27,7 @@ use gpui_kit::component::TitleBar;
 use gpui_kit::component::input::{GoToDefinition, ShowCompletions, ShowHover, ToggleCodeActions};
 
 use crate::app_data::home_dir;
+use crate::app_update::{self, Updater};
 use crate::appearance;
 use crate::call_hierarchy::ShowCallHierarchy;
 use crate::command_line_tool;
@@ -72,6 +73,8 @@ actions!(
         CloseProject,
         /// ウィンドウを閉じる。それぞれのウィンドウのビューが受ける。
         CloseWindow,
+        /// アプリの新しい版があるかを確かめる。
+        CheckForUpdates,
         /// 設定の画面を開く。
         OpenSettings,
         /// アプリに組み込んだオープンソースのライセンス文を開く。
@@ -212,11 +215,12 @@ pub fn init(shell: Program, cx: &mut App) {
     cx.on_action(|_: &OpenProject, cx| prompt_for_project(cx));
     cx.on_action(|_: &OpenFiles, cx| prompt_for_files(cx));
     cx.on_action(|_: &InstallCommandLineTool, cx| cx.defer(install_command_line_tool));
+    cx.on_action(|_: &CheckForUpdates, cx| cx.defer(check_for_updates));
     cx.on_action(|_: &OpenSettings, cx| cx.defer(settings_window::open));
     cx.on_action(|_: &ShowOpenSourceLicenses, cx| cx.defer(show_open_source_licenses));
     // アクションはウィンドウの更新の中で届き、その間はそのウィンドウを読み書きできない。
     // 確認を出すのも保存するのも、更新が終わってから行う。
-    cx.on_action(|_: &Quit, cx| cx.defer(save_and_quit));
+    cx.on_action(|_: &Quit, cx| cx.defer(|cx| save_and_quit(Quitting::Exit, cx)));
     cx.set_menus(menus());
     // メニューのキーは、渡したときの割り当てで決まる。
     cx.observe_global::<Keymap>(|cx| cx.set_menus(menus()))
@@ -225,6 +229,9 @@ pub fn init(shell: Program, cx: &mut App) {
         .detach();
 
     dock_menu::init(cx);
+    if let Some(updater) = app_update::updater(cx) {
+        cx.observe(&updater, |_, cx| cx.defer(tell_update)).detach();
+    }
 
     // Dock やログアウトからの終了は、`Quit` を通らずにここへ届く。閉じていくウィンドウに反応せず、
     // 待っている自動保存も済ませる。`Quit` を通っていれば、確かめた後に残る変更は書かない。
@@ -253,6 +260,15 @@ pub fn init(shell: Program, cx: &mut App) {
 fn menus() -> [Menu; 8] {
     [
         Menu::new(APP_NAME).items([
+            MenuItem::action(
+                tr!(
+                    "アップデートを確認…",
+                    "Check for updates…",
+                    "업데이트 확인…"
+                ),
+                CheckForUpdates,
+            ),
+            MenuItem::separator(),
             MenuItem::action(tr!("設定…", "Settings…", "설정…"), OpenSettings),
             MenuItem::separator(),
             MenuItem::action(
@@ -636,13 +652,75 @@ fn after_close(window: WindowId, cx: &mut App) {
     }
 }
 
-fn quit(cx: &mut App) {
+/// 終えた後にすること。
+#[derive(Clone, Copy, Debug)]
+enum Quitting {
+    Exit,
+    /// 用意した新しい版に差し替えて、起動し直す。
+    Update,
+}
+
+fn quit(quitting: Quitting, cx: &mut App) {
+    if let Quitting::Update = quitting {
+        let paths = open_places(cx);
+        let replaced = app_update::updater(cx)
+            .is_some_and(|updater| updater.update(cx, |updater, cx| updater.replace(&paths, cx)));
+        if !replaced {
+            // いまの版のまま使い続けられる。理由を見せる。
+            show_update(cx);
+            return;
+        }
+    }
     registry(cx).start_quitting();
     cx.quit();
 }
 
+/// 開いているプロジェクトと、単体のファイル。手前のウィンドウのものを最後にする（順に開くと、
+/// 手前に戻る）。
+fn open_places(cx: &App) -> Vec<PathBuf> {
+    let views = &cx.global::<Windows>().views;
+    let mut windows = cx.window_stack().unwrap_or_else(|| cx.windows());
+    windows.reverse();
+    windows
+        .into_iter()
+        .filter_map(|handle| views.get(&handle.window_id()))
+        .flat_map(|view| match view {
+            EditorWindow::Project(view) => view
+                .upgrade()
+                .map(|view| view.read(cx).root().to_path_buf())
+                .into_iter()
+                .collect(),
+            EditorWindow::Files(_) => view.editor(cx).map_or_else(Vec::new, |editor| {
+                editor.read(cx).paths().map(Path::to_path_buf).collect()
+            }),
+        })
+        .collect()
+}
+
+/// アプリを終えると止まる、動いているものの名前。
+pub fn running_work(cx: &App) -> Vec<&'static str> {
+    let mut names = Vec::new();
+    for view in cx.global::<Windows>().views.values() {
+        if let EditorWindow::Project(view) = view
+            && let Some(view) = view.upgrade()
+        {
+            for name in view.read(cx).running_work(cx) {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+    }
+    names
+}
+
+/// 未保存の変更を片付けてから、用意した新しい版に差し替えて起動し直す。
+pub fn restart_to_update(cx: &mut App) {
+    save_and_quit(Quitting::Update, cx);
+}
+
 /// 未保存のファイルを片付けた後に終える。GitHub に送っていない書きかけがあれば、捨てるかを確かめる。
-fn quit_without_files(cx: &mut App) {
+fn quit_without_files(quitting: Quitting, cx: &mut App) {
     let drafts = cx
         .global::<Windows>()
         .views
@@ -653,13 +731,17 @@ fn quit_without_files(cx: &mut App) {
                 .and_then(|_| handle(*window, cx))
         });
     let Some(window) = drafts else {
-        quit(cx);
+        quit(quitting, cx);
         return;
     };
     window
         .update(cx, |_, window, cx| {
             window.activate_window();
-            unsaved_dialog::confirm_discard(|_, cx| quit(cx), window, cx);
+            unsaved_dialog::confirm_discard(
+                move |_, cx| cx.defer(move |cx| quit(quitting, cx)),
+                window,
+                cx,
+            );
         })
         .ok();
 }
@@ -691,7 +773,7 @@ fn unsaved_windows(cx: &App) -> Vec<(AnyWindowHandle, Entity<EditorTabs>)> {
 }
 
 /// 未保存の変更を保存してから終える。自動では保存できない変更が残れば、保存するかを確かめる。
-fn save_and_quit(cx: &mut App) {
+fn save_and_quit(quitting: Quitting, cx: &mut App) {
     let flushes: Vec<Task<()>> = unsaved_windows(cx)
         .iter()
         .filter_map(|(handle, editor)| {
@@ -703,23 +785,23 @@ fn save_and_quit(cx: &mut App) {
         })
         .collect();
     if flushes.is_empty() {
-        quit_if_saved(cx);
+        quit_if_saved(quitting, cx);
         return;
     }
     cx.spawn(async move |cx| {
         for flush in flushes {
             flush.await;
         }
-        cx.update(quit_if_saved);
+        cx.update(|cx| quit_if_saved(quitting, cx));
     })
     .detach();
 }
 
 /// 未保存の変更がなければ終える。あれば、そのウィンドウを前面に出して保存するかを確かめる。
-fn quit_if_saved(cx: &mut App) {
+fn quit_if_saved(quitting: Quitting, cx: &mut App) {
     let unsaved = unsaved_windows(cx);
     let Some((first, _)) = unsaved.first().cloned() else {
-        quit_without_files(cx);
+        quit_without_files(quitting, cx);
         return;
     };
     let count: usize = unsaved
@@ -743,10 +825,10 @@ fn quit_if_saved(cx: &mut App) {
                 ),
                 move |_, cx| {
                     let unsaved = unsaved.clone();
-                    cx.defer(move |cx| save_all_and_quit(&unsaved, cx));
+                    cx.defer(move |cx| save_all_and_quit(&unsaved, quitting, cx));
                 },
                 // このウィンドウの更新の中なので、外に出てから確かめる。
-                |_, cx| cx.defer(quit_without_files),
+                move |_, cx| cx.defer(move |cx| quit_without_files(quitting, cx)),
                 window,
                 cx,
             );
@@ -754,7 +836,11 @@ fn quit_if_saved(cx: &mut App) {
         .ok();
 }
 
-fn save_all_and_quit(unsaved: &[(AnyWindowHandle, Entity<EditorTabs>)], cx: &mut App) {
+fn save_all_and_quit(
+    unsaved: &[(AnyWindowHandle, Entity<EditorTabs>)],
+    quitting: Quitting,
+    cx: &mut App,
+) {
     let saves: Vec<Task<bool>> = unsaved
         .iter()
         .filter_map(|(handle, editor)| {
@@ -772,7 +858,7 @@ fn save_all_and_quit(unsaved: &[(AnyWindowHandle, Entity<EditorTabs>)], cx: &mut
         }
         // 保存できなかったファイルがあれば、通知を見せたまま終えない。
         if all {
-            cx.update(quit_without_files);
+            cx.update(|cx| quit_without_files(quitting, cx));
         }
     })
     .detach();
@@ -924,6 +1010,7 @@ fn open_project_window(root: PathBuf, cx: &mut App) -> Task<anyhow::Result<()>> 
         cx.global_mut::<Windows>()
             .views
             .insert(id, EditorWindow::Project(workbench.downgrade()));
+        cx.defer(tell_update);
         remember_window(
             &workbench,
             move |saved, cx| WindowStateStore::record(root.clone(), saved, cx),
@@ -1099,6 +1186,46 @@ fn install_command_line_tool(cx: &mut App) {
             .update(cx, |_, window, cx| {
                 command_line_tool::open(setup, window, cx);
             })
+            .ok();
+    }
+}
+
+/// 最も手前のウィンドウで、新しい版があるかを確かめる。
+fn check_for_updates(cx: &mut App) {
+    if let Some(updater) = app_update::updater(cx) {
+        updater.update(cx, Updater::check);
+        show_update(cx);
+    }
+}
+
+/// 最も手前のウィンドウで、アップデートのダイアログを開く。
+pub fn show_update(cx: &mut App) {
+    let front = cx
+        .window_stack()
+        .unwrap_or_else(|| cx.windows())
+        .into_iter()
+        .next();
+    if let Some((updater, front)) = app_update::updater(cx).zip(front) {
+        front
+            .update(cx, |_, window, cx| {
+                window.activate_window();
+                app_update::open(&updater, window, cx);
+            })
+            .ok();
+    }
+}
+
+/// アップデートの知らせがあれば、最も手前のエディタのあるウィンドウに出す。なければ、次に開いた
+/// ときに出す（ウェルカム画面は、自分で状態を見せる）。
+fn tell_update(cx: &mut App) {
+    let Some((handle, view)) = front_editor_window(cx) else {
+        return;
+    };
+    let notice = app_update::updater(cx)
+        .and_then(|updater| updater.update(cx, |updater, _| updater.take_untold()));
+    if let Some(notice) = notice {
+        handle
+            .update(cx, |_, window, cx| view.show_notice(notice, window, cx))
             .ok();
     }
 }

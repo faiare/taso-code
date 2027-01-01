@@ -14,7 +14,7 @@ use super::{
 /// すべてのウィンドウが閉じる操作を受けても、ウェルカム画面に戻らないことを確かめる。テストの
 /// 環境は終了しても動き続けるので、終了が決まったことはこれで分かる。
 #[track_caller]
-fn assert_quitting(cx: &mut TestAppContext, windows: [Win; 2]) {
+pub(super) fn assert_quitting<const N: usize>(cx: &mut TestAppContext, windows: [Win; N]) {
     for window in windows {
         assert!(window.request_close(cx));
         window.frame(cx, |window, _| window.remove_window());

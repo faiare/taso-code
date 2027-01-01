@@ -273,6 +273,11 @@ impl Pty {
         }
     }
 
+    /// プログラム（シェル）が、前面でほかのコマンドを動かしているか。
+    pub fn has_foreground_job(&self) -> bool {
+        rustix::termios::tcgetpgrp(&self.master).is_ok_and(|foreground| foreground != self.pid)
+    }
+
     /// プログラムが終わるのを待って、終了コードを返す。分からなければ `None`。待てるのは 1 度だけ。
     pub fn wait(&mut self) -> impl Future<Output = Option<ExitStatus>> + use<> {
         let exit = self.exit.take();

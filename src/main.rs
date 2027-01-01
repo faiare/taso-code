@@ -1,6 +1,7 @@
 mod app;
 mod app_bundle;
 mod app_data;
+mod app_update;
 mod appearance;
 mod assets;
 mod assist;
@@ -16,6 +17,7 @@ mod dependencies;
 mod diff_view;
 mod docker_paths;
 mod document;
+mod download;
 mod download_dialog;
 #[cfg(test)]
 mod e2e;

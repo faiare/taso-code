@@ -141,6 +141,11 @@ impl RunTabs {
         self.tabs.position(|tab| tab.configuration.id == id)
     }
 
+    /// 動いているコマンドがあるか。
+    pub fn is_any_running(&self, cx: &App) -> bool {
+        self.tabs.iter().any(|tab| tab.is_running(cx))
+    }
+
     /// 構成 `id` のコマンドが動いているか。
     pub fn is_running(&self, id: RunConfigurationId, cx: &App) -> bool {
         self.position(id)

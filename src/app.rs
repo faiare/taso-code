@@ -1,9 +1,11 @@
 //! アプリの初期化。`main` と、アプリ全体を通すテストが同じ手順を使う。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use gpui_kit::App;
 
+use crate::app_update::{self, Backend, GithubReleases};
 use crate::bookmarks::BookmarkStore;
 use crate::commit_panel::CommitPanelStore;
 use crate::debugger::BreakpointStore;
@@ -29,6 +31,20 @@ use crate::{
 ///
 /// 覚えておくものは `data_dir` に置き（`None` なら保存しない）、ターミナルでは `shell` を動かす。
 pub fn init(data_dir: Option<PathBuf>, shell: Program, cx: &mut App) {
+    let executable = std::env::current_exe().ok();
+    let backend = Arc::new(GithubReleases);
+    init_with_updates(data_dir, shell, executable.as_deref(), backend, cx);
+}
+
+/// [`init`] と同じ。アップデートは、実行ファイルが `executable` のアプリを `backend` で行う
+/// （テストが、偽のアプリと偽の取得先を渡す）。
+pub fn init_with_updates(
+    data_dir: Option<PathBuf>,
+    shell: Program,
+    executable: Option<&Path>,
+    backend: Arc<dyn Backend>,
+    cx: &mut App,
+) {
     gpui_kit::init(cx);
     localization::init();
     app_data::init(data_dir, cx);
@@ -58,5 +74,6 @@ pub fn init(data_dir: Option<PathBuf>, shell: Program, cx: &mut App) {
     CommitPanelStore::init(cx);
     GithubStore::init(cx);
     open_source_licenses::init(std::env::current_exe().ok().as_deref(), cx);
+    app_update::init(executable, backend, cx);
     windows::init(shell, cx);
 }
